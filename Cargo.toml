@@ -1,0 +1,21 @@
+[package]
+name = "libresparse"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Portable GPU dense and sparse matrix linear solver library built on CubeCL"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/greenbrettmichael/libresparse"
+keywords = ["sparse", "linear-algebra", "gpu", "cubecl", "pcg"]
+categories = ["science", "mathematics", "algorithms"]
+
+[features]
+default = []
+cuda = ["cubecl/cuda"]
+wgpu = ["cubecl/wgpu"]
+wgpu-spirv = ["wgpu", "cubecl/wgpu-spirv"]
+
+[dependencies]
+cubecl = { version = "0.10", default-features = false, features = ["std", "stdlib"] }
+num-traits = "0.2"
+thiserror = "2"
