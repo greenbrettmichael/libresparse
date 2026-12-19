@@ -2,7 +2,7 @@
 
 Portable GPU dense and sparse matrix linear solver library built on [CubeCL](https://github.com/tracel-ai/cubecl).
 
-`libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers (such as `qaso`), targeting CUDA, Vulkan/WGPU, Metal, and CPU backends from a single set of CubeCL kernels.
+`libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
 ## Current Status: Tier 1 Complete
 
@@ -76,17 +76,20 @@ fn main() -> libresparse::Result<()> {
 }
 ```
 
-## Running Tests
+## Running Tests & Benchmarks
 
 ```bash
 # CUDA backend (runs both f32 and f64 suites; requires CUDA toolkit / CUDA_PATH)
 cargo test --features cuda
+cargo bench --features cuda
 
 # WGPU backend (runs f32 suite)
 cargo test --features wgpu
+cargo bench --features wgpu
 
-# WGPU Vulkan SPIR-V backend
+# WGPU Vulkan SPIR-V backend (runs f32 and f64 suites)
 cargo test --features wgpu-spirv
+cargo bench --features wgpu-spirv
 ```
 
 ## License

@@ -1,6 +1,6 @@
 # libresparse Roadmap
 
-`libresparse` is structured into three progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing and nonlinear least-squares solvers (such as `qaso`).
+`libresparse` is structured into three progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing and nonlinear least-squares solvers.
 
 ---
 

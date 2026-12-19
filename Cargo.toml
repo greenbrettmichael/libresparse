@@ -19,3 +19,7 @@ wgpu-spirv = ["wgpu", "cubecl/wgpu-spirv"]
 cubecl = { version = "0.10", default-features = false, features = ["std", "stdlib"] }
 num-traits = "0.2"
 thiserror = "2"
+
+[[bench]]
+name = "tier1"
+harness = false
