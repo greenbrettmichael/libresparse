@@ -14,6 +14,45 @@ pub(crate) const WORKGROUP_SIZE: u32 = 256;
 /// Maximum 1D grid dimension per launch, safely below the WebGPU/Vulkan limit of 65,535.
 pub(crate) const MAX_GRID_BLOCKS: u32 = 32_768;
 
+/// Choose the widest 128-bit-aligned CubeCL vectorization factor that evenly divides `n`.
+#[inline]
+pub(crate) fn best_vector_size<F: Float>(n: usize) -> VectorSize {
+    let elem = size_of::<F>();
+    if elem <= 4 && n.is_multiple_of(4) {
+        4
+    } else if elem <= 8 && n.is_multiple_of(2) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Returns the uniform hardware plane (warp/subgroup) width when the client supports
+/// plane-wide operations and `WORKGROUP_SIZE / plane_dim <= plane_dim` (enabling a
+/// single-barrier two-plane block reduction).
+#[inline]
+pub(crate) fn plane_reduction_dim<R: Runtime>(client: &ComputeClient<R>) -> Option<u32> {
+    if !client
+        .features()
+        .plane
+        .contains(cubecl::features::Plane::Ops)
+    {
+        return None;
+    }
+    let hw = &client.properties().hardware;
+    let p = hw.plane_size_min;
+    if p > 1
+        && p == hw.plane_size_max
+        && p.is_power_of_two()
+        && WORKGROUP_SIZE.is_multiple_of(p)
+        && (WORKGROUP_SIZE / p) <= p
+    {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 /// Compute a 1D `(CubeCount, CubeDim)` suitable for grid-stride kernels over `n` items.
 #[inline]
 pub(crate) fn launch_config_1d(n: usize) -> (CubeCount, CubeDim) {
@@ -26,29 +65,38 @@ pub(crate) fn launch_config_1d(n: usize) -> (CubeCount, CubeDim) {
     )
 }
 
-#[cube(launch)]
-fn fill_kernel<F: Float + CubeElement>(out: &mut Array<F>, value: F, n: u32) {
+#[cube(launch_unchecked)]
+fn fill_kernel<F: Float + CubeElement, N: Size>(
+    out: &mut Array<Vector<F, N>>,
+    value: F,
+    n_vecs: u32,
+) {
+    let v = Vector::<F, N>::new(value);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
     while i < limit {
-        out[i] = value;
+        out[i] = v;
         i += stride;
     }
 }
 
-#[cube(launch)]
-fn copy_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, n: u32) {
+#[cube(launch_unchecked)]
+fn copy_kernel<F: Float, N: Size>(
+    src: &Array<Vector<F, N>>,
+    dst: &mut Array<Vector<F, N>>,
+    n_vecs: u32,
+) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
     while i < limit {
         dst[i] = src[i];
         i += stride;
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn extract_diag_kernel<F: Float>(
     row_ptr: &Array<i32>,
     col_ind: &Array<i32>,
@@ -141,15 +189,20 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
     pub fn fill(client: &ComputeClient<R>, len: usize, value: F) -> Self {
         let vec = Self::uninit(client, len);
         if len > 0 {
-            let (cube_count, cube_dim) = launch_config_1d(len);
-            fill_kernel::launch::<F, R>(
-                client,
-                cube_count,
-                cube_dim,
-                vec.as_array_arg(),
-                value,
-                len as u32,
-            );
+            let vec_size = best_vector_size::<F>(len);
+            let n_vecs = len / vec_size;
+            let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+            unsafe {
+                fill_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cube_count,
+                    cube_dim,
+                    vec_size,
+                    vec.as_array_arg(),
+                    value,
+                    n_vecs as u32,
+                );
+            }
         }
         vec
     }
@@ -190,15 +243,20 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
         if self.len == 0 {
             return Ok(());
         }
-        let (cube_count, cube_dim) = launch_config_1d(self.len);
-        copy_kernel::launch::<F, R>(
-            client,
-            cube_count,
-            cube_dim,
-            src.as_array_arg(),
-            self.as_array_arg(),
-            self.len as u32,
-        );
+        let vec_size = best_vector_size::<F>(self.len);
+        let n_vecs = self.len / vec_size;
+        let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+        unsafe {
+            copy_kernel::launch_unchecked::<F, R>(
+                client,
+                cube_count,
+                cube_dim,
+                vec_size,
+                src.as_array_arg(),
+                self.as_array_arg(),
+                n_vecs as u32,
+            );
+        }
         Ok(())
     }
 
@@ -206,15 +264,20 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
     pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
         let out = Self::uninit(client, self.len);
         if self.len > 0 {
-            let (cube_count, cube_dim) = launch_config_1d(self.len);
-            copy_kernel::launch::<F, R>(
-                client,
-                cube_count,
-                cube_dim,
-                self.as_array_arg(),
-                out.as_array_arg(),
-                self.len as u32,
-            );
+            let vec_size = best_vector_size::<F>(self.len);
+            let n_vecs = self.len / vec_size;
+            let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+            unsafe {
+                copy_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cube_count,
+                    cube_dim,
+                    vec_size,
+                    self.as_array_arg(),
+                    out.as_array_arg(),
+                    n_vecs as u32,
+                );
+            }
         }
         out
     }
@@ -282,26 +345,32 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
 
     /// Overwrite the device scalar with `value` on device.
     pub fn set(&mut self, client: &ComputeClient<R>, value: F) {
-        fill_kernel::launch::<F, R>(
-            client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(1),
-            self.as_array_arg(),
-            value,
-            1u32,
-        );
+        unsafe {
+            fill_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(1),
+                1,
+                self.as_array_arg(),
+                value,
+                1u32,
+            );
+        }
     }
 
     /// Copy from another [`DeviceScalar`] on device without host synchronization.
     pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) {
-        copy_kernel::launch::<F, R>(
-            client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(1),
-            src.as_array_arg(),
-            self.as_array_arg(),
-            1u32,
-        );
+        unsafe {
+            copy_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(1),
+                1,
+                src.as_array_arg(),
+                self.as_array_arg(),
+                1u32,
+            );
+        }
     }
 
     /// Allocate a fresh device copy of this scalar without host synchronization.
@@ -474,16 +543,18 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
         let diag = DeviceVec::uninit(client, self.nrows);
         if self.nrows > 0 {
             let (cube_count, cube_dim) = launch_config_1d(self.nrows);
-            extract_diag_kernel::launch::<F, R>(
-                client,
-                cube_count,
-                cube_dim,
-                self.row_ptr_arg(),
-                self.col_ind_arg(),
-                self.values_arg(),
-                diag.as_array_arg(),
-                self.nrows as u32,
-            );
+            unsafe {
+                extract_diag_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cube_count,
+                    cube_dim,
+                    self.row_ptr_arg(),
+                    self.col_ind_arg(),
+                    self.values_arg(),
+                    diag.as_array_arg(),
+                    self.nrows as u32,
+                );
+            }
         }
         Ok(diag)
     }

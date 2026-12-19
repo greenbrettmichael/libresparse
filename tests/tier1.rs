@@ -464,6 +464,72 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             "CSR SpMV output must be bit-identical across runs (mismatch on run {run})"
         );
     }
+
+    // 6. Wider-row CSR matrices (avg_nnz = 10, 18, 36 on non-aligned nrows = 137) exercising
+    //    the 8/16/32-lane sub-warp CSR-Vector paths and verifying bit-for-bit determinism.
+    for &row_nnz in &[10usize, 18, 36] {
+        let nrows_w = 137usize;
+        let ncols_w = 151usize;
+        let mut rp = Vec::with_capacity(nrows_w + 1);
+        let mut ci = Vec::with_capacity(nrows_w * row_nnz);
+        let mut vals = Vec::with_capacity(nrows_w * row_nnz);
+        rp.push(0i32);
+        for r in 0..nrows_w {
+            for k in 0..row_nnz {
+                let col = (r * 7 + k * 3) % ncols_w;
+                ci.push(col as i32);
+                vals.push((((r + k * 5) % 29) as f64 - 14.0) * 0.125);
+            }
+            rp.push(ci.len() as i32);
+        }
+        let x_w: Vec<f64> = (0..ncols_w).map(|i| ((i as f64) * 0.19).cos()).collect();
+        let a_w = CsrMatrix::<R, F>::from_host(client, nrows_w, ncols_w, &rp, &ci, &to_typed(&vals))
+            .unwrap();
+        let x_w_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_w));
+        let mut y_w_ref = vec![0.0; nrows_w];
+        cpu_csr_spmv(nrows_w, &rp, &ci, &vals, &x_w, 1.25, 0.0, &mut y_w_ref);
+
+        let mut y_w_dev = DeviceVec::<R, F>::zeros(client, nrows_w);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.25),
+            &a_w,
+            &x_w_dev,
+            F::from_f64_lossy(0.0),
+            &mut y_w_dev,
+        )
+        .unwrap();
+        let base_w = y_w_dev.to_vec(client).unwrap();
+        assert_vec_close(
+            &base_w,
+            &y_w_ref,
+            atol * 4.0,
+            rtol * 4.0,
+            &format!("spmv subwarp avg_nnz={row_nnz}"),
+        );
+
+        let base_w_bits: Vec<u64> = base_w.iter().map(|&v| v.bits_u64()).collect();
+        let mut y_w_rep = DeviceVec::<R, F>::zeros(client, nrows_w);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.25),
+            &a_w,
+            &x_w_dev,
+            F::from_f64_lossy(0.0),
+            &mut y_w_rep,
+        )
+        .unwrap();
+        let rep_w_bits: Vec<u64> = y_w_rep
+            .to_vec(client)
+            .unwrap()
+            .iter()
+            .map(|&v| v.bits_u64())
+            .collect();
+        assert_eq!(
+            rep_w_bits, base_w_bits,
+            "sub-warp CSR SpMV (avg_nnz={row_nnz}) must be bit-identical across runs"
+        );
+    }
 }
 
 fn verify_true_residual<F: TestFloat>(

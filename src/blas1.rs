@@ -6,80 +6,233 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::error::{LibreSparseError, Result};
-use crate::types::{DeviceScalar, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
+use crate::types::{
+    DeviceScalar, DeviceVec, WORKGROUP_SIZE, best_vector_size, launch_config_1d,
+    plane_reduction_dim,
+};
 
 /// Workgroup size for tree reductions (power of two).
-const REDUCE_BLOCK_SIZE: u32 = WORKGROUP_SIZE;
+pub(crate) const REDUCE_BLOCK_SIZE: u32 = WORKGROUP_SIZE;
 
 /// Maximum number of workgroups launched in a single reduction stage.
 ///
-/// Kept small enough to saturate modern GPUs while guaranteeing at most 2–3 reduction stages
-/// even for vectors with tens of millions of elements, and staying well below WebGPU's
-/// 65,535 workgroup limit per dimension.
-const MAX_REDUCE_BLOCKS: u32 = 1024;
+/// 512 blocks saturates GPUs up to 128 SMs while guaranteeing that the second reduction
+/// stage always fits in a single workgroup (`512 <= SINGLE_BLOCK_MAX_VECS`).
+pub(crate) const MAX_REDUCE_BLOCKS: u32 = 512;
+
+/// Run a single-block reduction when the vectorized input fits in one workgroup.
+const SINGLE_BLOCK_MAX_VECS: usize = REDUCE_BLOCK_SIZE as usize;
 
 #[inline]
-fn reduce_blocks(n: usize) -> u32 {
+pub(crate) fn reduce_blocks_vecs(n_vecs: usize) -> u32 {
+    if n_vecs <= SINGLE_BLOCK_MAX_VECS {
+        return 1;
+    }
+    (n_vecs as u64)
+        .div_ceil(REDUCE_BLOCK_SIZE as u64)
+        .clamp(1, MAX_REDUCE_BLOCKS as u64) as u32
+}
+
+#[inline]
+fn reduce_blocks_scalar(n: usize) -> u32 {
+    if n <= MAX_REDUCE_BLOCKS as usize {
+        return 1;
+    }
     (n as u64)
         .div_ceil(REDUCE_BLOCK_SIZE as u64)
         .clamp(1, MAX_REDUCE_BLOCKS as u64) as u32
 }
 
-// ============================================================================
-// Elementwise BLAS-1 kernels
-// ============================================================================
-
-#[cube(launch)]
-fn scal_kernel<F: Float + CubeElement>(x: &mut Array<F>, alpha: F, n: u32) {
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
-    while i < limit {
-        x[i] = alpha * x[i];
-        i += stride;
+#[inline]
+pub(crate) fn plane_reduce_params<R: Runtime>(client: &ComputeClient<R>) -> (bool, usize) {
+    match plane_reduction_dim(client) {
+        Some(p) => (true, (REDUCE_BLOCK_SIZE / p) as usize),
+        None => (false, 1),
     }
 }
 
-#[cube(launch)]
-fn scal_device_kernel<F: Float>(x: &mut Array<F>, alpha: &Array<F>, n: u32) {
-    let a = alpha[0];
+// ============================================================================
+// Reusable workgroup reduction primitives (plane-accelerated + smem fallback)
+// ============================================================================
+
+/// Reduce one scalar per thread across the workgroup via addition.
+///
+/// The final sum is returned to thread `UNIT_POS_X == 0`.
+#[cube]
+pub(crate) fn block_reduce_sum<F: Float>(
+    acc: F,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) -> F {
+    if comptime!(use_plane) {
+        let warp_sum = plane_sum(acc);
+        let lane = UNIT_POS_PLANE as usize;
+        let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
+        let mut smem = SharedMemory::<F>::new(num_warps);
+        if lane == 0 {
+            smem[warp_id] = warp_sum;
+        }
+        sync_cube();
+        let mut res = F::new(0.0);
+        if warp_id == 0 {
+            let v = if lane < num_warps {
+                smem[lane]
+            } else {
+                F::new(0.0)
+            };
+            res = plane_sum(v);
+        }
+        res
+    } else {
+        let tid = UNIT_POS_X as usize;
+        let mut sdata = SharedMemory::<F>::new(block_size);
+        sdata[tid] = acc;
+        sync_cube();
+
+        #[unroll]
+        for step in 0..8usize {
+            let s = block_size >> (step + 1);
+            if tid < s {
+                let lhs = sdata[tid];
+                let rhs = sdata[tid + s];
+                sdata[tid] = lhs + rhs;
+            }
+            sync_cube();
+        }
+        sdata[0]
+    }
+}
+
+/// Reduce one non-negative scalar per thread across the workgroup via maximum.
+///
+/// The final maximum is returned to thread `UNIT_POS_X == 0`.
+#[cube]
+fn block_reduce_max<F: Float>(
+    acc: F,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) -> F {
+    if comptime!(use_plane) {
+        let warp_max = plane_max(acc);
+        let lane = UNIT_POS_PLANE as usize;
+        let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
+        let mut smem = SharedMemory::<F>::new(num_warps);
+        if lane == 0 {
+            smem[warp_id] = warp_max;
+        }
+        sync_cube();
+        let mut res = F::new(0.0);
+        if warp_id == 0 {
+            let v = if lane < num_warps {
+                smem[lane]
+            } else {
+                F::new(0.0)
+            };
+            res = plane_max(v);
+        }
+        res
+    } else {
+        let tid = UNIT_POS_X as usize;
+        let mut sdata = SharedMemory::<F>::new(block_size);
+        sdata[tid] = acc;
+        sync_cube();
+
+        #[unroll]
+        for step in 0..8usize {
+            let s = block_size >> (step + 1);
+            if tid < s {
+                let lhs = sdata[tid];
+                let rhs = sdata[tid + s];
+                sdata[tid] = F::max(lhs, rhs);
+            }
+            sync_cube();
+        }
+        sdata[0]
+    }
+}
+
+// ============================================================================
+// Elementwise vectorized BLAS-1 kernels
+// ============================================================================
+
+#[cube(launch_unchecked)]
+fn scal_kernel<F: Float + CubeElement, N: Size>(
+    x: &mut Array<Vector<F, N>>,
+    alpha: F,
+    n_vecs: u32,
+) {
+    let a = Vector::<F, N>::new(alpha);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
     while i < limit {
         x[i] = a * x[i];
         i += stride;
     }
 }
 
-#[cube(launch)]
-fn axpy_kernel<F: Float + CubeElement>(x: &Array<F>, y: &mut Array<F>, alpha: F, n: u32) {
+#[cube(launch_unchecked)]
+fn scal_device_kernel<F: Float, N: Size>(
+    x: &mut Array<Vector<F, N>>,
+    alpha: &Array<F>,
+    n_vecs: u32,
+) {
+    let a = Vector::<F, N>::new(alpha[0]);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
     while i < limit {
-        y[i] = alpha * x[i] + y[i];
+        x[i] = a * x[i];
         i += stride;
     }
 }
 
-#[cube(launch)]
-fn axpy_device_kernel<F: Float>(x: &Array<F>, y: &mut Array<F>, alpha: &Array<F>, n: u32) {
-    let a = alpha[0];
+#[cube(launch_unchecked)]
+fn axpy_kernel<F: Float + CubeElement, N: Size>(
+    x: &Array<Vector<F, N>>,
+    y: &mut Array<Vector<F, N>>,
+    alpha: F,
+    n_vecs: u32,
+) {
+    let a = Vector::<F, N>::new(alpha);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
     while i < limit {
         y[i] = a * x[i] + y[i];
         i += stride;
     }
 }
 
-#[cube(launch)]
-fn hadamard_mul_kernel<F: Float>(a: &Array<F>, b: &Array<F>, out: &mut Array<F>, n: u32) {
+#[cube(launch_unchecked)]
+fn axpy_device_kernel<F: Float, N: Size>(
+    x: &Array<Vector<F, N>>,
+    y: &mut Array<Vector<F, N>>,
+    alpha: &Array<F>,
+    n_vecs: u32,
+) {
+    let a = Vector::<F, N>::new(alpha[0]);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
+    while i < limit {
+        y[i] = a * x[i] + y[i];
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn hadamard_mul_kernel<F: Float, N: Size>(
+    a: &Array<Vector<F, N>>,
+    b: &Array<Vector<F, N>>,
+    out: &mut Array<Vector<F, N>>,
+    n_vecs: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
     while i < limit {
         out[i] = a[i] * b[i];
         i += stride;
@@ -87,56 +240,50 @@ fn hadamard_mul_kernel<F: Float>(a: &Array<F>, b: &Array<F>, out: &mut Array<F>,
 }
 
 // ============================================================================
-// Multi-stage parallel tree reduction kernels (dot, inf_norm, iamax)
+// Multi-stage parallel reduction kernels (dot, inf_norm, iamax)
 // ============================================================================
 
-#[cube(launch)]
-fn dot_stage1_kernel<F: Float>(
-    x: &Array<F>,
-    y: &Array<F>,
+#[cube(launch_unchecked)]
+fn dot_stage1_kernel<F: Float, N: Size>(
+    x: &Array<Vector<F, N>>,
+    y: &Array<Vector<F, N>>,
     out: &mut Array<F>,
-    n: u32,
+    n_vecs: u32,
     #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
 ) {
-    let tid = UNIT_POS_X as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
 
-    let mut acc = F::new(0.0);
+    let mut acc_vec = Vector::<F, N>::new(F::new(0.0));
     while i < limit {
-        acc += x[i] * y[i];
+        acc_vec += x[i] * y[i];
         i += stride;
     }
 
-    let mut sdata = SharedMemory::<F>::new(block_size);
-    sdata[tid] = acc;
-    sync_cube();
-
+    let mut acc = F::new(0.0);
     #[unroll]
-    for step in 0..8usize {
-        let s = block_size >> (step + 1);
-        if tid < s {
-            let lhs = sdata[tid];
-            let rhs = sdata[tid + s];
-            sdata[tid] = lhs + rhs;
-        }
-        sync_cube();
+    for k in 0..N::value() {
+        acc += acc_vec[k];
     }
 
-    if tid == 0 {
-        out[CUBE_POS_X as usize] = sdata[0];
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out[CUBE_POS_X as usize] = total;
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn reduce_sum_stage_kernel<F: Float>(
     input: &Array<F>,
     out: &mut Array<F>,
     n: u32,
     #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
 ) {
-    let tid = UNIT_POS_X as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -147,27 +294,104 @@ fn reduce_sum_stage_kernel<F: Float>(
         i += stride;
     }
 
-    let mut sdata = SharedMemory::<F>::new(block_size);
-    sdata[tid] = acc;
-    sync_cube();
-
-    #[unroll]
-    for step in 0..8usize {
-        let s = block_size >> (step + 1);
-        if tid < s {
-            let lhs = sdata[tid];
-            let rhs = sdata[tid + s];
-            sdata[tid] = lhs + rhs;
-        }
-        sync_cube();
-    }
-
-    if tid == 0 {
-        out[CUBE_POS_X as usize] = sdata[0];
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out[CUBE_POS_X as usize] = total;
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
+fn reduce_sum_dual_stage_kernel<F: Float>(
+    in_a: &Array<F>,
+    in_b: &Array<F>,
+    out_a: &mut Array<F>,
+    out_b: &mut Array<F>,
+    n: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n as usize;
+
+    let mut acc_a = F::new(0.0);
+    let mut acc_b = F::new(0.0);
+    while i < limit {
+        acc_a += in_a[i];
+        acc_b += in_b[i];
+        i += stride;
+    }
+
+    let total_a = block_reduce_sum::<F>(acc_a, block_size, use_plane, num_warps);
+    let total_b = block_reduce_sum::<F>(acc_b, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out_a[CUBE_POS_X as usize] = total_a;
+        out_b[CUBE_POS_X as usize] = total_b;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn inf_norm_stage1_kernel<F: Float, N: Size>(
+    x: &Array<Vector<F, N>>,
+    out: &mut Array<F>,
+    n_vecs: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
+
+    let mut best_vec = Vector::<F, N>::new(F::new(0.0));
+    while i < limit {
+        let v = x[i];
+        #[unroll]
+        for k in 0..N::value() {
+            best_vec[k] = F::max(best_vec[k], F::abs(v[k]));
+        }
+        i += stride;
+    }
+
+    let mut best = F::new(0.0);
+    #[unroll]
+    for k in 0..N::value() {
+        best = F::max(best, best_vec[k]);
+    }
+
+    let total = block_reduce_max::<F>(best, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out[CUBE_POS_X as usize] = total;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn reduce_max_stage_kernel<F: Float>(
+    input: &Array<F>,
+    out: &mut Array<F>,
+    n: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n as usize;
+
+    let mut best = F::new(0.0);
+    while i < limit {
+        best = F::max(best, input[i]);
+        i += stride;
+    }
+
+    let total = block_reduce_max::<F>(best, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out[CUBE_POS_X as usize] = total;
+    }
+}
+
+#[cube(launch_unchecked)]
 fn iamax_stage1_kernel<F: Float>(
     x: &Array<F>,
     out_vals: &mut Array<F>,
@@ -221,7 +445,7 @@ fn iamax_stage1_kernel<F: Float>(
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn iamax_stage2_kernel<F: Float>(
     in_vals: &Array<F>,
     in_idxs: &Array<u32>,
@@ -280,7 +504,7 @@ fn iamax_stage2_kernel<F: Float>(
 // Fused PCG scalar & vector update kernels
 // ============================================================================
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn compute_alpha_kernel<F: Float>(rho: &Array<F>, pap: &Array<F>, alpha: &mut Array<F>) {
     if ABSOLUTE_POS == 0 {
         let r = rho[0];
@@ -294,29 +518,7 @@ fn compute_alpha_kernel<F: Float>(rho: &Array<F>, pap: &Array<F>, alpha: &mut Ar
     }
 }
 
-#[cube(launch)]
-fn compute_alpha_checked_kernel<F: Float>(
-    rho: &Array<F>,
-    pap: &Array<F>,
-    alpha: &mut Array<F>,
-    breakdown: &mut Array<u32>,
-) {
-    if ABSOLUTE_POS == 0 {
-        let r = rho[0];
-        let d = pap[0];
-        let zero = F::new(0.0);
-        if r == zero && d == zero {
-            alpha[0] = zero;
-        } else if d <= zero {
-            breakdown[0] = 1u32;
-            alpha[0] = zero;
-        } else {
-            alpha[0] = r / d;
-        }
-    }
-}
-
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn compute_beta_kernel<F: Float>(rho_new: &Array<F>, rho_old: &Array<F>, beta: &mut Array<F>) {
     if ABSOLUTE_POS == 0 {
         let r_new = rho_new[0];
@@ -330,19 +532,19 @@ fn compute_beta_kernel<F: Float>(rho_new: &Array<F>, rho_old: &Array<F>, beta: &
     }
 }
 
-#[cube(launch)]
-fn pcg_update_x_r_kernel<F: Float>(
+#[cube(launch_unchecked)]
+fn pcg_update_x_r_kernel<F: Float, N: Size>(
     alpha: &Array<F>,
-    p: &Array<F>,
-    ap: &Array<F>,
-    x: &mut Array<F>,
-    r: &mut Array<F>,
-    n: u32,
+    p: &Array<Vector<F, N>>,
+    ap: &Array<Vector<F, N>>,
+    x: &mut Array<Vector<F, N>>,
+    r: &mut Array<Vector<F, N>>,
+    n_vecs: u32,
 ) {
-    let a = alpha[0];
+    let a = Vector::<F, N>::new(alpha[0]);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
     while i < limit {
         x[i] = x[i] + a * p[i];
         r[i] = r[i] - a * ap[i];
@@ -350,15 +552,224 @@ fn pcg_update_x_r_kernel<F: Float>(
     }
 }
 
-#[cube(launch)]
-fn pcg_update_p_kernel<F: Float>(beta: &Array<F>, z: &Array<F>, p: &mut Array<F>, n: u32) {
-    let b = beta[0];
+#[cube(launch_unchecked)]
+fn pcg_update_x_r_from_scalars_kernel<F: Float, N: Size>(
+    rho: &Array<F>,
+    pap: &Array<F>,
+    breakdown: &mut Array<u32>,
+    p: &Array<Vector<F, N>>,
+    ap: &Array<Vector<F, N>>,
+    x: &mut Array<Vector<F, N>>,
+    r: &mut Array<Vector<F, N>>,
+    n_vecs: u32,
+) {
+    let r0 = rho[0];
+    let d0 = pap[0];
+    let zero = F::new(0.0);
+    let a_scalar = if r0 == zero && d0 == zero {
+        zero
+    } else if d0 <= zero {
+        if ABSOLUTE_POS == 0 {
+            breakdown[0] = 1u32;
+        }
+        zero
+    } else {
+        r0 / d0
+    };
+    let a = Vector::<F, N>::new(a_scalar);
+
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
+    let limit = n_vecs as usize;
+    while i < limit {
+        x[i] = x[i] + a * p[i];
+        r[i] = r[i] - a * ap[i];
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn pcg_update_p_kernel<F: Float, N: Size>(
+    beta: &Array<F>,
+    z: &Array<Vector<F, N>>,
+    p: &mut Array<Vector<F, N>>,
+    n_vecs: u32,
+) {
+    let b = Vector::<F, N>::new(beta[0]);
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
     while i < limit {
         p[i] = z[i] + b * p[i];
         i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn pcg_update_p_from_rho_kernel<F: Float, N: Size>(
+    rho_new: &Array<F>,
+    rho_old: &Array<F>,
+    z: &Array<Vector<F, N>>,
+    p: &mut Array<Vector<F, N>>,
+    n_vecs: u32,
+) {
+    let r_old = rho_old[0];
+    let zero = F::new(0.0);
+    let b_scalar = if r_old == zero {
+        zero
+    } else {
+        rho_new[0] / r_old
+    };
+    let b = Vector::<F, N>::new(b_scalar);
+
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
+    while i < limit {
+        p[i] = z[i] + b * p[i];
+        i += stride;
+    }
+}
+
+/// Fused Jacobi-PCG step: computes `alpha = rho / pap` (recording non-positive curvature),
+/// updates `x <- x + alpha * p`, `r <- r - alpha * ap`, `z <- inv_diag * r`, and reduces
+/// `<r, z>` (plus `<r, r>` when `compute_rr` is true) in a single pass.
+#[cube(launch_unchecked)]
+fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
+    rho: &Array<F>,
+    pap: &Array<F>,
+    breakdown: &mut Array<u32>,
+    p: &Array<Vector<F, N>>,
+    ap: &Array<Vector<F, N>>,
+    inv_diag: &Array<Vector<F, N>>,
+    x: &mut Array<Vector<F, N>>,
+    r: &mut Array<Vector<F, N>>,
+    z: &mut Array<Vector<F, N>>,
+    out_rz: &mut Array<F>,
+    out_rr: &mut Array<F>,
+    n_vecs: u32,
+    #[comptime] compute_rr: bool,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let r0 = rho[0];
+    let d0 = pap[0];
+    let zero = F::new(0.0);
+    let a_scalar = if r0 == zero && d0 == zero {
+        zero
+    } else if d0 <= zero {
+        if ABSOLUTE_POS == 0 {
+            breakdown[0] = 1u32;
+        }
+        zero
+    } else {
+        r0 / d0
+    };
+    let a = Vector::<F, N>::new(a_scalar);
+
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
+
+    let mut acc_rz = Vector::<F, N>::new(F::new(0.0));
+    let mut acc_rr = Vector::<F, N>::new(F::new(0.0));
+
+    while i < limit {
+        let p_v = p[i];
+        let ap_v = ap[i];
+        let x_new = x[i] + a * p_v;
+        let r_new = r[i] - a * ap_v;
+        let z_new = inv_diag[i] * r_new;
+        x[i] = x_new;
+        r[i] = r_new;
+        z[i] = z_new;
+        acc_rz += r_new * z_new;
+        if comptime!(compute_rr) {
+            acc_rr += r_new * r_new;
+        }
+        i += stride;
+    }
+
+    let mut sum_rz = F::new(0.0);
+    #[unroll]
+    for k in 0..N::value() {
+        sum_rz += acc_rz[k];
+    }
+    let block_rz = block_reduce_sum::<F>(sum_rz, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out_rz[CUBE_POS_X as usize] = block_rz;
+    }
+
+    if comptime!(compute_rr) {
+        let mut sum_rr = F::new(0.0);
+        #[unroll]
+        for k in 0..N::value() {
+            sum_rr += acc_rr[k];
+        }
+        let block_rr = block_reduce_sum::<F>(sum_rr, block_size, use_plane, num_warps);
+        if UNIT_POS_X == 0 {
+            out_rr[CUBE_POS_X as usize] = block_rr;
+        }
+    }
+}
+
+/// Fused Identity-PCG step: computes `alpha = rho / pap`, updates `x`, `r`, `z = r`,
+/// and reduces `<r, r>` once (providing both `rho_new` and `||r||^2`).
+#[cube(launch_unchecked)]
+fn pcg_update_x_r_identity_dot_kernel<F: Float, N: Size>(
+    rho: &Array<F>,
+    pap: &Array<F>,
+    breakdown: &mut Array<u32>,
+    p: &Array<Vector<F, N>>,
+    ap: &Array<Vector<F, N>>,
+    x: &mut Array<Vector<F, N>>,
+    r: &mut Array<Vector<F, N>>,
+    z: &mut Array<Vector<F, N>>,
+    out_rr: &mut Array<F>,
+    n_vecs: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let r0 = rho[0];
+    let d0 = pap[0];
+    let zero = F::new(0.0);
+    let a_scalar = if r0 == zero && d0 == zero {
+        zero
+    } else if d0 <= zero {
+        if ABSOLUTE_POS == 0 {
+            breakdown[0] = 1u32;
+        }
+        zero
+    } else {
+        r0 / d0
+    };
+    let a = Vector::<F, N>::new(a_scalar);
+
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
+
+    let mut acc_rr = Vector::<F, N>::new(F::new(0.0));
+    while i < limit {
+        let x_new = x[i] + a * p[i];
+        let r_new = r[i] - a * ap[i];
+        x[i] = x_new;
+        r[i] = r_new;
+        z[i] = r_new;
+        acc_rr += r_new * r_new;
+        i += stride;
+    }
+
+    let mut sum_rr = F::new(0.0);
+    #[unroll]
+    for k in 0..N::value() {
+        sum_rr += acc_rr[k];
+    }
+    let block_rr = block_reduce_sum::<F>(sum_rr, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out_rr[CUBE_POS_X as usize] = block_rr;
     }
 }
 
@@ -366,21 +777,201 @@ fn pcg_update_p_kernel<F: Float>(beta: &Array<F>, z: &Array<F>, p: &mut Array<F>
 // Reusable reduction workspace (avoids allocations inside iterative solvers)
 // ============================================================================
 
-/// Pre-allocated device scratch buffers for allocation-free repeated [`dot_into_with_scratch`] calls.
+/// Pre-allocated device scratch buffers for allocation-free repeated [`dot_into_with_scratch`]
+/// and fused solver reduction calls.
 pub struct DotScratch<R: Runtime, F: Float> {
-    buf_a: DeviceVec<R, F>,
-    buf_b: DeviceVec<R, F>,
+    pub(crate) buf_a: DeviceVec<R, F>,
+    pub(crate) buf_b: DeviceVec<R, F>,
+    pub(crate) rr_buf_a: DeviceVec<R, F>,
+    pub(crate) rr_buf_b: DeviceVec<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement> DotScratch<R, F> {
     /// Allocate scratch buffers large enough to reduce vectors of length `n`.
     pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
-        let blocks = reduce_blocks(n) as usize;
-        let second = reduce_blocks(blocks) as usize;
+        let blocks = reduce_blocks_scalar(n).max(1) as usize;
+        let second = reduce_blocks_scalar(blocks).max(1) as usize;
         Self {
-            buf_a: DeviceVec::uninit(client, blocks.max(1)),
-            buf_b: DeviceVec::uninit(client, second.max(1)),
+            buf_a: DeviceVec::uninit(client, blocks),
+            buf_b: DeviceVec::uninit(client, second),
+            rr_buf_a: DeviceVec::uninit(client, blocks),
+            rr_buf_b: DeviceVec::uninit(client, second),
         }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_capacity(&mut self, client: &ComputeClient<R>, blocks: usize) {
+        if self.buf_a.len() < blocks {
+            self.buf_a = DeviceVec::uninit(client, blocks);
+        }
+        if self.rr_buf_a.len() < blocks {
+            self.rr_buf_a = DeviceVec::uninit(client, blocks);
+        }
+    }
+}
+
+/// Complete a multi-stage sum reduction starting from `cur_n` partial block sums already stored
+/// in `scratch.buf_a`.
+pub(crate) fn finish_reduce_sum<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    mut cur_n: usize,
+    out: &mut DeviceScalar<R, F>,
+    scratch: &mut DotScratch<R, F>,
+) {
+    let block_size = REDUCE_BLOCK_SIZE as usize;
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let mut read_from_a = true;
+
+    while cur_n > 1 {
+        let next_blocks = reduce_blocks_scalar(cur_n);
+        if next_blocks == 1 {
+            let src_arg = if read_from_a {
+                scratch.buf_a.as_array_arg()
+            } else {
+                scratch.buf_b.as_array_arg()
+            };
+            unsafe {
+                reduce_sum_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    src_arg,
+                    out.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+            break;
+        }
+
+        if read_from_a {
+            if scratch.buf_b.len() < next_blocks as usize {
+                scratch.buf_b = DeviceVec::uninit(client, next_blocks as usize);
+            }
+            unsafe {
+                reduce_sum_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(next_blocks, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    scratch.buf_a.as_array_arg(),
+                    scratch.buf_b.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+        } else {
+            if scratch.buf_a.len() < next_blocks as usize {
+                scratch.buf_a = DeviceVec::uninit(client, next_blocks as usize);
+            }
+            unsafe {
+                reduce_sum_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(next_blocks, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    scratch.buf_b.as_array_arg(),
+                    scratch.buf_a.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+        }
+        read_from_a = !read_from_a;
+        cur_n = next_blocks as usize;
+    }
+}
+
+/// Complete two parallel multi-stage sum reductions from `scratch.buf_a` and `scratch.rr_buf_a`
+/// in fused dual-reduction launches.
+fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    mut cur_n: usize,
+    out_a: &mut DeviceScalar<R, F>,
+    out_b: &mut DeviceScalar<R, F>,
+    scratch: &mut DotScratch<R, F>,
+) {
+    let block_size = REDUCE_BLOCK_SIZE as usize;
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let mut read_from_a = true;
+
+    while cur_n > 1 {
+        let next_blocks = reduce_blocks_scalar(cur_n);
+        if next_blocks == 1 {
+            let (src_a, src_b) = if read_from_a {
+                (scratch.buf_a.as_array_arg(), scratch.rr_buf_a.as_array_arg())
+            } else {
+                (scratch.buf_b.as_array_arg(), scratch.rr_buf_b.as_array_arg())
+            };
+            unsafe {
+                reduce_sum_dual_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    src_a,
+                    src_b,
+                    out_a.as_array_arg(),
+                    out_b.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+            break;
+        }
+
+        if read_from_a {
+            if scratch.buf_b.len() < next_blocks as usize {
+                scratch.buf_b = DeviceVec::uninit(client, next_blocks as usize);
+            }
+            if scratch.rr_buf_b.len() < next_blocks as usize {
+                scratch.rr_buf_b = DeviceVec::uninit(client, next_blocks as usize);
+            }
+            unsafe {
+                reduce_sum_dual_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(next_blocks, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    scratch.buf_a.as_array_arg(),
+                    scratch.rr_buf_a.as_array_arg(),
+                    scratch.buf_b.as_array_arg(),
+                    scratch.rr_buf_b.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+        } else {
+            if scratch.buf_a.len() < next_blocks as usize {
+                scratch.buf_a = DeviceVec::uninit(client, next_blocks as usize);
+            }
+            if scratch.rr_buf_a.len() < next_blocks as usize {
+                scratch.rr_buf_a = DeviceVec::uninit(client, next_blocks as usize);
+            }
+            unsafe {
+                reduce_sum_dual_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(next_blocks, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    scratch.buf_b.as_array_arg(),
+                    scratch.rr_buf_b.as_array_arg(),
+                    scratch.buf_a.as_array_arg(),
+                    scratch.rr_buf_a.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+        }
+        read_from_a = !read_from_a;
+        cur_n = next_blocks as usize;
     }
 }
 
@@ -397,15 +988,20 @@ pub fn scal<R: Runtime, F: Float + CubeElement>(
     if x.is_empty() {
         return Ok(());
     }
-    let (cube_count, cube_dim) = launch_config_1d(x.len());
-    scal_kernel::launch::<F, R>(
-        client,
-        cube_count,
-        cube_dim,
-        x.as_array_arg(),
-        alpha,
-        x.len() as u32,
-    );
+    let vec_size = best_vector_size::<F>(x.len());
+    let n_vecs = x.len() / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        scal_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            x.as_array_arg(),
+            alpha,
+            n_vecs as u32,
+        );
+    }
     Ok(())
 }
 
@@ -418,15 +1014,20 @@ pub fn scal_device<R: Runtime, F: Float + CubeElement>(
     if x.is_empty() {
         return Ok(());
     }
-    let (cube_count, cube_dim) = launch_config_1d(x.len());
-    scal_device_kernel::launch::<F, R>(
-        client,
-        cube_count,
-        cube_dim,
-        x.as_array_arg(),
-        alpha.as_array_arg(),
-        x.len() as u32,
-    );
+    let vec_size = best_vector_size::<F>(x.len());
+    let n_vecs = x.len() / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        scal_device_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            x.as_array_arg(),
+            alpha.as_array_arg(),
+            n_vecs as u32,
+        );
+    }
     Ok(())
 }
 
@@ -447,16 +1048,21 @@ pub fn axpy<R: Runtime, F: Float + CubeElement>(
     if x.is_empty() {
         return Ok(());
     }
-    let (cube_count, cube_dim) = launch_config_1d(x.len());
-    axpy_kernel::launch::<F, R>(
-        client,
-        cube_count,
-        cube_dim,
-        x.as_array_arg(),
-        y.as_array_arg(),
-        alpha,
-        x.len() as u32,
-    );
+    let vec_size = best_vector_size::<F>(x.len());
+    let n_vecs = x.len() / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        axpy_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            x.as_array_arg(),
+            y.as_array_arg(),
+            alpha,
+            n_vecs as u32,
+        );
+    }
     Ok(())
 }
 
@@ -477,16 +1083,21 @@ pub fn axpy_device<R: Runtime, F: Float + CubeElement>(
     if x.is_empty() {
         return Ok(());
     }
-    let (cube_count, cube_dim) = launch_config_1d(x.len());
-    axpy_device_kernel::launch::<F, R>(
-        client,
-        cube_count,
-        cube_dim,
-        x.as_array_arg(),
-        y.as_array_arg(),
-        alpha.as_array_arg(),
-        x.len() as u32,
-    );
+    let vec_size = best_vector_size::<F>(x.len());
+    let n_vecs = x.len() / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        axpy_device_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            x.as_array_arg(),
+            y.as_array_arg(),
+            alpha.as_array_arg(),
+            n_vecs as u32,
+        );
+    }
     Ok(())
 }
 
@@ -514,16 +1125,21 @@ pub fn hadamard_mul<R: Runtime, F: Float + CubeElement>(
     if a.is_empty() {
         return Ok(());
     }
-    let (cube_count, cube_dim) = launch_config_1d(a.len());
-    hadamard_mul_kernel::launch::<F, R>(
-        client,
-        cube_count,
-        cube_dim,
-        a.as_array_arg(),
-        b.as_array_arg(),
-        out.as_array_arg(),
-        a.len() as u32,
-    );
+    let vec_size = best_vector_size::<F>(a.len());
+    let n_vecs = a.len() / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        hadamard_mul_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            a.as_array_arg(),
+            b.as_array_arg(),
+            out.as_array_arg(),
+            n_vecs as u32,
+        );
+    }
     Ok(())
 }
 
@@ -549,93 +1165,50 @@ pub fn dot_into_with_scratch<R: Runtime, F: Float + CubeElement>(
         return Ok(());
     }
 
-    let blocks1 = reduce_blocks(n);
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let blocks1 = reduce_blocks_vecs(n_vecs);
     let block_size = REDUCE_BLOCK_SIZE as usize;
+    let (use_plane, num_warps) = plane_reduce_params(client);
 
     if blocks1 == 1 {
-        dot_stage1_kernel::launch::<F, R>(
-            client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-            x.as_array_arg(),
-            y.as_array_arg(),
-            out.as_array_arg(),
-            n as u32,
-            block_size,
-        );
-        return Ok(());
-    }
-
-    // Ensure scratch buffers are large enough if called with a larger vector than originally sized.
-    if scratch.buf_a.len() < blocks1 as usize {
-        scratch.buf_a = DeviceVec::uninit(client, blocks1 as usize);
-    }
-
-    dot_stage1_kernel::launch::<F, R>(
-        client,
-        CubeCount::Static(blocks1, 1, 1),
-        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-        x.as_array_arg(),
-        y.as_array_arg(),
-        scratch.buf_a.as_array_arg(),
-        n as u32,
-        block_size,
-    );
-
-    let mut cur_n = blocks1 as usize;
-    let mut read_from_a = true;
-
-    while cur_n > 1 {
-        let next_blocks = reduce_blocks(cur_n);
-        if next_blocks == 1 {
-            let src_arg = if read_from_a {
-                scratch.buf_a.as_array_arg()
-            } else {
-                scratch.buf_b.as_array_arg()
-            };
-            reduce_sum_stage_kernel::launch::<F, R>(
+        unsafe {
+            dot_stage1_kernel::launch_unchecked::<F, R>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                src_arg,
+                vec_size,
+                x.as_array_arg(),
+                y.as_array_arg(),
                 out.as_array_arg(),
-                cur_n as u32,
+                n_vecs as u32,
                 block_size,
-            );
-            break;
-        }
-
-        if read_from_a {
-            if scratch.buf_b.len() < next_blocks as usize {
-                scratch.buf_b = DeviceVec::uninit(client, next_blocks as usize);
-            }
-            reduce_sum_stage_kernel::launch::<F, R>(
-                client,
-                CubeCount::Static(next_blocks, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                scratch.buf_a.as_array_arg(),
-                scratch.buf_b.as_array_arg(),
-                cur_n as u32,
-                block_size,
-            );
-        } else {
-            if scratch.buf_a.len() < next_blocks as usize {
-                scratch.buf_a = DeviceVec::uninit(client, next_blocks as usize);
-            }
-            reduce_sum_stage_kernel::launch::<F, R>(
-                client,
-                CubeCount::Static(next_blocks, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                scratch.buf_b.as_array_arg(),
-                scratch.buf_a.as_array_arg(),
-                cur_n as u32,
-                block_size,
+                use_plane,
+                num_warps,
             );
         }
-        read_from_a = !read_from_a;
-        cur_n = next_blocks as usize;
+        return Ok(());
     }
 
+    scratch.ensure_capacity(client, blocks1 as usize);
+
+    unsafe {
+        dot_stage1_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(blocks1, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            vec_size,
+            x.as_array_arg(),
+            y.as_array_arg(),
+            scratch.buf_a.as_array_arg(),
+            n_vecs as u32,
+            block_size,
+            use_plane,
+            num_warps,
+        );
+    }
+
+    finish_reduce_sum(client, blocks1 as usize, out, scratch);
     Ok(())
 }
 
@@ -669,22 +1242,24 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
     out_idx: &Handle,
 ) {
     let n = x.len();
-    let blocks1 = reduce_blocks(n);
+    let blocks1 = reduce_blocks_scalar(n);
     let block_size = REDUCE_BLOCK_SIZE as usize;
 
     let out_idx_arg = || unsafe { ArrayArg::from_raw_parts(out_idx.clone(), 1) };
 
     if blocks1 == 1 {
-        iamax_stage1_kernel::launch::<F, R>(
-            client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-            x.as_array_arg(),
-            out_val.as_array_arg(),
-            out_idx_arg(),
-            n as u32,
-            block_size,
-        );
+        unsafe {
+            iamax_stage1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                x.as_array_arg(),
+                out_val.as_array_arg(),
+                out_idx_arg(),
+                n as u32,
+                block_size,
+            );
+        }
         return;
     }
 
@@ -692,16 +1267,18 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
     let mut idxs_a = client.empty((blocks1 as usize) * size_of::<u32>());
     let mut idxs_a_len = blocks1 as usize;
 
-    iamax_stage1_kernel::launch::<F, R>(
-        client,
-        CubeCount::Static(blocks1, 1, 1),
-        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-        x.as_array_arg(),
-        vals_a.as_array_arg(),
-        unsafe { ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len) },
-        n as u32,
-        block_size,
-    );
+    unsafe {
+        iamax_stage1_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(blocks1, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            x.as_array_arg(),
+            vals_a.as_array_arg(),
+            ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
+            n as u32,
+            block_size,
+        );
+    }
 
     let mut cur_n = blocks1 as usize;
     let mut vals_b: Option<DeviceVec<R, F>> = None;
@@ -709,32 +1286,32 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
     let mut read_from_a = true;
 
     while cur_n > 1 {
-        let next_blocks = reduce_blocks(cur_n);
+        let next_blocks = reduce_blocks_scalar(cur_n);
         if next_blocks == 1 {
             let (src_vals, src_idxs) = if read_from_a {
-                (
-                    vals_a.as_array_arg(),
-                    unsafe { ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len) },
-                )
+                (vals_a.as_array_arg(), unsafe {
+                    ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len)
+                })
             } else {
                 let vb = vals_b.as_ref().expect("vals_b initialized");
                 let (ib, ib_len) = idxs_b.as_ref().expect("idxs_b initialized");
-                (
-                    vb.as_array_arg(),
-                    unsafe { ArrayArg::from_raw_parts(ib.clone(), *ib_len) },
-                )
+                (vb.as_array_arg(), unsafe {
+                    ArrayArg::from_raw_parts(ib.clone(), *ib_len)
+                })
             };
-            iamax_stage2_kernel::launch::<F, R>(
-                client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                src_vals,
-                src_idxs,
-                out_val.as_array_arg(),
-                out_idx_arg(),
-                cur_n as u32,
-                block_size,
-            );
+            unsafe {
+                iamax_stage2_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    src_vals,
+                    src_idxs,
+                    out_val.as_array_arg(),
+                    out_idx_arg(),
+                    cur_n as u32,
+                    block_size,
+                );
+            }
             break;
         }
 
@@ -746,17 +1323,19 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
                     next_blocks as usize,
                 )
             });
-            iamax_stage2_kernel::launch::<F, R>(
-                client,
-                CubeCount::Static(next_blocks, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                vals_a.as_array_arg(),
-                unsafe { ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len) },
-                vb.as_array_arg(),
-                unsafe { ArrayArg::from_raw_parts(ib.clone(), *ib_len) },
-                cur_n as u32,
-                block_size,
-            );
+            unsafe {
+                iamax_stage2_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(next_blocks, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    vals_a.as_array_arg(),
+                    ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
+                    vb.as_array_arg(),
+                    ArrayArg::from_raw_parts(ib.clone(), *ib_len),
+                    cur_n as u32,
+                    block_size,
+                );
+            }
         } else {
             if vals_a.len() < next_blocks as usize {
                 vals_a = DeviceVec::uninit(client, next_blocks as usize);
@@ -765,17 +1344,19 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
             }
             let vb = vals_b.as_ref().expect("vals_b initialized");
             let (ib, ib_len) = idxs_b.as_ref().expect("idxs_b initialized");
-            iamax_stage2_kernel::launch::<F, R>(
-                client,
-                CubeCount::Static(next_blocks, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                vb.as_array_arg(),
-                unsafe { ArrayArg::from_raw_parts(ib.clone(), *ib_len) },
-                vals_a.as_array_arg(),
-                unsafe { ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len) },
-                cur_n as u32,
-                block_size,
-            );
+            unsafe {
+                iamax_stage2_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(next_blocks, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    vb.as_array_arg(),
+                    ArrayArg::from_raw_parts(ib.clone(), *ib_len),
+                    vals_a.as_array_arg(),
+                    ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
+                    cur_n as u32,
+                    block_size,
+                );
+            }
         }
         read_from_a = !read_from_a;
         cur_n = next_blocks as usize;
@@ -788,12 +1369,118 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
     x: &DeviceVec<R, F>,
     out: &mut DeviceScalar<R, F>,
 ) -> Result<()> {
-    if x.is_empty() {
+    let n = x.len();
+    if n == 0 {
         out.set(client, F::new(0.0));
         return Ok(());
     }
-    let idx_handle = client.empty(size_of::<u32>());
-    iamax_reduce_device(client, x, out, &idx_handle);
+
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let blocks1 = reduce_blocks_vecs(n_vecs);
+    let block_size = REDUCE_BLOCK_SIZE as usize;
+    let (use_plane, num_warps) = plane_reduce_params(client);
+
+    if blocks1 == 1 {
+        unsafe {
+            inf_norm_stage1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vec_size,
+                x.as_array_arg(),
+                out.as_array_arg(),
+                n_vecs as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+        }
+        return Ok(());
+    }
+
+    let mut buf_a = DeviceVec::<R, F>::uninit(client, blocks1 as usize);
+    unsafe {
+        inf_norm_stage1_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(blocks1, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            vec_size,
+            x.as_array_arg(),
+            buf_a.as_array_arg(),
+            n_vecs as u32,
+            block_size,
+            use_plane,
+            num_warps,
+        );
+    }
+
+    let mut cur_n = blocks1 as usize;
+    let mut buf_b: Option<DeviceVec<R, F>> = None;
+    let mut read_from_a = true;
+
+    while cur_n > 1 {
+        let next_blocks = reduce_blocks_scalar(cur_n);
+        if next_blocks == 1 {
+            let src_arg = if read_from_a {
+                buf_a.as_array_arg()
+            } else {
+                buf_b.as_ref().expect("buf_b initialized").as_array_arg()
+            };
+            unsafe {
+                reduce_max_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    src_arg,
+                    out.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+            break;
+        }
+
+        if read_from_a {
+            let b = buf_b.get_or_insert_with(|| DeviceVec::uninit(client, next_blocks as usize));
+            unsafe {
+                reduce_max_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(next_blocks, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    buf_a.as_array_arg(),
+                    b.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+        } else {
+            if buf_a.len() < next_blocks as usize {
+                buf_a = DeviceVec::uninit(client, next_blocks as usize);
+            }
+            let b = buf_b.as_ref().expect("buf_b initialized");
+            unsafe {
+                reduce_max_stage_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(next_blocks, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    b.as_array_arg(),
+                    buf_a.as_array_arg(),
+                    cur_n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+        }
+        read_from_a = !read_from_a;
+        cur_n = next_blocks as usize;
+    }
+
     Ok(())
 }
 
@@ -833,7 +1520,7 @@ pub fn iamax<R: Runtime, F: Float + CubeElement>(
 }
 
 // ============================================================================
-// Public fused PCG kernels
+// Public & internal fused PCG kernels
 // ============================================================================
 
 /// Compute `alpha <- rho / pap` on device (zero host sync).
@@ -845,34 +1532,16 @@ pub fn compute_alpha<R: Runtime, F: Float + CubeElement>(
     pap: &DeviceScalar<R, F>,
     alpha: &mut DeviceScalar<R, F>,
 ) {
-    compute_alpha_kernel::launch::<F, R>(
-        client,
-        CubeCount::Static(1, 1, 1),
-        CubeDim::new_1d(1),
-        rho.as_array_arg(),
-        pap.as_array_arg(),
-        alpha.as_array_arg(),
-    );
-}
-
-/// Device-side `alpha <- rho / pap` that records non-positive curvature (`pap <= 0 && rho != 0`)
-/// into a 1-element `u32` breakdown flag without forcing a host sync.
-pub(crate) fn compute_alpha_checked<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    rho: &DeviceScalar<R, F>,
-    pap: &DeviceScalar<R, F>,
-    alpha: &mut DeviceScalar<R, F>,
-    breakdown: &Handle,
-) {
-    compute_alpha_checked_kernel::launch::<F, R>(
-        client,
-        CubeCount::Static(1, 1, 1),
-        CubeDim::new_1d(1),
-        rho.as_array_arg(),
-        pap.as_array_arg(),
-        alpha.as_array_arg(),
-        unsafe { ArrayArg::from_raw_parts(breakdown.clone(), 1) },
-    );
+    unsafe {
+        compute_alpha_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            rho.as_array_arg(),
+            pap.as_array_arg(),
+            alpha.as_array_arg(),
+        );
+    }
 }
 
 /// Compute `beta <- rho_new / rho_old` on device (zero host sync).
@@ -884,14 +1553,16 @@ pub fn compute_beta<R: Runtime, F: Float + CubeElement>(
     rho_old: &DeviceScalar<R, F>,
     beta: &mut DeviceScalar<R, F>,
 ) {
-    compute_beta_kernel::launch::<F, R>(
-        client,
-        CubeCount::Static(1, 1, 1),
-        CubeDim::new_1d(1),
-        rho_new.as_array_arg(),
-        rho_old.as_array_arg(),
-        beta.as_array_arg(),
-    );
+    unsafe {
+        compute_beta_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            rho_new.as_array_arg(),
+            rho_old.as_array_arg(),
+            beta.as_array_arg(),
+        );
+    }
 }
 
 /// Fused PCG iterate and residual update using a device-resident `alpha`:
@@ -921,18 +1592,61 @@ pub fn pcg_update_x_r<R: Runtime, F: Float + CubeElement>(
     if n == 0 {
         return Ok(());
     }
-    let (cube_count, cube_dim) = launch_config_1d(n);
-    pcg_update_x_r_kernel::launch::<F, R>(
-        client,
-        cube_count,
-        cube_dim,
-        alpha.as_array_arg(),
-        p.as_array_arg(),
-        ap.as_array_arg(),
-        x.as_array_arg(),
-        r.as_array_arg(),
-        n as u32,
-    );
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        pcg_update_x_r_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            alpha.as_array_arg(),
+            p.as_array_arg(),
+            ap.as_array_arg(),
+            x.as_array_arg(),
+            r.as_array_arg(),
+            n_vecs as u32,
+        );
+    }
+    Ok(())
+}
+
+/// Fused PCG iterate/residual update computing `alpha = rho / pap` and breakdown check in-kernel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pcg_update_x_r_from_scalars<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    rho: &DeviceScalar<R, F>,
+    pap: &DeviceScalar<R, F>,
+    breakdown: &Handle,
+    p: &DeviceVec<R, F>,
+    ap: &DeviceVec<R, F>,
+    x: &mut DeviceVec<R, F>,
+    r: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    let n = x.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        pcg_update_x_r_from_scalars_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            rho.as_array_arg(),
+            pap.as_array_arg(),
+            ArrayArg::from_raw_parts(breakdown.clone(), 1),
+            p.as_array_arg(),
+            ap.as_array_arg(),
+            x.as_array_arg(),
+            r.as_array_arg(),
+            n_vecs as u32,
+        );
+    }
     Ok(())
 }
 
@@ -955,15 +1669,228 @@ pub fn pcg_update_p<R: Runtime, F: Float + CubeElement>(
     if n == 0 {
         return Ok(());
     }
-    let (cube_count, cube_dim) = launch_config_1d(n);
-    pcg_update_p_kernel::launch::<F, R>(
-        client,
-        cube_count,
-        cube_dim,
-        beta.as_array_arg(),
-        z.as_array_arg(),
-        p.as_array_arg(),
-        n as u32,
-    );
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        pcg_update_p_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            beta.as_array_arg(),
+            z.as_array_arg(),
+            p.as_array_arg(),
+            n_vecs as u32,
+        );
+    }
+    Ok(())
+}
+
+/// Fused PCG search-direction update computing `beta = rho_new / rho_old` in-kernel.
+pub(crate) fn pcg_update_p_from_rho<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    rho_new: &DeviceScalar<R, F>,
+    rho_old: &DeviceScalar<R, F>,
+    z: &DeviceVec<R, F>,
+    p: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    let n = p.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        pcg_update_p_from_rho_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            rho_new.as_array_arg(),
+            rho_old.as_array_arg(),
+            z.as_array_arg(),
+            p.as_array_arg(),
+            n_vecs as u32,
+        );
+    }
+    Ok(())
+}
+
+/// Single-pass fused Jacobi-PCG update: computes `alpha = rho / pap`, updates `x`, `r`,
+/// `z = inv_diag * r`, and reduces `rho_new = <r, z>` (plus `rr = <r, r>` if requested).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pcg_update_x_r_jacobi_dot<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    rho: &DeviceScalar<R, F>,
+    pap: &DeviceScalar<R, F>,
+    breakdown: &Handle,
+    p: &DeviceVec<R, F>,
+    ap: &DeviceVec<R, F>,
+    inv_diag: &DeviceVec<R, F>,
+    x: &mut DeviceVec<R, F>,
+    r: &mut DeviceVec<R, F>,
+    z: &mut DeviceVec<R, F>,
+    rho_new: &mut DeviceScalar<R, F>,
+    rr_out: Option<&mut DeviceScalar<R, F>>,
+    scratch: &mut DotScratch<R, F>,
+) -> Result<()> {
+    let n = x.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let blocks1 = reduce_blocks_vecs(n_vecs);
+    let block_size = REDUCE_BLOCK_SIZE as usize;
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let compute_rr = rr_out.is_some();
+
+    if blocks1 == 1 {
+        let rr_arg = match &rr_out {
+            Some(rr) => rr.as_array_arg(),
+            None => scratch.rr_buf_a.as_array_arg(),
+        };
+        unsafe {
+            pcg_update_x_r_jacobi_dot_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vec_size,
+                rho.as_array_arg(),
+                pap.as_array_arg(),
+                ArrayArg::from_raw_parts(breakdown.clone(), 1),
+                p.as_array_arg(),
+                ap.as_array_arg(),
+                inv_diag.as_array_arg(),
+                x.as_array_arg(),
+                r.as_array_arg(),
+                z.as_array_arg(),
+                rho_new.as_array_arg(),
+                rr_arg,
+                n_vecs as u32,
+                compute_rr,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+        }
+        return Ok(());
+    }
+
+    scratch.ensure_capacity(client, blocks1 as usize);
+
+    unsafe {
+        pcg_update_x_r_jacobi_dot_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(blocks1, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            vec_size,
+            rho.as_array_arg(),
+            pap.as_array_arg(),
+            ArrayArg::from_raw_parts(breakdown.clone(), 1),
+            p.as_array_arg(),
+            ap.as_array_arg(),
+            inv_diag.as_array_arg(),
+            x.as_array_arg(),
+            r.as_array_arg(),
+            z.as_array_arg(),
+            scratch.buf_a.as_array_arg(),
+            scratch.rr_buf_a.as_array_arg(),
+            n_vecs as u32,
+            compute_rr,
+            block_size,
+            use_plane,
+            num_warps,
+        );
+    }
+
+    if let Some(rr) = rr_out {
+        finish_reduce_sum_dual(client, blocks1 as usize, rho_new, rr, scratch);
+    } else {
+        finish_reduce_sum(client, blocks1 as usize, rho_new, scratch);
+    }
+    Ok(())
+}
+
+/// Single-pass fused Identity-PCG update: computes `alpha = rho / pap`, updates `x`, `r`, `z = r`,
+/// and reduces `<r, r>` once into `rho_new` (and copies to `rr_out` if requested).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pcg_update_x_r_identity_dot<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    rho: &DeviceScalar<R, F>,
+    pap: &DeviceScalar<R, F>,
+    breakdown: &Handle,
+    p: &DeviceVec<R, F>,
+    ap: &DeviceVec<R, F>,
+    x: &mut DeviceVec<R, F>,
+    r: &mut DeviceVec<R, F>,
+    z: &mut DeviceVec<R, F>,
+    rho_new: &mut DeviceScalar<R, F>,
+    rr_out: Option<&mut DeviceScalar<R, F>>,
+    scratch: &mut DotScratch<R, F>,
+) -> Result<()> {
+    let n = x.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let blocks1 = reduce_blocks_vecs(n_vecs);
+    let block_size = REDUCE_BLOCK_SIZE as usize;
+    let (use_plane, num_warps) = plane_reduce_params(client);
+
+    if blocks1 == 1 {
+        unsafe {
+            pcg_update_x_r_identity_dot_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vec_size,
+                rho.as_array_arg(),
+                pap.as_array_arg(),
+                ArrayArg::from_raw_parts(breakdown.clone(), 1),
+                p.as_array_arg(),
+                ap.as_array_arg(),
+                x.as_array_arg(),
+                r.as_array_arg(),
+                z.as_array_arg(),
+                rho_new.as_array_arg(),
+                n_vecs as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+        }
+    } else {
+        scratch.ensure_capacity(client, blocks1 as usize);
+        unsafe {
+            pcg_update_x_r_identity_dot_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(blocks1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vec_size,
+                rho.as_array_arg(),
+                pap.as_array_arg(),
+                ArrayArg::from_raw_parts(breakdown.clone(), 1),
+                p.as_array_arg(),
+                ap.as_array_arg(),
+                x.as_array_arg(),
+                r.as_array_arg(),
+                z.as_array_arg(),
+                scratch.buf_a.as_array_arg(),
+                n_vecs as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+        }
+        finish_reduce_sum(client, blocks1 as usize, rho_new, scratch);
+    }
+
+    if let Some(rr) = rr_out {
+        rr.copy_from(client, rho_new);
+    }
     Ok(())
 }

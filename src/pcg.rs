@@ -1,13 +1,14 @@
 //! Preconditioned Conjugate Gradient (PCG) solver, operator traits, and preconditioners.
 
 use cubecl::prelude::*;
+use cubecl::server::Handle;
 
 use crate::blas1::{
-    DotScratch, axpy, compute_alpha_checked, compute_beta, dot_into_with_scratch, hadamard_mul,
-    pcg_update_p, pcg_update_x_r,
+    DotScratch, axpy, dot_into_with_scratch, hadamard_mul, pcg_update_p_from_rho,
+    pcg_update_x_r_from_scalars, pcg_update_x_r_identity_dot, pcg_update_x_r_jacobi_dot,
 };
 use crate::error::{LibreSparseError, Result};
-use crate::spmv::csr_spmv;
+use crate::spmv::{csr_spmv, csr_spmv_and_dot};
 use crate::types::{CsrMatrix, DeviceScalar, DeviceVec, launch_config_1d};
 
 /// Symmetric linear operator `y <- A * x` usable by iterative solvers.
@@ -22,6 +23,24 @@ pub trait LinearOperator<R: Runtime, F: Float> {
         x: &DeviceVec<R, F>,
         y: &mut DeviceVec<R, F>,
     ) -> Result<()>;
+
+    /// Apply the operator (`y <- A * x`) and simultaneously accumulate `x^T y` into `dot_out`.
+    ///
+    /// Default implementation calls [`Self::apply`] followed by [`dot_into_with_scratch`].
+    fn apply_and_dot(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DeviceVec<R, F>,
+        y: &mut DeviceVec<R, F>,
+        dot_out: &mut DeviceScalar<R, F>,
+        scratch: &mut DotScratch<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement,
+    {
+        self.apply(client, x, y)?;
+        dot_into_with_scratch(client, x, y, dot_out, scratch)
+    }
 }
 
 impl<R: Runtime, F: Float + CubeElement> LinearOperator<R, F> for CsrMatrix<R, F> {
@@ -45,6 +64,17 @@ impl<R: Runtime, F: Float + CubeElement> LinearOperator<R, F> for CsrMatrix<R, F
         }
         csr_spmv(client, F::new(1.0), self, x, F::new(0.0), y)
     }
+
+    fn apply_and_dot(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DeviceVec<R, F>,
+        y: &mut DeviceVec<R, F>,
+        dot_out: &mut DeviceScalar<R, F>,
+        scratch: &mut DotScratch<R, F>,
+    ) -> Result<()> {
+        csr_spmv_and_dot(client, self, x, y, dot_out, scratch)
+    }
 }
 
 /// Symmetric positive-definite preconditioner `z <- M^{-1} * r`.
@@ -56,6 +86,36 @@ pub trait Preconditioner<R: Runtime, F: Float> {
         r: &DeviceVec<R, F>,
         z: &mut DeviceVec<R, F>,
     ) -> Result<()>;
+
+    /// Fused PCG inner step: compute `alpha = rho / pap`, update `x` and `r`, apply `z = M^{-1} r`,
+    /// and accumulate `rho_new = <r, z>` (plus `rr = <r, r>` when `rr_out` is `Some`).
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    fn pcg_update_x_r_and_apply_dot(
+        &self,
+        client: &ComputeClient<R>,
+        rho: &DeviceScalar<R, F>,
+        pap: &DeviceScalar<R, F>,
+        breakdown: &Handle,
+        p: &DeviceVec<R, F>,
+        ap: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+        r: &mut DeviceVec<R, F>,
+        z: &mut DeviceVec<R, F>,
+        rho_new: &mut DeviceScalar<R, F>,
+        rr_out: Option<&mut DeviceScalar<R, F>>,
+        scratch: &mut DotScratch<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement,
+    {
+        pcg_update_x_r_from_scalars(client, rho, pap, breakdown, p, ap, x, r)?;
+        if let Some(rr) = rr_out {
+            dot_into_with_scratch(client, r, r, rr, scratch)?;
+        }
+        self.apply(client, r, z)?;
+        dot_into_with_scratch(client, r, z, rho_new, scratch)
+    }
 }
 
 /// No-op identity preconditioner (`z <- r`).
@@ -71,9 +131,29 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for IdentityPrecon
     ) -> Result<()> {
         z.copy_from(client, r)
     }
+
+    fn pcg_update_x_r_and_apply_dot(
+        &self,
+        client: &ComputeClient<R>,
+        rho: &DeviceScalar<R, F>,
+        pap: &DeviceScalar<R, F>,
+        breakdown: &Handle,
+        p: &DeviceVec<R, F>,
+        ap: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+        r: &mut DeviceVec<R, F>,
+        z: &mut DeviceVec<R, F>,
+        rho_new: &mut DeviceScalar<R, F>,
+        rr_out: Option<&mut DeviceScalar<R, F>>,
+        scratch: &mut DotScratch<R, F>,
+    ) -> Result<()> {
+        pcg_update_x_r_identity_dot(
+            client, rho, pap, breakdown, p, ap, x, r, z, rho_new, rr_out, scratch,
+        )
+    }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn invert_diag_kernel<F: Float>(
     diag: &Array<F>,
     inv_diag: &mut Array<F>,
@@ -137,15 +217,17 @@ impl<R: Runtime, F: Float + CubeElement> JacobiPreconditioner<R, F> {
 
         let flag_handle = client.create_from_slice(u32::as_bytes(&[0u32]));
         let (cube_count, cube_dim) = launch_config_1d(n);
-        invert_diag_kernel::launch::<F, R>(
-            client,
-            cube_count,
-            cube_dim,
-            diag.as_array_arg(),
-            inv_diag.as_array_arg(),
-            unsafe { ArrayArg::from_raw_parts(flag_handle.clone(), 1) },
-            n as u32,
-        );
+        unsafe {
+            invert_diag_kernel::launch_unchecked::<F, R>(
+                client,
+                cube_count,
+                cube_dim,
+                diag.as_array_arg(),
+                inv_diag.as_array_arg(),
+                ArrayArg::from_raw_parts(flag_handle.clone(), 1),
+                n as u32,
+            );
+        }
 
         let flag_bytes = client
             .read_one(flag_handle)
@@ -170,6 +252,45 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for JacobiPrecondi
         z: &mut DeviceVec<R, F>,
     ) -> Result<()> {
         hadamard_mul(client, &self.inv_diag, r, z)
+    }
+
+    fn pcg_update_x_r_and_apply_dot(
+        &self,
+        client: &ComputeClient<R>,
+        rho: &DeviceScalar<R, F>,
+        pap: &DeviceScalar<R, F>,
+        breakdown: &Handle,
+        p: &DeviceVec<R, F>,
+        ap: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+        r: &mut DeviceVec<R, F>,
+        z: &mut DeviceVec<R, F>,
+        rho_new: &mut DeviceScalar<R, F>,
+        rr_out: Option<&mut DeviceScalar<R, F>>,
+        scratch: &mut DotScratch<R, F>,
+    ) -> Result<()> {
+        if self.inv_diag.len() != r.len() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "JacobiPreconditioner (inv_diag vs r)",
+                expected: r.len(),
+                actual: self.inv_diag.len(),
+            });
+        }
+        pcg_update_x_r_jacobi_dot(
+            client,
+            rho,
+            pap,
+            breakdown,
+            p,
+            ap,
+            &self.inv_diag,
+            x,
+            r,
+            z,
+            rho_new,
+            rr_out,
+            scratch,
+        )
     }
 }
 
@@ -296,8 +417,6 @@ where
     let mut rho = DeviceScalar::<R, F>::uninit(client);
     let mut rho_new = DeviceScalar::<R, F>::uninit(client);
     let mut pap = DeviceScalar::<R, F>::uninit(client);
-    let mut alpha = DeviceScalar::<R, F>::uninit(client);
-    let mut beta = DeviceScalar::<R, F>::uninit(client);
     let mut rr = DeviceScalar::<R, F>::uninit(client);
     let mut bb = DeviceScalar::<R, F>::uninit(client);
 
@@ -357,18 +476,29 @@ where
     let mut last_residual_norm = initial_residual_norm;
 
     for iter in 1..=config.max_iters {
-        // q = A p
-        op.apply(client, &p, &mut ap)?;
-        // pap = <p, A p>
-        dot_into_with_scratch(client, &p, &ap, &mut pap, &mut scratch)?;
-        // alpha = rho / pap (purely on device, records non-positive curvature into breakdown_flag)
-        compute_alpha_checked(client, &rho, &pap, &mut alpha, &breakdown_flag);
-        // x <- x + alpha * p, r <- r - alpha * ap (fused, purely on device)
-        pcg_update_x_r(client, &alpha, &p, &ap, x, &mut r)?;
+        // Fused q = A p and pap = <p, A p>.
+        op.apply_and_dot(client, &p, &mut ap, &mut pap, &mut scratch)?;
 
         let should_check = iter % config.check_interval == 0 || iter == config.max_iters;
+
+        // Fused alpha = rho / pap (with non-SPD breakdown check), x/r update, z = M^{-1} r,
+        // and rho_new = <r, z> (plus rr = <r, r> on convergence-check iterations).
+        precond.pcg_update_x_r_and_apply_dot(
+            client,
+            &rho,
+            &pap,
+            &breakdown_flag,
+            &p,
+            &ap,
+            x,
+            &mut r,
+            &mut z,
+            &mut rho_new,
+            if should_check { Some(&mut rr) } else { None },
+            &mut scratch,
+        )?;
+
         if should_check {
-            dot_into_with_scratch(client, &r, &r, &mut rr, &mut scratch)?;
             let reads = client.read(vec![rr.handle().clone(), breakdown_flag.clone()]);
             let broke = *u32::from_bytes(&reads[1]).first().unwrap_or(&0) != 0;
             if broke {
@@ -405,14 +535,8 @@ where
             }
         }
 
-        // z = M^{-1} r
-        precond.apply(client, &r, &mut z)?;
-        // rho_new = <r, z>
-        dot_into_with_scratch(client, &r, &z, &mut rho_new, &mut scratch)?;
-        // beta = rho_new / rho (purely on device)
-        compute_beta(client, &rho_new, &rho, &mut beta);
-        // p <- z + beta * p (fused, purely on device)
-        pcg_update_p(client, &beta, &z, &mut p)?;
+        // Fused beta = rho_new / rho and p <- z + beta * p.
+        pcg_update_p_from_rho(client, &rho_new, &rho, &z, &mut p)?;
 
         // Swap device scalar handles with zero GPU overhead.
         core::mem::swap(&mut rho, &mut rho_new);
