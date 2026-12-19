@@ -14,8 +14,8 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 ### Tier 2 — Dense Direct Solvers (`cuSOLVER Dense` + `cuBLAS L2/L3`)
 - **Column-major dense container**: `DenseMatrix<R, F>` with explicit leading dimension `ld`, `LinearOperator` integration, and BLAS enums (`Transpose`, `Uplo`, `Diag`, `Side`).
-- **BLAS Level-2**: `gemv` (2D K-sliced `NoTrans` + tree-reduced `Trans`) and blocked `trsv` (all 8 `Uplo × Transpose × Diag` combinations).
-- **BLAS Level-3**: Multi-tier tiled `gemm` and `syrk` (`64×64` large-tile, `32×32` high-occupancy tile, and `16×16` Split-K reduction) with arbitrary submatrix views, plus blocked `trsm` (all 16 `Side × Uplo × Transpose × Diag` combinations).
+- **BLAS Level-2**: `gemv` (2D K-sliced `NoTrans` + tree-reduced `Trans`) and warp-accelerated blocked `trsv` (`256`-wide fused panels with pre-inverted diagonals and `plane_shuffle`, supporting all 8 `Uplo × Transpose × Diag` combinations).
+- **BLAS Level-3**: Multi-tier tiled `gemm` and `syrk` (`128×128` `8×8`/thread `f32` tile reaching ~14 TFLOP/s, `64×64` tile, `32×32` high-occupancy tile, and `16×16` Split-K reduction) with arbitrary submatrix views, plus warp-accelerated blocked `trsm` (all 16 `Side × Uplo × Transpose × Diag` combinations).
 - **Blocked Dense Cholesky**: Lower-triangular `potrf`, zero-sync `potrf_device_status` + `CholeskyStatus` (reporting the 1-based non-SPD pivot index without stalling the GPU pipeline), `potrs`, and `potrs_vec`.
 - **Blocked Householder QR**: In-place `geqrf` (compact WY block representation with warp-parallel panel factorization and BLAS-3 Gram $Y^T Y$), orthogonal application (`ormqr`, `ormqr_vec`), and least-squares / square direct solvers (`qr_solve`, `qr_solve_mat`).
 
@@ -127,17 +127,18 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 
 | Workload | Native cuBLAS / cuSOLVER | `libresparse` (CUDA) | `libresparse` (WGPU-SPIRV) | CUDA vs Native |
 | --- | ---: | ---: | ---: | ---: |
-| `gemv NoTrans` (4096×4096) | 251.7 µs (534 GB/s) | **248.8 µs (540 GB/s)** | 303.4 µs (443 GB/s) | **1.01×** |
-| `gemm` (2048×2048×2048) | 26.93 ms (638 GFLOP/s) | **24.44 ms (703 GFLOP/s)** | **24.80 ms (693 GFLOP/s)** | **1.10×** |
-| `syrk` (1024×1024, Lower) | 4.00 ms (269 GFLOP/s) | **2.68 ms (400 GFLOP/s)** | **2.77 ms (388 GFLOP/s)** | **1.49×** |
-| `syrk` (2048×2048, Lower) | 15.84 ms (542 GFLOP/s) | **12.40 ms (693 GFLOP/s)** | **12.62 ms (681 GFLOP/s)** | **1.28×** |
-| `trsm` (1024, `nrhs=64`) | 1.41 ms | **1.08 ms** | 1.59 ms | **1.30×** |
-| `potrf` (512×512) | 1.67 ms | **1.29 ms** | 1.79 ms | **1.29×** |
-| `potrf` (1024×1024) | 3.49 ms | 3.52 ms | 4.30 ms | **0.99×** |
-| `potrs` (1024, `nrhs=64`) | 2.81 ms | **2.16 ms** | **2.68 ms** | **1.30×** |
-| `geqrf` (512×512) | 4.48 ms | 4.69 ms | 5.17 ms | **0.96×** |
-| `geqrf` (1024×1024) | 11.90 ms | 14.33 ms | 15.69 ms | 0.83× |
-| `ormqr` (1024×1024, `r=64`) | 2.52 ms | **2.16 ms** | 2.56 ms | **1.17×** |
+| `gemv NoTrans` (4096×4096) | 251.7 µs (534 GB/s) | **249.3 µs (539 GB/s)** | 287.5 µs (467 GB/s) | **1.01×** |
+| `gemm` (2048×2048×2048) | 26.93 ms (638 GFLOP/s) | **24.55 ms (700 GFLOP/s)** | **24.75 ms (694 GFLOP/s)** | **1.10×** |
+| `syrk` (1024×1024, Lower) | 4.00 ms (269 GFLOP/s) | **2.68 ms (400 GFLOP/s)** | **2.78 ms (386 GFLOP/s)** | **1.49×** |
+| `syrk` (2048×2048, Lower) | 15.84 ms (542 GFLOP/s) | **12.40 ms (693 GFLOP/s)** | **12.62 ms (680 GFLOP/s)** | **1.28×** |
+| `trsm` (1024, `nrhs=64`) | 1.41 ms | **0.58 ms** | **0.91 ms** | **2.44×** |
+| `potrf` (512×512) | 1.67 ms | **1.22 ms** | **1.63 ms** | **1.36×** |
+| `potrf` (1024×1024) | 3.49 ms | **3.37 ms** | 4.10 ms | **1.03×** |
+| `potrs_vec` (1024, `nrhs=1`) | 262.4 µs | 482.3 µs | 661.2 µs | 0.54× |
+| `potrs` (1024, `nrhs=64`) | 2.81 ms | **1.10 ms** | **1.43 ms** | **2.55×** |
+| `geqrf` (512×512) | 4.48 ms | 4.71 ms | 5.17 ms | **0.95×** |
+| `geqrf` (1024×1024) | 11.90 ms | 14.40 ms | 15.72 ms | 0.83× |
+| `ormqr` (1024×1024, `r=64`) | 2.52 ms | **2.17 ms** | **2.47 ms** | **1.16×** |
 
 ## Running Tests & Benchmarks
 

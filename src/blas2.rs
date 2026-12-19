@@ -14,11 +14,13 @@ const GEMV_NT_KSLICES: usize = 8;
 /// Padded row stride (`32 + 1`) to avoid shared-memory bank conflicts.
 const GEMV_NT_STRIDE: usize = GEMV_NT_ROWS + 1;
 
-/// Block size for blocked triangular solve `trsv`.
+/// Block size for WGSL/fallback blocked triangular solve `trsv`.
 const TRSV_BLOCK_SIZE: usize = 32;
-
-/// Padded stride (`32 + 1`) to eliminate shared-memory bank conflicts in 32x32 tiles.
 const TRSV_SMEM_STRIDE: usize = TRSV_BLOCK_SIZE + 1;
+/// Block size for warp-accelerated panel solves in `trsv_fused_panel_kernel` (`10.5 KB` smem in `f64`).
+/// Leaves large trailing matrix-vector updates to multi-SM `gemv_submatrix`.
+const TRSV_FUSED_BLOCK: usize = 256;
+const TRSV_PANEL: usize = 32;
 
 #[cube(launch_unchecked)]
 fn gemv_notrans_kernel<F: Float + CubeElement>(
@@ -141,7 +143,303 @@ fn gemv_trans_kernel<F: Float + CubeElement>(
     }
 }
 
+/// Warp-accelerated fused triangular block solve for `n <= TRSV_FUSED_BLOCK` on 32-lane plane
+/// backends (CUDA and Vulkan SPIR-V). Each 32x32 diagonal mini-panel is loaded cooperatively into
+/// padded shared memory `sa` with parallel pre-inverted diagonals, then solved by warp 0 in 32
+/// register-resident `plane_shuffle` steps (zero inner barriers, zero global reads, zero divides
+/// inside the serial loop), while all 8 warps (256 threads) perform the intra-block updates.
 #[cube(launch_unchecked)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::collapsible_if,
+    clippy::manual_div_ceil
+)]
+fn trsv_fused_panel_kernel<F: Float>(
+    a: &Array<F>,
+    x: &mut Array<F>,
+    a_offset: u32,
+    x_offset: u32,
+    n_u32: u32,
+    lda: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_trans: bool,
+    #[comptime] is_unit: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
+    let n = n_u32 as usize;
+    let ldu = lda as usize;
+    let a_off = a_offset as usize;
+    let x_off = x_offset as usize;
+
+    let mut sx = SharedMemory::<F>::new(TRSV_FUSED_BLOCK);
+    let mut sa = SharedMemory::<F>::new(TRSV_PANEL * TRSV_SMEM_STRIDE);
+
+    let mut idx = tid;
+    while idx < n {
+        sx[idx] = x[x_off + idx];
+        idx += 256;
+    }
+    sync_cube();
+
+    if comptime!(is_lower) {
+        // op(A) is lower triangular -> forward sweep over 32-wide panels (L NoTrans or U Trans).
+        let mut c0 = 0usize;
+        while c0 < n {
+            let rem = n - c0;
+            let mut jb = rem;
+            if jb > TRSV_PANEL {
+                jb = TRSV_PANEL;
+            }
+
+            // For U^T * x = b, apply prior solved x[0..c0] to sx[c0..c0+jb] before diagonal solve.
+            if comptime!(is_trans) {
+                if c0 > 0 {
+                    let mut k = warp_id;
+                    while k < jb {
+                        let col = c0 + k;
+                        let col_base = a_off + col * ldu;
+                        let mut acc = F::new(0.0);
+                        let mut r = lane;
+                        while r < c0 {
+                            acc += a[col_base + r] * sx[r];
+                            r += 32;
+                        }
+                        let dot = plane_sum(acc);
+                        if lane == 0 {
+                            sx[col] -= dot;
+                        }
+                        k += 8;
+                    }
+                    sync_cube();
+                }
+            }
+
+            // Cooperatively load op(A_panel)[r, c] into sa[c * stride + r] with pre-inverted diag.
+            if comptime!(!is_trans) {
+                if lane < jb {
+                    let mut c = warp_id;
+                    while c < jb {
+                        let val = a[a_off + (c0 + lane) + (c0 + c) * ldu];
+                        if comptime!(!is_unit) {
+                            if lane == c {
+                                sa[c * TRSV_SMEM_STRIDE + lane] = if val != F::new(0.0) {
+                                    F::new(1.0) / val
+                                } else {
+                                    F::new(0.0)
+                                };
+                            } else {
+                                sa[c * TRSV_SMEM_STRIDE + lane] = val;
+                            }
+                        } else {
+                            sa[c * TRSV_SMEM_STRIDE + lane] = val;
+                        }
+                        c += 8;
+                    }
+                }
+            } else if lane < jb {
+                let mut r = warp_id;
+                while r < jb {
+                    let val = a[a_off + (c0 + lane) + (c0 + r) * ldu];
+                    if comptime!(!is_unit) {
+                        if lane == r {
+                            sa[lane * TRSV_SMEM_STRIDE + r] = if val != F::new(0.0) {
+                                F::new(1.0) / val
+                            } else {
+                                F::new(0.0)
+                            };
+                        } else {
+                            sa[lane * TRSV_SMEM_STRIDE + r] = val;
+                        }
+                    } else {
+                        sa[lane * TRSV_SMEM_STRIDE + r] = val;
+                    }
+                    r += 8;
+                }
+            }
+            sync_cube();
+
+            // Warp 0 solves the 32x32 lower panel in registers using 1 plane_shuffle per step.
+            if warp_id == 0 {
+                let mut xi = if lane < jb {
+                    sx[c0 + lane]
+                } else {
+                    F::new(0.0)
+                };
+                let mut k = 0usize;
+                while k < jb {
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            xi *= sa[k * TRSV_SMEM_STRIDE + k];
+                        }
+                    }
+                    let xk = plane_shuffle(xi, k as u32);
+                    if lane > k && lane < jb {
+                        xi -= sa[k * TRSV_SMEM_STRIDE + lane] * xk;
+                    }
+                    k += 1;
+                }
+                if lane < jb {
+                    sx[c0 + lane] = xi;
+                }
+            }
+            sync_cube();
+
+            // For L * x = b, update remaining rows sx[c0+jb..n] with all 256 threads.
+            if comptime!(!is_trans) {
+                let mut r = c0 + jb + tid;
+                while r < n {
+                    let mut acc = sx[r];
+                    let mut k = 0usize;
+                    while k < jb {
+                        acc -= a[a_off + r + (c0 + k) * ldu] * sx[c0 + k];
+                        k += 1;
+                    }
+                    sx[r] = acc;
+                    r += 256;
+                }
+                sync_cube();
+            }
+
+            c0 += jb;
+        }
+    } else {
+        // op(A) is upper triangular -> backward sweep over 32-wide panels (U NoTrans or L Trans).
+        let num_panels = (n + TRSV_PANEL - 1) / TRSV_PANEL;
+        let mut p_step = 0usize;
+        while p_step < num_panels {
+            let p = num_panels - 1 - p_step;
+            let c0 = p * TRSV_PANEL;
+            let rem = n - c0;
+            let mut jb = rem;
+            if jb > TRSV_PANEL {
+                jb = TRSV_PANEL;
+            }
+
+            // For L^T * x = b, apply already-solved x[c0+jb..n] to sx[c0..c0+jb].
+            if comptime!(is_trans) {
+                if c0 + jb < n {
+                    let mut k = warp_id;
+                    while k < jb {
+                        let col = c0 + k;
+                        let col_base = a_off + col * ldu;
+                        let mut acc = F::new(0.0);
+                        let mut r = c0 + jb + lane;
+                        while r < n {
+                            acc += a[col_base + r] * sx[r];
+                            r += 32;
+                        }
+                        let dot = plane_sum(acc);
+                        if lane == 0 {
+                            sx[col] -= dot;
+                        }
+                        k += 8;
+                    }
+                    sync_cube();
+                }
+            }
+
+            // Cooperatively load op(A_panel)[r, c] into sa[c * stride + r] with pre-inverted diag.
+            if comptime!(!is_trans) {
+                if lane < jb {
+                    let mut c = warp_id;
+                    while c < jb {
+                        let val = a[a_off + (c0 + lane) + (c0 + c) * ldu];
+                        if comptime!(!is_unit) {
+                            if lane == c {
+                                sa[c * TRSV_SMEM_STRIDE + lane] = if val != F::new(0.0) {
+                                    F::new(1.0) / val
+                                } else {
+                                    F::new(0.0)
+                                };
+                            } else {
+                                sa[c * TRSV_SMEM_STRIDE + lane] = val;
+                            }
+                        } else {
+                            sa[c * TRSV_SMEM_STRIDE + lane] = val;
+                        }
+                        c += 8;
+                    }
+                }
+            } else if lane < jb {
+                let mut r = warp_id;
+                while r < jb {
+                    let val = a[a_off + (c0 + lane) + (c0 + r) * ldu];
+                    if comptime!(!is_unit) {
+                        if lane == r {
+                            sa[lane * TRSV_SMEM_STRIDE + r] = if val != F::new(0.0) {
+                                F::new(1.0) / val
+                            } else {
+                                F::new(0.0)
+                            };
+                        } else {
+                            sa[lane * TRSV_SMEM_STRIDE + r] = val;
+                        }
+                    } else {
+                        sa[lane * TRSV_SMEM_STRIDE + r] = val;
+                    }
+                    r += 8;
+                }
+            }
+            sync_cube();
+
+            // Warp 0 solves the 32x32 upper panel in registers using 1 plane_shuffle per step.
+            if warp_id == 0 {
+                let mut xi = if lane < jb {
+                    sx[c0 + lane]
+                } else {
+                    F::new(0.0)
+                };
+                let mut step = 0usize;
+                while step < jb {
+                    let k = jb - 1 - step;
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            xi *= sa[k * TRSV_SMEM_STRIDE + k];
+                        }
+                    }
+                    let xk = plane_shuffle(xi, k as u32);
+                    if lane < k {
+                        xi -= sa[k * TRSV_SMEM_STRIDE + lane] * xk;
+                    }
+                    step += 1;
+                }
+                if lane < jb {
+                    sx[c0 + lane] = xi;
+                }
+            }
+            sync_cube();
+
+            // For U * x = b, update remaining rows sx[0..c0] with all 256 threads.
+            if comptime!(!is_trans) {
+                let mut r = tid;
+                while r < c0 {
+                    let mut acc = sx[r];
+                    let mut k = 0usize;
+                    while k < jb {
+                        acc -= a[a_off + r + (c0 + k) * ldu] * sx[c0 + k];
+                        k += 1;
+                    }
+                    sx[r] = acc;
+                    r += 256;
+                }
+                sync_cube();
+            }
+
+            p_step += 1;
+        }
+    }
+
+    let mut out_i = tid;
+    while out_i < n {
+        x[x_off + out_i] = sx[out_i];
+        out_i += 256;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn trsv_block_kernel<F: Float>(
     a: &Array<F>,
     x: &mut Array<F>,
@@ -162,8 +460,6 @@ fn trsv_block_kernel<F: Float>(
     let mut sa = SharedMemory::<F>::new(TRSV_BLOCK_SIZE * TRSV_SMEM_STRIDE);
     let mut sx = SharedMemory::<F>::new(TRSV_BLOCK_SIZE);
 
-    // Load op(A_kk)[row, col] into sa[col * TRSV_SMEM_STRIDE + row].
-    // Thread `tid` loads row `tid` across all columns `c in 0..n`.
     if tid < n {
         sx[tid] = x[x_off + tid];
         let mut c = 0usize;
@@ -375,26 +671,50 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     );
     let is_trans = trans == Transpose::Trans;
     let is_unit = diag == Diag::Unit;
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let use_fused = use_plane && num_warps == 8;
+    let blk = if use_fused {
+        TRSV_FUSED_BLOCK
+    } else {
+        TRSV_BLOCK_SIZE
+    };
 
     if op_is_lower {
         let mut k = 0usize;
         while k < n {
-            let jb = TRSV_BLOCK_SIZE.min(n - k);
+            let jb = blk.min(n - k);
             unsafe {
-                trsv_block_kernel::launch_unchecked::<F, R>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(TRSV_BLOCK_SIZE as u32),
-                    a.as_arg(),
-                    x.as_arg(),
-                    (a_offset + k + k * lda) as u32,
-                    (x_offset + k) as u32,
-                    jb as u32,
-                    lda as u32,
-                    true,
-                    is_trans,
-                    is_unit,
-                );
+                if use_fused {
+                    trsv_fused_panel_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        a.as_arg(),
+                        x.as_arg(),
+                        (a_offset + k + k * lda) as u32,
+                        (x_offset + k) as u32,
+                        jb as u32,
+                        lda as u32,
+                        true,
+                        is_trans,
+                        is_unit,
+                    );
+                } else {
+                    trsv_block_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(TRSV_BLOCK_SIZE as u32),
+                        a.as_arg(),
+                        x.as_arg(),
+                        (a_offset + k + k * lda) as u32,
+                        (x_offset + k) as u32,
+                        jb as u32,
+                        lda as u32,
+                        true,
+                        is_trans,
+                        is_unit,
+                    );
+                }
             }
             let rem = n - (k + jb);
             if rem > 0 {
@@ -438,25 +758,42 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             k += jb;
         }
     } else {
-        let num_blocks = n.div_ceil(TRSV_BLOCK_SIZE);
+        let num_blocks = n.div_ceil(blk);
         for b in (0..num_blocks).rev() {
-            let k = b * TRSV_BLOCK_SIZE;
-            let jb = TRSV_BLOCK_SIZE.min(n - k);
+            let k = b * blk;
+            let jb = blk.min(n - k);
             unsafe {
-                trsv_block_kernel::launch_unchecked::<F, R>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(TRSV_BLOCK_SIZE as u32),
-                    a.as_arg(),
-                    x.as_arg(),
-                    (a_offset + k + k * lda) as u32,
-                    (x_offset + k) as u32,
-                    jb as u32,
-                    lda as u32,
-                    false,
-                    is_trans,
-                    is_unit,
-                );
+                if use_fused {
+                    trsv_fused_panel_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        a.as_arg(),
+                        x.as_arg(),
+                        (a_offset + k + k * lda) as u32,
+                        (x_offset + k) as u32,
+                        jb as u32,
+                        lda as u32,
+                        false,
+                        is_trans,
+                        is_unit,
+                    );
+                } else {
+                    trsv_block_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(TRSV_BLOCK_SIZE as u32),
+                        a.as_arg(),
+                        x.as_arg(),
+                        (a_offset + k + k * lda) as u32,
+                        (x_offset + k) as u32,
+                        jb as u32,
+                        lda as u32,
+                        false,
+                        is_trans,
+                        is_unit,
+                    );
+                }
             }
             if k > 0 {
                 match trans {

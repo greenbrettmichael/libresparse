@@ -23,7 +23,7 @@ const QR_BLOCK_SIZE: usize = 32;
 const QR_SMEM_STRIDE: usize = QR_BLOCK_SIZE + 1;
 
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unused_assignments)]
 fn geqrf_panel_kernel<F: Float>(
     a: &mut Array<F>,
     tau: &mut Array<F>,
@@ -34,6 +34,7 @@ fn geqrf_panel_kernel<F: Float>(
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
+    #[comptime] single_pass: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let m = m_u32 as usize;
@@ -41,8 +42,10 @@ fn geqrf_panel_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    // s_scalar[0] = scale, s_scalar[1] = tau_c, s_scalar[2] = v_scale, s_scalar[3] = factor.
+    // s_scalar[0] = scale, s_scalar[1] = tau_c, s_scalar[2] = v_scale, s_scalar[3] = scratch/flag.
     let mut s_scalar = SharedMemory::<F>::new(4usize);
+    let mut s_wmax = SharedMemory::<F>::new(num_warps);
+    let mut s_wsum = SharedMemory::<F>::new(num_warps);
 
     let mut c = 0usize;
     while c < jb {
@@ -56,30 +59,118 @@ fn geqrf_panel_kernel<F: Float>(
             }
             sync_cube();
         } else {
-            // 1. Find max_abs in A[r0..m, col] for overflow/underflow-safe norm computation.
-            let mut max_v = F::new(0.0);
-            let mut r = r0 + tid;
-            while r < m {
-                let v = F::abs(a[col_base + r]);
-                max_v = F::max(max_v, v);
-                r += block_size;
-            }
-            let blk_max = block_reduce_max::<F>(max_v, block_size, use_plane, num_warps);
-            if tid == 0 {
-                s_scalar[0] = blk_max;
-            }
-            sync_cube();
+            if comptime!(single_pass) {
+                // Single pass over A[r0..m, col] computing both max_abs and unscaled sub-diagonal
+                // sum of squares. Falls back to scaled 2nd pass only for extreme magnitudes.
+                let mut max_v = F::new(0.0);
+                let mut raw_sq = F::new(0.0);
+                let mut r = r0 + tid;
+                while r < m {
+                    let val = a[col_base + r];
+                    let av = F::abs(val);
+                    max_v = F::max(max_v, av);
+                    if r > r0 {
+                        raw_sq += val * val;
+                    }
+                    r += block_size;
+                }
 
-            let scale = s_scalar[0];
-            if scale == F::new(0.0) {
+                let mut blk_max = F::new(0.0);
+                let mut blk_raw_sq = F::new(0.0);
+                if comptime!(use_plane) {
+                    let lane = UNIT_POS_PLANE as usize;
+                    let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
+                    let wmax = plane_max(max_v);
+                    let wsum = plane_sum(raw_sq);
+                    if lane == 0 {
+                        s_wmax[warp_id] = wmax;
+                        s_wsum[warp_id] = wsum;
+                    }
+                    sync_cube();
+                    let mut rmax = F::new(0.0);
+                    let mut rsum = F::new(0.0);
+                    if warp_id == 0 {
+                        let vm = if lane < num_warps {
+                            s_wmax[lane]
+                        } else {
+                            F::new(0.0)
+                        };
+                        let vs = if lane < num_warps {
+                            s_wsum[lane]
+                        } else {
+                            F::new(0.0)
+                        };
+                        rmax = plane_max(vm);
+                        rsum = plane_sum(vs);
+                    }
+                    blk_max = rmax;
+                    blk_raw_sq = rsum;
+                } else {
+                    blk_max = block_reduce_max::<F>(max_v, block_size, use_plane, num_warps);
+                    blk_raw_sq = block_reduce_sum::<F>(raw_sq, block_size, use_plane, num_warps);
+                }
+
                 if tid == 0 {
-                    tau[col] = F::new(0.0);
+                    s_scalar[0] = blk_max;
+                    if blk_max == F::new(0.0) {
+                        tau[col] = F::new(0.0);
+                        s_scalar[1] = F::new(0.0);
+                        s_scalar[2] = F::new(0.0);
+                        s_scalar[3] = F::new(0.0);
+                    } else if blk_max >= F::new(1e-12) && blk_max <= F::new(1e12) {
+                        s_scalar[3] = F::new(0.0);
+                        let alpha = a[col_base + r0];
+                        if blk_raw_sq == F::new(0.0) {
+                            tau[col] = F::new(0.0);
+                            s_scalar[1] = F::new(0.0);
+                            s_scalar[2] = F::new(0.0);
+                        } else {
+                            let norm = F::sqrt(alpha * alpha + blk_raw_sq);
+                            let beta = if alpha >= F::new(0.0) {
+                                F::new(0.0) - norm
+                            } else {
+                                norm
+                            };
+                            let tau_c = (beta - alpha) / beta;
+                            let v_scale = F::new(1.0) / (alpha - beta);
+                            a[col_base + r0] = beta;
+                            tau[col] = tau_c;
+                            s_scalar[1] = tau_c;
+                            s_scalar[2] = v_scale;
+                        }
+                    } else {
+                        s_scalar[3] = F::new(1.0);
+                    }
                 }
                 sync_cube();
             } else {
-                let inv_scale = F::new(1.0) / scale;
+                // Classic 2-pass overflow-safe norm (leaner for f64 where FP64 pipes are scarce).
+                let mut max_v = F::new(0.0);
+                let mut r = r0 + tid;
+                while r < m {
+                    let v = F::abs(a[col_base + r]);
+                    max_v = F::max(max_v, v);
+                    r += block_size;
+                }
+                let blk_max = block_reduce_max::<F>(max_v, block_size, use_plane, num_warps);
+                if tid == 0 {
+                    s_scalar[0] = blk_max;
+                    if blk_max == F::new(0.0) {
+                        tau[col] = F::new(0.0);
+                        s_scalar[1] = F::new(0.0);
+                        s_scalar[2] = F::new(0.0);
+                        s_scalar[3] = F::new(0.0);
+                    } else {
+                        s_scalar[3] = F::new(1.0);
+                    }
+                }
+                sync_cube();
+            }
 
-                // 2. Compute scaled sum of squares of sub-diagonal entries A[r0+1..m, col].
+            let need_scaled = s_scalar[3] != F::new(0.0);
+            if need_scaled {
+                let scale = s_scalar[0];
+                let inv_scale = F::new(1.0) / scale;
                 let mut sum_sq = F::new(0.0);
                 let mut r2 = r0 + 1 + tid;
                 while r2 < m {
@@ -88,7 +179,6 @@ fn geqrf_panel_kernel<F: Float>(
                     r2 += block_size;
                 }
                 let blk_sq = block_reduce_sum::<F>(sum_sq, block_size, use_plane, num_warps);
-
                 if tid == 0 {
                     let alpha = a[col_base + r0];
                     if blk_sq == F::new(0.0) {
@@ -112,86 +202,86 @@ fn geqrf_panel_kernel<F: Float>(
                     }
                 }
                 sync_cube();
+            }
 
-                let tau_c = s_scalar[1];
-                let v_scale = s_scalar[2];
+            let tau_c = s_scalar[1];
+            let v_scale = s_scalar[2];
 
-                if tau_c != F::new(0.0) {
-                    // 3. Scale essential reflector v[r0+1..m].
-                    let mut r3 = r0 + 1 + tid;
-                    while r3 < m {
-                        a[col_base + r3] *= v_scale;
-                        r3 += block_size;
+            if tau_c != F::new(0.0) {
+                // 3. Scale essential reflector v[r0+1..m].
+                let mut r3 = r0 + 1 + tid;
+                while r3 < m {
+                    a[col_base + r3] *= v_scale;
+                    r3 += block_size;
+                }
+                sync_cube();
+
+                // 4. Apply H_c to remaining panel columns c2 = c+1 .. jb.
+                if comptime!(use_plane) {
+                    // Warp-parallel path: each warp updates its own column c2 with zero
+                    // inter-warp barriers inside the column loop.
+                    let plane_dim = PLANE_DIM as usize;
+                    let lane = UNIT_POS_PLANE as usize;
+                    let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
+
+                    let mut c2 = c + 1 + warp_id;
+                    while c2 < jb {
+                        let col2_base = (j0 + c2) * lda;
+                        let top = a[col2_base + r0];
+                        let mut acc = F::new(0.0);
+                        let mut r4 = r0 + 1 + lane;
+                        while r4 < m {
+                            acc += a[col_base + r4] * a[col2_base + r4];
+                            r4 += plane_dim;
+                        }
+                        let sub_dot = plane_sum(acc);
+                        let factor = tau_c * (top + sub_dot);
+                        if lane == 0 {
+                            a[col2_base + r0] = top - factor;
+                        }
+                        let mut r5 = r0 + 1 + lane;
+                        while r5 < m {
+                            let vr = a[col_base + r5];
+                            let dst_idx = col2_base + r5;
+                            let cur = a[dst_idx];
+                            a[dst_idx] = cur - factor * vr;
+                            r5 += plane_dim;
+                        }
+                        c2 += num_warps;
                     }
                     sync_cube();
-
-                    // 4. Apply H_c to remaining panel columns c2 = c+1 .. jb.
-                    if comptime!(use_plane) {
-                        // Warp-parallel path: each warp updates its own column c2 with zero
-                        // inter-warp barriers inside the column loop.
-                        let plane_dim = PLANE_DIM as usize;
-                        let lane = UNIT_POS_PLANE as usize;
-                        let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
-
-                        let mut c2 = c + 1 + warp_id;
-                        while c2 < jb {
-                            let col2_base = (j0 + c2) * lda;
-                            let top = a[col2_base + r0];
-                            let mut acc = F::new(0.0);
-                            let mut r4 = r0 + 1 + lane;
-                            while r4 < m {
-                                acc += a[col_base + r4] * a[col2_base + r4];
-                                r4 += plane_dim;
-                            }
-                            let sub_dot = plane_sum(acc);
-                            let factor = tau_c * (top + sub_dot);
-                            if lane == 0 {
-                                a[col2_base + r0] = top - factor;
-                            }
-                            let mut r5 = r0 + 1 + lane;
-                            while r5 < m {
-                                let vr = a[col_base + r5];
-                                let dst_idx = col2_base + r5;
-                                let cur = a[dst_idx];
-                                a[dst_idx] = cur - factor * vr;
-                                r5 += plane_dim;
-                            }
-                            c2 += num_warps;
+                } else {
+                    let mut c2 = c + 1;
+                    while c2 < jb {
+                        let col2_base = (j0 + c2) * lda;
+                        let mut acc = F::new(0.0);
+                        let mut r4 = r0 + 1 + tid;
+                        while r4 < m {
+                            acc += a[col_base + r4] * a[col2_base + r4];
+                            r4 += block_size;
+                        }
+                        let sub_dot =
+                            block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+                        if tid == 0 {
+                            let dot = a[col2_base + r0] + sub_dot;
+                            let factor = tau_c * dot;
+                            s_scalar[3] = factor;
+                            a[col2_base + r0] -= factor;
                         }
                         sync_cube();
-                    } else {
-                        let mut c2 = c + 1;
-                        while c2 < jb {
-                            let col2_base = (j0 + c2) * lda;
-                            let mut acc = F::new(0.0);
-                            let mut r4 = r0 + 1 + tid;
-                            while r4 < m {
-                                acc += a[col_base + r4] * a[col2_base + r4];
-                                r4 += block_size;
-                            }
-                            let sub_dot =
-                                block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
-                            if tid == 0 {
-                                let dot = a[col2_base + r0] + sub_dot;
-                                let factor = tau_c * dot;
-                                s_scalar[3] = factor;
-                                a[col2_base + r0] -= factor;
-                            }
-                            sync_cube();
 
-                            let factor = s_scalar[3];
-                            let mut r5 = r0 + 1 + tid;
-                            while r5 < m {
-                                let vr = a[col_base + r5];
-                                let dst_idx = col2_base + r5;
-                                let cur = a[dst_idx];
-                                a[dst_idx] = cur - factor * vr;
-                                r5 += block_size;
-                            }
-                            sync_cube();
-
-                            c2 += 1;
+                        let factor = s_scalar[3];
+                        let mut r5 = r0 + 1 + tid;
+                        while r5 < m {
+                            let vr = a[col_base + r5];
+                            let dst_idx = col2_base + r5;
+                            let cur = a[dst_idx];
+                            a[dst_idx] = cur - factor * vr;
+                            r5 += block_size;
                         }
+                        sync_cube();
+
+                        c2 += 1;
                     }
                 }
             }
@@ -341,8 +431,8 @@ fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     c_buf: RawBuf<'_>,
     c_offset: usize,
     ldc: usize,
-    g_scratch: RawBuf<'_>,
     t_scratch: RawBuf<'_>,
+    g_scratch: RawBuf<'_>,
     y_scratch: RawBuf<'_>,
     w_scratch: RawBuf<'_>,
     z_scratch: RawBuf<'_>,
@@ -372,7 +462,7 @@ fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         );
     }
 
-    // 2. Compute Gram matrix G = Y^T * Y (jb x jb, ld = jb) via tiled BLAS-3 gemm.
+    // 2. Compute Gram matrix G = Y^T * Y (jb x jb, ld = jb) via multi-SM gemm_submatrix.
     gemm_submatrix(
         client,
         Transpose::Trans,
@@ -393,7 +483,7 @@ fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         jb,
     );
 
-    // 3. Build jb x jb compact WY upper-triangular matrix T from G and tau in 1 warp.
+    // 3. Build jb x jb compact WY upper-triangular matrix T from G and tau.
     unsafe {
         larft_from_gram_kernel::launch_unchecked::<F, R>(
             client,
@@ -537,17 +627,23 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let a_buf = a.raw_buf();
     let tau_buf = RawBuf::new(tau.handle(), tau.len());
     let (use_plane, num_warps) = plane_reduce_params(client);
+    let (panel_threads, panel_warps) =
+        if core::mem::size_of::<F>() == 4 && use_plane && num_warps == 8 && m >= 512 {
+            (512u32, 16usize)
+        } else {
+            (REDUCE_BLOCK_SIZE, num_warps)
+        };
 
-    // Pre-allocate reusable compact WY scratch buffers if there is any trailing matrix.
+    // Pre-allocate reusable compact WY scratch buffers.
     let trailing_max = n.saturating_sub(QR_BLOCK_SIZE);
-    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let t_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let y_scratch = DeviceVec::<R, F>::uninit(client, m * QR_BLOCK_SIZE);
     let w_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * trailing_max.max(1));
     let z_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * trailing_max.max(1));
 
-    let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
     let t_buf = RawBuf::new(t_scratch.handle(), t_scratch.len());
+    let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
     let y_buf = RawBuf::new(y_scratch.handle(), y_scratch.len());
     let w_buf = RawBuf::new(w_scratch.handle(), w_scratch.len());
     let z_buf = RawBuf::new(z_scratch.handle(), z_scratch.len());
@@ -561,16 +657,17 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             geqrf_panel_kernel::launch_unchecked::<F, R>(
                 client,
                 CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                CubeDim::new_1d(panel_threads),
                 a_buf.as_arg(),
                 tau_buf.as_arg(),
                 m as u32,
                 lda as u32,
                 j0 as u32,
                 jb as u32,
-                REDUCE_BLOCK_SIZE as usize,
+                panel_threads as usize,
                 use_plane,
-                num_warps,
+                panel_warps,
+                core::mem::size_of::<F>() == 4,
             );
         }
 
@@ -590,8 +687,8 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a_buf,
                 j0 + (j0 + jb) * lda,
                 lda,
-                g_buf,
                 t_buf,
+                g_buf,
                 y_buf,
                 w_buf,
                 z_buf,
@@ -641,14 +738,14 @@ pub fn ormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let tau_buf = RawBuf::new(tau.handle(), tau.len());
     let c_buf = c.raw_buf();
 
-    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let t_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let y_scratch = DeviceVec::<R, F>::uninit(client, m * QR_BLOCK_SIZE);
     let w_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * cn);
     let z_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * cn);
 
-    let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
     let t_buf = RawBuf::new(t_scratch.handle(), t_scratch.len());
+    let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
     let y_buf = RawBuf::new(y_scratch.handle(), y_scratch.len());
     let w_buf = RawBuf::new(w_scratch.handle(), w_scratch.len());
     let z_buf = RawBuf::new(z_scratch.handle(), z_scratch.len());
@@ -673,8 +770,8 @@ pub fn ormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     c_buf,
                     j0,
                     ldc,
-                    g_buf,
                     t_buf,
+                    g_buf,
                     y_buf,
                     w_buf,
                     z_buf,
@@ -699,8 +796,8 @@ pub fn ormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     c_buf,
                     j0,
                     ldc,
-                    g_buf,
                     t_buf,
+                    g_buf,
                     y_buf,
                     w_buf,
                     z_buf,
@@ -747,14 +844,14 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let tau_buf = RawBuf::new(tau.handle(), tau.len());
     let x_buf = RawBuf::new(x.handle(), x.len());
 
-    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let t_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let y_scratch = DeviceVec::<R, F>::uninit(client, m * QR_BLOCK_SIZE);
     let w_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE);
     let z_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE);
 
-    let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
     let t_buf = RawBuf::new(t_scratch.handle(), t_scratch.len());
+    let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
     let y_buf = RawBuf::new(y_scratch.handle(), y_scratch.len());
     let w_buf = RawBuf::new(w_scratch.handle(), w_scratch.len());
     let z_buf = RawBuf::new(z_scratch.handle(), z_scratch.len());
@@ -778,8 +875,8 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     x_buf,
                     j0,
                     m,
-                    g_buf,
                     t_buf,
+                    g_buf,
                     y_buf,
                     w_buf,
                     z_buf,
@@ -803,8 +900,8 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     x_buf,
                     j0,
                     m,
-                    g_buf,
                     t_buf,
+                    g_buf,
                     y_buf,
                     w_buf,
                     z_buf,
