@@ -76,6 +76,20 @@ fn main() -> libresparse::Result<()> {
 }
 ```
 
+## Tier 1 Benchmark Highlights (`f64`, RTX 4090 Laptop)
+
+Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE (CUDA 12.8)** on identical workloads and iteration counts (see [benches/RESULTS.md](benches/RESULTS.md) for the full `f64`/`f32` tables across CPU, CUDA, WGPU-SPIRV, and WGPU):
+
+| Workload | Native cuBLAS / cuSPARSE | `libresparse` (CUDA) | `libresparse` (WGPU-SPIRV) | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `axpy` (10M `f64`) | 466.4 µs (514.6 GB/s) | 467.7 µs (513.1 GB/s) | 486.4 µs (493.5 GB/s) | **1.00×** |
+| `dot` (10M `f64`) | 290.1 µs (551.5 GB/s) | 292.6 µs (546.8 GB/s) | 330.2 µs (484.5 GB/s) | **0.99×** |
+| `SpMV` 500×500 (ALG1) | 23.17 µs | 11.78 µs | 14.51 µs | **1.97×** |
+| `PCG` 50×50 (130 it) | 2.97 ms | 2.71 ms | 6.52 ms | **1.10×** |
+| `PCG` 100×100 (220 it) | 4.98 ms | 4.56 ms | 10.19 ms | **1.09×** |
+| `PCG` 250×250 (400 it) | 12.71 ms | 9.85 ms | 21.79 ms | **1.29×** |
+| `PCG` 500×500 (800 it) | 44.09 ms | 36.19 ms | 60.50 ms | **1.22×** |
+
 ## Running Tests & Benchmarks
 
 ```bash
