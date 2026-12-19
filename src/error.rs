@@ -36,6 +36,17 @@ pub enum LibreSparseError {
         residual_norm: f64,
     },
 
+    /// Dense matrix failed structural or leading-dimension validation.
+    #[error("invalid dense matrix: {0}")]
+    InvalidMatrix(String),
+
+    /// Symmetric matrix is not positive definite (detected during Cholesky factorization).
+    #[error("matrix is not positive definite (leading minor of order {pivot} is not positive)")]
+    NotPositiveDefinite {
+        /// 1-based index of the first non-positive pivot (matching LAPACK `info > 0`).
+        pivot: usize,
+    },
+
     /// Backend device execution or host/device transfer failure.
     #[error("device error: {0}")]
     DeviceError(String),

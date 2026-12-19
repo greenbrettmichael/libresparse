@@ -23,3 +23,7 @@ thiserror = "2"
 [[bench]]
 name = "tier1"
 harness = false
+
+[[bench]]
+name = "tier2"
+harness = false

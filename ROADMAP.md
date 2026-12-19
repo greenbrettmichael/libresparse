@@ -25,19 +25,25 @@ Foundation for device-resident sparse iterative linear algebra with zero per-ite
 
 ---
 
-## Tier 2 — Dense Direct Solvers (`cuSOLVER Dense` + `cuBLAS L2/L3`) [Planned]
+## Tier 2 — Dense Direct Solvers (`cuSOLVER Dense` + `cuBLAS L2/L3`) [Implemented]
 
-Portable dense linear algebra and factorizations targeting Levenberg-Marquardt / Gauss-Newton normal equations and small-to-medium dense blocks:
+Portable column-major dense linear algebra and direct factorizations targeting Levenberg-Marquardt / Gauss-Newton normal equations, dense Schur complements, and ill-conditioned least-squares subproblems:
 
-- **Column-major BLAS-2 / BLAS-3**
-  - Column-major `gemv` ($y \leftarrow \alpha A x + \beta y$ and transposed $A^T x$).
-  - `trsm` / `trsv` triangular solves and symmetric rank-$k$ updates (`syrk`) backed by `cubecl-matmul`.
-- **Blocked Dense Cholesky (`potrf` + `potrs`)**
-  - Lower-triangular blocked Cholesky factorization (`potrf`) with device-resident non-SPD status reporting (critical for adaptive damping in Levenberg-Marquardt).
-  - Triangular solve (`potrs`) via two-stage `trsm` backed by `cubecl-matmul`.
-- **Blocked Householder QR (`geqrf` + `ormqr` + `trsv`)**
-  - Panel Householder reflector generation with compact WY block representation ($I - Y T Y^T$).
-  - Trailing-matrix updates via `cubecl-matmul`, orthogonal application (`ormqr`), and back-substitution (`trsv`) for rank-deficient / ill-conditioned least-squares subproblems.
+- **Column-major dense container & BLAS enums (`src/dense.rs`)**
+  - `DenseMatrix<R, F>` with explicit leading dimension `ld >= nrows`, host/device transfers (`from_col_major`, `from_col_major_ld`, `from_row_major`, `to_col_major_vec`, `to_row_major_vec`), device constructors (`uninit`, `zeros`, `fill`, `identity`, `copy_from`, `clone_device`), and `LinearOperator<R, F>` integration with `pcg_solve`.
+  - Standard BLAS layout/operation enums: `Transpose`, `Uplo`, `Diag`, `Side`.
+- **Column-major BLAS Level-2 (`src/blas2.rs`)**
+  - `gemv` ($y \leftarrow \alpha \operatorname{op}(A) x + \beta y$): 2D K-sliced `32×8` kernel for `NoTrans` (coalesced column reads, zero inner barriers) and workgroup-per-column tree reduction for `Trans`, with BLAS-compliant $\beta = 0$ overwrite semantics.
+  - Blocked `trsv` ($x \leftarrow \operatorname{op}(A)^{-1} x$, panel size `NB = 32`) supporting all 8 `Uplo × Transpose × Diag` combinations.
+- **Column-major BLAS Level-3 (`src/blas3.rs`)**
+  - Multi-tier register-blocked shared-memory tiled `gemm` and `syrk` with arbitrary submatrix `(offset, ld)` support and zero temporary matrix copies: `64×64×16` (`4×4` per thread) for large shapes, `32×32×16` (`2×2` per thread) for higher SM occupancy on small/skinny shapes, and `16×16×16` Split-K reduction for small-output / large-K products.
+  - Blocked `trsm` (`NB = 32`) supporting all 16 `Side × Uplo × Transpose × Diag` combinations with BLAS-compliant $\alpha = 0$ overwrite semantics.
+- **Blocked Dense Cholesky (`src/cholesky.rs`)**
+  - Lower-triangular right-looking blocked Cholesky factorization (`potrf`) with zero-sync device-resident non-SPD pivot detection (`potrf_device_status` + `CholeskyStatus`) for adaptive damping in Levenberg-Marquardt.
+  - Triangular solve (`potrs` for multi-RHS matrices via `trsm`, and `potrs_vec` for single-vector RHS via `trsv`).
+- **Blocked Householder QR (`src/qr.rs`)**
+  - In-place blocked Householder QR factorization (`geqrf`, `NB = 32`) with warp-parallel panel updates (plus shared-memory reduction fallback for WGSL) and compact WY block representation ($I - Y T Y^T$) built via Split-K Gram $G = Y^T Y$ and a single-warp triangular recurrence.
+  - Orthogonal factor application (`ormqr`, `ormqr_vec`) and end-to-end least-squares / square linear solvers (`qr_solve`, `qr_solve_mat`).
 
 ---
 
@@ -50,7 +56,7 @@ High-performance sparse direct solver for large structured SPD systems (bundle a
   - Elimination tree (`etree`), post-ordering, column counts, and supernode amalgamation.
 - **GPU Supernodal / Multifrontal Numeric Factorization**
   - Batched small-panel dense `potrf` and `trsm` kernels for leaf and small supernodes.
-  - Large frontal matrix updates (`syrk` / `gemm`) accelerated by `cubecl-matmul`.
+  - Large frontal matrix updates (`syrk` / `gemm`) accelerated by the Tier 2 tiled BLAS-3 micro-kernels.
   - Parallel extend-add / scatter-add assembly into parent frontal matrices.
 - **Sparse Triangular Solve (`SpTRSV`)**
   - Level-scheduled (DAG wavefront) forward and backward sparse triangular solves on GPU.

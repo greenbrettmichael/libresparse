@@ -108,7 +108,7 @@ pub(crate) fn block_reduce_sum<F: Float>(
 ///
 /// The final maximum is returned to thread `UNIT_POS_X == 0`.
 #[cube]
-fn block_reduce_max<F: Float>(
+pub(crate) fn block_reduce_max<F: Float>(
     acc: F,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
