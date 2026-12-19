@@ -90,6 +90,12 @@ cargo bench --features wgpu
 # WGPU Vulkan SPIR-V backend (runs f32 and f64 suites)
 cargo test --features wgpu-spirv
 cargo bench --features wgpu-spirv
+
+# Native NVIDIA cuBLAS + cuSPARSE reference benchmark (exact same workloads)
+g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -L"$CUDA_PATH/lib64" \
+  benches/cuda_baseline.cpp -lcudart -lcublas -lcusparse -lnvrtc -lcuda \
+  -o target/cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/cuda_baseline
 ```
 
 ## License
