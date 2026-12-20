@@ -85,6 +85,7 @@ pub mod spgemm;
 pub mod spmm;
 pub mod spmv;
 pub mod sptrsv;
+pub mod stream;
 pub mod svd;
 pub mod symbolic;
 pub mod types;
@@ -134,6 +135,7 @@ pub use spgemm::{CsrGeamPlan, CsrSpgemmPlan, csr_geam, csr_gram, csr_spgemm};
 pub use spmm::{CsrTransposePlan, csr_spmm, csr_spmv_op, csr_transpose};
 pub use spmv::{csr_spmv, csr_spmv_i64};
 pub use sptrsv::{CsrTriangularAnalysis, csr_sptrsv};
+pub use stream::{StreamPool, multi_stream_supported};
 pub use svd::{SvdJob, SvdResult, gesvd};
 pub use symbolic::{Ordering, SupernodeConfig, SymbolicCholesky, amd_order};
 pub use types::{

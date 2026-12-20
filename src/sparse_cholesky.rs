@@ -34,6 +34,7 @@ use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
 use crate::cholesky::{CholeskyStatus, POTRF_BLOCK_SIZE, potrf_cta_impl, potrf_submatrix};
 use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
+use crate::stream::StreamPool;
 use crate::symbolic::{Ordering, SupernodeConfig, SymbolicCholesky};
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
@@ -1673,6 +1674,7 @@ struct DeviceLevelSchedule {
     trsm_fallback: Vec<usize>,
     syrk_batched_tiles: Option<(Handle, usize)>,
     syrk_fallback: Vec<usize>,
+    full_fallback: Vec<usize>,
     solve_small: Option<(Handle, usize)>,
     solve_med_trsv: Option<(Handle, usize)>,
     solve_huge_trsv: Vec<usize>,
@@ -1888,14 +1890,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             let mut potrf_fallback = Vec::<usize>::new();
             let mut trsm_tiles_flat = Vec::<u32>::new();
             let mut trsm_fallback = Vec::<usize>::new();
+            let mut full_fallback = Vec::<usize>::new();
             for &s in &panel_large {
                 let sm = &symbolic.snodes[s];
+                let m_off = sm.nrows - sm.ncols;
+                let is_full_fallback = sm.ncols > potrf_batch_cap
+                    && (m_off == 0
+                        || (sm.ncols > BATCHED_TRSM_MAX_NCOLS && m_off > BATCHED_SYRK_MAX_MOFF));
+                if is_full_fallback {
+                    full_fallback.push(s);
+                    continue;
+                }
                 if sm.ncols <= potrf_batch_cap {
                     potrf_batched_ids.push(s as u32);
                 } else {
                     potrf_fallback.push(s);
                 }
-                let m_off = sm.nrows - sm.ncols;
                 if m_off > 0 {
                     if sm.ncols <= BATCHED_TRSM_MAX_NCOLS {
                         let mut r0 = 0usize;
@@ -1908,6 +1918,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                         trsm_fallback.push(s);
                     }
                 }
+            }
+            if !full_fallback.is_empty() {
+                syrk_fallback.retain(|s| !full_fallback.contains(s));
             }
 
             // Re-group extend-add pairs into:
@@ -2038,6 +2051,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 trsm_fallback,
                 syrk_batched_tiles,
                 syrk_fallback,
+                full_fallback,
                 solve_small: opt_u32(solve_small),
                 solve_med_trsv: opt_u32(solve_med_trsv),
                 solve_huge_trsv,
@@ -2170,6 +2184,78 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             }
         }
 
+        let has_parallel_fallback = self.levels.iter().any(|lvl| {
+            lvl.full_fallback.len() >= 2
+                || (!lvl.full_fallback.is_empty()
+                    && (lvl.panel_small.is_some()
+                        || lvl.potrf_batched.is_some()
+                        || !lvl.potrf_fallback.is_empty()
+                        || lvl.trsm_batched_tiles.is_some()
+                        || !lvl.trsm_fallback.is_empty()
+                        || lvl.syrk_batched_tiles.is_some()
+                        || !lvl.syrk_fallback.is_empty()))
+                || lvl.potrf_fallback.len() >= 2
+                || (!lvl.potrf_fallback.is_empty()
+                    && (lvl.panel_small.is_some() || lvl.potrf_batched.is_some()))
+                || lvl.trsm_fallback.len() >= 2
+                || (!lvl.trsm_fallback.is_empty() && lvl.trsm_batched_tiles.is_some())
+                || lvl.syrk_fallback.len() >= 2
+                || (!lvl.syrk_fallback.is_empty() && lvl.syrk_batched_tiles.is_some())
+        });
+        let worker_count = if has_parallel_fallback {
+            if size_of::<F>() == 8 { 7 } else { 3 }
+        } else {
+            0
+        };
+        let streams = StreamPool::new(client, worker_count);
+
+        let run_full_supernode = |c: &ComputeClient<R>, s: usize| {
+            let sm = &self.symbolic.snodes[s];
+            potrf_submatrix::<R, F>(
+                c,
+                sm.ncols,
+                l_buf,
+                sm.val_offset,
+                sm.nrows,
+                sm.col_start,
+                status_buf,
+            );
+            let m_off = sm.nrows - sm.ncols;
+            if m_off > 0 {
+                trsm_submatrix(
+                    c,
+                    Side::Right,
+                    Uplo::Lower,
+                    Transpose::Trans,
+                    Diag::NonUnit,
+                    m_off,
+                    sm.ncols,
+                    F::new(1.0),
+                    l_buf,
+                    sm.val_offset,
+                    sm.nrows,
+                    l_buf,
+                    sm.val_offset + sm.ncols,
+                    sm.nrows,
+                );
+                syrk_submatrix(
+                    c,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    m_off,
+                    sm.ncols,
+                    F::new(-1.0),
+                    l_buf,
+                    sm.val_offset + sm.ncols,
+                    sm.nrows,
+                    F::new(1.0),
+                    cb_buf,
+                    sm.cb_offset,
+                    m_off,
+                );
+            }
+        };
+
         // 2. Bottom-up level-scheduled multifrontal factorization.
         for lvl in &self.levels {
             // 2a. Zero coalesced contribution blocks C_p for this level in one launch.
@@ -2219,116 +2305,300 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 }
             }
 
+            let has_other_work = lvl.panel_small.is_some()
+                || lvl.potrf_batched.is_some()
+                || !lvl.potrf_fallback.is_empty()
+                || lvl.trsm_batched_tiles.is_some()
+                || !lvl.trsm_fallback.is_empty()
+                || lvl.syrk_batched_tiles.is_some()
+                || !lvl.syrk_fallback.is_empty();
+
+            // 2c-0. Self-contained large supernodes (`potrf -> trsm -> syrk` without inter-phase
+            // barriers). When there is no other work on this level, fan out across `primary` +
+            // workers directly; otherwise launch on workers concurrently with `primary`.
+            if !lvl.full_fallback.is_empty() && !has_other_work {
+                streams.fork_join_indexed(lvl.full_fallback.len(), |c, idx| {
+                    run_full_supernode(c, lvl.full_fallback[idx]);
+                });
+                continue;
+            }
+            let active_full_workers = if !lvl.full_fallback.is_empty() && streams.is_multi_stream()
+            {
+                let nw = lvl.full_fallback.len().min(streams.num_workers());
+                for w in 0..nw {
+                    streams.wait_worker_on_primary(w);
+                }
+                for (i, &s) in lvl.full_fallback.iter().enumerate() {
+                    run_full_supernode(streams.worker(i % nw), s);
+                }
+                nw
+            } else {
+                for &s in &lvl.full_fallback {
+                    run_full_supernode(client, s);
+                }
+                0
+            };
+
             // 2c. Factor L_11 and solve L_21 <- L_21 * L_11^{-T}.
-            if let Some((ref ids, count)) = lvl.panel_small {
-                unsafe {
-                    batched_snode_potrf_trsm_kernel::launch_unchecked::<F, R>(
+            let can_fan_subphases = active_full_workers == 0;
+            let has_batched_potrf = lvl.panel_small.is_some() || lvl.potrf_batched.is_some();
+            if can_fan_subphases
+                && !lvl.potrf_fallback.is_empty()
+                && (lvl.potrf_fallback.len() >= 2 || has_batched_potrf)
+            {
+                let total_jobs = lvl.potrf_fallback.len() + usize::from(has_batched_potrf);
+                streams.fork_join_indexed(total_jobs, |c, idx| {
+                    if has_batched_potrf && idx == lvl.potrf_fallback.len() {
+                        if let Some((ref ids, count)) = lvl.panel_small {
+                            unsafe {
+                                batched_snode_potrf_trsm_kernel::launch_unchecked::<F, R>(
+                                    c,
+                                    grid_2d_for_blocks(count, 1),
+                                    CubeDim::new_1d(SMALL_SNODE_COLS as u32),
+                                    l_buf.as_arg(),
+                                    status_buf.as_arg(),
+                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    ArrayArg::from_raw_parts(ids.clone(), count),
+                                    count as u32,
+                                );
+                            }
+                        }
+                        if let Some((ref ids, count)) = lvl.potrf_batched {
+                            unsafe {
+                                batched_snode_potrf_kernel::launch_unchecked::<F, R>(
+                                    c,
+                                    grid_2d_for_blocks(count, 1),
+                                    CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                                    l_buf.as_arg(),
+                                    status_buf.as_arg(),
+                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    ArrayArg::from_raw_parts(ids.clone(), count),
+                                    count as u32,
+                                    use_plane,
+                                );
+                            }
+                        }
+                    } else {
+                        let s = lvl.potrf_fallback[idx];
+                        let sm = &self.symbolic.snodes[s];
+                        potrf_submatrix::<R, F>(
+                            c,
+                            sm.ncols,
+                            l_buf,
+                            sm.val_offset,
+                            sm.nrows,
+                            sm.col_start,
+                            status_buf,
+                        );
+                    }
+                });
+            } else {
+                if let Some((ref ids, count)) = lvl.panel_small {
+                    unsafe {
+                        batched_snode_potrf_trsm_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(count, 1),
+                            CubeDim::new_1d(SMALL_SNODE_COLS as u32),
+                            l_buf.as_arg(),
+                            status_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            count as u32,
+                        );
+                    }
+                }
+                if let Some((ref ids, count)) = lvl.potrf_batched {
+                    unsafe {
+                        batched_snode_potrf_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(count, 1),
+                            CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                            l_buf.as_arg(),
+                            status_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            count as u32,
+                            use_plane,
+                        );
+                    }
+                }
+                for &s in &lvl.potrf_fallback {
+                    let sm = &self.symbolic.snodes[s];
+                    potrf_submatrix::<R, F>(
                         client,
-                        grid_2d_for_blocks(count, 1),
-                        CubeDim::new_1d(SMALL_SNODE_COLS as u32),
-                        l_buf.as_arg(),
-                        status_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
-                        count as u32,
+                        sm.ncols,
+                        l_buf,
+                        sm.val_offset,
+                        sm.nrows,
+                        sm.col_start,
+                        status_buf,
                     );
                 }
             }
-            if let Some((ref ids, count)) = lvl.potrf_batched {
-                unsafe {
-                    batched_snode_potrf_kernel::launch_unchecked::<F, R>(
+
+            let has_batched_trsm = lvl.trsm_batched_tiles.is_some();
+            if can_fan_subphases
+                && !lvl.trsm_fallback.is_empty()
+                && (lvl.trsm_fallback.len() >= 2 || has_batched_trsm)
+            {
+                let total_jobs = lvl.trsm_fallback.len() + usize::from(has_batched_trsm);
+                streams.fork_join_indexed(total_jobs, |c, idx| {
+                    if has_batched_trsm && idx == lvl.trsm_fallback.len() {
+                        if let Some((ref tiles, num_tiles)) = lvl.trsm_batched_tiles {
+                            unsafe {
+                                batched_snode_trsm_right_kernel::launch_unchecked::<F, R>(
+                                    c,
+                                    grid_2d_for_blocks(num_tiles, 1),
+                                    CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
+                                    l_buf.as_arg(),
+                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                                    num_tiles as u32,
+                                    use_plane,
+                                );
+                            }
+                        }
+                    } else {
+                        let s = lvl.trsm_fallback[idx];
+                        let sm = &self.symbolic.snodes[s];
+                        let m_off = sm.nrows - sm.ncols;
+                        trsm_submatrix(
+                            c,
+                            Side::Right,
+                            Uplo::Lower,
+                            Transpose::Trans,
+                            Diag::NonUnit,
+                            m_off,
+                            sm.ncols,
+                            F::new(1.0),
+                            l_buf,
+                            sm.val_offset,
+                            sm.nrows,
+                            l_buf,
+                            sm.val_offset + sm.ncols,
+                            sm.nrows,
+                        );
+                    }
+                });
+            } else {
+                if let Some((ref tiles, num_tiles)) = lvl.trsm_batched_tiles {
+                    unsafe {
+                        batched_snode_trsm_right_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(num_tiles, 1),
+                            CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
+                            l_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                            num_tiles as u32,
+                            use_plane,
+                        );
+                    }
+                }
+                for &s in &lvl.trsm_fallback {
+                    let sm = &self.symbolic.snodes[s];
+                    let m_off = sm.nrows - sm.ncols;
+                    trsm_submatrix(
                         client,
-                        grid_2d_for_blocks(count, 1),
-                        CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
-                        l_buf.as_arg(),
-                        status_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
-                        count as u32,
-                        use_plane,
+                        Side::Right,
+                        Uplo::Lower,
+                        Transpose::Trans,
+                        Diag::NonUnit,
+                        m_off,
+                        sm.ncols,
+                        F::new(1.0),
+                        l_buf,
+                        sm.val_offset,
+                        sm.nrows,
+                        l_buf,
+                        sm.val_offset + sm.ncols,
+                        sm.nrows,
                     );
                 }
-            }
-            for &s in &lvl.potrf_fallback {
-                let sm = &self.symbolic.snodes[s];
-                potrf_submatrix::<R, F>(
-                    client,
-                    sm.ncols,
-                    l_buf,
-                    sm.val_offset,
-                    sm.nrows,
-                    sm.col_start,
-                    status_buf,
-                );
-            }
-            if let Some((ref tiles, num_tiles)) = lvl.trsm_batched_tiles {
-                unsafe {
-                    batched_snode_trsm_right_kernel::launch_unchecked::<F, R>(
-                        client,
-                        grid_2d_for_blocks(num_tiles, 1),
-                        CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
-                        l_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
-                        num_tiles as u32,
-                        use_plane,
-                    );
-                }
-            }
-            for &s in &lvl.trsm_fallback {
-                let sm = &self.symbolic.snodes[s];
-                let m_off = sm.nrows - sm.ncols;
-                trsm_submatrix(
-                    client,
-                    Side::Right,
-                    Uplo::Lower,
-                    Transpose::Trans,
-                    Diag::NonUnit,
-                    m_off,
-                    sm.ncols,
-                    F::new(1.0),
-                    l_buf,
-                    sm.val_offset,
-                    sm.nrows,
-                    l_buf,
-                    sm.val_offset + sm.ncols,
-                    sm.nrows,
-                );
             }
 
             // 2d. Schur complement update: C_s <- C_s - L_21 * L_21^T (lower triangle).
-            if let Some((ref tiles, num_tiles)) = lvl.syrk_batched_tiles {
-                unsafe {
-                    batched_snode_syrk_tiled_kernel::launch_unchecked::<F, R>(
+            let has_batched_syrk = lvl.syrk_batched_tiles.is_some();
+            if can_fan_subphases
+                && !lvl.syrk_fallback.is_empty()
+                && (lvl.syrk_fallback.len() >= 2 || has_batched_syrk)
+            {
+                let total_jobs = lvl.syrk_fallback.len() + usize::from(has_batched_syrk);
+                streams.fork_join_indexed(total_jobs, |c, idx| {
+                    if has_batched_syrk && idx == lvl.syrk_fallback.len() {
+                        if let Some((ref tiles, num_tiles)) = lvl.syrk_batched_tiles {
+                            unsafe {
+                                batched_snode_syrk_tiled_kernel::launch_unchecked::<F, R>(
+                                    c,
+                                    grid_2d_for_blocks(num_tiles, 1),
+                                    CubeDim::new_2d(16, 16),
+                                    l_buf.as_arg(),
+                                    cb_buf.as_arg(),
+                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                                    num_tiles as u32,
+                                );
+                            }
+                        }
+                    } else {
+                        let s = lvl.syrk_fallback[idx];
+                        let sm = &self.symbolic.snodes[s];
+                        let m_off = sm.nrows - sm.ncols;
+                        syrk_submatrix(
+                            c,
+                            Uplo::Lower,
+                            Transpose::NoTrans,
+                            m_off,
+                            sm.ncols,
+                            F::new(-1.0),
+                            l_buf,
+                            sm.val_offset + sm.ncols,
+                            sm.nrows,
+                            F::new(1.0),
+                            cb_buf,
+                            sm.cb_offset,
+                            m_off,
+                        );
+                    }
+                });
+            } else {
+                if let Some((ref tiles, num_tiles)) = lvl.syrk_batched_tiles {
+                    unsafe {
+                        batched_snode_syrk_tiled_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(num_tiles, 1),
+                            CubeDim::new_2d(16, 16),
+                            l_buf.as_arg(),
+                            cb_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                            num_tiles as u32,
+                        );
+                    }
+                }
+                for &s in &lvl.syrk_fallback {
+                    let sm = &self.symbolic.snodes[s];
+                    let m_off = sm.nrows - sm.ncols;
+                    syrk_submatrix(
                         client,
-                        grid_2d_for_blocks(num_tiles, 1),
-                        CubeDim::new_2d(16, 16),
-                        l_buf.as_arg(),
-                        cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
-                        num_tiles as u32,
+                        Uplo::Lower,
+                        Transpose::NoTrans,
+                        m_off,
+                        sm.ncols,
+                        F::new(-1.0),
+                        l_buf,
+                        sm.val_offset + sm.ncols,
+                        sm.nrows,
+                        F::new(1.0),
+                        cb_buf,
+                        sm.cb_offset,
+                        m_off,
                     );
                 }
             }
-            for &s in &lvl.syrk_fallback {
-                let sm = &self.symbolic.snodes[s];
-                let m_off = sm.nrows - sm.ncols;
-                syrk_submatrix(
-                    client,
-                    Uplo::Lower,
-                    Transpose::NoTrans,
-                    m_off,
-                    sm.ncols,
-                    F::new(-1.0),
-                    l_buf,
-                    sm.val_offset + sm.ncols,
-                    sm.nrows,
-                    F::new(1.0),
-                    cb_buf,
-                    sm.cb_offset,
-                    m_off,
-                );
+
+            for w in 0..active_full_workers {
+                streams.wait_primary_on_worker(w);
             }
         }
 

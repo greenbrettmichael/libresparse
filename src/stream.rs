@@ -1,0 +1,233 @@
+//! Portable multi-stream execution adapter for `libresparse`.
+//!
+//! Provides a clean, safe-to-call multi-stream abstraction ([`StreamPool`]) that encapsulates
+//! CubeCL 0.10's internal multi-stream machinery (`StreamId`, `ComputeClient::set_stream`, and
+//! `MultiStream::resolve` cross-stream event synchronization) so callers across dense and sparse
+//! solvers never touch `unsafe` stream plumbing directly.
+//!
+//! Once CubeCL ships an official safe multi-stream & event API
+//! (<https://github.com/tracel-ai/cubecl/issues/2571>), only this module needs to be swapped.
+//!
+//! ## Backend Behavior
+//! - **CUDA (`--features cuda`)**: Allocates fixed worker slots (`base_stream_id + 1 + slot`)
+//!   mapping to real `CU_STREAM_NON_BLOCKING` hardware streams in CubeCL's 128-stream pool.
+//!   Cross-stream dependencies (`wait_*`) emit device-side `cuEventRecord` + `cuStreamWaitEvent`
+//!   with **zero host synchronization** by binding a 4-byte pooled cursor token from the source
+//!   stream into a 1-thread no-op fence kernel on the destination stream.
+//! - **WGPU / Vulkan SPIR-V / WGSL**: `cubecl-wgpu`'s `SchedulerMultiStream` multiplexes all
+//!   streams onto a single `wgpu::Queue`, so this adapter degrades cleanly to a zero-overhead
+//!   single-stream passthrough of the caller's `ComputeClient`.
+//! - Set `LIBRESPARSE_SINGLE_STREAM=1` in the environment to force single-stream execution on all
+//!   backends (useful for A/B benchmarking).
+
+use std::sync::OnceLock;
+
+use cubecl::prelude::*;
+use cubecl::stream_id::StreamId;
+
+/// 1-thread no-op fence kernel launched on the destination stream with a freshly allocated 4-byte
+/// token handle from the source stream. Because `token` carries the source stream's latest cursor,
+/// `cubecl-runtime`'s `MultiStream::resolve` automatically inserts a hardware
+/// `cuEventRecord(src)` + `cuStreamWaitEvent(dst)` barrier without blocking the host.
+#[cube(launch_unchecked)]
+fn stream_fence_kernel(token: &Array<u32>) {
+    if UNIT_POS_X == 1u32 {
+        let _ = token[0];
+    }
+}
+
+fn single_stream_forced() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        std::env::var("LIBRESPARSE_SINGLE_STREAM")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// Returns `true` if runtime `R` supports true hardware multi-stream concurrency under CubeCL 0.10
+/// (currently CUDA, unless disabled via `LIBRESPARSE_SINGLE_STREAM=1`).
+pub fn multi_stream_supported<R: Runtime>() -> bool {
+    if single_stream_forced() {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if core::any::TypeId::of::<R>() == core::any::TypeId::of::<cubecl::cuda::CudaRuntime>() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight pool of a primary caller stream plus `k` auxiliary worker streams.
+///
+/// Reuses fixed relative stream slots (`StreamId::current().value + 1 + slot`) so repeated solver
+/// calls share the same small set of CUDA streams and pooled memory allocators without leaking
+/// streams or bloating VRAM.
+pub struct StreamPool<R: Runtime> {
+    primary: ComputeClient<R>,
+    workers: Vec<ComputeClient<R>>,
+    enabled: bool,
+}
+
+impl<R: Runtime> StreamPool<R> {
+    /// Create a stream pool anchored on `primary` with `num_workers` auxiliary worker streams.
+    ///
+    /// On backends without hardware multi-stream support (or when `num_workers == 0`), all
+    /// worker accessors return `primary` and all cross-stream waits are zero-cost no-ops.
+    pub fn new(primary: &ComputeClient<R>, num_workers: usize) -> Self {
+        let enabled = num_workers > 0 && multi_stream_supported::<R>();
+        if !enabled {
+            return Self {
+                primary: primary.clone(),
+                workers: Vec::new(),
+                enabled: false,
+            };
+        }
+
+        // Anchor worker IDs relative to the calling thread's current StreamId so worker slots
+        // never collide with `primary` modulo CubeCL's `max_streams` (default 128).
+        let base = StreamId::current().value;
+        let clamped_workers = num_workers.min(16);
+        let mut workers = Vec::with_capacity(clamped_workers);
+        for slot in 0..clamped_workers {
+            let mut c = primary.clone();
+            let sid = StreamId {
+                value: base.wrapping_add(1 + slot as u64),
+            };
+            // SAFETY: CubeCL 0.10's `CudaServer` manages a 128-stream `MultiStream` pool of
+            // `CU_STREAM_NON_BLOCKING` streams and resolves cross-stream dependencies via
+            // explicit `wait_*` fences emitted by this adapter.
+            unsafe {
+                c.set_stream(sid);
+            }
+            workers.push(c);
+        }
+
+        Self {
+            primary: primary.clone(),
+            workers,
+            enabled: true,
+        }
+    }
+
+    /// Returns `true` when distinct hardware worker streams are active.
+    #[inline]
+    pub fn is_multi_stream(&self) -> bool {
+        self.enabled
+    }
+
+    /// Number of active worker streams (`0` when single-stream).
+    #[inline]
+    pub fn num_workers(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Returns the primary (caller's) stream client.
+    #[inline]
+    pub fn primary(&self) -> &ComputeClient<R> {
+        &self.primary
+    }
+
+    /// Returns worker stream `idx` (or `primary` if single-stream).
+    #[inline]
+    pub fn worker(&self, idx: usize) -> &ComputeClient<R> {
+        if self.enabled {
+            &self.workers[idx]
+        } else {
+            &self.primary
+        }
+    }
+
+    /// Insert a device-side dependency so all subsequent work on `dst` waits for all previously
+    /// enqueued work on `src` (zero host synchronization).
+    ///
+    /// Note: Must be called immediately after the last kernel on `src` that `dst` depends on,
+    /// before submitting independent overlapping work to `src`.
+    #[inline]
+    fn emit_fence(src: &ComputeClient<R>, dst: &ComputeClient<R>) {
+        // Allocating a 4-byte handle on `src` increments `src`'s logical cursor and stamps the
+        // handle with `(src_stream, src_cursor)`. Binding that handle on `dst` forces CubeCL's
+        // `MultiStream::resolve` to record a CUDA event on `src` right now and wait on it on `dst`.
+        let token = src.empty(4);
+        unsafe {
+            stream_fence_kernel::launch_unchecked::<R>(
+                dst,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(1),
+                ArrayArg::from_raw_parts(token, 1),
+            );
+        }
+    }
+
+    /// Make `worker(worker_idx)` wait on all prior work submitted to `primary`.
+    #[inline]
+    pub fn wait_worker_on_primary(&self, worker_idx: usize) {
+        if self.enabled {
+            Self::emit_fence(&self.primary, &self.workers[worker_idx]);
+        }
+    }
+
+    /// Make `primary` wait on all prior work submitted to `worker(worker_idx)`.
+    #[inline]
+    pub fn wait_primary_on_worker(&self, worker_idx: usize) {
+        if self.enabled {
+            Self::emit_fence(&self.workers[worker_idx], &self.primary);
+        }
+    }
+
+    /// Make `worker(dst_idx)` wait on all prior work submitted to `worker(src_idx)`.
+    #[inline]
+    pub fn wait_worker_on_worker(&self, dst_idx: usize, src_idx: usize) {
+        if self.enabled && dst_idx != src_idx {
+            Self::emit_fence(&self.workers[src_idx], &self.workers[dst_idx]);
+        }
+    }
+
+    /// Make `primary` wait on all worker streams so the caller's stream observes completed results
+    /// without blocking the host.
+    #[inline]
+    pub fn join_all(&self) {
+        if self.enabled {
+            for w in &self.workers {
+                Self::emit_fence(w, &self.primary);
+            }
+        }
+    }
+
+    /// Fan out `num_jobs` mutually independent jobs round-robin across `primary` and up to
+    /// `self.num_workers()` auxiliary worker streams, emitting device fences **only** for worker
+    /// streams that actually receive work.
+    ///
+    /// When single-stream or `num_jobs <= 1`, executes directly on `primary` with zero fence
+    /// overhead.
+    pub fn fork_join_indexed<F>(&self, num_jobs: usize, mut job: F)
+    where
+        F: FnMut(&ComputeClient<R>, usize),
+    {
+        if !self.enabled || num_jobs <= 1 {
+            for idx in 0..num_jobs {
+                job(&self.primary, idx);
+            }
+            return;
+        }
+        let active_workers = (num_jobs - 1).min(self.workers.len());
+        let total_streams = 1 + active_workers;
+        for w in 0..active_workers {
+            self.wait_worker_on_primary(w);
+        }
+        for idx in 0..num_jobs {
+            let slot = idx % total_streams;
+            let c = if slot == 0 {
+                &self.primary
+            } else {
+                &self.workers[slot - 1]
+            };
+            job(c, idx);
+        }
+        for w in 0..active_workers {
+            self.wait_primary_on_worker(w);
+        }
+    }
+}

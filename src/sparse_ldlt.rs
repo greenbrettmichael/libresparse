@@ -25,6 +25,7 @@ use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv_submatrix;
 use crate::dense::{DenseMatrix, Diag, RawBuf, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
+use crate::stream::StreamPool;
 use crate::symbolic::{Ordering, SupernodeConfig, SymbolicCholesky};
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
@@ -4153,6 +4154,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             BK_PANEL_NB_F32
         };
 
+        let has_parallel_work = self.levels.iter().any(|lvl| {
+            (lvl.bk_large.is_some() && (lvl.bk_small.is_some() || lvl.bk_medium.is_some()))
+                || (lvl.bk_small.is_some() && lvl.bk_medium.is_some())
+                || lvl.schur_large.len() >= 2
+                || (!lvl.schur_large.is_empty() && lvl.schur_batched.is_some())
+        });
+        let streams = StreamPool::new(client, if has_parallel_work { 7 } else { 0 });
+
         // 1. Bottom-up level-scheduled multifrontal L D L^T factorization.
         for lvl in &self.levels {
             if let Some((ref chunks, num_chunks)) = lvl.zero_chunks {
@@ -4200,98 +4209,291 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 }
             }
 
-            // Diagonal block Bunch-Kaufman factorization.
-            if let Some((ref ids, count)) = lvl.bk_small {
-                unsafe {
-                    batched_snode_bk_small_kernel::launch_unchecked::<F, R>(
-                        client,
-                        grid_2d_for_blocks(count, 1),
-                        CubeDim::new_1d(SMALL_SNODE_COLS as u32),
-                        l_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
-                        alpha,
-                        zero_tol,
-                        static_reg,
-                        count as u32,
-                    );
-                }
-            }
-            if let Some((ref ids, count)) = lvl.bk_medium {
-                unsafe {
-                    batched_snode_bk_medium_kernel::launch_unchecked::<F, R>(
-                        client,
-                        grid_2d_for_blocks(count, 1),
-                        CubeDim::new_1d(BK_MEDIUM_THREADS as u32),
-                        l_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
-                        alpha,
-                        zero_tol,
-                        static_reg,
-                        count as u32,
-                        use_plane,
-                        bk_red_len,
-                    );
-                }
-            }
+            // Diagonal block Bunch-Kaufman factorization (+ overlapped offdiag_small when possible).
             let bk_w_raw = RawBuf::new(&self.bk_w_buf, self.bk_w_elems);
-            if let Some(ref bkl) = lvl.bk_large {
-                let panel_cc = grid_2d_for_blocks(bkl.num_panels, 1);
-                let panel_meta_len = bkl.num_panels * 2;
-                for &(j0, ref trailing) in &bkl.steps {
-                    unsafe {
-                        batched_bk_lasyf_panel_kernel::launch_unchecked::<F, R>(
-                            client,
-                            panel_cc.clone(),
-                            CubeDim::new_1d(WORKGROUP_SIZE),
-                            l_buf.as_arg(),
-                            bk_w_raw.as_arg(),
-                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                            ArrayArg::from_raw_parts(self.bk_state.clone(), self.bk_state_len),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(bkl.panel_meta.clone(), panel_meta_len),
-                            j0 as u32,
-                            bkl.num_panels as u32,
-                            alpha,
-                            zero_tol,
-                            static_reg,
-                            use_plane,
-                            large_red_len,
-                            bk_panel_nb,
-                        );
-                    }
-                    if let Some((ref tiles, num_tiles)) = *trailing {
+            let mut offdiag_small_done = false;
+            let has_bk_small_med = lvl.bk_small.is_some() || lvl.bk_medium.is_some();
+            if lvl.bk_large.is_some() && has_bk_small_med && streams.is_multi_stream() {
+                streams.wait_worker_on_primary(0);
+                let bk_large_client = streams.worker(0);
+                if let Some(ref bkl) = lvl.bk_large {
+                    let panel_cc = grid_2d_for_blocks(bkl.num_panels, 1);
+                    let panel_meta_len = bkl.num_panels * 2;
+                    for &(j0, ref trailing) in &bkl.steps {
                         unsafe {
-                            batched_bk_trailing_32_kernel::launch_unchecked::<F, R>(
-                                client,
-                                grid_2d_for_blocks(num_tiles, 1),
-                                CubeDim::new_2d(16, 16),
+                            batched_bk_lasyf_panel_kernel::launch_unchecked::<F, R>(
+                                bk_large_client,
+                                panel_cc.clone(),
+                                CubeDim::new_1d(WORKGROUP_SIZE),
                                 l_buf.as_arg(),
                                 bk_w_raw.as_arg(),
+                                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                                ArrayArg::from_raw_parts(status.handle().clone(), 3),
                                 ArrayArg::from_raw_parts(self.bk_state.clone(), self.bk_state_len),
                                 ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
                                 ArrayArg::from_raw_parts(bkl.panel_meta.clone(), panel_meta_len),
-                                ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                                 j0 as u32,
-                                num_tiles as u32,
+                                bkl.num_panels as u32,
+                                alpha,
+                                zero_tol,
+                                static_reg,
+                                use_plane,
+                                large_red_len,
                                 bk_panel_nb,
                             );
+                        }
+                        if let Some((ref tiles, num_tiles)) = *trailing {
+                            unsafe {
+                                batched_bk_trailing_32_kernel::launch_unchecked::<F, R>(
+                                    bk_large_client,
+                                    grid_2d_for_blocks(num_tiles, 1),
+                                    CubeDim::new_2d(16, 16),
+                                    l_buf.as_arg(),
+                                    bk_w_raw.as_arg(),
+                                    ArrayArg::from_raw_parts(
+                                        self.bk_state.clone(),
+                                        self.bk_state_len,
+                                    ),
+                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    ArrayArg::from_raw_parts(
+                                        bkl.panel_meta.clone(),
+                                        panel_meta_len,
+                                    ),
+                                    ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                                    j0 as u32,
+                                    num_tiles as u32,
+                                    bk_panel_nb,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some((ref ids, count)) = lvl.bk_small {
+                    unsafe {
+                        batched_snode_bk_small_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(count, 1),
+                            CubeDim::new_1d(SMALL_SNODE_COLS as u32),
+                            l_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            alpha,
+                            zero_tol,
+                            static_reg,
+                            count as u32,
+                        );
+                    }
+                    if let Some((ref oids, ocount)) = lvl.offdiag_small {
+                        unsafe {
+                            batched_snode_offdiag_small_kernel::launch_unchecked::<F, R>(
+                                client,
+                                grid_2d_for_blocks(ocount, 1),
+                                CubeDim::new_1d(SMALL_SNODE_COLS as u32),
+                                l_buf.as_arg(),
+                                w_buf.as_arg(),
+                                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                                ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                                ArrayArg::from_raw_parts(oids.clone(), ocount),
+                                ocount as u32,
+                            );
+                        }
+                        offdiag_small_done = true;
+                    }
+                }
+                if let Some((ref ids, count)) = lvl.bk_medium {
+                    unsafe {
+                        batched_snode_bk_medium_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(count, 1),
+                            CubeDim::new_1d(BK_MEDIUM_THREADS as u32),
+                            l_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            alpha,
+                            zero_tol,
+                            static_reg,
+                            count as u32,
+                            use_plane,
+                            bk_red_len,
+                        );
+                    }
+                }
+                streams.wait_primary_on_worker(0);
+            } else if lvl.bk_large.is_none()
+                && lvl.bk_small.is_some()
+                && lvl.bk_medium.is_some()
+                && streams.is_multi_stream()
+            {
+                streams.wait_worker_on_primary(0);
+                let small_client = streams.worker(0);
+                if let Some((ref ids, count)) = lvl.bk_small {
+                    unsafe {
+                        batched_snode_bk_small_kernel::launch_unchecked::<F, R>(
+                            small_client,
+                            grid_2d_for_blocks(count, 1),
+                            CubeDim::new_1d(SMALL_SNODE_COLS as u32),
+                            l_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            alpha,
+                            zero_tol,
+                            static_reg,
+                            count as u32,
+                        );
+                    }
+                    if let Some((ref oids, ocount)) = lvl.offdiag_small {
+                        unsafe {
+                            batched_snode_offdiag_small_kernel::launch_unchecked::<F, R>(
+                                small_client,
+                                grid_2d_for_blocks(ocount, 1),
+                                CubeDim::new_1d(SMALL_SNODE_COLS as u32),
+                                l_buf.as_arg(),
+                                w_buf.as_arg(),
+                                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                                ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                                ArrayArg::from_raw_parts(oids.clone(), ocount),
+                                ocount as u32,
+                            );
+                        }
+                        offdiag_small_done = true;
+                    }
+                }
+                if let Some((ref ids, count)) = lvl.bk_medium {
+                    unsafe {
+                        batched_snode_bk_medium_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(count, 1),
+                            CubeDim::new_1d(BK_MEDIUM_THREADS as u32),
+                            l_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            alpha,
+                            zero_tol,
+                            static_reg,
+                            count as u32,
+                            use_plane,
+                            bk_red_len,
+                        );
+                    }
+                }
+                streams.wait_primary_on_worker(0);
+            } else {
+                if let Some((ref ids, count)) = lvl.bk_small {
+                    unsafe {
+                        batched_snode_bk_small_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(count, 1),
+                            CubeDim::new_1d(SMALL_SNODE_COLS as u32),
+                            l_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            alpha,
+                            zero_tol,
+                            static_reg,
+                            count as u32,
+                        );
+                    }
+                }
+                if let Some((ref ids, count)) = lvl.bk_medium {
+                    unsafe {
+                        batched_snode_bk_medium_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(count, 1),
+                            CubeDim::new_1d(BK_MEDIUM_THREADS as u32),
+                            l_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            alpha,
+                            zero_tol,
+                            static_reg,
+                            count as u32,
+                            use_plane,
+                            bk_red_len,
+                        );
+                    }
+                }
+                if let Some(ref bkl) = lvl.bk_large {
+                    let panel_cc = grid_2d_for_blocks(bkl.num_panels, 1);
+                    let panel_meta_len = bkl.num_panels * 2;
+                    for &(j0, ref trailing) in &bkl.steps {
+                        unsafe {
+                            batched_bk_lasyf_panel_kernel::launch_unchecked::<F, R>(
+                                client,
+                                panel_cc.clone(),
+                                CubeDim::new_1d(WORKGROUP_SIZE),
+                                l_buf.as_arg(),
+                                bk_w_raw.as_arg(),
+                                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
+                                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                                ArrayArg::from_raw_parts(status.handle().clone(), 3),
+                                ArrayArg::from_raw_parts(self.bk_state.clone(), self.bk_state_len),
+                                ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                ArrayArg::from_raw_parts(bkl.panel_meta.clone(), panel_meta_len),
+                                j0 as u32,
+                                bkl.num_panels as u32,
+                                alpha,
+                                zero_tol,
+                                static_reg,
+                                use_plane,
+                                large_red_len,
+                                bk_panel_nb,
+                            );
+                        }
+                        if let Some((ref tiles, num_tiles)) = *trailing {
+                            unsafe {
+                                batched_bk_trailing_32_kernel::launch_unchecked::<F, R>(
+                                    client,
+                                    grid_2d_for_blocks(num_tiles, 1),
+                                    CubeDim::new_2d(16, 16),
+                                    l_buf.as_arg(),
+                                    bk_w_raw.as_arg(),
+                                    ArrayArg::from_raw_parts(
+                                        self.bk_state.clone(),
+                                        self.bk_state_len,
+                                    ),
+                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    ArrayArg::from_raw_parts(
+                                        bkl.panel_meta.clone(),
+                                        panel_meta_len,
+                                    ),
+                                    ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                                    j0 as u32,
+                                    num_tiles as u32,
+                                    bk_panel_nb,
+                                );
+                            }
                         }
                     }
                 }
             }
 
             // Off-diagonal panel: W_10 <- (F_10 * P_s^T) * L_s^{-T}, L_10 <- W_10 * D_s^{-1}.
-            if let Some((ref ids, count)) = lvl.offdiag_small {
+            if !offdiag_small_done
+                && let Some((ref ids, count)) = lvl.offdiag_small
+            {
                 unsafe {
                     batched_snode_offdiag_small_kernel::launch_unchecked::<F, R>(
                         client,
@@ -4328,43 +4530,93 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
 
             // Schur complement update: U <- U - L_10 * W_10^T.
-            if let Some((ref tiles, num_tiles)) = lvl.schur_batched {
-                unsafe {
-                    batched_ldlt_schur_32_kernel::launch_unchecked::<F, R>(
-                        client,
-                        grid_2d_for_blocks(num_tiles, 1),
-                        CubeDim::new_2d(16, 16),
-                        l_buf.as_arg(),
-                        w_buf.as_arg(),
-                        cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
-                        num_tiles as u32,
-                    );
+            let has_schur_batched = lvl.schur_batched.is_some();
+            if !lvl.schur_large.is_empty()
+                && (lvl.schur_large.len() >= 2 || has_schur_batched)
+            {
+                let total_jobs = lvl.schur_large.len() + usize::from(has_schur_batched);
+                streams.fork_join_indexed(total_jobs, |c, idx| {
+                    if has_schur_batched && idx == lvl.schur_large.len() {
+                        if let Some((ref tiles, num_tiles)) = lvl.schur_batched {
+                            unsafe {
+                                batched_ldlt_schur_32_kernel::launch_unchecked::<F, R>(
+                                    c,
+                                    grid_2d_for_blocks(num_tiles, 1),
+                                    CubeDim::new_2d(16, 16),
+                                    l_buf.as_arg(),
+                                    w_buf.as_arg(),
+                                    cb_buf.as_arg(),
+                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                                    ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                                    num_tiles as u32,
+                                );
+                            }
+                        }
+                    } else {
+                        let (s, w_off) = lvl.schur_large[idx];
+                        let sm = &self.symbolic.snodes[s];
+                        let m_off = sm.nrows - sm.ncols;
+                        let nb = m_off.div_ceil(SCHUR64_TILE);
+                        let total_blocks = nb * (nb + 1) / 2;
+                        unsafe {
+                            ldlt_schur_64_kernel::launch_unchecked::<F, R>(
+                                c,
+                                grid_2d_for_blocks(total_blocks, 1),
+                                CubeDim::new_2d(16, 16),
+                                l_buf.as_arg(),
+                                w_buf.as_arg(),
+                                cb_buf.as_arg(),
+                                (sm.val_offset + sm.ncols) as u32,
+                                sm.nrows as u32,
+                                w_off as u32,
+                                sm.cb_offset as u32,
+                                m_off as u32,
+                                sm.ncols as u32,
+                                total_blocks as u32,
+                            );
+                        }
+                    }
+                });
+            } else {
+                if let Some((ref tiles, num_tiles)) = lvl.schur_batched {
+                    unsafe {
+                        batched_ldlt_schur_32_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(num_tiles, 1),
+                            CubeDim::new_2d(16, 16),
+                            l_buf.as_arg(),
+                            w_buf.as_arg(),
+                            cb_buf.as_arg(),
+                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                            ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                            num_tiles as u32,
+                        );
+                    }
                 }
-            }
-            for &(s, w_off) in &lvl.schur_large {
-                let sm = &self.symbolic.snodes[s];
-                let m_off = sm.nrows - sm.ncols;
-                let nb = m_off.div_ceil(SCHUR64_TILE);
-                let total_blocks = nb * (nb + 1) / 2;
-                unsafe {
-                    ldlt_schur_64_kernel::launch_unchecked::<F, R>(
-                        client,
-                        grid_2d_for_blocks(total_blocks, 1),
-                        CubeDim::new_2d(16, 16),
-                        l_buf.as_arg(),
-                        w_buf.as_arg(),
-                        cb_buf.as_arg(),
-                        (sm.val_offset + sm.ncols) as u32,
-                        sm.nrows as u32,
-                        w_off as u32,
-                        sm.cb_offset as u32,
-                        m_off as u32,
-                        sm.ncols as u32,
-                        total_blocks as u32,
-                    );
+                for &(s, w_off) in &lvl.schur_large {
+                    let sm = &self.symbolic.snodes[s];
+                    let m_off = sm.nrows - sm.ncols;
+                    let nb = m_off.div_ceil(SCHUR64_TILE);
+                    let total_blocks = nb * (nb + 1) / 2;
+                    unsafe {
+                        ldlt_schur_64_kernel::launch_unchecked::<F, R>(
+                            client,
+                            grid_2d_for_blocks(total_blocks, 1),
+                            CubeDim::new_2d(16, 16),
+                            l_buf.as_arg(),
+                            w_buf.as_arg(),
+                            cb_buf.as_arg(),
+                            (sm.val_offset + sm.ncols) as u32,
+                            sm.nrows as u32,
+                            w_off as u32,
+                            sm.cb_offset as u32,
+                            m_off as u32,
+                            sm.ncols as u32,
+                            total_blocks as u32,
+                        );
+                    }
                 }
             }
         }

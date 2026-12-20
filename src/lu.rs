@@ -16,6 +16,7 @@ use crate::blas2::trsv;
 use crate::blas3::{gemm_submatrix, trsm_submatrix};
 use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
+use crate::stream::StreamPool;
 use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
 /// Outer macro-panel width for two-level blocked right-looking LU (saturates Tier 2 BLAS-3
@@ -1237,23 +1238,29 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
     let a_buf = a.raw_buf();
     let status_buf = RawBuf::new(status.handle(), 1);
 
-    // Pre-allocate small reusable L2-resident scratch for multi-CTA Tournament Pivoting (CALU).
+    // Enable 2-stream lookahead for f64 (where trailing GEMM dominates and hides the panel).
+    // On f32, CubeCL 0.10 lacks stream priorities (`cuStreamCreateWithPriority`), so equal-priority
+    // trailing GEMM waves can delay the many small sequential micro-panel kernels.
+    let use_lookahead = size_of::<F>() == 8 && k_min > nb * 2 && n > nb * 2;
+    let streams = StreamPool::new(client, if use_lookahead { 1 } else { 0 });
+    let panel_client = streams.worker(0);
+    let trail_client = streams.primary();
+
+    // Pre-allocate small reusable L2-resident scratch for multi-CTA Tournament Pivoting (CALU)
+    // on `panel_client` so CALU kernels never trigger cross-stream scratch synchronization.
     let calu_scratch = if m >= CALU_MIN_M {
         let max_cand_rows = calu_max_blocks * ib;
         let max_cand_ld = max_cand_rows + 1;
         let vals_len = max_cand_ld * ib;
-        let cand_vals = client.empty(vals_len * size_of::<F>());
-        let cand_rows = client.empty(max_cand_rows * size_of::<u32>());
+        let cand_vals = panel_client.empty(vals_len * size_of::<F>());
+        let cand_rows = panel_client.empty(max_cand_rows * size_of::<u32>());
         Some((cand_vals, vals_len, cand_rows, max_cand_rows))
     } else {
         None
     };
 
-    let mut j0 = 0usize;
-    while j0 < k_min {
-        let jb = (k_min - j0).min(nb);
-
-        // 1. Two-level panel LU on A[j0..m, j0..j0+jb] using `ib` micro-panels.
+    let factor_panel = |c: &ComputeClient<R>, j0: usize, jb: usize| {
+        // Two-level panel LU on A[j0..m, j0..j0+jb] using `ib` micro-panels.
         let mut c0 = 0usize;
         while c0 < jb {
             let cb = (jb - c0).min(ib);
@@ -1265,17 +1272,15 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
             if let Some((ref cand_vals, vals_len, ref cand_rows, rows_len)) = calu_scratch
                 && m_rem >= CALU_MIN_M
             {
-                // Multi-CTA Tournament Pivoting (CALU) across up to 32 SMs (1 pass for m <= 8192).
-                // Give each CTA up to 256 rows so every thread is active and n_cand <= 256 for m_rem <= 4096.
                 let num_blocks = m_rem
                     .div_ceil(CALU_LOCAL_THREADS)
                     .clamp(2, calu_max_blocks);
                 let n_cand = num_blocks * cb;
-                let cand_ld = n_cand | 1; // odd stride prevents power-of-2 L1 set aliasing
+                let cand_ld = n_cand | 1;
                 let two_rows = n_cand > PANEL_THREADS;
                 unsafe {
                     calu_local_lu_kernel::launch_unchecked::<F, R>(
-                        client,
+                        c,
                         CubeCount::Static(num_blocks as u32, 1, 1),
                         CubeDim::new_1d(CALU_LOCAL_THREADS as u32),
                         a_buf.as_arg(),
@@ -1294,7 +1299,7 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
                 }
                 unsafe {
                     calu_reduce_lu_kernel::launch_unchecked::<F, R>(
-                        client,
+                        c,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(PANEL_THREADS as u32),
                         a_buf.as_arg(),
@@ -1317,7 +1322,7 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
             } else {
                 unsafe {
                     getf2_panel_kernel::launch_unchecked::<F, R>(
-                        client,
+                        c,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(PANEL_THREADS as u32),
                         a_buf.as_arg(),
@@ -1349,7 +1354,7 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
             if total_fused_blocks > 0 {
                 unsafe {
                     calu_trsm_and_laswp_kernel::launch_unchecked::<F, R>(
-                        client,
+                        c,
                         CubeCount::Static(total_fused_blocks, 1, 1),
                         CubeDim::new_1d(CALU_CHUNK_H as u32),
                         a_buf.as_arg(),
@@ -1369,7 +1374,7 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
                 let rem_rows_p = m - (col_q + cb);
                 if rem_rows_p > 0 {
                     gemm_submatrix(
-                        client,
+                        c,
                         Transpose::NoTrans,
                         Transpose::NoTrans,
                         rem_rows_p,
@@ -1400,7 +1405,7 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
             let (cc, cd) = launch_config_1d(jb);
             unsafe {
                 laswp_left_deferred_kernel::launch_unchecked::<F, R>(
-                    client,
+                    c,
                     cc,
                     cd,
                     a_buf.as_arg(),
@@ -1412,73 +1417,120 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
                 );
             }
         }
+    };
 
-        // 2. Apply macro-panel swaps to right columns [j0 + jb, n), solve U12, and update A22.
-        let right_cols = n - (j0 + jb);
-        if right_cols > 0 {
-            let (cc, cd) = launch_config_1d(right_cols);
-            unsafe {
-                laswp_cols_kernel::launch_unchecked::<F, R>(
-                    client,
-                    cc,
-                    cd,
-                    a_buf.as_arg(),
-                    ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                    lda as u32,
-                    (j0 + jb) as u32,
-                    right_cols as u32,
-                    j0 as u32,
-                    (j0 + jb) as u32,
-                    false,
-                );
-            }
+    let update_cols = |c: &ComputeClient<R>, j0: usize, jb: usize, col_start: usize, ncols: usize| {
+        let (cc, cd) = launch_config_1d(ncols);
+        unsafe {
+            laswp_cols_kernel::launch_unchecked::<F, R>(
+                c,
+                cc,
+                cd,
+                a_buf.as_arg(),
+                ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                lda as u32,
+                col_start as u32,
+                ncols as u32,
+                j0 as u32,
+                (j0 + jb) as u32,
+                false,
+            );
+        }
 
-            let a11_off = j0 + j0 * lda;
-            let a12_off = j0 + (j0 + jb) * lda;
-            trsm_submatrix(
-                client,
-                Side::Left,
-                Uplo::Lower,
+        let a11_off = j0 + j0 * lda;
+        let a12_off = j0 + col_start * lda;
+        trsm_submatrix(
+            c,
+            Side::Left,
+            Uplo::Lower,
+            Transpose::NoTrans,
+            Diag::Unit,
+            jb,
+            ncols,
+            F::new(1.0),
+            a_buf,
+            a11_off,
+            lda,
+            a_buf,
+            a12_off,
+            lda,
+        );
+
+        let rem_rows = m - (j0 + jb);
+        if rem_rows > 0 {
+            let a21_off = (j0 + jb) + j0 * lda;
+            let a22_off = (j0 + jb) + col_start * lda;
+            gemm_submatrix(
+                c,
                 Transpose::NoTrans,
-                Diag::Unit,
+                Transpose::NoTrans,
+                rem_rows,
+                ncols,
                 jb,
-                right_cols,
-                F::new(1.0),
+                F::new(-1.0),
                 a_buf,
-                a11_off,
+                a21_off,
                 lda,
                 a_buf,
                 a12_off,
                 lda,
+                F::new(1.0),
+                a_buf,
+                a22_off,
+                lda,
             );
-
-            let rem_rows = m - (j0 + jb);
-            if rem_rows > 0 {
-                let a21_off = (j0 + jb) + j0 * lda;
-                let a22_off = (j0 + jb) + (j0 + jb) * lda;
-                gemm_submatrix(
-                    client,
-                    Transpose::NoTrans,
-                    Transpose::NoTrans,
-                    rem_rows,
-                    right_cols,
-                    jb,
-                    F::new(-1.0),
-                    a_buf,
-                    a21_off,
-                    lda,
-                    a_buf,
-                    a12_off,
-                    lda,
-                    F::new(1.0),
-                    a_buf,
-                    a22_off,
-                    lda,
-                );
-            }
         }
+    };
 
-        j0 += jb;
+    if streams.is_multi_stream() {
+        // 2-stream lookahead: overlap panel j1 (low-SM-count, latency-bound on `panel_client`)
+        // with trailing BLAS-3 update of columns `[j1 + next_jb, n)` on `trail_client`.
+        streams.wait_worker_on_primary(0);
+        factor_panel(panel_client, 0, k_min.min(nb));
+
+        let mut j0 = 0usize;
+        while j0 < k_min {
+            let jb = (k_min - j0).min(nb);
+            let j1 = j0 + jb;
+            let right_cols = n - j1;
+            if right_cols == 0 {
+                break;
+            }
+            let next_jb = k_min.saturating_sub(j1).min(nb);
+            let rest_cols = right_cols.saturating_sub(next_jb);
+            if next_jb > 0 && rest_cols > 0 {
+                streams.wait_primary_on_worker(0);
+                if j0 > 0 {
+                    streams.wait_worker_on_primary(0);
+                }
+                // Enqueue the narrow next-panel update + panel factorization FIRST so its
+                // low-SM-count CTAs grab SMs ahead of the saturating trailing GEMM.
+                update_cols(panel_client, j0, jb, j1, next_jb);
+                factor_panel(panel_client, j1, next_jb);
+                // Concurrently update the disjoint remaining columns `[j1 + next_jb, n)`.
+                update_cols(trail_client, j0, jb, j1 + next_jb, rest_cols);
+            } else {
+                streams.wait_primary_on_worker(0);
+                update_cols(trail_client, j0, jb, j1, right_cols);
+                if next_jb > 0 {
+                    streams.wait_worker_on_primary(0);
+                    factor_panel(panel_client, j1, next_jb);
+                }
+            }
+            j0 = j1;
+        }
+        streams.join_all();
+    } else {
+        let mut j0 = 0usize;
+        while j0 < k_min {
+            let jb = (k_min - j0).min(nb);
+            factor_panel(client, j0, jb);
+            let right_cols = n - (j0 + jb);
+            if right_cols > 0 {
+                update_cols(client, j0, jb, j0 + jb, right_cols);
+            }
+            j0 += jb;
+        }
     }
 
     // 3. Apply all deferred cross-macro-panel left-column row interchanges in a single pass.
