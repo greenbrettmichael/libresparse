@@ -11,7 +11,8 @@ Head-to-head benchmarks of `libresparse` (`--features cuda`, `--features wgpu-sp
   - **Tier 1** ([tier1.rs](tier1.rs) vs [cuda_baseline.cpp](cuda_baseline.cpp)): identical 2D 5-point Poisson CSR matrices (`4` on diagonal, `-1` on 4-neighbors), identical RHS/input vectors, identical tolerances (`rtol = 1e-6` for `f64`, `1e-5` for `f32`), and `check_interval = 10`. Native cuBLAS reductions run in `CUBLAS_POINTER_MODE_DEVICE`; native PCG uses `CUSPARSE_SPMV_CSR_ALG1` (deterministic CSR) and NVRTC-compiled fused PCG update kernels.
   - **Tier 2** ([tier2.rs](tier2.rs) vs [tier2_cuda_baseline.cpp](tier2_cuda_baseline.cpp)): identical deterministic column-major matrices, diagonally-dominant SPD systems for Cholesky (`potrf` + `potrs`), and well-conditioned rectangular/square systems for Householder QR (`geqrf` + `ormqr`). Both `libresparse` (`potrf_device_status`) and `cusolverDn{D,S}potrf` keep status buffers on device with zero host sync inside timed loops.
   - **Tier 3** ([tier3.rs](tier3.rs) vs [tier3_cuda_baseline.cpp](tier3_cuda_baseline.cpp)): portable 4-bit LSD radix sort (`radix_sort_u32_pairs_device`), deterministic GPU COO-to-CSR assembly with 2× duplicate summation (`coo_to_csr_device`), level-scheduled GPU CSR SpTRSV (`csr_sptrsv` vs native `cusparseSpSV`), and AMD-reordered GPU sparse direct SPD Cholesky (`SparseCholesky` vs native `cusolverSpXcsrsymamdHost` + `cusolverSp{D,S}csrcholFactor/Solve`) on identical 2D 5-point Poisson grids.
-  - Every benchmark runs warmup iterations followed by **5 timed samples** (3 samples for `500×500` PCG), reporting the **median** latency and effective throughput (GB/s, GFLOP/s, or Mkeys/s).
+  - **Tier 4** ([tier4.rs](tier4.rs) vs [tier4_cuda_baseline.cpp](tier4_cuda_baseline.cpp)): GPU CSR transpose (`csr_transpose` & reusable `CsrTransposePlan::update_values` vs `cusparseCsr2cscEx2`), CSR × Dense SpMM (`csr_spmm` vs `cusparseSpMM`), strided-batched GEMM (`gemm_strided_batched` vs `cublas{D,S}gemmStridedBatched`), strided-batched Cholesky (`potrf_strided_batched_device_status` + `potrs_strided_batched` vs `cusolverDn{D,S}potrfBatched` + 2× `cublas{D,S}trsmBatched`), wavefront GPU `IC(0)` + `IC(0)-PCG` (`Ic0Preconditioner` vs `cusparse{D,S}csric02` + `cusparseSpSV`), wavefront GPU `ILU(0)` + `BiCGSTAB` / `GMRES(30)` (`Ilu0Preconditioner` vs `cusparse{D,S}csrilu02` + `cusparseSpSV`), `BlockJacobiPreconditioner`, `CGNR`, `MINRES`, and mixed-precision (`f32` factor + `f64` refinement) dense/sparse Cholesky.
+  - Every benchmark runs warmup iterations followed by **5 timed samples** (3 samples for iterative Krylov solves and `500×500` PCG), reporting the **median** latency and effective throughput (GB/s, GFLOP/s, or Mkeys/s).
 
 ---
 
@@ -284,10 +285,127 @@ All GPU backends converge in identical iteration counts (`120 / 170 / 370 / 740`
 
 ---
 
+# Tier 4 — Ceres & Iterative Completeness (`cuSPARSE` / `cuBLAS Batched` / Krylov / Mixed-Precision)
+
+## GPU CSR Transpose (`csr_transpose` & `CsrTransposePlan::update_values` vs `cusparseCsr2cscEx2`)
+
+| Precision | Grid (`n`, `nnz`) | Native `cusparseCsr2cscEx2` | `libresparse` CUDA (full / plan) | `libresparse` WGPU-SPIRV (full / plan) | `libresparse` WGPU (full / plan) | CUDA Full vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | 100×100 (10K, 49.6K) | 0.083 ms | **0.040 ms** / 0.004 ms | 0.087 ms / 0.017 ms | — | **2.08×** |
+| `f64` | 200×200 (40K, 199.2K) | 0.079 ms | **0.053 ms** / 0.005 ms | 0.104 ms / 0.012 ms | — | **1.49×** |
+| `f64` | 500×500 (250K, 1.25M) | 0.181 ms | 0.236 ms / **0.015 ms** | 0.415 ms / 0.026 ms | — | 0.77× (**12.1× plan**) |
+| `f32` | 100×100 (10K, 49.6K) | 0.061 ms | **0.040 ms** / 0.004 ms | 0.072 ms / 0.009 ms | 0.088 ms / 0.012 ms | **1.53×** |
+| `f32` | 200×200 (40K, 199.2K) | 0.062 ms | **0.042 ms** / 0.004 ms | 0.079 ms / 0.010 ms | 0.101 ms / 0.014 ms | **1.48×** |
+| `f32` | 500×500 (250K, 1.25M) | 0.139 ms | 0.157 ms / **0.010 ms** | 0.278 ms / 0.020 ms | 0.363 ms / 0.022 ms | 0.89× (**13.9× plan**) |
+
+## GPU CSR × Dense SpMM (`csr_spmm` vs `cusparseSpMM`, 2D Poisson, Column-Major `B` & `C`)
+
+| Precision | Shape (`grid × ncols`) | Native `cusparseSpMM` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | 100×100 × 8 | 0.025 ms | **0.008 ms (94.5 GF/s)** | 0.035 ms (22.5 GF/s) | — | **3.13×** |
+| `f64` | 100×100 × 32 | 0.074 ms | **0.016 ms (196.0 GF/s)** | **0.041 ms (77.0 GF/s)** | — | **4.63×** |
+| `f64` | 100×100 × 64 | 0.129 ms | **0.033 ms (195.0 GF/s)** | **0.047 ms (136.0 GF/s)** | — | **3.91×** |
+| `f64` | 200×200 × 8 | 0.070 ms | **0.017 ms (191.6 GF/s)** | **0.037 ms (87.3 GF/s)** | — | **4.12×** |
+| `f64` | 200×200 × 32 | 0.239 ms | **0.040 ms (319.0 GF/s)** | **0.071 ms (179.2 GF/s)** | — | **5.98×** |
+| `f64` | 200×200 × 64 | 0.459 ms | **0.083 ms (305.6 GF/s)** | **0.113 ms (225.5 GF/s)** | — | **5.53×** |
+| `f32` | 100×100 × 8 | 0.009 ms | **0.007 ms (111.6 GF/s)** | 0.015 ms (53.6 GF/s) | 0.018 ms (42.9 GF/s) | **1.29×** |
+| `f32` | 100×100 × 32 | 0.014 ms | **0.006 ms (569.9 GF/s)** | **0.013 ms (242.7 GF/s)** | 0.015 ms (208.5 GF/s) | **2.33×** |
+| `f32` | 100×100 × 64 | 0.020 ms | **0.007 ms (887.8 GF/s)** | **0.015 ms (432.2 GF/s)** | **0.017 ms (370.2 GF/s)** | **2.86×** |
+| `f32` | 200×200 × 8 | 0.015 ms | **0.006 ms (561.5 GF/s)** | **0.013 ms (242.2 GF/s)** | 0.017 ms (190.4 GF/s) | **2.50×** |
+| `f32` | 200×200 × 32 | 0.034 ms | **0.014 ms (898.6 GF/s)** | **0.024 ms (533.4 GF/s)** | **0.031 ms (417.7 GF/s)** | **2.43×** |
+| `f32` | 200×200 × 64 | 0.060 ms | **0.023 ms (1.12 TF/s)** | **0.041 ms (629.5 GF/s)** | **0.058 ms (439.1 GF/s)** | **2.61×** |
+
+## Strided-Batched Dense GEMM (`gemm_strided_batched` vs `cublasGemmStridedBatched`)
+
+| Precision | Batch × Shape | Native cuBLAS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs cuBLAS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | 4096 × 6×6 | 57.8 µs | **9.7 µs (182.8 GF/s)** | **22.2 µs (79.7 GF/s)** | — | **5.96×** |
+| `f64` | 4096 × 9×9 | 105.0 µs | **18.1 µs (330.7 GF/s)** | **35.4 µs (168.9 GF/s)** | — | **5.80×** |
+| `f64` | 4096 × 16×16 | 324.2 µs | **73.2 µs (458.7 GF/s)** | **98.5 µs (340.6 GF/s)** | — | **4.43×** |
+| `f64` | 512 × 32×32 | 90.5 µs | **73.5 µs (456.8 GF/s)** | 95.0 µs (353.1 GF/s) | — | **1.23×** |
+| `f32` | 4096 × 6×6 | 19.4 µs | **6.9 µs (257.9 GF/s)** | **13.0 µs (135.8 GF/s)** | **15.6 µs (113.3 GF/s)** | **2.81×** |
+| `f32` | 4096 × 9×9 | 25.4 µs | **7.3 µs (815.6 GF/s)** | **14.2 µs (421.4 GF/s)** | **17.5 µs (340.5 GF/s)** | **3.48×** |
+| `f32` | 4096 × 16×16 | 34.3 µs | **19.7 µs (1.71 TF/s)** | **33.7 µs (996.1 GF/s)** | 53.6 µs (626.3 GF/s) | **1.74×** |
+| `f32` | 512 × 32×32 | 30.2 µs | **18.5 µs (1.81 TF/s)** | **26.6 µs (1.26 TF/s)** | 53.4 µs (628.7 GF/s) | **1.63×** |
+
+## Strided-Batched Cholesky (`potrf` vs `cusolverDnPotrfBatched`, `potrs` vs 2× `cublasTrsmBatched`)
+
+| Precision | Op | Batch × Shape | Native cuSOLVER / cuBLAS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `potrf` | 4096 × 6×6 | 84.9 µs | **28.6 µs** | 101.4 µs | — | **2.97×** |
+| `f64` | `potrf` | 4096 × 9×9 | 121.8 µs | **50.5 µs** | **108.2 µs** | — | **2.41×** |
+| `f64` | `potrf` | 4096 × 16×16 | 210.3 µs | **152.1 µs** | 239.5 µs | — | **1.38×** |
+| `f64` | `potrf` | 512 × 32×32 | 113.8 µs | **88.3 µs** | 162.8 µs | — | **1.29×** |
+| `f64` | `potrs` (`nrhs=n`) | 4096 × 6×6 | 47.9 µs | **19.3 µs (91.5 GF/s)** | 67.0 µs (26.4 GF/s) | — | **2.48×** |
+| `f64` | `potrs` (`nrhs=n`) | 4096 × 9×9 | 178.3 µs | **41.3 µs (144.8 GF/s)** | **91.0 µs (65.6 GF/s)** | — | **4.32×** |
+| `f64` | `potrs` (`nrhs=n`) | 4096 × 16×16 | 493.0 µs | **91.8 µs (365.5 GF/s)** | **140.7 µs (238.5 GF/s)** | — | **5.37×** |
+| `f64` | `potrs` (`nrhs=n`) | 512 × 32×32 | 386.1 µs | **152.5 µs (220.1 GF/s)** | **203.0 µs (165.3 GF/s)** | — | **2.53×** |
+| `f32` | `potrf` | 4096 × 6×6 | 24.9 µs | **20.9 µs** | 65.2 µs | 113.1 µs | **1.19×** |
+| `f32` | `potrf` | 4096 × 9×9 | 31.3 µs | **22.5 µs** | 65.6 µs | 96.7 µs | **1.39×** |
+| `f32` | `potrf` | 4096 × 16×16 | 46.3 µs | **30.5 µs** | 69.8 µs | 94.8 µs | **1.52×** |
+| `f32` | `potrf` | 512 × 32×32 | 33.4 µs | 39.5 µs | 91.7 µs | 86.3 µs | 0.85× |
+| `f32` | `potrs` (`nrhs=n`) | 4096 × 6×6 | 10.5 µs | 13.4 µs (131.6 GF/s) | 59.8 µs (29.6 GF/s) | 56.4 µs (31.4 GF/s) | 0.78× |
+| `f32` | `potrs` (`nrhs=n`) | 4096 × 9×9 | 41.5 µs | **19.4 µs (307.6 GF/s)** | 65.6 µs (91.1 GF/s) | 65.6 µs (91.0 GF/s) | **2.14×** |
+| `f32` | `potrs` (`nrhs=n`) | 4096 × 16×16 | 80.1 µs | **29.6 µs (1.13 TF/s)** | **71.0 µs (472.5 GF/s)** | 80.8 µs (415.2 GF/s) | **2.71×** |
+| `f32` | `potrs` (`nrhs=n`) | 512 × 32×32 | 50.4 µs | **30.5 µs (1.10 TF/s)** | 68.3 µs (491.5 GF/s) | 83.6 µs (401.5 GF/s) | **1.65×** |
+
+## GPU IC(0) & ILU(0) Preconditioners (`cusparseCsric02` / `cusparseCsrilu02` + `cusparseSpSV`)
+
+| Precision | Grid (`n`) | Metric | Native cuSPARSE | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | 100×100 (10K) | `ic0_fac` | 0.469 ms | **0.354 ms** | 0.542 ms | — | **1.32×** |
+| `f64` | 100×100 (10K) | `ic0_apply` | 0.566 ms | **0.512 ms** | 0.627 ms | — | **1.11×** |
+| `f64` | 100×100 (10K) | `IC0-PCG` (e2e) | 27.62 ms (627.8 µs/it) | **26.82 ms (536.4 µs/it)** | 35.87 ms (717.3 µs/it) | — | **1.03× (1.17×/it)** |
+| `f64` | 200×200 (40K) | `ic0_fac` | 1.076 ms | **0.835 ms** | 1.299 ms | — | **1.29×** |
+| `f64` | 200×200 (40K) | `ic0_apply` | 1.740 ms | **1.191 ms** | **1.132 ms** | — | **1.46×** |
+| `f64` | 200×200 (40K) | `IC0-PCG` (e2e) | 98.97 ms (1799.4 µs/it) | **56.92 ms (948.6 µs/it)** | **70.13 ms (1168.8 µs/it)** | — | **1.74× (1.90×/it)** |
+| `f64` | 100×100 (10K) | `ilu0_fac` | 0.411 ms | **0.330 ms** | 0.428 ms | — | **1.25×** |
+| `f64` | 100×100 (10K) | `ilu0_apply` | 0.566 ms | **0.409 ms** | 0.605 ms | — | **1.38×** |
+| `f64` | 200×200 (40K) | `ilu0_fac` | 0.912 ms | **0.738 ms** | 0.919 ms | — | **1.24×** |
+| `f64` | 200×200 (40K) | `ilu0_apply` | 1.739 ms | **0.871 ms** | **1.297 ms** | — | **2.00×** |
+| `f32` | 100×100 (10K) | `ic0_fac` | 0.346 ms | **0.189 ms** | **0.258 ms** | 0.365 ms | **1.83×** |
+| `f32` | 100×100 (10K) | `ic0_apply` | 0.382 ms | **0.367 ms** | 0.445 ms | 0.620 ms | **1.04×** |
+| `f32` | 200×200 (40K) | `ic0_fac` | 0.767 ms | **0.460 ms** | **0.599 ms** | 0.800 ms | **1.67×** |
+| `f32` | 200×200 (40K) | `ic0_apply` | 0.841 ms | 0.876 ms | 1.043 ms | 1.458 ms | **0.96×** |
+| `f32` | 100×100 (10K) | `ilu0_fac` | 0.371 ms | **0.281 ms** | **0.363 ms** | **0.360 ms** | **1.32×** |
+| `f32` | 100×100 (10K) | `ilu0_apply` | 0.382 ms | **0.372 ms** | 0.549 ms | 0.613 ms | **1.03×** |
+| `f32` | 200×200 (40K) | `ilu0_fac` | 0.819 ms | **0.665 ms** | **0.807 ms** | **0.808 ms** | **1.23×** |
+| `f32` | 200×200 (40K) | `ilu0_apply` | 0.842 ms | **0.810 ms** | 1.221 ms | 1.374 ms | **1.04×** |
+
+## Non-Symmetric, Rectangular, Indefinite Krylov & Block-Jacobi Solvers
+
+| Precision | Workload | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) |
+| --- | --- | ---: | ---: | ---: |
+| `f64` | `ILU0-BiCGSTAB` (100×100 / 200×200) | **30.06 ms** (33 it) / **120.66 ms** (60 it) | 66.09 ms / 192.72 ms | — |
+| `f64` | `ILU0-GMRES(30)` (100×100 / 200×200) | **30.68 ms** (64 it) / **128.93 ms** (122 it) | 62.50 ms / 198.04 ms | — |
+| `f64` | `BlockJacobi(n=12K, b=6)` refactor / apply | **51.4 µs / 14.4 µs** | 127.8 µs / 20.4 µs | — |
+| `f64` | `CGNR` (24k × 6k damped, 50 iters) | **1.69 ms (33.8 µs/it)** | 3.63 ms (72.6 µs/it) | — |
+| `f64` | `MINRES` (100×100 indef, 27 iters) | **1.62 ms (60.1 µs/it)** | 6.59 ms (243.9 µs/it) | — |
+| `f32` | `ILU0-BiCGSTAB` (100×100 / 200×200) | **25.53 ms** (30 it) / **121.17 ms** (60 it) | 61.96 ms / 187.60 ms | 60.55 ms / 199.90 ms |
+| `f32` | `ILU0-GMRES(30)` (100×100 / 200×200) | **17.09 ms** (38 it) / **93.27 ms** (89 it) | 36.72 ms / 141.77 ms | 35.68 ms / 160.39 ms |
+| `f32` | `BlockJacobi(n=12K, b=6)` refactor / apply | **44.8 µs / 5.8 µs** | 114.8 µs / 12.3 µs | 125.3 µs / 11.8 µs |
+| `f32` | `CGNR` (24k × 6k damped, 30 iters) | **0.98 ms (32.5 µs/it)** | 2.98 ms (99.2 µs/it) | 2.47 ms (82.5 µs/it) |
+| `f32` | `MINRES` (100×100 indef, 16 iters) | **1.04 ms (64.7 µs/it)** | 3.24 ms (202.3 µs/it) | 3.33 ms (208.3 µs/it) |
+
+## Mixed-Precision Iterative Refinement (`f32` Cholesky Factor + `f64` Residual vs Pure `f64`)
+
+| Workload | Backend | Pure `f64` Solve | Mixed `f32`/`f64` Solve | Refinement Iters | Final `rel_res` | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Dense Cholesky (`n=1024`) | CUDA | 3.55 ms | **1.53 ms** | 1 | `4.4e-13` | **2.31×** |
+| Dense Cholesky (`n=2048`) | CUDA | 11.78 ms | **3.38 ms** | 1 | `3.1e-13` | **3.49×** |
+| Sparse Cholesky (`100×100`, `n=10K`) | CUDA | 5.33 ms | **4.08 ms** | 1 | `1.6e-13` | **1.31×** |
+| Sparse Cholesky (`150×150`, `n=22.5K`) | CUDA | 9.95 ms | **6.25 ms** | 1 | `1.6e-13` | **1.59×** |
+| Dense Cholesky (`n=1024`) | WGPU-SPIRV | 3.42 ms | **2.13 ms** | 1 | `1.1e-13` | **1.61×** |
+| Dense Cholesky (`n=2048`) | WGPU-SPIRV | 10.54 ms | **3.31 ms** | 1 | `3.8e-14` | **3.19×** |
+| Sparse Cholesky (`100×100`, `n=10K`) | WGPU-SPIRV | 5.23 ms | **4.30 ms** | 1 | `1.7e-13` | **1.22×** |
+| Sparse Cholesky (`150×150`, `n=22.5K`) | WGPU-SPIRV | 9.34 ms | **6.29 ms** | 1 | `1.5e-13` | **1.49×** |
+
+---
+
 ## Reproducing
 
 ```bash
-# libresparse Tier 1, Tier 2 & Tier 3 benchmarks
+# libresparse Tier 1, Tier 2, Tier 3 & Tier 4 benchmarks
 cargo bench --bench tier1 --features cuda
 cargo bench --bench tier1 --features wgpu-spirv
 cargo bench --bench tier1 --features wgpu
@@ -299,6 +417,10 @@ cargo bench --bench tier2 --features wgpu
 cargo bench --bench tier3 --features cuda
 cargo bench --bench tier3 --features wgpu-spirv
 cargo bench --bench tier3 --features wgpu
+
+cargo bench --bench tier4 --features cuda
+cargo bench --bench tier4 --features wgpu-spirv
+cargo bench --bench tier4 --features wgpu
 
 # Native NVIDIA cuBLAS + cuSPARSE Tier 1 baseline
 g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -L"$CUDA_PATH/lib64" \
@@ -317,4 +439,10 @@ g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -L"$CUDA_
   benches/tier3_cuda_baseline.cpp -lcudart -lcusparse -lcusolver \
   -o target/tier3_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier3_cuda_baseline
+
+# Native NVIDIA cuSPARSE + cuBLAS Batched + cuSOLVER Batched Tier 4 baseline
+g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -L"$CUDA_PATH/lib64" \
+  benches/tier4_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver \
+  -o target/tier4_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier4_cuda_baseline
 ```

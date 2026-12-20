@@ -1,0 +1,1920 @@
+//! Strided-batched small/medium dense BLAS & LAPACK operations on GPU.
+//!
+//! Designed for structured nonlinear least-squares / Bundle Adjustment Schur complements
+//! ($3{\times}3$, $6{\times}6$, $9{\times}9$), Block-Jacobi preconditioners, and batched MPC /
+//! Riccati recursions (`batch_count` up to hundreds of thousands):
+//! - [`BatchedDenseMatrix`] (column-major strided-batched device container)
+//! - [`gemm_strided_batched`] ($C_b \leftarrow \alpha \operatorname{op}(A_b) \operatorname{op}(B_b) + \beta C_b$)
+//! - [`syrk_strided_batched`] ($C_b \leftarrow \alpha \operatorname{op}(A_b) \operatorname{op}(A_b)^T + \beta C_b$)
+//! - [`potrf_strided_batched`] & [`potrf_strided_batched_device_status`] (lower-triangular Cholesky)
+//! - [`trsm_strided_batched`] (all 16 `Side × Uplo × Transpose × Diag` modes)
+//! - [`potrs_strided_batched`] & [`potrs_vec_strided_batched`] (fused Cholesky solves)
+
+use core::marker::PhantomData;
+use core::mem::size_of;
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+
+use crate::cholesky::{POTRF_BLOCK_SIZE, potrf_cta_impl};
+use crate::dense::{Diag, Side, Transpose, Uplo};
+use crate::error::{LibreSparseError, Result};
+use crate::types::{
+    DeviceVec, MAX_GRID_BLOCKS, best_vector_size, launch_config_1d, plane_reduction_dim,
+};
+
+const BATCH_TILE: usize = 16;
+const BATCH_SMEM_STRIDE: usize = 17;
+
+/// Compute a 2D CubeCount `(gx, gy, 1)` covering `num_blocks` logical blocks while staying safely
+/// below WebGPU's 65,535 per-dimension limit.
+#[inline]
+fn grid_2d_blocks(num_blocks: usize) -> (CubeCount, u32) {
+    let nb = num_blocks.max(1);
+    let max_x = MAX_GRID_BLOCKS as usize;
+    if nb <= max_x {
+        (CubeCount::Static(nb as u32, 1, 1), nb as u32)
+    } else {
+        let gx = max_x;
+        let gy = nb.div_ceil(gx);
+        (CubeCount::Static(gx as u32, gy as u32, 1), gx as u32)
+    }
+}
+
+#[cube(launch_unchecked)]
+fn batched_fill_kernel<F: Float + CubeElement, N: Size>(
+    out: &mut Array<Vector<F, N>>,
+    value: F,
+    n_vecs: u32,
+) {
+    let v = Vector::<F, N>::new(value);
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
+    while i < limit {
+        out[i] = v;
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn batched_copy_kernel<F: Float, N: Size>(
+    src: &Array<Vector<F, N>>,
+    dst: &mut Array<Vector<F, N>>,
+    n_vecs: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
+    while i < limit {
+        dst[i] = src[i];
+        i += stride;
+    }
+}
+
+/// Device-resident strided-batched column-major dense matrix collection.
+///
+/// Batch `b in 0..batch_count` entry `(row, col)` resides at linear offset
+/// `b * stride + row + col * ld`.
+pub struct BatchedDenseMatrix<R: Runtime, F: Float> {
+    pub(crate) handle: Handle,
+    batch_count: usize,
+    nrows: usize,
+    ncols: usize,
+    ld: usize,
+    stride: usize,
+    _marker: PhantomData<(R, F)>,
+}
+
+impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
+    /// Allocate an uninitialized tightly packed (`ld = nrows`, `stride = nrows * ncols`) batch.
+    pub fn uninit(
+        client: &ComputeClient<R>,
+        batch_count: usize,
+        nrows: usize,
+        ncols: usize,
+    ) -> Self {
+        let ld = nrows;
+        let stride = nrows * ncols;
+        let total = batch_count * stride;
+        let bytes = total.max(1) * size_of::<F>();
+        Self {
+            handle: client.empty(bytes),
+            batch_count,
+            nrows,
+            ncols,
+            ld,
+            stride,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Allocate a zero-initialized tightly packed strided batch on device.
+    pub fn zeros(
+        client: &ComputeClient<R>,
+        batch_count: usize,
+        nrows: usize,
+        ncols: usize,
+    ) -> Self {
+        let mat = Self::uninit(client, batch_count, nrows, ncols);
+        let total = batch_count * mat.stride;
+        if total > 0 {
+            let vec_size = best_vector_size::<F>(total);
+            let n_vecs = total / vec_size;
+            let (cc, cd) = launch_config_1d(n_vecs);
+            unsafe {
+                batched_fill_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    vec_size,
+                    mat.as_array_arg(),
+                    F::new(0.0),
+                    n_vecs as u32,
+                );
+            }
+        }
+        mat
+    }
+
+    /// Upload a tightly packed host slice of length `batch_count * nrows * ncols` where each
+    /// consecutive `nrows * ncols` block is stored in column-major order.
+    pub fn from_col_major(
+        client: &ComputeClient<R>,
+        batch_count: usize,
+        nrows: usize,
+        ncols: usize,
+        data: &[F],
+    ) -> Result<Self> {
+        let stride = nrows * ncols;
+        let expected = batch_count * stride;
+        if data.len() != expected {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BatchedDenseMatrix::from_col_major",
+                expected,
+                actual: data.len(),
+            });
+        }
+        let handle = if expected == 0 {
+            client.empty(size_of::<F>())
+        } else {
+            client.create_from_slice(F::as_bytes(data))
+        };
+        Ok(Self {
+            handle,
+            batch_count,
+            nrows,
+            ncols,
+            ld: nrows,
+            stride,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Wrap an existing device handle with explicit `ld` and `stride`.
+    #[allow(dead_code)]
+    pub(crate) fn from_raw_parts(
+        handle: Handle,
+        batch_count: usize,
+        nrows: usize,
+        ncols: usize,
+        ld: usize,
+        stride: usize,
+    ) -> Self {
+        Self {
+            handle,
+            batch_count,
+            nrows,
+            ncols,
+            ld,
+            stride,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub fn batch_count(&self) -> usize {
+        self.batch_count
+    }
+
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    #[inline]
+    pub fn ld(&self) -> usize {
+        self.ld
+    }
+
+    #[inline]
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline]
+    pub fn total_storage(&self) -> usize {
+        self.batch_count * self.stride
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.batch_count == 0 || self.nrows == 0 || self.ncols == 0
+    }
+
+    #[inline]
+    pub fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    #[inline]
+    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
+        unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.total_storage().max(1)) }
+    }
+
+    /// Download all batches to host in tightly packed column-major order (`batch_count * nrows * ncols`).
+    pub fn to_col_major_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bytes = client
+            .read_one(self.handle.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let slice = F::from_bytes(&bytes);
+        let needed = self.total_storage();
+        if slice.len() < needed {
+            return Err(LibreSparseError::DeviceError(format!(
+                "short read: expected {} elements, got {}",
+                needed,
+                slice.len()
+            )));
+        }
+        if self.ld == self.nrows && self.stride == self.nrows * self.ncols {
+            Ok(slice[..needed].to_vec())
+        } else {
+            let mut out = Vec::with_capacity(self.batch_count * self.nrows * self.ncols);
+            for b in 0..self.batch_count {
+                let base = b * self.stride;
+                for c in 0..self.ncols {
+                    let off = base + c * self.ld;
+                    out.extend_from_slice(&slice[off..off + self.nrows]);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// Allocate a fresh device copy of this batch.
+    pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
+        let total = self.total_storage();
+        let out = Self {
+            handle: client.empty(total.max(1) * size_of::<F>()),
+            batch_count: self.batch_count,
+            nrows: self.nrows,
+            ncols: self.ncols,
+            ld: self.ld,
+            stride: self.stride,
+            _marker: PhantomData,
+        };
+        if total > 0 {
+            let vec_size = best_vector_size::<F>(total);
+            let n_vecs = total / vec_size;
+            let (cc, cd) = launch_config_1d(n_vecs);
+            unsafe {
+                batched_copy_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    vec_size,
+                    self.as_array_arg(),
+                    out.as_array_arg(),
+                    n_vecs as u32,
+                );
+            }
+        }
+        out
+    }
+
+    /// Copy elements from `src` into `self` on device (requires matching dimensions & strides).
+    pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) -> Result<()> {
+        if self.batch_count != src.batch_count
+            || self.nrows != src.nrows
+            || self.ncols != src.ncols
+            || self.ld != src.ld
+            || self.stride != src.stride
+        {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BatchedDenseMatrix::copy_from",
+                expected: self.total_storage(),
+                actual: src.total_storage(),
+            });
+        }
+        let total = self.total_storage();
+        if total > 0 {
+            let vec_size = best_vector_size::<F>(total);
+            let n_vecs = total / vec_size;
+            let (cc, cd) = launch_config_1d(n_vecs);
+            unsafe {
+                batched_copy_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    vec_size,
+                    src.as_array_arg(),
+                    self.as_array_arg(),
+                    n_vecs as u32,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Device-resident per-batch status buffer returned by [`potrf_strided_batched_device_status`].
+pub struct BatchedCholeskyStatus<R: Runtime> {
+    pub(crate) handle: Handle,
+    batch_count: usize,
+    _marker: PhantomData<R>,
+}
+
+impl<R: Runtime> BatchedCholeskyStatus<R> {
+    #[inline]
+    pub fn batch_count(&self) -> usize {
+        self.batch_count
+    }
+
+    #[inline]
+    pub fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// Read all per-batch LAPACK `info` codes to host (`0` = SPD, `k > 0` = 1-based non-SPD pivot).
+    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<Vec<i32>> {
+        if self.batch_count == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = client
+            .read_one(self.handle.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        Ok(i32::from_bytes(&bytes)[..self.batch_count].to_vec())
+    }
+}
+
+// ============================================================================
+// Strided-Batched GEMM
+// ============================================================================
+
+/// Packed 1D thread-per-output-element batched GEMM for tiny matrices (`m <= 8 && n <= 8`).
+/// Packs multiple batches per 256-thread CTA for 100% lane utilization and zero barriers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_batched_tiny_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    b: &Array<F>,
+    c: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    lda_u32: u32,
+    ldb_u32: u32,
+    ldc_u32: u32,
+    stride_a_u32: u32,
+    stride_b_u32: u32,
+    stride_c_u32: u32,
+    batch_u32: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] trans_b: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let mn = m * n;
+    let total = (batch_u32 as usize) * mn;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let ldc = ldc_u32 as usize;
+    let sa = stride_a_u32 as usize;
+    let sb = stride_b_u32 as usize;
+    let sc = stride_c_u32 as usize;
+
+    let mut idx = ABSOLUTE_POS;
+    let gstride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let batch = idx / mn;
+        let rem = idx - batch * mn;
+        let col = rem / m;
+        let row = rem - col * m;
+
+        let a_base = batch * sa;
+        let b_base = batch * sb;
+        let mut acc = F::new(0.0);
+        let mut p = 0usize;
+        while p < k {
+            let av = if comptime!(trans_a) {
+                a[a_base + p + row * lda]
+            } else {
+                a[a_base + row + p * lda]
+            };
+            let bv = if comptime!(trans_b) {
+                b[b_base + col + p * ldb]
+            } else {
+                b[b_base + p + col * ldb]
+            };
+            acc += av * bv;
+            p += 1;
+        }
+        let c_idx = batch * sc + row + col * ldc;
+        if comptime!(beta_is_zero) {
+            c[c_idx] = alpha * acc;
+        } else {
+            c[c_idx] = alpha * acc + beta * c[c_idx];
+        }
+        idx += gstride;
+    }
+}
+
+/// 2D `16×16` shared-memory tiled batched GEMM (`2 * 16 * 17 * sizeof(F) <= 4.35 KB` SMEM)
+/// flattened across a 2D grid so arbitrary `batch_count` stays within WebGPU limits.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    b: &Array<F>,
+    c: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    lda_u32: u32,
+    ldb_u32: u32,
+    ldc_u32: u32,
+    stride_a_u32: u32,
+    stride_b_u32: u32,
+    stride_c_u32: u32,
+    tiles_m_u32: u32,
+    tiles_n_u32: u32,
+    total_blocks_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] trans_b: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    if bid >= total_blocks_u32 as usize {
+        terminate!();
+    }
+
+    let tm = tiles_m_u32 as usize;
+    let tn = tiles_n_u32 as usize;
+    let tiles_per_batch = tm * tn;
+    let batch = bid / tiles_per_batch;
+    let local_tile = bid - batch * tiles_per_batch;
+    let tile_c = local_tile / tm;
+    let tile_r = local_tile - tile_c * tm;
+
+    let tx = UNIT_POS_X as usize; // 0..16 (row)
+    let ty = UNIT_POS_Y as usize; // 0..16 (col)
+
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let row = tile_r * BATCH_TILE + tx;
+    let col = tile_c * BATCH_TILE + ty;
+    let a_base = batch * (stride_a_u32 as usize);
+    let b_base = batch * (stride_b_u32 as usize);
+
+    let mut sa = SharedMemory::<F>::new(BATCH_TILE * BATCH_SMEM_STRIDE);
+    let mut sb = SharedMemory::<F>::new(BATCH_TILE * BATCH_SMEM_STRIDE);
+
+    let mut acc = F::new(0.0);
+    let mut k0 = 0usize;
+    while k0 < k {
+        let a_col = k0 + ty;
+        let mut av = F::new(0.0);
+        if row < m && a_col < k {
+            av = if comptime!(trans_a) {
+                a[a_base + a_col + row * lda]
+            } else {
+                a[a_base + row + a_col * lda]
+            };
+        }
+        sa[ty * BATCH_SMEM_STRIDE + tx] = av;
+
+        let b_row = k0 + tx;
+        let mut bv = F::new(0.0);
+        if b_row < k && col < n {
+            bv = if comptime!(trans_b) {
+                b[b_base + col + b_row * ldb]
+            } else {
+                b[b_base + b_row + col * ldb]
+            };
+        }
+        sb[ty * BATCH_SMEM_STRIDE + tx] = bv;
+
+        sync_cube();
+
+        #[unroll]
+        for p in 0..16usize {
+            acc += sa[p * BATCH_SMEM_STRIDE + tx] * sb[ty * BATCH_SMEM_STRIDE + p];
+        }
+
+        sync_cube();
+        k0 += BATCH_TILE;
+    }
+
+    if row < m && col < n {
+        let c_idx = batch * (stride_c_u32 as usize) + row + col * ldc;
+        if comptime!(beta_is_zero) {
+            c[c_idx] = alpha * acc;
+        } else {
+            c[c_idx] = alpha * acc + beta * c[c_idx];
+        }
+    }
+}
+
+/// Strided-batched GEMM: for every `b in 0..batch_count`,
+/// `C_b <- alpha * op(A_b) * op(B_b) + beta * C_b`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    trans_a: Transpose,
+    trans_b: Transpose,
+    alpha: F,
+    a: &BatchedDenseMatrix<R, F>,
+    b: &BatchedDenseMatrix<R, F>,
+    beta: F,
+    c: &mut BatchedDenseMatrix<R, F>,
+) -> Result<()> {
+    let batch = a.batch_count();
+    if b.batch_count() != batch || c.batch_count() != batch {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "gemm_strided_batched batch_count",
+            expected: batch,
+            actual: if b.batch_count() != batch {
+                b.batch_count()
+            } else {
+                c.batch_count()
+            },
+        });
+    }
+    let (m, ka) = match trans_a {
+        Transpose::NoTrans => (a.nrows(), a.ncols()),
+        Transpose::Trans => (a.ncols(), a.nrows()),
+    };
+    let (kb, n) = match trans_b {
+        Transpose::NoTrans => (b.nrows(), b.ncols()),
+        Transpose::Trans => (b.ncols(), b.nrows()),
+    };
+    if ka != kb {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "gemm_strided_batched inner k",
+            expected: ka,
+            actual: kb,
+        });
+    }
+    if c.nrows() != m || c.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "gemm_strided_batched output C shape",
+            expected: m * n,
+            actual: c.nrows() * c.ncols(),
+        });
+    }
+    if batch == 0 || m == 0 || n == 0 {
+        return Ok(());
+    }
+
+    let ta = trans_a == Transpose::Trans;
+    let tb = trans_b == Transpose::Trans;
+    let beta_is_zero = beta == <F as num_traits::Zero>::zero();
+
+    if m <= 12 && n <= 12 {
+        let total = batch * m * n;
+        let (cc, cd) = launch_config_1d(total);
+        unsafe {
+            gemm_batched_tiny_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.as_array_arg(),
+                b.as_array_arg(),
+                c.as_array_arg(),
+                alpha,
+                beta,
+                m as u32,
+                n as u32,
+                ka as u32,
+                a.ld() as u32,
+                b.ld() as u32,
+                c.ld() as u32,
+                a.stride() as u32,
+                b.stride() as u32,
+                c.stride() as u32,
+                batch as u32,
+                ta,
+                tb,
+                beta_is_zero,
+            );
+        }
+    } else {
+        let tm = m.div_ceil(BATCH_TILE);
+        let tn = n.div_ceil(BATCH_TILE);
+        let total_blocks = batch * tm * tn;
+        let (cc, gx) = grid_2d_blocks(total_blocks);
+        unsafe {
+            gemm_batched_tiled_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                CubeDim::new_2d(BATCH_TILE as u32, BATCH_TILE as u32),
+                a.as_array_arg(),
+                b.as_array_arg(),
+                c.as_array_arg(),
+                alpha,
+                beta,
+                m as u32,
+                n as u32,
+                ka as u32,
+                a.ld() as u32,
+                b.ld() as u32,
+                c.ld() as u32,
+                a.stride() as u32,
+                b.stride() as u32,
+                c.stride() as u32,
+                tm as u32,
+                tn as u32,
+                total_blocks as u32,
+                gx,
+                ta,
+                tb,
+                beta_is_zero,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Strided-Batched SYRK
+// ============================================================================
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn syrk_batched_tiny_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    c: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    n_u32: u32,
+    k_u32: u32,
+    lda_u32: u32,
+    ldc_u32: u32,
+    stride_a_u32: u32,
+    stride_c_u32: u32,
+    batch_u32: u32,
+    #[comptime] lower: bool,
+    #[comptime] trans: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let nn = n * n;
+    let total = (batch_u32 as usize) * nn;
+    let lda = lda_u32 as usize;
+    let ldc = ldc_u32 as usize;
+    let sa = stride_a_u32 as usize;
+    let sc = stride_c_u32 as usize;
+
+    let mut idx = ABSOLUTE_POS;
+    let gstride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let batch = idx / nn;
+        let rem = idx - batch * nn;
+        let col = rem / n;
+        let row = rem - col * n;
+        let active = if comptime!(lower) {
+            row >= col
+        } else {
+            row <= col
+        };
+        if active {
+            let a_base = batch * sa;
+            let mut acc = F::new(0.0);
+            let mut p = 0usize;
+            while p < k {
+                let ar = if comptime!(trans) {
+                    a[a_base + p + row * lda]
+                } else {
+                    a[a_base + row + p * lda]
+                };
+                let ac = if comptime!(trans) {
+                    a[a_base + p + col * lda]
+                } else {
+                    a[a_base + col + p * lda]
+                };
+                acc += ar * ac;
+                p += 1;
+            }
+            let c_idx = batch * sc + row + col * ldc;
+            if comptime!(beta_is_zero) {
+                c[c_idx] = alpha * acc;
+            } else {
+                c[c_idx] = alpha * acc + beta * c[c_idx];
+            }
+        }
+        idx += gstride;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn syrk_batched_tiled_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    c: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    n_u32: u32,
+    k_u32: u32,
+    lda_u32: u32,
+    ldc_u32: u32,
+    stride_a_u32: u32,
+    stride_c_u32: u32,
+    tiles_n_u32: u32,
+    total_blocks_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] lower: bool,
+    #[comptime] trans: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    if bid >= total_blocks_u32 as usize {
+        terminate!();
+    }
+
+    let tn = tiles_n_u32 as usize;
+    let tiles_per_batch = tn * tn;
+    let batch = bid / tiles_per_batch;
+    let local_tile = bid - batch * tiles_per_batch;
+    let tile_c = local_tile / tn;
+    let tile_r = local_tile - tile_c * tn;
+
+    if comptime!(lower) {
+        if tile_r < tile_c {
+            terminate!();
+        }
+    } else if tile_r > tile_c {
+        terminate!();
+    }
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let lda = lda_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let row = tile_r * BATCH_TILE + tx;
+    let col = tile_c * BATCH_TILE + ty;
+    let a_base = batch * (stride_a_u32 as usize);
+
+    let mut sa = SharedMemory::<F>::new(BATCH_TILE * BATCH_SMEM_STRIDE);
+    let mut sb = SharedMemory::<F>::new(BATCH_TILE * BATCH_SMEM_STRIDE);
+
+    let mut acc = F::new(0.0);
+    let mut k0 = 0usize;
+    while k0 < k {
+        let pk_a = k0 + ty;
+        let mut av = F::new(0.0);
+        if row < n && pk_a < k {
+            av = if comptime!(trans) {
+                a[a_base + pk_a + row * lda]
+            } else {
+                a[a_base + row + pk_a * lda]
+            };
+        }
+        sa[ty * BATCH_SMEM_STRIDE + tx] = av;
+
+        let pk_b = k0 + tx;
+        let mut bv = F::new(0.0);
+        if col < n && pk_b < k {
+            bv = if comptime!(trans) {
+                a[a_base + pk_b + col * lda]
+            } else {
+                a[a_base + col + pk_b * lda]
+            };
+        }
+        sb[ty * BATCH_SMEM_STRIDE + tx] = bv;
+
+        sync_cube();
+
+        #[unroll]
+        for p in 0..16usize {
+            acc += sa[p * BATCH_SMEM_STRIDE + tx] * sb[ty * BATCH_SMEM_STRIDE + p];
+        }
+
+        sync_cube();
+        k0 += BATCH_TILE;
+    }
+
+    if row < n && col < n {
+        let active = if comptime!(lower) {
+            row >= col
+        } else {
+            row <= col
+        };
+        if active {
+            let c_idx = batch * (stride_c_u32 as usize) + row + col * ldc;
+            if comptime!(beta_is_zero) {
+                c[c_idx] = alpha * acc;
+            } else {
+                c[c_idx] = alpha * acc + beta * c[c_idx];
+            }
+        }
+    }
+}
+
+/// Strided-batched symmetric rank-k update:
+/// `C_b <- alpha * op(A_b) * op(A_b)^T + beta * C_b` (`op(A) = A` for `NoTrans`, `A^T` for `Trans`).
+#[allow(clippy::too_many_arguments)]
+pub fn syrk_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    uplo: Uplo,
+    trans: Transpose,
+    alpha: F,
+    a: &BatchedDenseMatrix<R, F>,
+    beta: F,
+    c: &mut BatchedDenseMatrix<R, F>,
+) -> Result<()> {
+    let batch = a.batch_count();
+    if c.batch_count() != batch {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "syrk_strided_batched batch_count",
+            expected: batch,
+            actual: c.batch_count(),
+        });
+    }
+    let (n, k) = match trans {
+        Transpose::NoTrans => (a.nrows(), a.ncols()),
+        Transpose::Trans => (a.ncols(), a.nrows()),
+    };
+    if c.nrows() != n || c.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "syrk_strided_batched output C shape",
+            expected: n * n,
+            actual: c.nrows() * c.ncols(),
+        });
+    }
+    if batch == 0 || n == 0 {
+        return Ok(());
+    }
+
+    let lower = uplo == Uplo::Lower;
+    let is_trans = trans == Transpose::Trans;
+    let beta_is_zero = beta == <F as num_traits::Zero>::zero();
+
+    if n <= 12 {
+        let total = batch * n * n;
+        let (cc, cd) = launch_config_1d(total);
+        unsafe {
+            syrk_batched_tiny_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.as_array_arg(),
+                c.as_array_arg(),
+                alpha,
+                beta,
+                n as u32,
+                k as u32,
+                a.ld() as u32,
+                c.ld() as u32,
+                a.stride() as u32,
+                c.stride() as u32,
+                batch as u32,
+                lower,
+                is_trans,
+                beta_is_zero,
+            );
+        }
+    } else {
+        let tn = n.div_ceil(BATCH_TILE);
+        let total_blocks = batch * tn * tn;
+        let (cc, gx) = grid_2d_blocks(total_blocks);
+        unsafe {
+            syrk_batched_tiled_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                CubeDim::new_2d(BATCH_TILE as u32, BATCH_TILE as u32),
+                a.as_array_arg(),
+                c.as_array_arg(),
+                alpha,
+                beta,
+                n as u32,
+                k as u32,
+                a.ld() as u32,
+                c.ld() as u32,
+                a.stride() as u32,
+                c.stride() as u32,
+                tn as u32,
+                total_blocks as u32,
+                gx,
+                lower,
+                is_trans,
+                beta_is_zero,
+            );
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Strided-Batched Cholesky Factorization (`potrf_strided_batched`)
+// ============================================================================
+
+/// 1-thread-per-batch in-place lower Cholesky for tiny SPD blocks (`n <= 16`, e.g. `3x3`, `6x6`,
+/// `9x9`, `12x12` camera/landmark & Block-Jacobi blocks). Zero barriers, 256 batches/CTA!
+#[cube(launch_unchecked)]
+fn potrf_batched_small_kernel<F: Float>(
+    a: &mut Array<F>,
+    info: &mut Array<i32>,
+    n_u32: u32,
+    ld_u32: u32,
+    stride_u32: u32,
+    batch_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let ld = ld_u32 as usize;
+    let stride = stride_u32 as usize;
+    let batch_count = batch_u32 as usize;
+
+    let mut b = ABSOLUTE_POS;
+    let gstride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while b < batch_count {
+        let base = b * stride;
+        let mut fail: i32 = 0;
+
+        let mut j = 0usize;
+        while j < n {
+            // Left-looking dot product for diagonal (j, j): A[j, j] - sum_{k < j} L[j, k]^2.
+            let mut sum_d = a[base + j + j * ld];
+            let mut k = 0usize;
+            while k < j {
+                let ljk = a[base + j + k * ld];
+                sum_d -= ljk * ljk;
+                k += 1;
+            }
+            let is_pos = sum_d > F::new(0.0);
+            if !is_pos {
+                fail = (j + 1) as i32;
+                break;
+            }
+            let diag = F::sqrt(sum_d);
+            let inv = F::new(1.0) / diag;
+            a[base + j + j * ld] = diag;
+
+            // Update column j below diagonal: L[i, j] = (A[i, j] - sum_{k < j} L[i, k] * L[j, k]) / diag.
+            let mut i = j + 1;
+            while i < n {
+                let mut s = a[base + i + j * ld];
+                let mut k2 = 0usize;
+                while k2 < j {
+                    s -= a[base + i + k2 * ld] * a[base + j + k2 * ld];
+                    k2 += 1;
+                }
+                a[base + i + j * ld] = s * inv;
+                i += 1;
+            }
+            j += 1;
+        }
+
+        info[b] = fail;
+        b += gstride;
+    }
+}
+
+/// Cooperative SMEM right-looking batched lower Cholesky for `n <= 32`.
+///
+/// Packs `m_per_cta` independent matrices per workgroup (`CubeDim = (tile, m_per_cta)`),
+/// loads and stores columns 100% coalesced across `tx`, performs the entire factorization
+/// in bank-conflict-free SMEM (`stride = tile + 1`) with only 2 barriers per column, and
+/// writes per-batch `info[b]` directly (eliminating the separate `zero_i32_kernel` launch).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn potrf_batched_smem_kernel<F: Float>(
+    a: &mut Array<F>,
+    info: &mut Array<i32>,
+    n_u32: u32,
+    ld_u32: u32,
+    stride_u32: u32,
+    batch_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] tile: usize,
+    #[comptime] m_per_cta: usize,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let n = n_u32 as usize;
+    let ld = ld_u32 as usize;
+    let stride = stride_u32 as usize;
+    let b = bid * m_per_cta + ty;
+    let valid_b = b < batch_u32 as usize;
+    let a_base = b * stride;
+
+    let sm_stride = comptime!(tile + 1);
+    let mat_elems = comptime!(tile * (tile + 1));
+    let mut s_mat = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_inv = SharedMemory::<F>::new(m_per_cta);
+    let mut s_fail = SharedMemory::<i32>::new(m_per_cta);
+    let mat_off = ty * mat_elems;
+
+    // Coalesced load of lower triangle into column-major SMEM.
+    if valid_b && tx < n {
+        let mut c = 0usize;
+        while c <= tx {
+            s_mat[mat_off + c * sm_stride + tx] = a[a_base + tx + c * ld];
+            c += 1;
+        }
+    }
+    if tx == 0 {
+        s_fail[ty] = 0i32;
+        s_inv[ty] = F::new(0.0);
+    }
+    sync_cube();
+
+    // Right-looking in-SMEM Cholesky: 2 workgroup-uniform barriers per column k.
+    let mut k = 0usize;
+    while k < n {
+        if valid_b && tx == k && s_fail[ty] == 0i32 {
+            let diag_val = s_mat[mat_off + k * sm_stride + k];
+            if diag_val > F::new(0.0) {
+                let d = F::sqrt(diag_val);
+                s_mat[mat_off + k * sm_stride + k] = d;
+                s_inv[ty] = F::new(1.0) / d;
+            } else {
+                s_fail[ty] = (k + 1) as i32;
+            }
+        }
+        sync_cube();
+
+        let failed = s_fail[ty] != 0i32;
+        let mut l_ik = F::new(0.0);
+        if valid_b && !failed && tx > k && tx < n {
+            l_ik = s_mat[mat_off + k * sm_stride + tx] * s_inv[ty];
+            s_mat[mat_off + k * sm_stride + tx] = l_ik;
+        }
+        sync_cube();
+
+        if valid_b && !failed && tx > k && tx < n {
+            let mut c = k + 1;
+            while c <= tx {
+                let l_ck = s_mat[mat_off + k * sm_stride + c];
+                let idx = mat_off + c * sm_stride + tx;
+                s_mat[idx] -= l_ik * l_ck;
+                c += 1;
+            }
+        }
+        k += 1;
+    }
+
+    sync_cube();
+
+    // Coalesced store of lower triangle + per-batch status.
+    if valid_b {
+        if tx < n {
+            let mut c = 0usize;
+            while c <= tx {
+                a[a_base + tx + c * ld] = s_mat[mat_off + c * sm_stride + tx];
+                c += 1;
+            }
+        }
+        if tx == 0 {
+            info[b] = s_fail[ty];
+        }
+    }
+}
+
+/// 1-CTA-per-batch lower Cholesky for medium/large blocks (`n > 32`), reusing `potrf_cta_impl`.
+#[cube(launch_unchecked)]
+fn potrf_batched_cta_kernel<F: Float>(
+    a: &mut Array<F>,
+    info: &mut Array<i32>,
+    n_u32: u32,
+    ld_u32: u32,
+    stride_u32: u32,
+    batch_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] use_plane: bool,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    if bid >= batch_u32 as usize {
+        terminate!();
+    }
+    let a_off = bid * (stride_u32 as usize);
+    potrf_cta_impl::<F>(
+        a,
+        info,
+        bid,
+        a_off,
+        0usize,
+        n_u32 as usize,
+        ld_u32 as usize,
+        use_plane,
+    );
+}
+
+#[cube(launch_unchecked)]
+fn zero_i32_kernel(out: &mut Array<i32>, n_u32: u32) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    while i < n {
+        out[i] = 0i32;
+        i += stride;
+    }
+}
+
+/// Strided-batched lower-triangular Cholesky factorization ($A_b = L_b L_b^T$) with zero-sync
+/// device-resident per-batch status reporting.
+pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &mut BatchedDenseMatrix<R, F>,
+) -> Result<BatchedCholeskyStatus<R>> {
+    if a.nrows() != a.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrf_strided_batched (matrices must be square)",
+            expected: a.nrows(),
+            actual: a.ncols(),
+        });
+    }
+    let batch = a.batch_count();
+    let n = a.nrows();
+    let info_handle = client.empty(batch.max(1) * size_of::<i32>());
+    if batch == 0 || n == 0 {
+        return Ok(BatchedCholeskyStatus {
+            handle: info_handle,
+            batch_count: batch,
+            _marker: PhantomData,
+        });
+    }
+
+    if n <= 6 || (size_of::<F>() > 4 && n <= 9) {
+        let (cc, cd) = launch_config_1d(batch);
+        unsafe {
+            potrf_batched_small_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.as_array_arg(),
+                ArrayArg::from_raw_parts(info_handle.clone(), batch),
+                n as u32,
+                a.ld() as u32,
+                a.stride() as u32,
+                batch as u32,
+            );
+        }
+    } else if n <= 32 {
+        let (tile, m_per_cta) = if n <= 8 {
+            (8usize, 8usize)
+        } else if n <= 16 {
+            (16usize, 4usize)
+        } else if size_of::<F>() <= 4 {
+            (32usize, 2usize)
+        } else {
+            (32usize, 1usize)
+        };
+        let num_blocks = batch.div_ceil(m_per_cta);
+        let (cc, gx) = grid_2d_blocks(num_blocks);
+        unsafe {
+            potrf_batched_smem_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                CubeDim::new_2d(tile as u32, m_per_cta as u32),
+                a.as_array_arg(),
+                ArrayArg::from_raw_parts(info_handle.clone(), batch),
+                n as u32,
+                a.ld() as u32,
+                a.stride() as u32,
+                batch as u32,
+                gx,
+                tile,
+                m_per_cta,
+            );
+        }
+    } else {
+        // Zero per-batch status flags before calling potrf_cta_impl.
+        let (cc_z, cd_z) = launch_config_1d(batch);
+        unsafe {
+            zero_i32_kernel::launch_unchecked::<R>(
+                client,
+                cc_z,
+                cd_z,
+                ArrayArg::from_raw_parts(info_handle.clone(), batch),
+                batch as u32,
+            );
+        }
+        let use_plane = plane_reduction_dim(client) == Some(POTRF_BLOCK_SIZE as u32);
+        let (cc, gx) = grid_2d_blocks(batch);
+        unsafe {
+            potrf_batched_cta_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                a.as_array_arg(),
+                ArrayArg::from_raw_parts(info_handle.clone(), batch),
+                n as u32,
+                a.ld() as u32,
+                a.stride() as u32,
+                batch as u32,
+                gx,
+                use_plane,
+            );
+        }
+    }
+
+    Ok(BatchedCholeskyStatus {
+        handle: info_handle,
+        batch_count: batch,
+        _marker: PhantomData,
+    })
+}
+
+/// Strided-batched lower-triangular Cholesky factorization, checking all batch status codes on host.
+pub fn potrf_strided_batched<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &mut BatchedDenseMatrix<R, F>,
+) -> Result<()> {
+    let status = potrf_strided_batched_device_status(client, a)?;
+    let infos = status.to_host(client)?;
+    for info in infos {
+        if info > 0 {
+            return Err(LibreSparseError::NotPositiveDefinite {
+                pivot: info as usize,
+            });
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Strided-Batched TRSM & Fused Cholesky Solve (`potrs_strided_batched`)
+// ============================================================================
+
+/// 1-thread-per-(batch, rhs_col) Left TRSM kernel supporting all 8 `Uplo × Transpose × Diag` modes.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn trsm_left_batched_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    b: &mut Array<F>,
+    alpha: F,
+    m_u32: u32,
+    n_u32: u32,
+    lda_u32: u32,
+    ldb_u32: u32,
+    stride_a_u32: u32,
+    stride_b_u32: u32,
+    batch_u32: u32,
+    #[comptime] lower: bool,
+    #[comptime] trans: bool,
+    #[comptime] unit: bool,
+) {
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let total = (batch_u32 as usize) * n;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let sa = stride_a_u32 as usize;
+    let sb = stride_b_u32 as usize;
+
+    // Effective forward vs backward direction:
+    // Lower + NoTrans => forward (0..m)
+    // Upper + Trans   => forward (0..m)
+    // Lower + Trans   => backward (m-1..=0)
+    // Upper + NoTrans => backward (m-1..=0)
+    let forward = comptime!(lower != trans);
+
+    let mut idx = ABSOLUTE_POS;
+    let gstride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let batch = idx / n;
+        let col = idx - batch * n;
+        let a_base = batch * sa;
+        let b_col = batch * sb + col * ldb;
+
+        if comptime!(forward) {
+            let mut i = 0usize;
+            while i < m {
+                let mut sum = alpha * b[b_col + i];
+                let mut k = 0usize;
+                while k < i {
+                    let aik = if comptime!(trans) {
+                        a[a_base + k + i * lda]
+                    } else {
+                        a[a_base + i + k * lda]
+                    };
+                    sum -= aik * b[b_col + k];
+                    k += 1;
+                }
+                if comptime!(!unit) {
+                    sum /= a[a_base + i + i * lda];
+                }
+                b[b_col + i] = sum;
+                i += 1;
+            }
+        } else {
+            let mut step = 0usize;
+            while step < m {
+                let i = m - 1 - step;
+                let mut sum = alpha * b[b_col + i];
+                let mut k = i + 1;
+                while k < m {
+                    let aik = if comptime!(trans) {
+                        a[a_base + k + i * lda]
+                    } else {
+                        a[a_base + i + k * lda]
+                    };
+                    sum -= aik * b[b_col + k];
+                    k += 1;
+                }
+                if comptime!(!unit) {
+                    sum /= a[a_base + i + i * lda];
+                }
+                b[b_col + i] = sum;
+                step += 1;
+            }
+        }
+
+        idx += gstride;
+    }
+}
+
+/// 1-thread-per-(batch, lhs_row) Right TRSM kernel supporting all 8 `Uplo × Transpose × Diag` modes:
+/// `X * op(A) = alpha * B`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn trsm_right_batched_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    b: &mut Array<F>,
+    alpha: F,
+    m_u32: u32,
+    n_u32: u32,
+    lda_u32: u32,
+    ldb_u32: u32,
+    stride_a_u32: u32,
+    stride_b_u32: u32,
+    batch_u32: u32,
+    #[comptime] lower: bool,
+    #[comptime] trans: bool,
+    #[comptime] unit: bool,
+) {
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let total = (batch_u32 as usize) * m;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let sa = stride_a_u32 as usize;
+    let sb = stride_b_u32 as usize;
+
+    // For Right TRSM X * op(A) = alpha * B:
+    // Lower + Trans (X * L^T = B)   => forward j = 0..n
+    // Upper + NoTrans (X * U = B)   => forward j = 0..n
+    // Lower + NoTrans (X * L = B)   => backward j = n-1..=0
+    // Upper + Trans (X * U^T = B)   => backward j = n-1..=0
+    let forward = comptime!(lower == trans);
+
+    let mut idx = ABSOLUTE_POS;
+    let gstride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let batch = idx / m;
+        let row = idx - batch * m;
+        let a_base = batch * sa;
+        let b_row = batch * sb + row;
+
+        if comptime!(forward) {
+            let mut j = 0usize;
+            while j < n {
+                let mut sum = alpha * b[b_row + j * ldb];
+                let mut k = 0usize;
+                while k < j {
+                    let akj = if comptime!(trans) {
+                        a[a_base + j + k * lda]
+                    } else {
+                        a[a_base + k + j * lda]
+                    };
+                    sum -= b[b_row + k * ldb] * akj;
+                    k += 1;
+                }
+                if comptime!(!unit) {
+                    sum /= a[a_base + j + j * lda];
+                }
+                b[b_row + j * ldb] = sum;
+                j += 1;
+            }
+        } else {
+            let mut step = 0usize;
+            while step < n {
+                let j = n - 1 - step;
+                let mut sum = alpha * b[b_row + j * ldb];
+                let mut k = j + 1;
+                while k < n {
+                    let akj = if comptime!(trans) {
+                        a[a_base + j + k * lda]
+                    } else {
+                        a[a_base + k + j * lda]
+                    };
+                    sum -= b[b_row + k * ldb] * akj;
+                    k += 1;
+                }
+                if comptime!(!unit) {
+                    sum /= a[a_base + j + j * lda];
+                }
+                b[b_row + j * ldb] = sum;
+                step += 1;
+            }
+        }
+
+        idx += gstride;
+    }
+}
+
+/// Fused single-launch batched Cholesky solve (`L * L^T * X = B`):
+/// executes forward substitution `L * Y = B` followed immediately by backward substitution
+/// `L^T * X = Y` inside one kernel (halving launch overhead and global traffic for Block-Jacobi!).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn potrs_batched_fused_kernel<F: Float>(
+    l: &Array<F>,
+    b: &mut Array<F>,
+    n_u32: u32,
+    nrhs_u32: u32,
+    ldl_u32: u32,
+    ldb_u32: u32,
+    stride_l_u32: u32,
+    stride_b_u32: u32,
+    batch_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let nrhs = nrhs_u32 as usize;
+    let total = (batch_u32 as usize) * nrhs;
+    let ldl = ldl_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let sl = stride_l_u32 as usize;
+    let sb = stride_b_u32 as usize;
+
+    let mut idx = ABSOLUTE_POS;
+    let gstride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let batch = idx / nrhs;
+        let col = idx - batch * nrhs;
+        let l_base = batch * sl;
+        let b_col = batch * sb + col * ldb;
+
+        // Forward solve: L * y = b.
+        let mut i = 0usize;
+        while i < n {
+            let mut sum = b[b_col + i];
+            let mut k = 0usize;
+            while k < i {
+                sum -= l[l_base + i + k * ldl] * b[b_col + k];
+                k += 1;
+            }
+            b[b_col + i] = sum / l[l_base + i + i * ldl];
+            i += 1;
+        }
+
+        // Backward solve: L^T * x = y.
+        let mut step = 0usize;
+        while step < n {
+            let i = n - 1 - step;
+            let mut sum = b[b_col + i];
+            let mut k = i + 1;
+            while k < n {
+                sum -= l[l_base + k + i * ldl] * b[b_col + k];
+                k += 1;
+            }
+            b[b_col + i] = sum / l[l_base + i + i * ldl];
+            step += 1;
+        }
+
+        idx += gstride;
+    }
+}
+
+/// Fused single-launch out-of-place batched Cholesky vector solve:
+/// given contiguous vector `r` partitioned into `batch_count` blocks of length `n` (plus optional
+/// tail), solves `L_b * L_b^T * z_b = r_b` directly into `z`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn potrs_vec_batched_out_of_place_kernel<F: Float>(
+    l: &Array<F>,
+    r: &Array<F>,
+    z: &mut Array<F>,
+    n_u32: u32,
+    ldl_u32: u32,
+    stride_l_u32: u32,
+    batch_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let ldl = ldl_u32 as usize;
+    let sl = stride_l_u32 as usize;
+    let batch_count = batch_u32 as usize;
+
+    let mut batch = ABSOLUTE_POS;
+    let gstride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while batch < batch_count {
+        let l_base = batch * sl;
+        let v_base = batch * n;
+
+        // Forward solve: L * y = r -> z.
+        let mut i = 0usize;
+        while i < n {
+            let mut sum = r[v_base + i];
+            let mut k = 0usize;
+            while k < i {
+                sum -= l[l_base + i + k * ldl] * z[v_base + k];
+                k += 1;
+            }
+            z[v_base + i] = sum / l[l_base + i + i * ldl];
+            i += 1;
+        }
+
+        // Backward solve: L^T * x = y -> z.
+        let mut step = 0usize;
+        while step < n {
+            let i = n - 1 - step;
+            let mut sum = z[v_base + i];
+            let mut k = i + 1;
+            while k < n {
+                sum -= l[l_base + k + i * ldl] * z[v_base + k];
+                k += 1;
+            }
+            z[v_base + i] = sum / l[l_base + i + i * ldl];
+            step += 1;
+        }
+
+        batch += gstride;
+    }
+}
+
+/// Strided-batched triangular solve (`trsm`):
+/// - `Side::Left`: solves `op(A_b) * X_b = alpha * B_b`
+/// - `Side::Right`: solves `X_b * op(A_b) = alpha * B_b`
+#[allow(clippy::too_many_arguments)]
+pub fn trsm_strided_batched<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    side: Side,
+    uplo: Uplo,
+    trans: Transpose,
+    diag: Diag,
+    alpha: F,
+    a: &BatchedDenseMatrix<R, F>,
+    b: &mut BatchedDenseMatrix<R, F>,
+) -> Result<()> {
+    let batch = a.batch_count();
+    if b.batch_count() != batch {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "trsm_strided_batched batch_count",
+            expected: batch,
+            actual: b.batch_count(),
+        });
+    }
+    let m = b.nrows();
+    let n = b.ncols();
+    let expected_a = match side {
+        Side::Left => m,
+        Side::Right => n,
+    };
+    if a.nrows() != expected_a || a.ncols() != expected_a {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "trsm_strided_batched triangular matrix A size",
+            expected: expected_a,
+            actual: a.nrows(),
+        });
+    }
+    if batch == 0 || m == 0 || n == 0 {
+        return Ok(());
+    }
+
+    let lower = uplo == Uplo::Lower;
+    let is_trans = trans == Transpose::Trans;
+    let unit = diag == Diag::Unit;
+
+    match side {
+        Side::Left => {
+            let total = batch * n;
+            let (cc, cd) = launch_config_1d(total);
+            unsafe {
+                trsm_left_batched_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    a.as_array_arg(),
+                    b.as_array_arg(),
+                    alpha,
+                    m as u32,
+                    n as u32,
+                    a.ld() as u32,
+                    b.ld() as u32,
+                    a.stride() as u32,
+                    b.stride() as u32,
+                    batch as u32,
+                    lower,
+                    is_trans,
+                    unit,
+                );
+            }
+        }
+        Side::Right => {
+            let total = batch * m;
+            let (cc, cd) = launch_config_1d(total);
+            unsafe {
+                trsm_right_batched_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    a.as_array_arg(),
+                    b.as_array_arg(),
+                    alpha,
+                    m as u32,
+                    n as u32,
+                    a.ld() as u32,
+                    b.ld() as u32,
+                    a.stride() as u32,
+                    b.stride() as u32,
+                    batch as u32,
+                    lower,
+                    is_trans,
+                    unit,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cooperative SMEM fused batched Cholesky solve (`L_b * L_b^T * X_b = B_b`) for `n <= 32`.
+///
+/// Loads `L_b` once into bank-conflict-free SMEM with pre-inverted diagonals (`1 / L[i, i]`),
+/// streams strips of `col_tile` RHS columns coalesced into SMEM, and solves all columns in
+/// parallel with zero inner-loop barriers and zero global traffic during triangular substitution.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn potrs_batched_smem_kernel<F: Float>(
+    l: &Array<F>,
+    b: &mut Array<F>,
+    n_u32: u32,
+    nrhs_u32: u32,
+    ldl_u32: u32,
+    ldb_u32: u32,
+    stride_l_u32: u32,
+    stride_b_u32: u32,
+    batch_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] tile: usize,
+    #[comptime] col_tile: usize,
+    #[comptime] m_per_cta: usize,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let n = n_u32 as usize;
+    let nrhs = nrhs_u32 as usize;
+    let ldl = ldl_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let batch = bid * m_per_cta + ty;
+    let valid_b = batch < batch_u32 as usize;
+    let l_base = batch * (stride_l_u32 as usize);
+    let b_base = batch * (stride_b_u32 as usize);
+
+    let sm_stride = comptime!(tile + 1);
+    let l_elems = comptime!(tile * (tile + 1));
+    let b_elems = comptime!(col_tile * (tile + 1));
+    let mut s_l = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_b = SharedMemory::<F>::new(comptime!(m_per_cta * col_tile * (tile + 1)));
+    let l_off = ty * l_elems;
+    let b_off = ty * b_elems;
+
+    // Coalesced load of lower triangle L into SMEM; store reciprocal 1/L[i,i] on the diagonal.
+    if valid_b && tx < n {
+        let mut c = 0usize;
+        while c < tx {
+            s_l[l_off + c * sm_stride + tx] = l[l_base + tx + c * ldl];
+            c += 1;
+        }
+        s_l[l_off + tx * sm_stride + tx] = F::new(1.0) / l[l_base + tx + tx * ldl];
+    }
+
+    let mut c0 = 0usize;
+    while c0 < nrhs {
+        let mut w = nrhs - c0;
+        if w > col_tile {
+            w = col_tile;
+        }
+
+        // Coalesced load of RHS strip B[:, c0..c0+w] into SMEM.
+        if valid_b && tx < n {
+            let mut lc = 0usize;
+            while lc < w {
+                s_b[b_off + lc * sm_stride + tx] = b[b_base + tx + (c0 + lc) * ldb];
+                lc += 1;
+            }
+        }
+        sync_cube();
+
+        // Each thread tx < w solves one full RHS column in SMEM (zero barriers, zero bank conflicts).
+        if valid_b && tx < w {
+            let col_off = b_off + tx * sm_stride;
+
+            // Forward solve: L * y = b.
+            let mut i = 0usize;
+            while i < n {
+                let mut sum = s_b[col_off + i];
+                let mut k = 0usize;
+                while k < i {
+                    let lik = s_l[l_off + k * sm_stride + i];
+                    let yk = s_b[col_off + k];
+                    sum -= lik * yk;
+                    k += 1;
+                }
+                let inv_d = s_l[l_off + i * sm_stride + i];
+                s_b[col_off + i] = sum * inv_d;
+                i += 1;
+            }
+
+            // Backward solve: L^T * x = y.
+            let mut step = 0usize;
+            while step < n {
+                let i = n - 1 - step;
+                let mut sum = s_b[col_off + i];
+                let mut k = i + 1;
+                while k < n {
+                    let lki = s_l[l_off + i * sm_stride + k];
+                    let xk = s_b[col_off + k];
+                    sum -= lki * xk;
+                    k += 1;
+                }
+                let inv_d = s_l[l_off + i * sm_stride + i];
+                s_b[col_off + i] = sum * inv_d;
+                step += 1;
+            }
+        }
+        sync_cube();
+
+        // Coalesced store of solved strip back to B[:, c0..c0+w].
+        if valid_b && tx < n {
+            let mut lc = 0usize;
+            while lc < w {
+                b[b_base + tx + (c0 + lc) * ldb] = s_b[b_off + lc * sm_stride + tx];
+                lc += 1;
+            }
+        }
+        c0 += col_tile;
+        if c0 < nrhs {
+            sync_cube();
+        }
+    }
+}
+
+/// Strided-batched Cholesky solve (`L_b * L_b^T * X_b = B_b`), overwriting `b` in-place.
+pub fn potrs_strided_batched<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    l: &BatchedDenseMatrix<R, F>,
+    b: &mut BatchedDenseMatrix<R, F>,
+) -> Result<()> {
+    let batch = l.batch_count();
+    if b.batch_count() != batch {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrs_strided_batched batch_count",
+            expected: batch,
+            actual: b.batch_count(),
+        });
+    }
+    if l.nrows() != l.ncols() || b.nrows() != l.nrows() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrs_strided_batched matrix dimensions",
+            expected: l.nrows(),
+            actual: b.nrows(),
+        });
+    }
+    let n = l.nrows();
+    let nrhs = b.ncols();
+    if batch == 0 || n == 0 || nrhs == 0 {
+        return Ok(());
+    }
+
+    if n <= 32 && nrhs >= 2 {
+        let (tile, col_tile, m_per_cta) = if n <= 8 {
+            (8usize, 8usize, 8usize)
+        } else if n <= 16 {
+            if size_of::<F>() <= 4 {
+                (16usize, 16usize, 4usize)
+            } else {
+                (16usize, 16usize, 2usize)
+            }
+        } else if size_of::<F>() <= 4 {
+            (32usize, 32usize, 1usize)
+        } else {
+            (32usize, 16usize, 1usize)
+        };
+        let num_blocks = batch.div_ceil(m_per_cta);
+        let (cc, gx) = grid_2d_blocks(num_blocks);
+        unsafe {
+            potrs_batched_smem_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                CubeDim::new_2d(tile as u32, m_per_cta as u32),
+                l.as_array_arg(),
+                b.as_array_arg(),
+                n as u32,
+                nrhs as u32,
+                l.ld() as u32,
+                b.ld() as u32,
+                l.stride() as u32,
+                b.stride() as u32,
+                batch as u32,
+                gx,
+                tile,
+                col_tile,
+                m_per_cta,
+            );
+        }
+    } else {
+        let total = batch * nrhs;
+        let (cc, cd) = launch_config_1d(total);
+        unsafe {
+            potrs_batched_fused_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                l.as_array_arg(),
+                b.as_array_arg(),
+                n as u32,
+                nrhs as u32,
+                l.ld() as u32,
+                b.ld() as u32,
+                l.stride() as u32,
+                b.stride() as u32,
+                batch as u32,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Out-of-place strided-batched Cholesky vector solve on flat concatenated vectors
+/// (`r.len() == z.len() == batch_count * n`): solves `L_b * L_b^T * z_b = r_b` in one launch.
+pub fn potrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    l: &BatchedDenseMatrix<R, F>,
+    r: &DeviceVec<R, F>,
+    z: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    let batch = l.batch_count();
+    let n = l.nrows();
+    if l.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrs_vec_strided_batched L must be square",
+            expected: n,
+            actual: l.ncols(),
+        });
+    }
+    let expected = batch * n;
+    if r.len() != expected || z.len() != expected {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrs_vec_strided_batched vector length",
+            expected,
+            actual: if r.len() != expected { r.len() } else { z.len() },
+        });
+    }
+    if expected == 0 {
+        return Ok(());
+    }
+    let (cc, cd) = launch_config_1d(batch);
+    unsafe {
+        potrs_vec_batched_out_of_place_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            l.as_array_arg(),
+            r.as_array_arg(),
+            z.as_array_arg(),
+            n as u32,
+            l.ld() as u32,
+            l.stride() as u32,
+            batch as u32,
+        );
+    }
+    Ok(())
+}

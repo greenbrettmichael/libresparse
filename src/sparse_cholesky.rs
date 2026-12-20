@@ -433,7 +433,9 @@ fn batched_snode_potrf_kernel<F: Float>(
     let nrows = snode_meta[base + 2] as usize;
     let val_off = snode_meta[base + 3] as usize;
 
-    potrf_cta_impl::<F>(l_values, status, val_off, col_start, ncols, nrows, use_plane);
+    potrf_cta_impl::<F>(
+        l_values, status, 0usize, val_off, col_start, ncols, nrows, use_plane,
+    );
 }
 
 /// Batched 16-row tiled right-looking triangular solve (`L_21 <- L_21 * L_11^{-T}`) across all

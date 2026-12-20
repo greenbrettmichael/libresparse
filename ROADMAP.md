@@ -1,6 +1,6 @@
 # libresparse Roadmap
 
-`libresparse` is structured into three progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing and nonlinear least-squares solvers.
+`libresparse` is structured into four progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing, bundle adjustment, and nonlinear least-squares solvers.
 
 ---
 
@@ -20,7 +20,7 @@ Foundation for device-resident sparse iterative linear algebra with zero per-ite
   - `csr_spmv` ($y \leftarrow \alpha A x + \beta y$) with fixed-order per-row accumulation for bit-reproducibility and BLAS-compliant $\beta = 0$ overwrite semantics.
 - **Preconditioned Conjugate Gradient (`src/pcg.rs`)**
   - `LinearOperator` and `Preconditioner` traits.
-  - `IdentityPreconditioner` and GPU-constructed `JacobiPreconditioner` (plus future block-Jacobi extensions for structured Hessians).
+  - `IdentityPreconditioner` and GPU-constructed `JacobiPreconditioner`.
   - `pcg_solve` with configurable `PcgConfig` (`max_iters`, `rtol`, `atol`, `check_interval`) and `PcgReport`.
 
 ---
@@ -62,3 +62,28 @@ High-performance sparse direct solver and deterministic sparse assembly targetin
 - **GPU Supernodal / Multifrontal Numeric Cholesky (`src/sparse_cholesky.rs`)**
   - `SparseCholesky<R, F>` (`analyze`, `analyze_with_config`, `from_symbolic`, `factorize`, `factorize_device_status`, `solve`, `solve_mat`) with **zero GPU workspace allocations**, **zero float atomics**, and **zero host synchronization** during `factorize_device_status` and `solve`.
   - Hybrid execution: fused shared-memory batched `potrf + trsm`, batched `32×32` SMEM `syrk`, and batched conflict-free extend-add for small supernodes, seamlessly switching to Tier 2 blocked `potrf_submatrix`, `trsm_submatrix`, `syrk_submatrix`, `gemm_submatrix`, and multi-CTA `large_extend_add_kernel` for large frontal matrices.
+
+---
+
+## Tier 4 — Ceres & Iterative Completeness (`cuSPARSE` / `cuBLAS Batched` / Krylov / Mixed-Precision) [Implemented]
+
+Completes the full GPU sparse/dense solver stack required by nonlinear least-squares solvers (Ceres-style bundle adjustment / Levenberg-Marquardt), PDE discretizations, and non-symmetric / indefinite iterative systems:
+
+- **Deterministic GPU CSR Transpose, Transpose SpMV & SpMM (`src/spmm.rs`)**
+  - `csr_transpose` & reusable `CsrTransposePlan` (`analyze`, `transpose`, `update_values`): 1-pass `u32` counting-sort scatter with CTA-bounded shared-memory row lookup + deterministic per-row insertion/heapsort and coalesced single-launch value updates (`update_values`).
+  - `csr_spmv_op` supporting both `Transpose::NoTrans` and `Transpose::Trans`.
+  - `csr_spmm` ($C \leftarrow \alpha \operatorname{op}(A) B + \beta C$) with 4-column register-tiled coalesced kernels reaching >1.1 TFLOP/s (`f32`) / >300 GFLOP/s (`f64`).
+- **Strided-Batched Dense BLAS & LAPACK (`src/batched.rs`)**
+  - `BatchedDenseMatrix<R, F>` + `BatchedCholeskyStatus` for fixed-size batched blocks ($3{\times}3$ points, $6{\times}6$/$9{\times}9$ cameras, $16{\times}16$/$32{\times}32$ Schur blocks).
+  - `gemm_strided_batched`, `syrk_strided_batched`, `potrf_strided_batched`, `potrf_strided_batched_device_status`, `trsm_strided_batched`, `potrs_strided_batched`, and `potrs_vec_strided_batched`, combining zero-barrier register kernels for tiny blocks with bank-conflict-free cooperative shared-memory `potrf`/`potrs` kernels for `n <= 32`.
+- **GPU Sparse & Block Preconditioners (`src/precond.rs`, `src/sptrsv.rs`)**
+  - `Ic0Preconditioner`: wavefront GPU `IC(0)` factorization with precomputed zero-branch inner-product schedules, reciprocal diagonal storage, async `refactorize_unchecked` + host-checked `refactorize`, and division-free `csr_sptrsv_inv_diag` application.
+  - `Ilu0Preconditioner`: combined `L+U` wavefront GPU `ILU(0)` factorization with precomputed zero-branch elimination schedules, async `refactorize_unchecked` / `refactorize`, and division-free upper triangular solve.
+  - `BlockJacobiPreconditioner`: fixed-size GPU diagonal block extraction + batched Cholesky refactorization and single-launch solve.
+- **General, Rectangular & Indefinite Krylov Solvers (`src/krylov.rs`)**
+  - `RectangularOperator` + `CsrTransposePair` (`update_values`) and damped normal-equations `cgnr_solve` for $(J^T J + \operatorname{diag}(d)^2) x = J^T b$ without forming $J^T J$.
+  - `bicgstab_solve` (right-preconditioned BiCGSTAB) and `gmres_solve` (restarted right-preconditioned GMRES($m$) with modified Gram-Schmidt and Givens rotations) for non-symmetric systems.
+  - `minres_solve` (preconditioned Lanczos MINRES) for symmetric indefinite / KKT saddle-point systems.
+- **Mixed-Precision Iterative Refinement & LM Helpers (`src/refinement.rs`, `src/blas1.rs`, `src/dense.rs`, `src/types.rs`)**
+  - `mixed_precision_dense_cholesky_solve`, `mixed_precision_sparse_cholesky_solve`, and `mixed_precision_sparse_cholesky_refine`: `f32` Cholesky factorization paired with `f64` residual evaluation and iterative refinement achieving full `f64` accuracy (`~1e-13`) at `f32` factorization speed (**1.4×–3.5×** speedup over pure `f64`).
+  - Device-resident LM / scaling utilities: `axpby`, `nrm2`, `nrm2_into`, `cast_vec`, `cast_vec_into`, `cast_dense`, `csr_cast_values`, `dense_add_diagonal`, `csr_add_diagonal`, `csr_scale_cols`, and `csr_row_norms_sq`.

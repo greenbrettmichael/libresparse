@@ -1894,3 +1894,211 @@ pub(crate) fn pcg_update_x_r_identity_dot<R: Runtime, F: Float + CubeElement>(
     }
     Ok(())
 }
+
+// ============================================================================
+// Tier 4 BLAS-1 Extensions (axpby, nrm2, mixed-precision cast, LM damping)
+// ============================================================================
+
+#[cube(launch_unchecked)]
+fn axpby_kernel<F: Float + CubeElement, N: Size>(
+    x: &Array<Vector<F, N>>,
+    y: &mut Array<Vector<F, N>>,
+    alpha: F,
+    beta: F,
+    n_vecs: u32,
+    #[comptime] beta_is_zero: bool,
+) {
+    let va = Vector::<F, N>::new(alpha);
+    let vb = Vector::<F, N>::new(beta);
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
+    while i < limit {
+        if comptime!(beta_is_zero) {
+            y[i] = va * x[i];
+        } else {
+            y[i] = va * x[i] + vb * y[i];
+        }
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn scalar_sqrt_kernel<F: Float>(x: &mut Array<F>) {
+    if ABSOLUTE_POS == 0 {
+        x[0] = F::sqrt(x[0]);
+    }
+}
+
+#[cube(launch_unchecked)]
+fn cast_vec_kernel<Src: Float, Dst: Float>(src: &Array<Src>, dst: &mut Array<Dst>, n_u32: u32) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_u32 as usize;
+    while i < limit {
+        dst[i] = Dst::cast_from(src[i]);
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn add_diag_sq_mul_kernel<F: Float, N: Size>(
+    d: &Array<Vector<F, N>>,
+    x: &Array<Vector<F, N>>,
+    y: &mut Array<Vector<F, N>>,
+    n_vecs: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n_vecs as usize;
+    while i < limit {
+        let di = d[i];
+        y[i] = y[i] + di * di * x[i];
+        i += stride;
+    }
+}
+
+/// General linear combination: `y <- alpha * x + beta * y` with BLAS `beta == 0` overwrite semantics.
+pub fn axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    alpha: F,
+    x: &DeviceVec<R, F>,
+    beta: F,
+    y: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    if x.len() != y.len() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "axpby",
+            expected: y.len(),
+            actual: x.len(),
+        });
+    }
+    if x.is_empty() {
+        return Ok(());
+    }
+    let vec_size = best_vector_size::<F>(x.len());
+    let n_vecs = x.len() / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    let beta_is_zero = beta == <F as num_traits::Zero>::zero();
+    unsafe {
+        axpby_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            x.as_array_arg(),
+            y.as_array_arg(),
+            alpha,
+            beta,
+            n_vecs as u32,
+            beta_is_zero,
+        );
+    }
+    Ok(())
+}
+
+/// Euclidean 2-norm written into a device scalar: `out <- ||x||_2`.
+pub fn nrm2_into<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    x: &DeviceVec<R, F>,
+    out: &mut DeviceScalar<R, F>,
+) -> Result<()> {
+    dot_into(client, x, x, out)?;
+    unsafe {
+        scalar_sqrt_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            out.as_array_arg(),
+        );
+    }
+    Ok(())
+}
+
+/// Euclidean 2-norm returned on host: `||x||_2`.
+pub fn nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    x: &DeviceVec<R, F>,
+) -> Result<F> {
+    if x.is_empty() {
+        return Ok(<F as num_traits::Zero>::zero());
+    }
+    let d = dot(client, x, x)?.to_host(client)?;
+    Ok(<F as num_traits::Float>::sqrt(d))
+}
+
+/// Cast a device vector elementwise from `Src` to `Dst` (e.g., `f64 <-> f32`) into `dst`.
+pub fn cast_vec_into<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    src: &DeviceVec<R, Src>,
+    dst: &mut DeviceVec<R, Dst>,
+) -> Result<()> {
+    if src.len() != dst.len() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "cast_vec_into",
+            expected: dst.len(),
+            actual: src.len(),
+        });
+    }
+    if src.is_empty() {
+        return Ok(());
+    }
+    let (cc, cd) = launch_config_1d(src.len());
+    unsafe {
+        cast_vec_kernel::launch_unchecked::<Src, Dst, R>(
+            client,
+            cc,
+            cd,
+            src.as_array_arg(),
+            dst.as_array_arg(),
+            src.len() as u32,
+        );
+    }
+    Ok(())
+}
+
+/// Allocate and return a device vector cast elementwise from `Src` to `Dst` (e.g., `f64 <-> f32`).
+pub fn cast_vec<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    src: &DeviceVec<R, Src>,
+) -> DeviceVec<R, Dst> {
+    let mut dst = DeviceVec::<R, Dst>::uninit(client, src.len());
+    let _ = cast_vec_into(client, src, &mut dst);
+    dst
+}
+
+/// Add diagonal squared damping term: `y[i] <- y[i] + d[i]^2 * x[i]`.
+pub fn add_diag_sq_mul<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    d: &DeviceVec<R, F>,
+    x: &DeviceVec<R, F>,
+    y: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    if d.len() != x.len() || x.len() != y.len() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "add_diag_sq_mul",
+            expected: y.len(),
+            actual: d.len().min(x.len()),
+        });
+    }
+    if x.is_empty() {
+        return Ok(());
+    }
+    let vec_size = best_vector_size::<F>(x.len());
+    let n_vecs = x.len() / vec_size;
+    let (cc, cd) = launch_config_1d(n_vecs);
+    unsafe {
+        add_diag_sq_mul_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            vec_size,
+            d.as_array_arg(),
+            x.as_array_arg(),
+            y.as_array_arg(),
+            n_vecs as u32,
+        );
+    }
+    Ok(())
+}
+

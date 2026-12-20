@@ -383,3 +383,157 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
 
     Ok(())
 }
+
+#[cube]
+fn solve_sptrsv_row_inv_diag<F: Float>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    inv_diag: &Array<F>,
+    b: &Array<F>,
+    x: &mut Array<F>,
+    row: usize,
+    #[comptime] is_lower: bool,
+) {
+    let row_i32 = row as i32;
+    let start = row_ptr[row] as usize;
+    let end = row_ptr[row + 1] as usize;
+
+    let mut sum = b[row];
+    let mut idx = start;
+    while idx < end {
+        let col_i32 = col_ind[idx];
+        if comptime!(is_lower) {
+            if col_i32 < row_i32 {
+                sum -= values[idx] * x[col_i32 as usize];
+            }
+        } else if col_i32 > row_i32 {
+            sum -= values[idx] * x[col_i32 as usize];
+        }
+        idx += 1;
+    }
+    x[row] = sum * inv_diag[row];
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn csr_sptrsv_fused_inv_diag_kernel<F: Float>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    inv_diag: &Array<F>,
+    level_rows: &Array<i32>,
+    level_offsets: &Array<u32>,
+    b: &Array<F>,
+    x: &mut Array<F>,
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] is_lower: bool,
+) {
+    let tid0 = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+
+        let mut k = tid0;
+        while k < count {
+            let row = level_rows[start + k] as usize;
+            solve_sptrsv_row_inv_diag(row_ptr, col_ind, values, inv_diag, b, x, row, is_lower);
+            k += stride;
+        }
+        sync_storage();
+        lvl += 1;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn csr_sptrsv_level_inv_diag_kernel<F: Float>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    inv_diag: &Array<F>,
+    level_rows: &Array<i32>,
+    b: &Array<F>,
+    x: &mut Array<F>,
+    level_start_u32: u32,
+    level_count_u32: u32,
+    #[comptime] is_lower: bool,
+) {
+    let mut tid = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let level_start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+
+    while tid < count {
+        let row = level_rows[level_start + tid] as usize;
+        solve_sptrsv_row_inv_diag(row_ptr, col_ind, values, inv_diag, b, x, row, is_lower);
+        tid += stride;
+    }
+}
+
+/// Division-free SpTRSV using a precomputed reciprocal diagonal vector `inv_diag[i] = 1 / T[i, i]`.
+pub(crate) fn csr_sptrsv_inv_diag<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &CsrMatrix<R, F>,
+    analysis: &CsrTriangularAnalysis<R>,
+    inv_diag: &Handle,
+    b: &DeviceVec<R, F>,
+    x: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    let n = analysis.dim();
+    if n == 0 {
+        return Ok(());
+    }
+    let is_lower = analysis.uplo() == Uplo::Lower;
+    let offsets_len = analysis.num_levels + 1;
+
+    for &group in &analysis.groups {
+        match group {
+            WavefrontGroup::Fused { lvl_start, lvl_end } => unsafe {
+                csr_sptrsv_fused_inv_diag_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(WORKGROUP_SIZE),
+                    a.row_ptr_arg(),
+                    a.col_ind_arg(),
+                    a.values_arg(),
+                    ArrayArg::from_raw_parts(inv_diag.clone(), n),
+                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
+                    ArrayArg::from_raw_parts(analysis.level_offsets_dev.clone(), offsets_len),
+                    b.as_array_arg(),
+                    x.as_array_arg(),
+                    lvl_start as u32,
+                    lvl_end as u32,
+                    is_lower,
+                );
+            },
+            WavefrontGroup::Wide { start, count } => {
+                let (cc, cd) = launch_config_1d(count);
+                unsafe {
+                    csr_sptrsv_level_inv_diag_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc,
+                        cd,
+                        a.row_ptr_arg(),
+                        a.col_ind_arg(),
+                        a.values_arg(),
+                        ArrayArg::from_raw_parts(inv_diag.clone(), n),
+                        ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
+                        b.as_array_arg(),
+                        x.as_array_arg(),
+                        start as u32,
+                        count as u32,
+                        is_lower,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

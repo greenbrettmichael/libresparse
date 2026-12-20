@@ -20,7 +20,7 @@ const SCAN_BLOCK: usize = 256;
 /// Compute a 2D CubeCount `(gx, gy, 1)` covering `num_blocks` logical blocks while staying strictly
 /// below WebGPU's 65,535 per-dimension dispatch limit.
 #[inline]
-fn grid_2d_for_blocks(num_blocks: usize) -> (CubeCount, u32) {
+pub(crate) fn grid_2d_for_blocks(num_blocks: usize) -> (CubeCount, u32) {
     let nb = num_blocks.max(1);
     let max_x = MAX_GRID_BLOCKS as usize;
     if nb <= max_x {
@@ -607,7 +607,7 @@ fn read_total_unique_kernel(
 }
 
 #[inline]
-fn bits_needed(max_exclusive: usize) -> u32 {
+pub(crate) fn bits_needed(max_exclusive: usize) -> u32 {
     if max_exclusive <= 1 {
         4
     } else {

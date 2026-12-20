@@ -212,6 +212,16 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
         Self::fill(client, len, F::new(0.0))
     }
 
+    /// Wrap an existing device handle as a `DeviceVec` of length `len` (zero allocation).
+    #[inline]
+    pub(crate) fn from_handle(handle: Handle, len: usize) -> Self {
+        Self {
+            handle,
+            len,
+            _marker: PhantomData,
+        }
+    }
+
     /// Copy the device vector contents back to a host `Vec<F>`.
     pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
         if self.len == 0 {
@@ -614,4 +624,281 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
         }
         Ok(())
     }
+
+    /// Replace the non-zero values buffer directly from a device-resident vector (zero host copy).
+    pub fn update_values_device(
+        &mut self,
+        client: &ComputeClient<R>,
+        values: &DeviceVec<R, F>,
+    ) -> Result<()> {
+        if values.len() != self.nnz {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "CsrMatrix::update_values_device",
+                expected: self.nnz,
+                actual: values.len(),
+            });
+        }
+        if self.nnz > 0 {
+            let mut dst = DeviceVec::<R, F>::uninit(client, self.nnz);
+            dst.copy_from(client, values)?;
+            self.values = dst.handle;
+        }
+        Ok(())
+    }
 }
+
+#[cube(launch_unchecked)]
+fn csr_add_diag_scalar_kernel<F: Float + CubeElement>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &mut Array<F>,
+    lambda: F,
+    nrows_u32: u32,
+) {
+    let mut row = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nrows = nrows_u32 as usize;
+    while row < nrows {
+        let start = row_ptr[row] as usize;
+        let end = row_ptr[row + 1] as usize;
+        let target = row as i32;
+        let mut idx = start;
+        while idx < end {
+            if col_ind[idx] == target {
+                values[idx] += lambda;
+            }
+            idx += 1;
+        }
+        row += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn csr_add_diag_vec_kernel<F: Float + CubeElement>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &mut Array<F>,
+    diag: &Array<F>,
+    lambda: F,
+    nrows_u32: u32,
+) {
+    let mut row = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nrows = nrows_u32 as usize;
+    while row < nrows {
+        let start = row_ptr[row] as usize;
+        let end = row_ptr[row + 1] as usize;
+        let target = row as i32;
+        let shift = lambda * diag[row];
+        let mut idx = start;
+        while idx < end {
+            if col_ind[idx] == target {
+                values[idx] += shift;
+            }
+            idx += 1;
+        }
+        row += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn csr_scale_cols_kernel<F: Float>(
+    col_ind: &Array<i32>,
+    values: &mut Array<F>,
+    scales: &Array<F>,
+    nnz_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nnz = nnz_u32 as usize;
+    while idx < nnz {
+        let c = col_ind[idx] as usize;
+        values[idx] *= scales[c];
+        idx += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn csr_row_norms_sq_kernel<F: Float>(
+    row_ptr: &Array<i32>,
+    values: &Array<F>,
+    out: &mut Array<F>,
+    nrows_u32: u32,
+) {
+    let mut row = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nrows = nrows_u32 as usize;
+    while row < nrows {
+        let start = row_ptr[row] as usize;
+        let end = row_ptr[row + 1] as usize;
+        let mut acc = F::new(0.0);
+        let mut idx = start;
+        while idx < end {
+            let v = values[idx];
+            acc += v * v;
+            idx += 1;
+        }
+        out[row] = acc;
+        row += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn csr_cast_values_kernel<Src: Float, Dst: Float>(
+    src: &Array<Src>,
+    dst: &mut Array<Dst>,
+    nnz_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nnz = nnz_u32 as usize;
+    while idx < nnz {
+        dst[idx] = Dst::cast_from(src[idx]);
+        idx += stride;
+    }
+}
+
+/// Add a diagonal damping shift in-place on device to existing diagonal entries of a square CSR
+/// matrix: `A[i, i] <- A[i, i] + lambda * diag[i]` (or `A[i, i] + lambda` when `diag` is `None`).
+pub fn csr_add_diagonal<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &mut CsrMatrix<R, F>,
+    lambda: F,
+    diag: Option<&DeviceVec<R, F>>,
+) -> Result<()> {
+    if a.nrows() != a.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "csr_add_diagonal (matrix must be square)",
+            expected: a.nrows(),
+            actual: a.ncols(),
+        });
+    }
+    let n = a.nrows();
+    if let Some(d) = diag {
+        if d.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "csr_add_diagonal",
+                expected: n,
+                actual: d.len(),
+            });
+        }
+        if n > 0 && a.nnz() > 0 {
+            let (cc, cd) = launch_config_1d(n);
+            unsafe {
+                csr_add_diag_vec_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    a.row_ptr_arg(),
+                    a.col_ind_arg(),
+                    a.values_arg(),
+                    d.as_array_arg(),
+                    lambda,
+                    n as u32,
+                );
+            }
+        }
+    } else if n > 0 && a.nnz() > 0 {
+        let (cc, cd) = launch_config_1d(n);
+        unsafe {
+            csr_add_diag_scalar_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.row_ptr_arg(),
+                a.col_ind_arg(),
+                a.values_arg(),
+                lambda,
+                n as u32,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Right-scale columns of a CSR matrix in-place on device: `A[i, j] <- A[i, j] * scales[j]`.
+pub fn csr_scale_cols<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &mut CsrMatrix<R, F>,
+    scales: &DeviceVec<R, F>,
+) -> Result<()> {
+    if scales.len() != a.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "csr_scale_cols",
+            expected: a.ncols(),
+            actual: scales.len(),
+        });
+    }
+    if a.nnz() > 0 {
+        let (cc, cd) = launch_config_1d(a.nnz());
+        unsafe {
+            csr_scale_cols_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.col_ind_arg(),
+                a.values_arg(),
+                scales.as_array_arg(),
+                a.nnz() as u32,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Compute squared Euclidean norm of every row of `a` on device: `out[i] = sum_j A[i, j]^2`.
+///
+/// Calling this on `A^T` produces exact squared column norms of `A` with zero atomics.
+pub fn csr_row_norms_sq<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &CsrMatrix<R, F>,
+) -> DeviceVec<R, F> {
+    let out = DeviceVec::<R, F>::uninit(client, a.nrows());
+    if a.nrows() > 0 {
+        let (cc, cd) = launch_config_1d(a.nrows());
+        unsafe {
+            csr_row_norms_sq_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.row_ptr_arg(),
+                a.values_arg(),
+                out.as_array_arg(),
+                a.nrows() as u32,
+            );
+        }
+    }
+    out
+}
+
+/// Cast CSR matrix values from `Src` to `Dst` (e.g., `f64 -> f32`) on device, sharing the
+/// validated `row_ptr` and `col_ind` buffers with zero index copy.
+pub fn csr_cast_values<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &CsrMatrix<R, Src>,
+) -> CsrMatrix<R, Dst> {
+    let nnz = a.nnz();
+    let dst_vals = client.empty(nnz.max(1) * size_of::<Dst>());
+    if nnz > 0 {
+        let (cc, cd) = launch_config_1d(nnz);
+        unsafe {
+            csr_cast_values_kernel::launch_unchecked::<Src, Dst, R>(
+                client,
+                cc,
+                cd,
+                a.values_arg(),
+                ArrayArg::from_raw_parts(dst_vals.clone(), nnz),
+                nnz as u32,
+            );
+        }
+    }
+    CsrMatrix::from_raw_parts_unchecked(
+        a.nrows(),
+        a.ncols(),
+        nnz,
+        a.row_ptr_handle().clone(),
+        a.col_ind_handle().clone(),
+        dst_vals,
+    )
+}
+

@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tier 1, Tier 2 & Tier 3 Complete
+## Current Status: Tier 1, Tier 2, Tier 3 & Tier 4 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Device-resident containers**: `DeviceVec<R, F>`, `DeviceScalar<R, F>`, and validated 0-based `CsrMatrix<R, F>`.
@@ -25,7 +25,14 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **CPU Symbolic Analysis & AMD Ordering**: Quotient-graph Approximate Minimum Degree (`Ordering::Amd`), `Ordering::Natural`, and `Ordering::Custom`, Liu elimination tree, post-ordering, Gilbert–Ng–Peyton exact column counts, relaxed supernode amalgamation (`SupernodeConfig`), static contribution-block liveness workspace packing, conflict-free child-rank extend-add batches, and deterministic forward-solve gather tables (`SymbolicCholesky`).
 - **GPU Supernodal / Multifrontal Sparse Cholesky**: `SparseCholesky<R, F>` (`analyze`, `factorize`, `factorize_device_status`, `solve`, `solve_mat`) with **zero GPU workspace allocations**, **zero float atomics**, and **zero host sync** during numeric refactorization and solve — combining batched shared-memory small-supernode kernels with Tier 2 BLAS-3 large-front updates.
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all three tiers.
+### Tier 4 — Ceres & Iterative Completeness (`cuSPARSE` / `cuBLAS Batched` / Krylov / Mixed-Precision)
+- **GPU CSR Transpose, Transpose SpMV & SpMM**: Deterministic `csr_transpose`, reusable `CsrTransposePlan` (`update_values` in a single coalesced launch), `csr_spmv_op`, and 4-column register-tiled `csr_spmm` (**3.1×–5.8× faster than `cusparseSpMM` in `f64`**, **>1.1 TFLOP/s in `f32`**).
+- **Strided-Batched Dense BLAS & LAPACK**: `BatchedDenseMatrix<R, F>`, `gemm_strided_batched`, `syrk_strided_batched`, `potrf_strided_batched` / `potrf_strided_batched_device_status`, `trsm_strided_batched`, `potrs_strided_batched`, and `potrs_vec_strided_batched` (zero-barrier tiny kernels + bank-conflict-free cooperative SMEM kernels up to `32×32`, beating `cuBLAS`/`cuSOLVER` by **1.2×–6.0×**).
+- **GPU Sparse & Block Preconditioners**: Precomputed zero-branch wavefront `Ic0Preconditioner` and `Ilu0Preconditioner` with reciprocal-diagonal division-free SpTRSV and async `refactorize_unchecked` (beating `cusparseCsric02`/`cusparseCsrilu02` + `cusparseSpSV` across both `f64` and `f32`), plus `BlockJacobiPreconditioner`.
+- **General, Rectangular & Indefinite Krylov Solvers**: Damped normal-equations `cgnr_solve` (`RectangularOperator` + `CsrTransposePair`), right-preconditioned `bicgstab_solve` and restarted `gmres_solve`, and symmetric indefinite `minres_solve`.
+- **Mixed-Precision Iterative Refinement & LM Helpers**: `mixed_precision_dense_cholesky_solve` (**2.3×–3.5× speedup** over pure `f64` to `~1e-13` residual), `mixed_precision_sparse_cholesky_solve` (**1.3×–1.7× speedup**), plus `axpby`, `nrm2`, `cast_vec`, `cast_dense`, `csr_cast_values`, `dense_add_diagonal`, `csr_add_diagonal`, `csr_scale_cols`, and `csr_row_norms_sq`.
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all four tiers.
 
 ## Feature Flags
 
@@ -174,7 +181,7 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `syrk` (`f32`, 2048×2048, Lower) | 388.4 µs (22.1 TFLOP/s) | 415.1 µs (20.7 TFLOP/s) | 517.6 µs (16.6 TFLOP/s) | **0.94×** |
 | `trsm` (`f64`, 512, `nrhs=64`) | 620.2 µs | **145.1 µs** | **271.6 µs** | **4.27×** |
 | `trsm` (`f64`, 1024, `nrhs=64`) | 1.41 ms | **0.38 ms** | **0.56 ms** | **3.71×** |
-| `potrf` (`f64`, 1024×1024) | 3.49 ms | **2.93 ms** | 3.60 ms | **1.19×** |
+| `potrf` (`f64`, 1024×1024) | 3.49 ms | **2.33 ms** | **3.26 ms** | **1.50×** |
 | `potrs` (`f64`, 1024, `nrhs=64`) | 2.81 ms | **0.73 ms** | **1.03 ms** | **3.85×** |
 | `potrs` (`f32`, 1024, `nrhs=64`) | 366.7 µs | 382.2 µs | 492.3 µs | **0.96×** |
 | `geqrf` (`f64`, 512×512) | 4.48 ms | 4.50 ms | 5.05 ms | **1.00×** |
@@ -187,14 +194,30 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | --- | ---: | ---: | ---: | ---: |
 | `radix_sort_u32_pairs` (4M keys) | — | **1.999 ms (2.00 B/s)** | **2.217 ms (1.80 B/s)** | — |
 | `coo_to_csr` (`f32`, 898K COO, 2× dup) | — | **0.549 ms (1.64 B/s)** | **0.896 ms (1.00 B/s)** | — |
-| `csr_sptrsv` (`f64`, 200×200, 399 lvls) | 1.148 ms | 1.419 ms | 2.657 ms | **0.81×** |
+| `csr_sptrsv` (`f64`, 200×200, 399 lvls) | 1.148 ms | **0.872 ms** | **0.971 ms** | **1.32×** |
 | `SparseCholesky` Symbolic (`150×150`, AMD) | 255.10 ms | **27.31 ms** | **30.14 ms** | **9.34×** |
-| `SparseCholesky` Factor (`f32`, `100×100`) | 2.436 ms | **2.241 ms** | 2.791 ms | **1.09×** |
-| `SparseCholesky` Factor (`f32`, `150×150`) | 5.351 ms | **4.735 ms** | 5.833 ms | **1.13×** |
-| `SparseCholesky` Solve (`f64`, `100×100`, 1 RHS) | 2.744 ms | **1.511 ms** | **1.562 ms** | **1.82×** |
+| `SparseCholesky` Factor (`f64`, `150×150`) | 6.372 ms | **4.404 ms** | **5.806 ms** | **1.45×** |
+| `SparseCholesky` Factor (`f32`, `150×150`) | 5.351 ms | **1.569 ms** | **2.135 ms** | **3.41×** |
 | `SparseCholesky` Solve (`f64`, `150×150`, 1 RHS) | 4.467 ms | **3.041 ms** | **3.199 ms** | **1.47×** |
-| `SparseCholesky` Solve (`f32`, `100×100`, 1 RHS) | 2.149 ms | **0.660 ms** | **0.748 ms** | **3.26×** |
 | `SparseCholesky` Solve (`f32`, `150×150`, 1 RHS) | 3.644 ms | **1.308 ms** | **1.568 ms** | **2.79×** |
+
+### Tier 4 (`cuSPARSE` / `cuBLAS Batched` / `IC(0)` & `ILU(0)` / Mixed-Precision)
+
+| Workload | Native cuSPARSE / cuBLAS / cuSOLVER | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `csr_transpose` (`f64`, 200×200, 199K nnz) | 0.079 ms | **0.053 ms** (`0.005 ms` plan) | 0.104 ms | **1.49×** |
+| `csr_spmm` (`f64`, 200×200 × 64) | 0.459 ms | **0.083 ms (306 GF/s)** | **0.113 ms (226 GF/s)** | **5.53×** |
+| `csr_spmm` (`f32`, 200×200 × 64) | 0.060 ms | **0.023 ms (1.12 TF/s)** | **0.041 ms (630 GF/s)** | **2.61×** |
+| `gemm_strided_batched` (`f64`, 4096 × 9×9) | 105.0 µs | **18.1 µs (331 GF/s)** | **35.4 µs (169 GF/s)** | **5.80×** |
+| `gemm_strided_batched` (`f32`, 4096 × 16×16) | 34.3 µs | **19.7 µs (1.71 TF/s)** | **33.7 µs (996 GF/s)** | **1.74×** |
+| `potrf_strided_batched` (`f64`, 4096 × 9×9) | 121.8 µs | **50.5 µs** | **108.2 µs** | **2.41×** |
+| `potrs_strided_batched` (`f64`, 4096 × 16×16) | 493.0 µs | **91.8 µs (366 GF/s)** | **140.7 µs (239 GF/s)** | **5.37×** |
+| `potrs_strided_batched` (`f32`, 4096 × 16×16) | 80.1 µs | **29.6 µs (1.13 TF/s)** | **71.0 µs (473 GF/s)** | **2.71×** |
+| `IC(0)` Factor / Apply (`f64`, 200×200) | 1.076 ms / 1.740 ms | **0.835 ms / 1.191 ms** | 1.299 ms / **1.132 ms** | **1.29× / 1.46×** |
+| `IC(0)-PCG` End-to-End (`f64`, 200×200) | 98.97 ms | **56.92 ms** | **70.13 ms** | **1.74×** |
+| `ILU(0)` Factor / Apply (`f64`, 200×200) | 0.912 ms / 1.739 ms | **0.738 ms / 0.871 ms** | 0.919 ms / **1.297 ms** | **1.24× / 2.00×** |
+| Mixed-Precision Dense Cholesky (`n=2048`) | 11.78 ms (pure `f64`) | **3.38 ms** (`3.1e-13`, 1 it) | **3.31 ms** (`3.8e-14`, 1 it) | **3.49×** |
+| Mixed-Precision Sparse Cholesky (`150×150`) | 9.95 ms (pure `f64`) | **6.25 ms** (`1.6e-13`, 1 it) | **6.29 ms** (`1.5e-13`, 1 it) | **1.59×** |
 
 ## Running Tests & Benchmarks
 
@@ -226,6 +249,11 @@ g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -L"$CUDA_
   benches/tier3_cuda_baseline.cpp -lcudart -lcusparse -lcusolver \
   -o target/tier3_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier3_cuda_baseline
+
+g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -L"$CUDA_PATH/lib64" \
+  benches/tier4_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver \
+  -o target/tier4_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier4_cuda_baseline
 ```
 
 ## License

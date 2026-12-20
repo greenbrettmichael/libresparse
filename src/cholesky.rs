@@ -90,6 +90,7 @@ impl<R: Runtime> CholeskyStatus<R> {
 pub(crate) fn potrf_cta_impl<F: Float>(
     a: &mut Array<F>,
     info: &mut Array<i32>,
+    info_off: usize,
     a_off: usize,
     global_col_base: usize,
     n: usize,
@@ -102,7 +103,7 @@ pub(crate) fn potrf_cta_impl<F: Float>(
 
     let mut s_flag = SharedMemory::<i32>::new(1usize);
     if tid == 0 {
-        s_flag[0] = info[0];
+        s_flag[0] = info[info_off];
     }
     sync_cube();
     if s_flag[0] != 0 {
@@ -152,7 +153,7 @@ pub(crate) fn potrf_cta_impl<F: Float>(
                     s[k * POTRF_SMEM_STRIDE + k] = r;
                     s_inv[0] = F::new(1.0) / r;
                 } else {
-                    info[0] = (global_col_base + j0 + k + 1) as i32;
+                    info[info_off] = (global_col_base + j0 + k + 1) as i32;
                     s_flag[0] = 1;
                 }
             }
@@ -713,6 +714,7 @@ fn potrf_single_cta_kernel<F: Float>(
     potrf_cta_impl(
         a,
         info,
+        0usize,
         a_offset as usize,
         global_col_base as usize,
         n_u32 as usize,

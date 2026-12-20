@@ -24,45 +24,87 @@
 //! - Pure-Rust CPU symbolic analysis & AMD fill-reducing ordering: [`Ordering`], [`SupernodeConfig`],
 //!   [`SymbolicCholesky`], [`amd_order`]
 //! - GPU supernodal / multifrontal sparse direct SPD Cholesky solver: [`SparseCholesky`]
+//!
+//! ## Tier 4 — Ceres & Iterative Completeness
+//! - GPU CSR transpose, transpose SpMV & SpMM: [`csr_transpose`], [`CsrTransposePlan`],
+//!   [`csr_spmv_op`], [`csr_spmm`]
+//! - Strided-batched dense BLAS & LAPACK: [`BatchedDenseMatrix`], [`BatchedCholeskyStatus`],
+//!   [`gemm_strided_batched`], [`syrk_strided_batched`], [`potrf_strided_batched`],
+//!   [`potrf_strided_batched_device_status`], [`trsm_strided_batched`],
+//!   [`potrs_strided_batched`], [`potrs_vec_strided_batched`]
+//! - GPU preconditioners: [`Ic0Preconditioner`], [`Ilu0Preconditioner`],
+//!   [`BlockJacobiPreconditioner`]
+//! - Krylov solvers: [`RectangularOperator`], [`CsrTransposePair`], [`KrylovConfig`],
+//!   [`GmresConfig`], [`KrylovReport`], [`cgnr_solve`], [`bicgstab_solve`], [`gmres_solve`],
+//!   [`minres_solve`]
+//! - Mixed-precision iterative refinement & LM device helpers: [`RefinementConfig`],
+//!   [`RefinementReport`], [`mixed_precision_dense_cholesky_solve`],
+//!   [`mixed_precision_sparse_cholesky_solve`], [`mixed_precision_sparse_cholesky_refine`],
+//!   [`cast_vec`], [`cast_vec_into`], [`cast_dense`], [`csr_cast_values`],
+//!   [`dense_add_diagonal`], [`csr_add_diagonal`], [`csr_scale_cols`], [`csr_row_norms_sq`],
+//!   [`axpby`], [`nrm2`], [`nrm2_into`]
 
+pub mod batched;
 pub mod blas1;
 pub mod blas2;
 pub mod blas3;
 pub mod cholesky;
 pub mod dense;
 pub mod error;
+pub mod krylov;
 pub mod pcg;
+pub mod precond;
 pub mod qr;
 pub mod radix_sort;
+pub mod refinement;
 pub mod sparse_cholesky;
+pub mod spmm;
 pub mod spmv;
 pub mod sptrsv;
 pub mod symbolic;
 pub mod types;
 
+pub use batched::{
+    BatchedCholeskyStatus, BatchedDenseMatrix, gemm_strided_batched, potrf_strided_batched,
+    potrf_strided_batched_device_status, potrs_strided_batched, potrs_vec_strided_batched,
+    syrk_strided_batched, trsm_strided_batched,
+};
 pub use blas1::{
-    DotScratch, axpy, axpy_device, compute_alpha, compute_beta, dot, dot_into,
-    dot_into_with_scratch, hadamard_mul, iamax, inf_norm, inf_norm_into, pcg_update_p,
-    pcg_update_x_r, scal, scal_device,
+    DotScratch, add_diag_sq_mul, axpby, axpy, axpy_device, cast_vec, cast_vec_into, compute_alpha,
+    compute_beta, dot, dot_into, dot_into_with_scratch, hadamard_mul, iamax, inf_norm,
+    inf_norm_into, nrm2, nrm2_into, pcg_update_p, pcg_update_x_r, scal, scal_device,
 };
 pub use blas2::{gemv, trsv};
 pub use blas3::{gemm, syrk, trsm};
 pub use cholesky::{CholeskyStatus, potrf, potrf_device_status, potrs, potrs_vec};
-pub use dense::{DenseMatrix, Diag, Side, Transpose, Uplo};
+pub use dense::{DenseMatrix, Diag, Side, Transpose, Uplo, cast_dense, dense_add_diagonal};
 pub use error::{LibreSparseError, Result};
+pub use krylov::{
+    CsrTransposePair, GmresConfig, KrylovConfig, KrylovReport, RectangularOperator, bicgstab_solve,
+    cgnr_solve, gmres_solve, minres_solve,
+};
 pub use pcg::{
     IdentityPreconditioner, JacobiPreconditioner, LinearOperator, PcgConfig, PcgReport,
     Preconditioner, pcg_solve,
 };
+pub use precond::{BlockJacobiPreconditioner, Ic0Preconditioner, Ilu0Preconditioner};
 pub use qr::{geqrf, ormqr, ormqr_vec, qr_solve, qr_solve_mat};
 pub use radix_sort::{
     coo_to_csr, coo_to_csr_device, radix_sort_u32_pairs, radix_sort_u32_pairs_device,
 };
+pub use refinement::{
+    RefinementConfig, RefinementReport, mixed_precision_dense_cholesky_solve,
+    mixed_precision_sparse_cholesky_refine, mixed_precision_sparse_cholesky_solve,
+};
 pub use sparse_cholesky::SparseCholesky;
+pub use spmm::{CsrTransposePlan, csr_spmm, csr_spmv_op, csr_transpose};
 pub use spmv::csr_spmv;
 pub use sptrsv::{CsrTriangularAnalysis, csr_sptrsv};
 pub use symbolic::{Ordering, SupernodeConfig, SymbolicCholesky, amd_order};
-pub use types::{CsrMatrix, DeviceScalar, DeviceVec};
+pub use types::{
+    CsrMatrix, DeviceScalar, DeviceVec, csr_add_diagonal, csr_cast_values, csr_row_norms_sq,
+    csr_scale_cols,
+};
 
 /// Re-export `cubecl` so downstream users can reference runtimes, clients, and numeric traits.
 pub use cubecl;

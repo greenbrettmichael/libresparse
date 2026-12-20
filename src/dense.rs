@@ -229,6 +229,19 @@ impl<R: Runtime, F: Float> DenseMatrix<R, F> {
         self.ld
     }
 
+    /// Zero-copy view of the first `k` columns (`k <= self.ncols`) sharing the underlying handle.
+    #[inline]
+    pub(crate) fn prefix_cols_view(&self, k: usize) -> Self {
+        debug_assert!(k <= self.ncols);
+        Self {
+            handle: self.handle.clone(),
+            nrows: self.nrows,
+            ncols: k,
+            ld: self.ld,
+            _marker: PhantomData,
+        }
+    }
+
     /// Returns `true` if the matrix has zero rows or zero columns.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -544,3 +557,137 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
         gemv(client, Transpose::NoTrans, F::new(1.0), self, x, F::new(0.0), y)
     }
 }
+
+#[cube(launch_unchecked)]
+fn dense_cast_strided_kernel<Src: Float, Dst: Float>(
+    src: &Array<Src>,
+    dst: &mut Array<Dst>,
+    nrows_u32: u32,
+    ncols_u32: u32,
+    src_ld_u32: u32,
+    dst_ld_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nrows = nrows_u32 as usize;
+    let total = nrows * (ncols_u32 as usize);
+    let src_ld = src_ld_u32 as usize;
+    let dst_ld = dst_ld_u32 as usize;
+    while idx < total {
+        let col = idx / nrows;
+        let row = idx - col * nrows;
+        dst[row + col * dst_ld] = Dst::cast_from(src[row + col * src_ld]);
+        idx += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn dense_add_diag_scalar_kernel<F: Float + CubeElement>(
+    a: &mut Array<F>,
+    lambda: F,
+    n_u32: u32,
+    ld_u32: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    let ld = ld_u32 as usize;
+    while i < n {
+        a[i + i * ld] += lambda;
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn dense_add_diag_vec_kernel<F: Float + CubeElement>(
+    a: &mut Array<F>,
+    diag: &Array<F>,
+    lambda: F,
+    n_u32: u32,
+    ld_u32: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    let ld = ld_u32 as usize;
+    while i < n {
+        a[i + i * ld] += lambda * diag[i];
+        i += stride;
+    }
+}
+
+/// Cast a dense matrix elementwise from `Src` to `Dst` (e.g., `f64 -> f32` for mixed-precision solves).
+pub fn cast_dense<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    src: &DenseMatrix<R, Src>,
+) -> DenseMatrix<R, Dst> {
+    let dst = DenseMatrix::<R, Dst>::uninit(client, src.nrows(), src.ncols());
+    let total = src.nrows() * src.ncols();
+    if total > 0 {
+        let (cc, cd) = launch_config_1d(total);
+        unsafe {
+            dense_cast_strided_kernel::launch_unchecked::<Src, Dst, R>(
+                client,
+                cc,
+                cd,
+                src.as_array_arg(),
+                dst.as_array_arg(),
+                src.nrows() as u32,
+                src.ncols() as u32,
+                src.ld() as u32,
+                dst.ld() as u32,
+            );
+        }
+    }
+    dst
+}
+
+/// Add a diagonal damping shift in-place on device:
+/// `A[i, i] <- A[i, i] + lambda * diag[i]` (or `A[i, i] + lambda` when `diag` is `None`).
+pub fn dense_add_diagonal<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &mut DenseMatrix<R, F>,
+    lambda: F,
+    diag: Option<&DeviceVec<R, F>>,
+) -> Result<()> {
+    let n = a.nrows().min(a.ncols());
+    if let Some(d) = diag {
+        if d.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "dense_add_diagonal",
+                expected: n,
+                actual: d.len(),
+            });
+        }
+        if n > 0 {
+            let (cc, cd) = launch_config_1d(n);
+            unsafe {
+                dense_add_diag_vec_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    a.as_array_arg(),
+                    d.as_array_arg(),
+                    lambda,
+                    n as u32,
+                    a.ld() as u32,
+                );
+            }
+        }
+    } else if n > 0 {
+        let (cc, cd) = launch_config_1d(n);
+        unsafe {
+            dense_add_diag_scalar_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.as_array_arg(),
+                lambda,
+                n as u32,
+                a.ld() as u32,
+            );
+        }
+    }
+    Ok(())
+}
+
