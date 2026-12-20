@@ -11,6 +11,12 @@
 //! 8. Large Sparse Direct SPD Cholesky (`2D 500²`, `3D 32³`, `3D 40³` — AMD vs NestedDissection)
 //! 9. Large Sparse Indefinite L D L^T (`2D Helmholtz 200²`, `3D Indefinite 24³`)
 //! 10. Large Iterative Solvers (`Jacobi-PCG 1000²`, `IC(0)-PCG 400²`) & Mixed-Precision Refinement
+//! 11. Large Mixed-Precision Iterative Refinement (`f32` factor + `f64` refine)
+//! 12. Out-of-L2 BLAS-1 (`dot`, `axpy`, `scal`, `inf_norm`, `iamax`, `nrm2` at 16M–32M elems)
+//! 13. Large Dense BLAS-2, TRSM, `ormqr`/`qr_solve_mat`, and Upper Cholesky (`n = 4096, 8192`)
+//! 14. Large Radix Sort (`16M`, `32M`), `coo_to_csr` (`10M`, `20M`), & Standalone `csr_sptrsv`
+//! 15. Large CSR/BSR Transpose, Trans-SpMV, `csr_gram` (`A^T A`), & LM Helpers
+//! 16. Large Batched SYRK/TRSM, ILU(0), Block-Jacobi & Krylov (`cgnr`, `bicgstab`, `gmres`, `minres`)
 //!
 //! Run with:
 //! - `cargo bench --bench scale --features cuda`
@@ -21,12 +27,19 @@ use std::time::Instant;
 
 use cubecl::prelude::*;
 use libresparse::{
-    BatchedDenseMatrix, BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix,
-    DeviceVec, EigJob, Ic0Preconditioner, JacobiPreconditioner, Ordering, PcgConfig,
-    SparseCholesky, SparseLdlt, SvdJob, Transpose, Uplo, bsr_spmv, csr_geam, csr_spgemm, csr_spmm,
-    csr_spmv, csr_spmv_i64, gemm, gemm_strided_batched, geqrf, gesvd, getrf_device_status, getrs,
-    pcg_solve, potrf_device_status, potrf_strided_batched_device_status, potrs,
-    potrs_strided_batched, syevd, syrk,
+    BatchedDenseMatrix, BlockJacobiPreconditioner, BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64,
+    CsrSpgemmPlan, CsrTransposePair, CsrTransposePlan, CsrTriangularAnalysis, DenseMatrix,
+    DeviceScalar, DeviceVec, Diag, DotScratch, EigJob, GmresConfig, Ic0Preconditioner,
+    IdentityPreconditioner, Ilu0Preconditioner, JacobiPreconditioner, KrylovConfig, Ordering,
+    PcgConfig, Preconditioner, Side, SparseCholesky, SparseLdlt, SvdJob, Transpose, Uplo, axpy,
+    bicgstab_solve, bsr_spmv, bsr_spmv_op, bsr_transpose, cgnr_solve, coo_to_csr_device, csr_geam,
+    csr_gram, csr_row_norms_sq, csr_scale_cols, csr_spgemm, csr_spmm, csr_spmv, csr_spmv_i64,
+    csr_spmv_op, csr_sptrsv, csr_transpose, dot_into_with_scratch, gemm, gemm_strided_batched,
+    gemv, geqrf, gesvd, getrf_device_status, getrs, gmres_solve, iamax, inf_norm_into,
+    minres_solve, nrm2_into, ormqr, pcg_solve, potrf_device_status,
+    potrf_strided_batched_device_status, potrf_uplo_device_status, potrs, potrs_strided_batched,
+    potrs_uplo, qr_solve_mat, radix_sort_u32_pairs_device, scal, syevd, syrk,
+    syrk_strided_batched, trsm, trsm_strided_batched, trsv,
 };
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
@@ -298,6 +311,192 @@ fn build_bsr_banded<F: BenchFloat>(
         rp.push(ci.len() as i32);
     }
     (rp, ci, vals)
+}
+
+fn build_convdiff_2d<F: BenchFloat>(
+    g: usize,
+    diag_shift: f64,
+    conv: f64,
+) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
+    let n = g * g;
+    let mut rp = Vec::with_capacity(n + 1);
+    let mut ci = Vec::with_capacity(5 * n);
+    let mut vals = Vec::with_capacity(5 * n);
+    rp.push(0i32);
+    let diag = F::from_f64_lossy(4.0 + diag_shift);
+    let w_minus = F::from_f64_lossy(-1.0 - conv);
+    let w_plus = F::from_f64_lossy(-1.0 + conv);
+    for y in 0..g {
+        for x in 0..g {
+            let u = y * g + x;
+            if y > 0 {
+                ci.push((u - g) as i32);
+                vals.push(w_minus);
+            }
+            if x > 0 {
+                ci.push((u - 1) as i32);
+                vals.push(w_minus);
+            }
+            ci.push(u as i32);
+            vals.push(diag);
+            if x + 1 < g {
+                ci.push((u + 1) as i32);
+                vals.push(w_plus);
+            }
+            if y + 1 < g {
+                ci.push((u + g) as i32);
+                vals.push(w_plus);
+            }
+            rp.push(ci.len() as i32);
+        }
+    }
+    (n, rp, ci, vals)
+}
+
+fn extract_lower_csr<F: BenchFloat>(
+    n: usize,
+    rp: &[i32],
+    ci: &[i32],
+    vals: &[F],
+) -> (Vec<i32>, Vec<i32>, Vec<F>) {
+    let mut l_rp = Vec::with_capacity(n + 1);
+    let mut l_ci = Vec::with_capacity(vals.len() / 2 + n);
+    let mut l_vals = Vec::with_capacity(vals.len() / 2 + n);
+    l_rp.push(0i32);
+    for r in 0..n {
+        let s = rp[r] as usize;
+        let e = rp[r + 1] as usize;
+        for k in s..e {
+            let c = ci[k] as usize;
+            if c <= r {
+                l_ci.push(ci[k]);
+                l_vals.push(vals[k]);
+            }
+        }
+        l_rp.push(l_ci.len() as i32);
+    }
+    (l_rp, l_ci, l_vals)
+}
+
+fn build_block_diag_csr<F: BenchFloat>(
+    num_blocks: usize,
+    b: usize,
+) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
+    let n = num_blocks * b;
+    let mut rp = Vec::with_capacity(n + 1);
+    let mut ci = Vec::with_capacity(n * (b + 2));
+    let mut vals = Vec::with_capacity(n * (b + 2));
+    rp.push(0i32);
+    for blk in 0..num_blocks {
+        let base = blk * b;
+        for lr in 0..b {
+            let r = base + lr;
+            if blk > 0 {
+                ci.push((r - b) as i32);
+                vals.push(F::from_f64_lossy(-0.15));
+            }
+            for lc in 0..b {
+                let c = base + lc;
+                let v = if lr == lc {
+                    (b as f64) + 3.0
+                } else {
+                    let lo = lr.min(lc);
+                    let hi = lr.max(lc);
+                    0.2 * det_val((blk as u64) * 997 + (lo * b + hi) as u64)
+                };
+                ci.push(c as i32);
+                vals.push(F::from_f64_lossy(v));
+            }
+            if blk + 1 < num_blocks {
+                ci.push((r + b) as i32);
+                vals.push(F::from_f64_lossy(-0.15));
+            }
+            rp.push(ci.len() as i32);
+        }
+    }
+    (n, rp, ci, vals)
+}
+
+fn build_rect_jacobian<F: BenchFloat>(
+    nrows: usize,
+    ncols: usize,
+) -> (Vec<i32>, Vec<i32>, Vec<F>) {
+    // 6 nonzeros per row: deterministic sparse Jacobian resembling BA / SLAM structure.
+    let mut rp = Vec::with_capacity(nrows + 1);
+    let mut ci = Vec::with_capacity(nrows * 6);
+    let mut vals = Vec::with_capacity(nrows * 6);
+    rp.push(0i32);
+    let mut cols = [0usize; 6];
+    for r in 0..nrows {
+        let base_c = (r * ncols) / nrows;
+        cols[0] = base_c % ncols;
+        cols[1] = (base_c + 1) % ncols;
+        cols[2] = (base_c + 2) % ncols;
+        cols[3] = (base_c + 17) % ncols;
+        cols[4] = (base_c + 131) % ncols;
+        cols[5] = (splitmix64(r as u64 + 42) as usize) % ncols;
+        cols.sort_unstable();
+        let mut prev = usize::MAX;
+        for (k, &c) in cols.iter().enumerate() {
+            if c == prev {
+                continue;
+            }
+            prev = c;
+            let v = if k == 0 {
+                2.5
+            } else {
+                0.5 * det_val((r as u64) * 31 + c as u64 + 7)
+            };
+            ci.push(c as i32);
+            vals.push(F::from_f64_lossy(v));
+        }
+        rp.push(ci.len() as i32);
+    }
+    (rp, ci, vals)
+}
+
+fn build_coo_2d_dup<F: BenchFloat>(g: usize) -> (usize, Vec<u32>, Vec<u32>, Vec<F>) {
+    // 2D 5-point stencil emitted twice in shuffled order (tests GPU sort + duplicate coalescing).
+    let n = g * g;
+    let est = 10 * n;
+    let mut rows = Vec::with_capacity(est);
+    let mut cols = Vec::with_capacity(est);
+    let mut vals = Vec::with_capacity(est);
+    let half_diag = F::from_f64_lossy(2.05);
+    let half_off = F::from_f64_lossy(-0.5);
+    for pass in 0..2u32 {
+        for y in 0..g {
+            let yy = if pass == 0 { y } else { g - 1 - y };
+            for x in 0..g {
+                let xx = if pass == 0 { x } else { g - 1 - x };
+                let u = (yy * g + xx) as u32;
+                rows.push(u);
+                cols.push(u);
+                vals.push(half_diag);
+                if yy > 0 {
+                    rows.push(u);
+                    cols.push(u - g as u32);
+                    vals.push(half_off);
+                }
+                if xx > 0 {
+                    rows.push(u);
+                    cols.push(u - 1);
+                    vals.push(half_off);
+                }
+                if xx + 1 < g {
+                    rows.push(u);
+                    cols.push(u + 1);
+                    vals.push(half_off);
+                }
+                if yy + 1 < g {
+                    rows.push(u);
+                    cols.push(u + g as u32);
+                    vals.push(half_off);
+                }
+            }
+        }
+    }
+    (n, rows, cols, vals)
 }
 
 fn make_spd_dense<F: BenchFloat>(n: usize) -> Vec<F> {
@@ -1277,6 +1476,738 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         );
     }
     cleanup_pool(client);
+    }
+
+    // ------------------------------------------------------------------------
+    // 12. Out-of-L2 BLAS-1 (dot, axpy, scal, inf_norm, iamax, nrm2)
+    // ------------------------------------------------------------------------
+    if should_run(12) {
+    cleanup_pool(client);
+    println!("\n[12] Out-of-L2 BLAS-1 (dot, axpy, scal, inf_norm, iamax, nrm2)");
+    let elem_bytes = core::mem::size_of::<F>();
+    let n_vec: usize = if F::IS_F64 { 16_777_216 } else { 33_554_432 }; // 128 MB per vector (>2x 64 MB L2)
+    {
+        let x_h: Vec<F> = (0..n_vec)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 17)))
+            .collect();
+        let y_h: Vec<F> = (0..n_vec)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 101)))
+            .collect();
+        let x = DeviceVec::from_slice(client, &x_h);
+        let y_src = DeviceVec::from_slice(client, &y_h);
+        let mut y = DeviceVec::<R, F>::uninit(client, n_vec);
+        let mut out_s = DeviceScalar::<R, F>::uninit(client);
+        let mut dot_scratch = DotScratch::<R, F>::new(client, n_vec);
+        let alpha = F::from_f64_lossy(1.375);
+
+        // Warmup
+        dot_into_with_scratch(client, &x, &y_src, &mut out_s, &mut dot_scratch).unwrap();
+        y.copy_from(client, &y_src).unwrap();
+        axpy(client, alpha, &x, &mut y).unwrap();
+        scal(client, alpha, &mut y).unwrap();
+        inf_norm_into(client, &x, &mut out_s).unwrap();
+        nrm2_into(client, &x, &mut out_s).unwrap();
+        let _ = iamax(client, &x).unwrap();
+        sync_device(client);
+
+        let mut t_dot = Vec::with_capacity(9);
+        let mut t_axpy = Vec::with_capacity(9);
+        let mut t_scal = Vec::with_capacity(9);
+        let mut t_inf = Vec::with_capacity(9);
+        let mut t_nrm2 = Vec::with_capacity(9);
+        let mut t_iamax = Vec::with_capacity(9);
+
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            dot_into_with_scratch(client, &x, &y_src, &mut out_s, &mut dot_scratch).unwrap();
+            sync_device(client);
+            t_dot.push(t0.elapsed().as_secs_f64());
+        }
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            axpy(client, alpha, &x, &mut y).unwrap();
+            sync_device(client);
+            t_axpy.push(t0.elapsed().as_secs_f64());
+        }
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            scal(client, alpha, &mut y).unwrap();
+            sync_device(client);
+            t_scal.push(t0.elapsed().as_secs_f64());
+        }
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            inf_norm_into(client, &x, &mut out_s).unwrap();
+            sync_device(client);
+            t_inf.push(t0.elapsed().as_secs_f64());
+        }
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            nrm2_into(client, &x, &mut out_s).unwrap();
+            sync_device(client);
+            t_nrm2.push(t0.elapsed().as_secs_f64());
+        }
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            let _ = iamax(client, &x).unwrap();
+            sync_device(client);
+            t_iamax.push(t0.elapsed().as_secs_f64());
+        }
+
+        let vb = (n_vec * elem_bytes) as f64;
+        let sd = median_secs(t_dot);
+        let sa = median_secs(t_axpy);
+        let ss = median_secs(t_scal);
+        let si = median_secs(t_inf);
+        let sn = median_secs(t_nrm2);
+        let sm = median_secs(t_iamax);
+        println!("  n={n_vec} ({:.0} MB/vec):", vb / 1e6);
+        println!("    dot      (2R  ): {:6.3} ms ({:5.1} GB/s)", sd * 1e3, 2.0 * vb / sd / 1e9);
+        println!("    axpy     (2R1W): {:6.3} ms ({:5.1} GB/s)", sa * 1e3, 3.0 * vb / sa / 1e9);
+        println!("    scal     (1R1W): {:6.3} ms ({:5.1} GB/s)", ss * 1e3, 2.0 * vb / ss / 1e9);
+        println!("    inf_norm (1R  ): {:6.3} ms ({:5.1} GB/s)", si * 1e3, 1.0 * vb / si / 1e9);
+        println!("    nrm2     (1R  ): {:6.3} ms ({:5.1} GB/s)", sn * 1e3, 1.0 * vb / sn / 1e9);
+        println!("    iamax    (1R  ): {:6.3} ms ({:5.1} GB/s)", sm * 1e3, 1.0 * vb / sm / 1e9);
+    }
+    cleanup_pool(client);
+    }
+
+    // ------------------------------------------------------------------------
+    // 13. Large Dense BLAS-2, TRSM, ormqr/qr_solve_mat & Upper Cholesky
+    // ------------------------------------------------------------------------
+    if should_run(13) {
+    cleanup_pool(client);
+    println!("\n[13] Large Dense BLAS-2, TRSM, ormqr & Upper Cholesky (n=4096, 8192)");
+    let elem_bytes = core::mem::size_of::<F>();
+    let nrhs = 64usize;
+    for &n in &[4096usize, 8192] {
+        let iters = if n >= 8192 && F::IS_F64 { 3 } else { 5 };
+        // gemv (NoTrans & Trans) + trsv + trsm
+        {
+            let a_h = make_spd_dense::<F>(n);
+            let a = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
+            let x_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 19))).collect();
+            let x_src = DeviceVec::from_slice(client, &x_h);
+            let mut y = DeviceVec::<R, F>::zeros(client, n);
+            let mut x_work = DeviceVec::<R, F>::uninit(client, n);
+
+            gemv(client, Transpose::NoTrans, F::from_f64_lossy(1.0), &a, &x_src, F::from_f64_lossy(0.0), &mut y).unwrap();
+            gemv(client, Transpose::Trans, F::from_f64_lossy(1.0), &a, &x_src, F::from_f64_lossy(0.0), &mut y).unwrap();
+            x_work.copy_from(client, &x_src).unwrap();
+            trsv(client, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit, &a, &mut x_work).unwrap();
+            sync_device(client);
+
+            let mut t_gn = Vec::with_capacity(iters);
+            let mut t_gt = Vec::with_capacity(iters);
+            let mut t_trsv = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                gemv(client, Transpose::NoTrans, F::from_f64_lossy(1.0), &a, &x_src, F::from_f64_lossy(0.0), &mut y).unwrap();
+                sync_device(client);
+                t_gn.push(t0.elapsed().as_secs_f64());
+            }
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                gemv(client, Transpose::Trans, F::from_f64_lossy(1.0), &a, &x_src, F::from_f64_lossy(0.0), &mut y).unwrap();
+                sync_device(client);
+                t_gt.push(t0.elapsed().as_secs_f64());
+            }
+            for _ in 0..iters {
+                x_work.copy_from(client, &x_src).unwrap();
+                sync_device(client);
+                let t0 = Instant::now();
+                trsv(client, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit, &a, &mut x_work).unwrap();
+                sync_device(client);
+                t_trsv.push(t0.elapsed().as_secs_f64());
+            }
+
+            let b_h = make_nonsym_dense::<F>(n, nrhs, 29);
+            let b_src = DenseMatrix::from_col_major(client, n, nrhs, &b_h).unwrap();
+            let mut b_work = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+            b_work.copy_from(client, &b_src).unwrap();
+            trsm(client, Side::Left, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit, F::from_f64_lossy(1.0), &a, &mut b_work).unwrap();
+            sync_device(client);
+            let mut t_trsm = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                b_work.copy_from(client, &b_src).unwrap();
+                sync_device(client);
+                let t0 = Instant::now();
+                trsm(client, Side::Left, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit, F::from_f64_lossy(1.0), &a, &mut b_work).unwrap();
+                sync_device(client);
+                t_trsm.push(t0.elapsed().as_secs_f64());
+            }
+
+            let sgn = median_secs(t_gn);
+            let sgt = median_secs(t_gt);
+            let stv = median_secs(t_trsv);
+            let stm = median_secs(t_trsm);
+            let mat_bytes = (n * n * elem_bytes) as f64;
+            let trsm_gf = ((n as f64) * (n as f64) * (nrhs as f64)) / stm / 1e9;
+            println!(
+                "  n={n:4}: gemv(N)={:6.3} ms ({:5.1} GB/s) | gemv(T)={:6.3} ms ({:5.1} GB/s) | trsv(L)={:6.3} ms | trsm(L,64)={:6.3} ms ({:6.1} GF/s)",
+                sgn * 1e3, mat_bytes / sgn / 1e9,
+                sgt * 1e3, mat_bytes / sgt / 1e9,
+                stv * 1e3, stm * 1e3, trsm_gf
+            );
+
+            // potrf_uplo(Upper) + potrs_uplo(Upper)
+            let mut a_work = DenseMatrix::<R, F>::uninit(client, n, n);
+            a_work.copy_from(client, &a).unwrap();
+            let _ = potrf_uplo_device_status(client, Uplo::Upper, &mut a_work).unwrap();
+            b_work.copy_from(client, &b_src).unwrap();
+            potrs_uplo(client, Uplo::Upper, &a_work, &mut b_work).unwrap();
+            sync_device(client);
+
+            let mut t_pfu = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                a_work.copy_from(client, &a).unwrap();
+                sync_device(client);
+                let t0 = Instant::now();
+                let _ = potrf_uplo_device_status(client, Uplo::Upper, &mut a_work).unwrap();
+                sync_device(client);
+                t_pfu.push(t0.elapsed().as_secs_f64());
+            }
+            let mut t_psu = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                b_work.copy_from(client, &b_src).unwrap();
+                sync_device(client);
+                let t0 = Instant::now();
+                potrs_uplo(client, Uplo::Upper, &a_work, &mut b_work).unwrap();
+                sync_device(client);
+                t_psu.push(t0.elapsed().as_secs_f64());
+            }
+            let spf = median_secs(t_pfu);
+            let sps = median_secs(t_psu);
+            let pf_gf = ((n as f64).powi(3) / 3.0) / spf / 1e9;
+            let ps_gf = (2.0 * (n as f64).powi(2) * (nrhs as f64)) / sps / 1e9;
+            println!(
+                "  potrf(U) n={n:4}: {:8.3} ms ({:7.1} GF/s) | potrs(U): {:7.3} ms ({:6.1} GF/s)",
+                spf * 1e3, pf_gf, sps * 1e3, ps_gf
+            );
+        }
+        cleanup_pool(client);
+    }
+
+    // ormqr & qr_solve_mat at 4096x4096 and 8192x2048 (nrhs=64)
+    for &(m, n) in &[(4096usize, 4096usize), (8192, 2048)] {
+        let a_h = make_nonsym_dense::<F>(m, n, 66);
+        let b_h = make_nonsym_dense::<F>(m, nrhs, 77);
+        let a_src = DenseMatrix::from_col_major(client, m, n, &a_h).unwrap();
+        let b_src = DenseMatrix::from_col_major(client, m, nrhs, &b_h).unwrap();
+        let mut qr = DenseMatrix::<R, F>::uninit(client, m, n);
+        qr.copy_from(client, &a_src).unwrap();
+        let tau = geqrf(client, &mut qr).unwrap();
+        let mut c_work = DenseMatrix::<R, F>::uninit(client, m, nrhs);
+        c_work.copy_from(client, &b_src).unwrap();
+        ormqr(client, Transpose::Trans, &qr, &tau, &mut c_work).unwrap();
+        let _ = qr_solve_mat(client, &a_src, &b_src).unwrap();
+        sync_device(client);
+
+        let mut t_orm = Vec::with_capacity(5);
+        for _ in 0..5 {
+            c_work.copy_from(client, &b_src).unwrap();
+            sync_device(client);
+            let t0 = Instant::now();
+            ormqr(client, Transpose::Trans, &qr, &tau, &mut c_work).unwrap();
+            sync_device(client);
+            t_orm.push(t0.elapsed().as_secs_f64());
+        }
+        let mut t_qrs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let _ = qr_solve_mat(client, &a_src, &b_src).unwrap();
+            sync_device(client);
+            t_qrs.push(t0.elapsed().as_secs_f64());
+        }
+        let s_orm = median_secs(t_orm);
+        let s_qrs = median_secs(t_qrs);
+        let orm_flops = (4.0 * (m as f64) * (n as f64) - 2.0 * (n as f64) * (n as f64)) * (nrhs as f64);
+        println!(
+            "  ormqr(T) {m:4}x{n:<4} (nrhs={nrhs}): {:7.3} ms ({:6.1} GF/s) | qr_solve_mat: {:8.3} ms",
+            s_orm * 1e3, orm_flops / s_orm / 1e9, s_qrs * 1e3
+        );
+        cleanup_pool(client);
+    }
+    }
+
+    // ------------------------------------------------------------------------
+    // 14. Large Radix Sort, coo_to_csr & Standalone csr_sptrsv
+    // ------------------------------------------------------------------------
+    if should_run(14) {
+    cleanup_pool(client);
+    println!("\n[14] Large Radix Sort, coo_to_csr & Standalone csr_sptrsv");
+    // Radix sort is u32-only; run once on the f32 pass (or f64 if someone only inspects one).
+    if !F::IS_F64 {
+        for &n_pairs in &[16_777_216usize, 33_554_432] {
+            let keys_h: Vec<u32> = (0..n_pairs)
+                .map(|i| splitmix64(i as u64 + 777) as u32)
+                .collect();
+            let vals_h: Vec<u32> = (0..n_pairs).map(|i| i as u32).collect();
+            let d_keys = client.create_from_slice(u32::as_bytes(&keys_h));
+            let d_vals = client.create_from_slice(u32::as_bytes(&vals_h));
+            let _ = radix_sort_u32_pairs_device(client, &d_keys, &d_vals, n_pairs, 32);
+            sync_device(client);
+
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let _ = radix_sort_u32_pairs_device(client, &d_keys, &d_vals, n_pairs, 32);
+                sync_device(client);
+                times.push(t0.elapsed().as_secs_f64());
+            }
+            let s = median_secs(times);
+            println!(
+                "  radix_sort_u32_pairs (n={n_pairs:8}, 32b): {:7.3} ms ({:6.2} GKeys/s)",
+                s * 1e3,
+                (n_pairs as f64) / s / 1e9
+            );
+            drop((d_keys, d_vals));
+            cleanup_pool(client);
+        }
+    }
+
+    // coo_to_csr_device at 10M & 20M COO triplets (2x duplicates)
+    for &g in &[1000usize, 1414] {
+        let (n, rows_h, cols_h, vals_h) = build_coo_2d_dup::<F>(g);
+        let nnz_coo = rows_h.len();
+        let d_rows = client.create_from_slice(u32::as_bytes(&rows_h));
+        let d_cols = client.create_from_slice(u32::as_bytes(&cols_h));
+        let d_vals = client.create_from_slice(F::as_bytes(&vals_h));
+        let csr0 = coo_to_csr_device::<R, F>(client, n, n, nnz_coo, &d_rows, &d_cols, &d_vals).unwrap();
+        let nnz_out = csr0.nnz();
+        drop(csr0);
+        sync_device(client);
+
+        let mut times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let csr = coo_to_csr_device::<R, F>(client, n, n, nnz_coo, &d_rows, &d_cols, &d_vals).unwrap();
+            sync_device(client);
+            times.push(t0.elapsed().as_secs_f64());
+            drop(csr);
+        }
+        let s = median_secs(times);
+        println!(
+            "  coo_to_csr  2D {g:4}^2 (coo={nnz_coo:8} -> nnz={nnz_out:8}): {:7.3} ms ({:5.2} Mtrips/s)",
+            s * 1e3,
+            (nnz_coo as f64) / s / 1e6
+        );
+        drop((d_rows, d_cols, d_vals));
+        cleanup_pool(client);
+    }
+
+    // Standalone csr_sptrsv (Lower, NonUnit) on 2D 400^2, 2D 500^2, 3D 50^3
+    for &(label, kind, g) in &[
+        ("2D 400^2", 2usize, 400usize),
+        ("2D 500^2", 2, 500),
+        ("3D 50^3 ", 3, 50),
+    ] {
+        let (n, rp, ci, vals) = if kind == 2 {
+            build_poisson_2d::<F>(g, 0.1)
+        } else {
+            build_poisson_3d::<F>(g, g, g, 0.1)
+        };
+        let (l_rp, l_ci, l_vals) = extract_lower_csr(n, &rp, &ci, &vals);
+        let nnz_l = l_vals.len();
+        let l_csr = CsrMatrix::from_host(client, n, n, &l_rp, &l_ci, &l_vals).unwrap();
+        let analysis = CsrTriangularAnalysis::analyze(client, n, &l_rp, &l_ci, Uplo::Lower).unwrap();
+        let b_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 55))).collect();
+        let b = DeviceVec::from_slice(client, &b_h);
+        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        csr_sptrsv(client, &l_csr, &analysis, Diag::NonUnit, &b, &mut x).unwrap();
+        sync_device(client);
+
+        let mut times = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            csr_sptrsv(client, &l_csr, &analysis, Diag::NonUnit, &b, &mut x).unwrap();
+            sync_device(client);
+            times.push(t0.elapsed().as_secs_f64());
+        }
+        let s = median_secs(times);
+        println!(
+            "  csr_sptrsv(L) {label} (n={n:6}, nnz={nnz_l:7}, lvls={:3}): {:7.3} ms",
+            analysis.num_levels(),
+            s * 1e3
+        );
+        cleanup_pool(client);
+    }
+    }
+
+    // ------------------------------------------------------------------------
+    // 15. Large CSR/BSR Transpose, Trans-SpMV, csr_gram & LM Helpers
+    // ------------------------------------------------------------------------
+    if should_run(15) {
+    cleanup_pool(client);
+    println!("\n[15] Large CSR/BSR Transpose, Trans-SpMV, csr_gram & LM Helpers");
+    let elem_bytes = core::mem::size_of::<F>();
+
+    // CSR transpose + csr_spmv_op(Trans) + csr_scale_cols + csr_row_norms_sq on 2D 2000^2 (20M nnz)
+    {
+        let (n, rp, ci, vals) = build_poisson_2d::<F>(2000, 0.1);
+        let nnz = vals.len();
+        let mut a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let plan = CsrTransposePlan::analyze(client, &a);
+        let mut a_t = plan.transpose(client, &a).unwrap();
+        let _ = csr_transpose(client, &a).unwrap();
+        let x_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 31))).collect();
+        let x = DeviceVec::from_slice(client, &x_h);
+        let mut y = DeviceVec::<R, F>::zeros(client, n);
+        csr_spmv_op(client, Transpose::Trans, F::from_f64_lossy(1.0), &a, &x, F::from_f64_lossy(0.0), &mut y).unwrap();
+        let scales_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(1.0 + 0.01 * det_val(i as u64))).collect();
+        let scales = DeviceVec::from_slice(client, &scales_h);
+        let _ = csr_row_norms_sq(client, &a);
+        csr_scale_cols(client, &mut a, &scales).unwrap();
+        sync_device(client);
+
+        let mut t_tr_full = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = csr_transpose(client, &a).unwrap();
+            sync_device(client);
+            t_tr_full.push(t0.elapsed().as_secs_f64());
+        }
+        let mut t_tr_val = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            plan.update_values(client, &a, &mut a_t).unwrap();
+            sync_device(client);
+            t_tr_val.push(t0.elapsed().as_secs_f64());
+        }
+        let mut t_spmv_t = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            csr_spmv_op(client, Transpose::Trans, F::from_f64_lossy(1.0), &a, &x, F::from_f64_lossy(0.0), &mut y).unwrap();
+            sync_device(client);
+            t_spmv_t.push(t0.elapsed().as_secs_f64());
+        }
+        let mut t_sc = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            csr_scale_cols(client, &mut a, &scales).unwrap();
+            sync_device(client);
+            t_sc.push(t0.elapsed().as_secs_f64());
+        }
+        let mut t_rn = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            let _ = csr_row_norms_sq(client, &a);
+            sync_device(client);
+            t_rn.push(t0.elapsed().as_secs_f64());
+        }
+        let sc_bytes = (nnz * (2 * elem_bytes + 4) + n * elem_bytes) as f64;
+        let rn_bytes = (nnz * elem_bytes + (n + 1) * 4 + n * elem_bytes) as f64;
+        println!(
+            "  csr_transpose 2D 2000^2 (n={n:7}, nnz={nnz:8}): full={:7.3} ms | val_gather={:6.3} ms",
+            median_secs(t_tr_full) * 1e3,
+            median_secs(t_tr_val) * 1e3
+        );
+        println!(
+            "  csr_spmv(T)   2D 2000^2 (n={n:7}, nnz={nnz:8}): {:7.3} ms",
+            median_secs(t_spmv_t) * 1e3
+        );
+        let ssc = median_secs(t_sc);
+        let srn = median_secs(t_rn);
+        println!(
+            "  csr_scale_cols 2D 2000^2: {:6.3} ms ({:5.1} GB/s) | csr_row_norms_sq: {:6.3} ms ({:5.1} GB/s)",
+            ssc * 1e3, sc_bytes / ssc / 1e9, srn * 1e3, rn_bytes / srn / 1e9
+        );
+    }
+    cleanup_pool(client);
+
+    // bsr_transpose & bsr_spmv_op(Trans)
+    for &(b, mb) in &[(3usize, 300_000usize), (6, 150_000)] {
+        let (rp, ci, vals) = build_bsr_banded::<F>(mb, b);
+        let nnz = vals.len();
+        let n = mb * b;
+        let bsr = BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap();
+        let x_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 9))).collect();
+        let x = DeviceVec::from_slice(client, &x_h);
+        let mut y = DeviceVec::<R, F>::zeros(client, n);
+        let _ = bsr_transpose(client, &bsr).unwrap();
+        bsr_spmv_op(client, Transpose::Trans, F::from_f64_lossy(1.0), &bsr, &x, F::from_f64_lossy(0.0), &mut y).unwrap();
+        sync_device(client);
+
+        let mut t_btr = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = bsr_transpose(client, &bsr).unwrap();
+            sync_device(client);
+            t_btr.push(t0.elapsed().as_secs_f64());
+        }
+        let mut t_bmv = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            bsr_spmv_op(client, Transpose::Trans, F::from_f64_lossy(1.0), &bsr, &x, F::from_f64_lossy(0.0), &mut y).unwrap();
+            sync_device(client);
+            t_bmv.push(t0.elapsed().as_secs_f64());
+        }
+        println!(
+            "  bsr b={b} (mb={mb:6}, nnz={nnz:8}): transpose={:7.3} ms | spmv(T)={:7.3} ms",
+            median_secs(t_btr) * 1e3,
+            median_secs(t_bmv) * 1e3
+        );
+        drop((bsr, x, y));
+        cleanup_pool(client);
+    }
+
+    // csr_gram (A^T A) on 2D 400^2 & 3D 50^3
+    for &(label, kind, g) in &[("2D 400^2", 2usize, 400usize), ("3D 50^3 ", 3, 50)] {
+        let (n, rp, ci, vals) = if kind == 2 {
+            build_convdiff_2d::<F>(g, 0.25, 0.2)
+        } else {
+            build_poisson_3d::<F>(g, g, g, 0.25)
+        };
+        let nnz_a = vals.len();
+        let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let g0 = csr_gram(client, &a).unwrap();
+        let nnz_g = g0.nnz();
+        drop(g0);
+        sync_device(client);
+
+        let mut times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let gm = csr_gram(client, &a).unwrap();
+            sync_device(client);
+            times.push(t0.elapsed().as_secs_f64());
+            drop(gm);
+        }
+        println!(
+            "  csr_gram   {label} (n={n:6}, nnz_a={nnz_a:7}, nnz_g={nnz_g:7}): {:7.3} ms",
+            median_secs(times) * 1e3
+        );
+        cleanup_pool(client);
+    }
+    }
+
+    // ------------------------------------------------------------------------
+    // 16. Batched SYRK/TRSM, ILU(0), Block-Jacobi & Krylov Solvers
+    // ------------------------------------------------------------------------
+    if should_run(16) {
+    cleanup_pool(client);
+    println!("\n[16] Batched SYRK/TRSM, ILU(0), Block-Jacobi & Krylov (cgnr/bicgstab/gmres/minres)");
+
+    // syrk_strided_batched & trsm_strided_batched at BA scale
+    for &(batch, n) in &[(65_536usize, 6usize), (32_768, 9), (4_096, 32)] {
+        let a_h = make_batched_spd::<F>(batch, n);
+        let b_h = make_batched_rect::<F>(batch, n, n, 2002);
+        let a_src = BatchedDenseMatrix::from_col_major(client, batch, n, n, &a_h).unwrap();
+        let b_src = BatchedDenseMatrix::from_col_major(client, batch, n, n, &b_h).unwrap();
+        let mut a_chol = BatchedDenseMatrix::<R, F>::uninit(client, batch, n, n);
+        a_chol.copy_from(client, &a_src).unwrap();
+        let _ = potrf_strided_batched_device_status(client, &mut a_chol).unwrap();
+        let mut c_work = BatchedDenseMatrix::<R, F>::zeros(client, batch, n, n);
+        let mut b_work = BatchedDenseMatrix::<R, F>::uninit(client, batch, n, n);
+
+        syrk_strided_batched(
+            client, Uplo::Lower, Transpose::NoTrans, F::from_f64_lossy(1.0), &b_src, F::from_f64_lossy(0.0), &mut c_work,
+        ).unwrap();
+        b_work.copy_from(client, &b_src).unwrap();
+        trsm_strided_batched(
+            client, Side::Left, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit, F::from_f64_lossy(1.0), &a_chol, &mut b_work,
+        ).unwrap();
+        sync_device(client);
+
+        let mut t_syrk = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            syrk_strided_batched(
+                client, Uplo::Lower, Transpose::NoTrans, F::from_f64_lossy(1.0), &b_src, F::from_f64_lossy(0.0), &mut c_work,
+            ).unwrap();
+            sync_device(client);
+            t_syrk.push(t0.elapsed().as_secs_f64());
+        }
+        let mut t_trsm = Vec::with_capacity(7);
+        for _ in 0..7 {
+            b_work.copy_from(client, &b_src).unwrap();
+            sync_device(client);
+            let t0 = Instant::now();
+            trsm_strided_batched(
+                client, Side::Left, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit, F::from_f64_lossy(1.0), &a_chol, &mut b_work,
+            ).unwrap();
+            sync_device(client);
+            t_trsm.push(t0.elapsed().as_secs_f64());
+        }
+        let ss = median_secs(t_syrk);
+        let st = median_secs(t_trsm);
+        let syrk_gf = (batch as f64 * (n as f64).powi(3)) / ss / 1e9;
+        let trsm_gf = (batch as f64 * (n as f64).powi(3)) / st / 1e9;
+        println!(
+            "  batched {batch:5} x {n:2}x{n:<2}: syrk={:6.3} ms ({:6.1} GF/s) | trsm={:6.3} ms ({:6.1} GF/s)",
+            ss * 1e3, syrk_gf, st * 1e3, trsm_gf
+        );
+        cleanup_pool(client);
+    }
+
+    // Ilu0Preconditioner + BiCGSTAB + GMRES(30) on nonsymmetric 2D conv-diff 400^2 (n=160K)
+    {
+        let (n, rp, ci, vals) = build_convdiff_2d::<F>(400, 1e-2, 0.25);
+        let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let mut ilu0 = Ilu0Preconditioner::from_csr(client, &a).unwrap();
+        let b_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 611))).collect();
+        let b = DeviceVec::from_slice(client, &b_h);
+        let mut x = DeviceVec::<R, F>::zeros(client, n);
+
+        let mut t_fac = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            ilu0.refactorize_unchecked(client, &a).unwrap();
+            sync_device(client);
+            t_fac.push(t0.elapsed().as_secs_f64());
+        }
+
+        let kcfg = KrylovConfig {
+            max_iters: 200,
+            rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
+            atol: 0.0,
+            check_interval: 10,
+        };
+        let rep_bi = bicgstab_solve(client, &a, &ilu0, &b, &mut x, &kcfg).unwrap();
+        sync_device(client);
+        let mut t_bi = Vec::with_capacity(3);
+        for _ in 0..3 {
+            x = DeviceVec::<R, F>::zeros(client, n);
+            sync_device(client);
+            let t0 = Instant::now();
+            let _ = bicgstab_solve(client, &a, &ilu0, &b, &mut x, &kcfg).unwrap();
+            sync_device(client);
+            t_bi.push(t0.elapsed().as_secs_f64());
+        }
+        let sbi = median_secs(t_bi);
+
+        let gcfg = GmresConfig {
+            max_iters: 200,
+            restart: 30,
+            rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
+            atol: 0.0,
+            reorthogonalize: true,
+        };
+        x = DeviceVec::<R, F>::zeros(client, n);
+        let rep_gm = gmres_solve(client, &a, &ilu0, &b, &mut x, &gcfg).unwrap();
+        sync_device(client);
+        let mut t_gm = Vec::with_capacity(3);
+        for _ in 0..3 {
+            x = DeviceVec::<R, F>::zeros(client, n);
+            sync_device(client);
+            let t0 = Instant::now();
+            let _ = gmres_solve(client, &a, &ilu0, &b, &mut x, &gcfg).unwrap();
+            sync_device(client);
+            t_gm.push(t0.elapsed().as_secs_f64());
+        }
+        let sgm = median_secs(t_gm);
+
+        println!(
+            "  ILU(0) 400^2 (n={n:6}): fac={:5.2} ms | BiCGSTAB ({:3} it, conv={}): {:6.2} ms ({:5.1} us/it) | GMRES(30) ({:3} it, conv={}): {:6.2} ms ({:5.1} us/it)",
+            median_secs(t_fac) * 1e3,
+            rep_bi.iterations, rep_bi.converged, sbi * 1e3, sbi * 1e6 / rep_bi.iterations.max(1) as f64,
+            rep_gm.iterations, rep_gm.converged, sgm * 1e3, sgm * 1e6 / rep_gm.iterations.max(1) as f64
+        );
+        cleanup_pool(client);
+    }
+
+    // BlockJacobiPreconditioner (b=6 & b=9) refactorize + apply
+    for &(num_blocks, b) in &[(40_000usize, 6usize), (25_000, 9)] {
+        let (n, rp, ci, vals) = build_block_diag_csr::<F>(num_blocks, b);
+        let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let mut bj = BlockJacobiPreconditioner::from_csr(client, &a, b).unwrap();
+        let r_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 701))).collect();
+        let r = DeviceVec::from_slice(client, &r_h);
+        let mut z = DeviceVec::<R, F>::zeros(client, n);
+        bj.apply(client, &r, &mut z).unwrap();
+        sync_device(client);
+
+        let mut t_ref = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            bj.refactorize(client, &a).unwrap();
+            sync_device(client);
+            t_ref.push(t0.elapsed().as_secs_f64());
+        }
+        let mut t_app = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            bj.apply(client, &r, &mut z).unwrap();
+            sync_device(client);
+            t_app.push(t0.elapsed().as_secs_f64());
+        }
+        println!(
+            "  BlockJacobi b={b} ({num_blocks:5} blks, n={n:6}): refac={:6.3} ms | apply={:6.3} ms",
+            median_secs(t_ref) * 1e3,
+            median_secs(t_app) * 1e3
+        );
+        cleanup_pool(client);
+    }
+
+    // CGNR (CsrTransposePair on 200K x 100K overdetermined Jacobian with LM damping)
+    {
+        let (nrows, ncols) = (200_000usize, 100_000usize);
+        let (rp, ci, vals) = build_rect_jacobian::<F>(nrows, ncols);
+        let a = CsrMatrix::from_host(client, nrows, ncols, &rp, &ci, &vals).unwrap();
+        let pair = CsrTransposePair::new(client, a).unwrap();
+        let damp_h: Vec<F> = vec![F::from_f64_lossy(0.5); ncols];
+        let damp = DeviceVec::from_slice(client, &damp_h);
+        let b_h: Vec<F> = (0..nrows).map(|i| F::from_f64_lossy(det_val(i as u64 + 801))).collect();
+        let b = DeviceVec::from_slice(client, &b_h);
+        let mut x = DeviceVec::<R, F>::zeros(client, ncols);
+        let id = IdentityPreconditioner;
+        let cfg = KrylovConfig {
+            max_iters: 100,
+            rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
+            atol: 0.0,
+            check_interval: 10,
+        };
+        let rep0 = cgnr_solve(client, &pair, Some(&damp), &id, &b, &mut x, &cfg).unwrap();
+        sync_device(client);
+        let mut times = Vec::with_capacity(3);
+        for _ in 0..3 {
+            x = DeviceVec::<R, F>::zeros(client, ncols);
+            sync_device(client);
+            let t0 = Instant::now();
+            let _ = cgnr_solve(client, &pair, Some(&damp), &id, &b, &mut x, &cfg).unwrap();
+            sync_device(client);
+            times.push(t0.elapsed().as_secs_f64());
+        }
+        let s = median_secs(times);
+        println!(
+            "  CGNR 200Kx100K ({:3} it, conv={}): {:7.2} ms ({:5.1} us/it)",
+            rep0.iterations, rep0.converged, s * 1e3, s * 1e6 / rep0.iterations.max(1) as f64
+        );
+        cleanup_pool(client);
+    }
+
+    // MINRES on symmetric indefinite 2D Helmholtz 400^2 (n=160K)
+    {
+        let (n, rp, ci, vals) = build_poisson_2d::<F>(400, -0.5);
+        let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let b_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 901))).collect();
+        let b = DeviceVec::from_slice(client, &b_h);
+        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        let id = IdentityPreconditioner;
+        let cfg = KrylovConfig {
+            max_iters: 200,
+            rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
+            atol: 0.0,
+            check_interval: 10,
+        };
+        let rep0 = minres_solve(client, &a, &id, &b, &mut x, &cfg).unwrap();
+        sync_device(client);
+        let mut times = Vec::with_capacity(3);
+        for _ in 0..3 {
+            x = DeviceVec::<R, F>::zeros(client, n);
+            sync_device(client);
+            let t0 = Instant::now();
+            let _ = minres_solve(client, &a, &id, &b, &mut x, &cfg).unwrap();
+            sync_device(client);
+            times.push(t0.elapsed().as_secs_f64());
+        }
+        let s = median_secs(times);
+        println!(
+            "  MINRES Helmholtz 400^2 (n={n:6}, {:3} it, conv={}): {:7.2} ms ({:5.1} us/it)",
+            rep0.iterations, rep0.converged, s * 1e3, s * 1e6 / rep0.iterations.max(1) as f64
+        );
+        cleanup_pool(client);
+    }
     }
 }
 

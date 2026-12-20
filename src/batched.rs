@@ -1568,6 +1568,295 @@ fn potrs_vec_batched_out_of_place_kernel<F: Float>(
     }
 }
 
+/// Cooperative SMEM strided-batched Left TRSM (`op(A_b) * X_b = alpha * B_b`) for `m <= 32`.
+///
+/// Loads `op(A_b)` once into padded SMEM (pre-inverting non-unit diagonals) and streams strips of
+/// `col_tile` RHS columns coalesced through SMEM with zero inner-loop barriers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn trsm_left_batched_smem_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    b: &mut Array<F>,
+    alpha: F,
+    m_u32: u32,
+    n_u32: u32,
+    lda_u32: u32,
+    ldb_u32: u32,
+    stride_a_u32: u32,
+    stride_b_u32: u32,
+    batch_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] tile: usize,
+    #[comptime] col_tile: usize,
+    #[comptime] m_per_cta: usize,
+    #[comptime] lower: bool,
+    #[comptime] trans: bool,
+    #[comptime] unit: bool,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let batch = bid * m_per_cta + ty;
+    let valid_b = batch < batch_u32 as usize;
+    let a_base = batch * (stride_a_u32 as usize);
+    let b_base = batch * (stride_b_u32 as usize);
+
+    let sm_stride = comptime!(tile + 1);
+    let a_elems = comptime!(tile * (tile + 1));
+    let b_elems = comptime!(col_tile * (tile + 1));
+    let mut s_a = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_b = SharedMemory::<F>::new(comptime!(m_per_cta * col_tile * (tile + 1)));
+    let a_off = ty * a_elems;
+    let b_off = ty * b_elems;
+
+    // Coalesced load of op(A_b) into s_a[a_off + col * sm_stride + row] with reciprocal diagonals.
+    if valid_b && tx < m {
+        if comptime!(lower) {
+            let mut c = 0usize;
+            while c < tx {
+                let val = a[a_base + tx + c * lda];
+                if comptime!(!trans) {
+                    s_a[a_off + c * sm_stride + tx] = val;
+                } else {
+                    s_a[a_off + tx * sm_stride + c] = val;
+                }
+                c += 1;
+            }
+        } else {
+            let mut c = tx + 1;
+            while c < m {
+                let val = a[a_base + tx + c * lda];
+                if comptime!(!trans) {
+                    s_a[a_off + c * sm_stride + tx] = val;
+                } else {
+                    s_a[a_off + tx * sm_stride + c] = val;
+                }
+                c += 1;
+            }
+        }
+        if comptime!(!unit) {
+            s_a[a_off + tx * sm_stride + tx] = F::new(1.0) / a[a_base + tx + tx * lda];
+        }
+    }
+
+    let forward = comptime!((lower && !trans) || (!lower && trans));
+
+    let mut c0 = 0usize;
+    while c0 < n {
+        let mut w = n - c0;
+        if w > col_tile {
+            w = col_tile;
+        }
+
+        if valid_b && tx < m {
+            let mut lc = 0usize;
+            while lc < w {
+                s_b[b_off + lc * sm_stride + tx] = alpha * b[b_base + tx + (c0 + lc) * ldb];
+                lc += 1;
+            }
+        }
+        sync_cube();
+
+        if valid_b && tx < w {
+            let col_off = b_off + tx * sm_stride;
+            if comptime!(forward) {
+                let mut i = 0usize;
+                while i < m {
+                    let mut sum = s_b[col_off + i];
+                    let mut k = 0usize;
+                    while k < i {
+                        sum -= s_a[a_off + k * sm_stride + i] * s_b[col_off + k];
+                        k += 1;
+                    }
+                    if comptime!(!unit) {
+                        sum *= s_a[a_off + i * sm_stride + i];
+                    }
+                    s_b[col_off + i] = sum;
+                    i += 1;
+                }
+            } else {
+                let mut step = 0usize;
+                while step < m {
+                    let i = m - 1 - step;
+                    let mut sum = s_b[col_off + i];
+                    let mut k = i + 1;
+                    while k < m {
+                        sum -= s_a[a_off + k * sm_stride + i] * s_b[col_off + k];
+                        k += 1;
+                    }
+                    if comptime!(!unit) {
+                        sum *= s_a[a_off + i * sm_stride + i];
+                    }
+                    s_b[col_off + i] = sum;
+                    step += 1;
+                }
+            }
+        }
+        sync_cube();
+
+        if valid_b && tx < m {
+            let mut lc = 0usize;
+            while lc < w {
+                b[b_base + tx + (c0 + lc) * ldb] = s_b[b_off + lc * sm_stride + tx];
+                lc += 1;
+            }
+        }
+        c0 += col_tile;
+        if c0 < n {
+            sync_cube();
+        }
+    }
+}
+
+/// Cooperative SMEM strided-batched Right TRSM (`X_b * op(A_b) = alpha * B_b`) for `n <= 32`.
+///
+/// Loads `op(A_b)` once into padded SMEM (pre-inverting non-unit diagonals) and streams strips of
+/// `row_tile` rows coalesced through SMEM with broadcast reads from `s_a` and zero bank conflicts.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn trsm_right_batched_smem_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    b: &mut Array<F>,
+    alpha: F,
+    m_u32: u32,
+    n_u32: u32,
+    lda_u32: u32,
+    ldb_u32: u32,
+    stride_a_u32: u32,
+    stride_b_u32: u32,
+    batch_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] tile: usize,
+    #[comptime] row_tile: usize,
+    #[comptime] m_per_cta: usize,
+    #[comptime] lower: bool,
+    #[comptime] trans: bool,
+    #[comptime] unit: bool,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let batch = bid * m_per_cta + ty;
+    let valid_b = batch < batch_u32 as usize;
+    let a_base = batch * (stride_a_u32 as usize);
+    let b_base = batch * (stride_b_u32 as usize);
+
+    let sm_stride = comptime!(tile + 1);
+    let b_stride = comptime!(row_tile + 1);
+    let a_elems = comptime!(tile * (tile + 1));
+    let b_elems = comptime!(tile * (row_tile + 1));
+    let mut s_a = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_b = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (row_tile + 1)));
+    let a_off = ty * a_elems;
+    let b_off = ty * b_elems;
+
+    // Coalesced load of op(A_b) into s_a[a_off + col * sm_stride + row] with reciprocal diagonals.
+    if valid_b && tx < n {
+        if comptime!(lower) {
+            let mut c = 0usize;
+            while c < tx {
+                let val = a[a_base + tx + c * lda];
+                if comptime!(!trans) {
+                    s_a[a_off + c * sm_stride + tx] = val;
+                } else {
+                    s_a[a_off + tx * sm_stride + c] = val;
+                }
+                c += 1;
+            }
+        } else {
+            let mut c = tx + 1;
+            while c < n {
+                let val = a[a_base + tx + c * lda];
+                if comptime!(!trans) {
+                    s_a[a_off + c * sm_stride + tx] = val;
+                } else {
+                    s_a[a_off + tx * sm_stride + c] = val;
+                }
+                c += 1;
+            }
+        }
+        if comptime!(!unit) {
+            s_a[a_off + tx * sm_stride + tx] = F::new(1.0) / a[a_base + tx + tx * lda];
+        }
+    }
+
+    // For X * op(A) = alpha * B: forward sweep when op(A) is upper, backward when op(A) is lower.
+    let forward = comptime!((!lower && !trans) || (lower && trans));
+
+    let mut r0 = 0usize;
+    while r0 < m {
+        let mut h = m - r0;
+        if h > row_tile {
+            h = row_tile;
+        }
+
+        if valid_b && tx < h {
+            let mut c = 0usize;
+            while c < n {
+                s_b[b_off + c * b_stride + tx] = alpha * b[b_base + (r0 + tx) + c * ldb];
+                c += 1;
+            }
+        }
+        sync_cube();
+
+        if valid_b && tx < h {
+            if comptime!(forward) {
+                let mut j = 0usize;
+                while j < n {
+                    let mut sum = s_b[b_off + j * b_stride + tx];
+                    let mut k = 0usize;
+                    while k < j {
+                        sum -= s_b[b_off + k * b_stride + tx] * s_a[a_off + j * sm_stride + k];
+                        k += 1;
+                    }
+                    if comptime!(!unit) {
+                        sum *= s_a[a_off + j * sm_stride + j];
+                    }
+                    s_b[b_off + j * b_stride + tx] = sum;
+                    j += 1;
+                }
+            } else {
+                let mut step = 0usize;
+                while step < n {
+                    let j = n - 1 - step;
+                    let mut sum = s_b[b_off + j * b_stride + tx];
+                    let mut k = j + 1;
+                    while k < n {
+                        sum -= s_b[b_off + k * b_stride + tx] * s_a[a_off + j * sm_stride + k];
+                        k += 1;
+                    }
+                    if comptime!(!unit) {
+                        sum *= s_a[a_off + j * sm_stride + j];
+                    }
+                    s_b[b_off + j * b_stride + tx] = sum;
+                    step += 1;
+                }
+            }
+        }
+        sync_cube();
+
+        if valid_b && tx < h {
+            let mut c = 0usize;
+            while c < n {
+                b[b_base + (r0 + tx) + c * ldb] = s_b[b_off + c * b_stride + tx];
+                c += 1;
+            }
+        }
+        r0 += row_tile;
+        if r0 < m {
+            sync_cube();
+        }
+    }
+}
+
 /// Strided-batched triangular solve (`trsm`):
 /// - `Side::Left`: solves `op(A_b) * X_b = alpha * B_b`
 /// - `Side::Right`: solves `X_b * op(A_b) = alpha * B_b`
@@ -1613,51 +1902,143 @@ pub fn trsm_strided_batched<R: Runtime, F: Float + CubeElement>(
 
     match side {
         Side::Left => {
-            let total = batch * n;
-            let (cc, cd) = launch_config_1d(total);
-            unsafe {
-                trsm_left_batched_kernel::launch_unchecked::<F, R>(
-                    client,
-                    cc,
-                    cd,
-                    a.as_array_arg(),
-                    b.as_array_arg(),
-                    alpha,
-                    m as u32,
-                    n as u32,
-                    a.ld() as u32,
-                    b.ld() as u32,
-                    a.stride() as u32,
-                    b.stride() as u32,
-                    batch as u32,
-                    lower,
-                    is_trans,
-                    unit,
-                );
+            if m <= 32 && n >= 2 {
+                let (tile, col_tile, m_per_cta) = if m <= 8 {
+                    if size_of::<F>() <= 4 {
+                        (8usize, 8usize, 16usize)
+                    } else {
+                        (8usize, 8usize, 8usize)
+                    }
+                } else if m <= 16 {
+                    if size_of::<F>() <= 4 {
+                        (16usize, 16usize, 4usize)
+                    } else {
+                        (16usize, 16usize, 2usize)
+                    }
+                } else if size_of::<F>() <= 4 {
+                    (32usize, 32usize, 1usize)
+                } else {
+                    (32usize, 16usize, 1usize)
+                };
+                let num_blocks = batch.div_ceil(m_per_cta);
+                let (cc, gx) = grid_2d_blocks(num_blocks);
+                unsafe {
+                    trsm_left_batched_smem_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc,
+                        CubeDim::new_2d(tile as u32, m_per_cta as u32),
+                        a.as_array_arg(),
+                        b.as_array_arg(),
+                        alpha,
+                        m as u32,
+                        n as u32,
+                        a.ld() as u32,
+                        b.ld() as u32,
+                        a.stride() as u32,
+                        b.stride() as u32,
+                        batch as u32,
+                        gx,
+                        tile,
+                        col_tile,
+                        m_per_cta,
+                        lower,
+                        is_trans,
+                        unit,
+                    );
+                }
+            } else {
+                let total = batch * n;
+                let (cc, cd) = launch_config_1d(total);
+                unsafe {
+                    trsm_left_batched_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc,
+                        cd,
+                        a.as_array_arg(),
+                        b.as_array_arg(),
+                        alpha,
+                        m as u32,
+                        n as u32,
+                        a.ld() as u32,
+                        b.ld() as u32,
+                        a.stride() as u32,
+                        b.stride() as u32,
+                        batch as u32,
+                        lower,
+                        is_trans,
+                        unit,
+                    );
+                }
             }
         }
         Side::Right => {
-            let total = batch * m;
-            let (cc, cd) = launch_config_1d(total);
-            unsafe {
-                trsm_right_batched_kernel::launch_unchecked::<F, R>(
-                    client,
-                    cc,
-                    cd,
-                    a.as_array_arg(),
-                    b.as_array_arg(),
-                    alpha,
-                    m as u32,
-                    n as u32,
-                    a.ld() as u32,
-                    b.ld() as u32,
-                    a.stride() as u32,
-                    b.stride() as u32,
-                    batch as u32,
-                    lower,
-                    is_trans,
-                    unit,
-                );
+            if n <= 32 && m >= 2 {
+                let (tile, row_tile, m_per_cta) = if n <= 8 {
+                    if size_of::<F>() <= 4 {
+                        (8usize, 8usize, 16usize)
+                    } else {
+                        (8usize, 8usize, 8usize)
+                    }
+                } else if n <= 16 {
+                    if size_of::<F>() <= 4 {
+                        (16usize, 16usize, 4usize)
+                    } else {
+                        (16usize, 16usize, 2usize)
+                    }
+                } else if size_of::<F>() <= 4 {
+                    (32usize, 32usize, 1usize)
+                } else {
+                    (32usize, 16usize, 1usize)
+                };
+                let num_blocks = batch.div_ceil(m_per_cta);
+                let (cc, gx) = grid_2d_blocks(num_blocks);
+                unsafe {
+                    trsm_right_batched_smem_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc,
+                        CubeDim::new_2d(tile as u32, m_per_cta as u32),
+                        a.as_array_arg(),
+                        b.as_array_arg(),
+                        alpha,
+                        m as u32,
+                        n as u32,
+                        a.ld() as u32,
+                        b.ld() as u32,
+                        a.stride() as u32,
+                        b.stride() as u32,
+                        batch as u32,
+                        gx,
+                        tile,
+                        row_tile,
+                        m_per_cta,
+                        lower,
+                        is_trans,
+                        unit,
+                    );
+                }
+            } else {
+                let total = batch * m;
+                let (cc, cd) = launch_config_1d(total);
+                unsafe {
+                    trsm_right_batched_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc,
+                        cd,
+                        a.as_array_arg(),
+                        b.as_array_arg(),
+                        alpha,
+                        m as u32,
+                        n as u32,
+                        a.ld() as u32,
+                        b.ld() as u32,
+                        a.stride() as u32,
+                        b.stride() as u32,
+                        batch as u32,
+                        lower,
+                        is_trans,
+                        unit,
+                    );
+                }
             }
         }
     }

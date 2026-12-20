@@ -99,6 +99,331 @@ fn gemv_notrans_kernel<F: Float + CubeElement>(
     }
 }
 
+/// 128-bit vectorized K-sliced `gemv` (NoTrans): each thread loads `Vector<F, N>` rows (4x `f32`
+/// or 2x `f64`) with 2x column unrolling, saturating DRAM bandwidth at large `n`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
+    a: &Array<Vector<F, N>>,
+    x: &Array<F>,
+    y: &mut Array<Vector<F, N>>,
+    alpha: F,
+    beta: F,
+    a_offset_v: u32,
+    x_offset: u32,
+    y_offset_v: u32,
+    m_vecs: u32,
+    ncols: u32,
+    lda_v: u32,
+    #[comptime] rows_vecs: usize,
+    #[comptime] kslices: usize,
+    #[comptime] smem_stride: usize,
+    #[comptime] beta_is_zero: bool,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let mv = m_vecs as usize;
+    let n = ncols as usize;
+    let ldv = lda_v as usize;
+    let a_off = a_offset_v as usize;
+    let x_off = x_offset as usize;
+    let y_off = y_offset_v as usize;
+
+    let mut partials = SharedMemory::<F>::new(comptime!(kslices * smem_stride));
+
+    let mut block_rv = (CUBE_POS_X as usize) * rows_vecs;
+    let grid_stride = (CUBE_COUNT_X as usize) * rows_vecs;
+
+    while block_rv < mv {
+        let rv = block_rv + tx;
+        let mut acc0 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc1 = Vector::<F, N>::new(F::new(0.0));
+
+        if rv < mv {
+            let mut col = ty;
+            let mut a_idx = a_off + rv + ty * ldv;
+            let col_step = kslices * ldv;
+            let col_step2 = 2 * col_step;
+            let ks2 = 2 * kslices;
+            while col + kslices < n {
+                acc0 += a[a_idx] * Vector::<F, N>::new(x[x_off + col]);
+                acc1 += a[a_idx + col_step] * Vector::<F, N>::new(x[x_off + col + kslices]);
+                a_idx += col_step2;
+                col += ks2;
+            }
+            while col < n {
+                acc0 += a[a_idx] * Vector::<F, N>::new(x[x_off + col]);
+                a_idx += col_step;
+                col += kslices;
+            }
+        }
+
+        let acc = acc0 + acc1;
+        let base_p = ty * smem_stride + tx * N::value();
+        #[unroll]
+        for k in 0..N::value() {
+            partials[base_p + k] = acc[k];
+        }
+        sync_cube();
+
+        if ty == 0 && rv < mv {
+            let mut sum_v = Vector::<F, N>::new(F::new(0.0));
+            let row_base = tx * N::value();
+            #[unroll]
+            for k in 0..N::value() {
+                let mut s_val = partials[row_base + k];
+                #[unroll]
+                for s in 1..kslices {
+                    s_val += partials[s * smem_stride + row_base + k];
+                }
+                sum_v[k] = s_val;
+            }
+            let yi = y_off + rv;
+            let a_v = Vector::<F, N>::new(alpha);
+            if comptime!(beta_is_zero) {
+                y[yi] = a_v * sum_v;
+            } else {
+                y[yi] = a_v * sum_v + Vector::<F, N>::new(beta) * y[yi];
+            }
+        }
+        sync_cube();
+
+        block_rv += grid_stride;
+    }
+}
+
+/// 128-bit vectorized multi-column warp `gemv` (Trans): each warp processes 4 adjacent columns
+/// simultaneously, loading `x[rv]` once per 4 columns (4x lower L1 LSU pressure, 4x DRAM MLP).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
+    a: &Array<Vector<F, N>>,
+    x: &Array<Vector<F, N>>,
+    y: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    a_offset_v: u32,
+    x_offset_v: u32,
+    y_offset: u32,
+    m_vecs: u32,
+    ncols: u32,
+    lda_v: u32,
+    #[comptime] warps_per_cta: usize,
+    #[comptime] beta_is_zero: bool,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let mv = m_vecs as usize;
+    let n = ncols as usize;
+    let ldv = lda_v as usize;
+    let a_off = a_offset_v as usize;
+    let x_off = x_offset_v as usize;
+    let y_off = y_offset as usize;
+
+    let col0 = ((CUBE_POS_X as usize) * warps_per_cta + warp) * 4;
+    if col0 + 3 < n {
+        let c0 = a_off + col0 * ldv;
+        let c1 = c0 + ldv;
+        let c2 = c1 + ldv;
+        let c3 = c2 + ldv;
+        let mut acc0 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc1 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc2 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc3 = Vector::<F, N>::new(F::new(0.0));
+        let mut rv = lane;
+        while rv < mv {
+            let xv = x[x_off + rv];
+            acc0 += a[c0 + rv] * xv;
+            acc1 += a[c1 + rv] * xv;
+            acc2 += a[c2 + rv] * xv;
+            acc3 += a[c3 + rv] * xv;
+            rv += 32;
+        }
+        let mut s0 = F::new(0.0);
+        let mut s1 = F::new(0.0);
+        let mut s2 = F::new(0.0);
+        let mut s3 = F::new(0.0);
+        #[unroll]
+        for k in 0..N::value() {
+            s0 += acc0[k];
+            s1 += acc1[k];
+            s2 += acc2[k];
+            s3 += acc3[k];
+        }
+        let r0 = plane_sum(s0);
+        let r1 = plane_sum(s1);
+        let r2 = plane_sum(s2);
+        let r3 = plane_sum(s3);
+        if lane == 0 {
+            let yi = y_off + col0;
+            if comptime!(beta_is_zero) {
+                y[yi] = alpha * r0;
+                y[yi + 1] = alpha * r1;
+                y[yi + 2] = alpha * r2;
+                y[yi + 3] = alpha * r3;
+            } else {
+                y[yi] = alpha * r0 + beta * y[yi];
+                y[yi + 1] = alpha * r1 + beta * y[yi + 1];
+                y[yi + 2] = alpha * r2 + beta * y[yi + 2];
+                y[yi + 3] = alpha * r3 + beta * y[yi + 3];
+            }
+        }
+    } else if col0 < n {
+        let mut c = col0;
+        while c < n {
+            let col_base = a_off + c * ldv;
+            let mut acc = Vector::<F, N>::new(F::new(0.0));
+            let mut rv = lane;
+            while rv < mv {
+                acc += a[col_base + rv] * x[x_off + rv];
+                rv += 32;
+            }
+            let mut s = F::new(0.0);
+            #[unroll]
+            for k in 0..N::value() {
+                s += acc[k];
+            }
+            let r = plane_sum(s);
+            if lane == 0 {
+                let yi = y_off + c;
+                if comptime!(beta_is_zero) {
+                    y[yi] = alpha * r;
+                } else {
+                    y[yi] = alpha * r + beta * y[yi];
+                }
+            }
+            c += 1;
+        }
+    }
+}
+
+/// 128-bit vectorized warp-per-column `gemv` (Trans): 8 columns per CTA, zero SMEM, zero
+/// `sync_cube()`, 2x unrolled coalesced `Vector<F, N>` dot products with `plane_sum`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_trans_warp_vec_kernel<F: Float + CubeElement, N: Size>(
+    a: &Array<Vector<F, N>>,
+    x: &Array<Vector<F, N>>,
+    y: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    a_offset_v: u32,
+    x_offset_v: u32,
+    y_offset: u32,
+    m_vecs: u32,
+    ncols: u32,
+    lda_v: u32,
+    #[comptime] beta_is_zero: bool,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let mv = m_vecs as usize;
+    let n = ncols as usize;
+    let ldv = lda_v as usize;
+    let a_off = a_offset_v as usize;
+    let x_off = x_offset_v as usize;
+    let y_off = y_offset as usize;
+
+    let col = (CUBE_POS_X as usize) * GEMV_T_WARPS + warp;
+    if col < n {
+        let col_base = a_off + col * ldv;
+        let mut acc0 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc1 = Vector::<F, N>::new(F::new(0.0));
+        let mut rv = lane;
+        while rv + 32 < mv {
+            acc0 += a[col_base + rv] * x[x_off + rv];
+            acc1 += a[col_base + rv + 32] * x[x_off + rv + 32];
+            rv += 64;
+        }
+        while rv < mv {
+            acc0 += a[col_base + rv] * x[x_off + rv];
+            rv += 32;
+        }
+        let acc_v = acc0 + acc1;
+        let mut acc = F::new(0.0);
+        #[unroll]
+        for k in 0..N::value() {
+            acc += acc_v[k];
+        }
+        let sum = plane_sum(acc);
+        if lane == 0 {
+            let yi = y_off + col;
+            if comptime!(beta_is_zero) {
+                y[yi] = alpha * sum;
+            } else {
+                y[yi] = alpha * sum + beta * y[yi];
+            }
+        }
+    }
+}
+
+/// 128-bit vectorized block-per-column `gemv` (Trans) for tall-skinny matrices and non-plane backends.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_trans_vec_kernel<F: Float + CubeElement, N: Size>(
+    a: &Array<Vector<F, N>>,
+    x: &Array<Vector<F, N>>,
+    y: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    a_offset_v: u32,
+    x_offset_v: u32,
+    y_offset: u32,
+    m_vecs: u32,
+    ncols: u32,
+    lda_v: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+    #[comptime] beta_is_zero: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let mv = m_vecs as usize;
+    let n = ncols as usize;
+    let ldv = lda_v as usize;
+    let a_off = a_offset_v as usize;
+    let x_off = x_offset_v as usize;
+    let y_off = y_offset as usize;
+
+    let mut col = CUBE_POS_X as usize;
+    let col_stride = CUBE_COUNT_X as usize;
+    let bs2 = 2 * block_size;
+
+    while col < n {
+        let col_base = a_off + col * ldv;
+        let mut acc0 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc1 = Vector::<F, N>::new(F::new(0.0));
+        let mut rv = tid;
+        while rv + block_size < mv {
+            acc0 += a[col_base + rv] * x[x_off + rv];
+            acc1 += a[col_base + rv + block_size] * x[x_off + rv + block_size];
+            rv += bs2;
+        }
+        while rv < mv {
+            acc0 += a[col_base + rv] * x[x_off + rv];
+            rv += block_size;
+        }
+        let acc_v = acc0 + acc1;
+        let mut acc = F::new(0.0);
+        #[unroll]
+        for k in 0..N::value() {
+            acc += acc_v[k];
+        }
+
+        let sum = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+        if tid == 0 {
+            let yi = y_off + col;
+            if comptime!(beta_is_zero) {
+                y[yi] = alpha * sum;
+            } else {
+                y[yi] = alpha * sum + beta * y[yi];
+            }
+        }
+
+        col += col_stride;
+    }
+}
+
 /// Higher-occupancy `16 x 16` K-sliced `gemv` (NoTrans) for small/medium row counts (`nrows <= 2048`),
 /// doubling workgroup count and K-parallelism on 76-SM GPUs with a single reduction barrier.
 #[cube(launch_unchecked)]
@@ -672,10 +997,49 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     }
 
     let beta_is_zero = beta == F::new(0.0);
+    let vec_size: usize = if core::mem::size_of::<F>() == 4 { 4 } else { 2 };
 
     match trans {
         Transpose::NoTrans => {
-            if nrows <= 2048 && ncols >= 32 {
+            let can_vec_nt = nrows >= 1024
+                && ncols >= 64
+                && a_offset.is_multiple_of(vec_size)
+                && lda.is_multiple_of(vec_size)
+                && nrows.is_multiple_of(vec_size)
+                && y_offset.is_multiple_of(vec_size)
+                && a.len.is_multiple_of(vec_size)
+                && y.len.is_multiple_of(vec_size);
+            if can_vec_nt {
+                let m_vecs = nrows / vec_size;
+                let (rows_vecs, kslices) = (16usize, 16usize);
+                let smem_stride = rows_vecs * vec_size + 1;
+                let blocks = (m_vecs as u64)
+                    .div_ceil(rows_vecs as u64)
+                    .clamp(1, MAX_GRID_BLOCKS as u64) as u32;
+                unsafe {
+                    gemv_notrans_vec_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks, 1, 1),
+                        CubeDim::new_2d(rows_vecs as u32, kslices as u32),
+                        vec_size,
+                        a.as_vec_arg(vec_size),
+                        x.as_arg(),
+                        y.as_vec_arg(vec_size),
+                        alpha,
+                        beta,
+                        (a_offset / vec_size) as u32,
+                        x_offset as u32,
+                        (y_offset / vec_size) as u32,
+                        m_vecs as u32,
+                        ncols as u32,
+                        (lda / vec_size) as u32,
+                        rows_vecs,
+                        kslices,
+                        smem_stride,
+                        beta_is_zero,
+                    );
+                }
+            } else if nrows <= 2048 && ncols >= 32 {
                 let blocks = nrows.div_ceil(GEMV_NT_SM_ROWS) as u32;
                 unsafe {
                     gemv_notrans_small_kernel::launch_unchecked::<F, R>(
@@ -723,7 +1087,95 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
         }
         Transpose::Trans => {
             let (use_plane, num_warps) = plane_reduce_params(client);
-            if use_plane
+            let can_vec_t = nrows >= 128
+                && a_offset.is_multiple_of(vec_size)
+                && lda.is_multiple_of(vec_size)
+                && x_offset.is_multiple_of(vec_size)
+                && nrows.is_multiple_of(vec_size)
+                && a.len.is_multiple_of(vec_size)
+                && x.len.is_multiple_of(vec_size);
+            if can_vec_t
+                && use_plane
+                && num_warps == 8
+                && ncols >= 1024
+                && ncols <= (MAX_GRID_BLOCKS as usize) * 16
+            {
+                let warps_per_cta = 4usize;
+                let blocks = ncols.div_ceil(warps_per_cta * 4) as u32;
+                unsafe {
+                    gemv_trans_warp4_vec_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks, 1, 1),
+                        CubeDim::new_2d(32, warps_per_cta as u32),
+                        vec_size,
+                        a.as_vec_arg(vec_size),
+                        x.as_vec_arg(vec_size),
+                        y.as_arg(),
+                        alpha,
+                        beta,
+                        (a_offset / vec_size) as u32,
+                        (x_offset / vec_size) as u32,
+                        y_offset as u32,
+                        (nrows / vec_size) as u32,
+                        ncols as u32,
+                        (lda / vec_size) as u32,
+                        warps_per_cta,
+                        beta_is_zero,
+                    );
+                }
+            } else if can_vec_t
+                && use_plane
+                && num_warps == 8
+                && ncols >= 256
+                && ncols <= (MAX_GRID_BLOCKS as usize) * GEMV_T_WARPS
+            {
+                let blocks = ncols.div_ceil(GEMV_T_WARPS) as u32;
+                unsafe {
+                    gemv_trans_warp_vec_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks, 1, 1),
+                        CubeDim::new_2d(32, GEMV_T_WARPS as u32),
+                        vec_size,
+                        a.as_vec_arg(vec_size),
+                        x.as_vec_arg(vec_size),
+                        y.as_arg(),
+                        alpha,
+                        beta,
+                        (a_offset / vec_size) as u32,
+                        (x_offset / vec_size) as u32,
+                        y_offset as u32,
+                        (nrows / vec_size) as u32,
+                        ncols as u32,
+                        (lda / vec_size) as u32,
+                        beta_is_zero,
+                    );
+                }
+            } else if can_vec_t {
+                let blocks = (ncols as u64).clamp(1, MAX_GRID_BLOCKS as u64) as u32;
+                unsafe {
+                    gemv_trans_vec_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        vec_size,
+                        a.as_vec_arg(vec_size),
+                        x.as_vec_arg(vec_size),
+                        y.as_arg(),
+                        alpha,
+                        beta,
+                        (a_offset / vec_size) as u32,
+                        (x_offset / vec_size) as u32,
+                        y_offset as u32,
+                        (nrows / vec_size) as u32,
+                        ncols as u32,
+                        (lda / vec_size) as u32,
+                        REDUCE_BLOCK_SIZE as usize,
+                        use_plane,
+                        num_warps,
+                        beta_is_zero,
+                    );
+                }
+            } else if use_plane
                 && num_warps == 8
                 && nrows <= 2048
                 && ncols <= (MAX_GRID_BLOCKS as usize) * GEMV_T_WARPS
@@ -856,7 +1308,11 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let use_fused = use_plane && num_warps == 8;
     let blk = if use_fused {
         if core::mem::size_of::<F>() == 4 {
-            TRSV_FUSED_BLOCK_F32
+            if n <= TRSV_FUSED_BLOCK_F32 {
+                TRSV_FUSED_BLOCK_F32
+            } else {
+                512
+            }
         } else {
             TRSV_FUSED_BLOCK_F64
         }

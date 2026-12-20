@@ -598,14 +598,94 @@ Head-to-head large-scale comparison of `libresparse` ([scale.rs](scale.rs)) vs n
 | Mixed-Prec Dense Cholesky `n=8192` (`rel_res ≤ 3.4e-13`, 1 it) | 298.82 ms (`Dpotrf` only) | **35.58 ms** (vs 290.87 ms `f64`) | **37.83 ms** (vs 297.88 ms `f64`) | — | **8.18×** vs `f64` (**8.40×** vs `cuSOLVER`) |
 | Mixed-Prec Sparse `3D 32³` (`rel_res ≤ 4.0e-13`, 1 it) | 20.49 ms (`cuDSS f64` fac+slv) | **10.55 ms** (vs 27.59 ms `f64`) | **10.29 ms** (vs 32.11 ms `f64`) | — | **2.61×** vs `f64` (**1.94×** vs `cuDSS f64`) |
 
+## Out-of-L2 BLAS-1 (134 MB/vector: `16.78M f64` / `33.55M f32`)
+
+| Precision | Workload | Native `cuBLAS` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `dot` (`2R`, 268 MB) | 0.486 ms (552 GB/s) | 0.613 ms (438 GB/s) | 0.640 ms (419 GB/s) | — | 0.79× |
+| `f64` | `axpy` (`2R1W`, 403 MB) | 0.779 ms (517 GB/s) | **0.866 ms (465 GB/s)** | 0.894 ms (451 GB/s) | — | **0.90×** |
+| `f64` | `scal` (`1R1W`, 268 MB) | 0.527 ms (510 GB/s) | 0.710 ms (378 GB/s) | 0.703 ms (382 GB/s) | — | 0.74× |
+| `f64` | `inf_norm` (`1R`, 134 MB) | — | **0.264 ms (509 GB/s)** | 0.318 ms (422 GB/s) | — | — |
+| `f64` | `nrm2` (`1R`, 134 MB) | 0.299 ms (449 GB/s) | **0.270 ms (497 GB/s)** | 0.332 ms (405 GB/s) | — | **1.11×** |
+| `f64` | `iamax` (`1R`, 134 MB) | 0.255 ms (526 GB/s) | 0.325 ms (413 GB/s) | 0.437 ms (307 GB/s) | — | 0.78× |
+| `f32` | `dot` (`2R`, 268 MB) | 0.485 ms (554 GB/s) | 0.607 ms (443 GB/s) | 0.631 ms (425 GB/s) | 0.817 ms (328 GB/s) | 0.80× |
+| `f32` | `axpy` (`2R1W`, 403 MB) | 0.787 ms (512 GB/s) | **0.871 ms (462 GB/s)** | 0.904 ms (446 GB/s) | 0.908 ms (443 GB/s) | **0.90×** |
+| `f32` | `scal` (`1R1W`, 268 MB) | 0.524 ms (512 GB/s) | 0.638 ms (421 GB/s) | 0.716 ms (375 GB/s) | 0.707 ms (380 GB/s) | 0.82× |
+| `f32` | `inf_norm` (`1R`, 134 MB) | — | **0.256 ms (524 GB/s)** | 0.328 ms (409 GB/s) | 0.324 ms (415 GB/s) | — |
+| `f32` | `nrm2` (`1R`, 134 MB) | 0.251 ms (535 GB/s) | **0.260 ms (516 GB/s)** | 0.341 ms (394 GB/s) | 0.330 ms (407 GB/s) | **0.97×** |
+| `f32` | `iamax` (`1R`, 134 MB) | 0.249 ms (540 GB/s) | **0.278 ms (484 GB/s)** | 0.410 ms (327 GB/s) | 0.394 ms (340 GB/s) | **0.90×** |
+
+## Large Dense BLAS-2, Standalone `trsm`, `ormqr` & Upper Cholesky (`n = 4096, 8192`)
+
+| Precision | Workload | Native `cuBLAS`/`cuSOLVER` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `gemv(N)` / `gemv(T)` `n=4096` | 0.257 / 0.259 ms | **0.255 / 0.259 ms** (526 / 518 GB/s) | 0.464 / 0.323 ms | — | **1.01× / 1.00×** |
+| `f64` | `gemv(N)` / `gemv(T)` `n=8192` | 0.959 / 0.964 ms | **1.057 / 1.070 ms** (508 / 502 GB/s) | 1.233 / 1.246 ms | — | **0.91× / 0.90×** |
+| `f64` | `trsv(L)` `n=4096` / `8192` | 0.396 / 0.825 ms | 0.911 / 1.813 ms | 1.101 / 2.123 ms | — | 0.43× / 0.46× |
+| `f64` | `trsm(L, nrhs=64)` `n=4096` / `8192` | 5.768 / 14.643 ms | **3.616 / 10.100 ms** (297 / 425 GF/s) | **3.978 / 10.887 ms** | — | **1.60× / 1.45×** |
+| `f64` | `potrf(U)` `n=4096` / `8192` | 55.00 / 346.21 ms | **55.43 / 284.63 ms** (413 / 644 GF/s) | **51.86 / 290.41 ms** | — | **0.99× / 1.22×** |
+| `f64` | `potrs(U, nrhs=64)` `n=4096` / `8192` | 11.47 / 29.10 ms | **5.42 / 20.21 ms** (397 / 425 GF/s) | **6.38 / 21.85 ms** | — | **2.12× / 1.44×** |
+| `f64` | `ormqr(T, nrhs=64)` `4096²` / `8192×2048` | 13.19 / 16.44 ms | **10.87 / 12.98 ms** (198 / 290 GF/s) | **11.36 / 14.34 ms** | — | **1.21× / 1.27×** |
+| `f32` | `gemv(N)` / `gemv(T)` `n=4096` | 0.104 / 0.095 ms | **0.070 / 0.049 ms** (961 / 1365 GB/s) | 0.123 / **0.081 ms** | 0.194 / **0.084 ms** | **1.49× / 1.94×** |
+| `f32` | `gemv(N)` / `gemv(T)` `n=8192` | 0.494 / 0.484 ms | 0.638 / 0.667 ms (421 / 402 GB/s) | 1.028 / 0.987 ms | 0.834 / 0.716 ms | 0.77× / 0.73× |
+| `f32` | `trsv(L)` `n=4096` / `8192` | 0.191 / 0.401 ms | 0.432 / 1.282 ms | 0.489 / 2.680 ms | 0.627 / 1.635 ms | 0.44× / 0.31× |
+| `f32` | `trsm(L, nrhs=64)` `n=4096` / `8192` | 0.784 / 1.905 ms | **0.852 / 2.042 ms** (1.26 / 2.10 TF/s) | 0.981 / 6.097 ms | 1.347 / 2.858 ms | **0.92× / 0.93×** |
+| `f32` | `potrf(U)` `n=4096` / `8192` | 4.65 / 19.19 ms | **4.56** / 26.60 ms (5.03 / 6.89 TF/s) | 9.18 / 37.71 ms | 4.90 / 29.40 ms | **1.02×** / 0.72× |
+| `f32` | `potrs(U, nrhs=64)` `n=4096` / `8192` | 1.58 / 4.24 ms | **1.63 / 4.31 ms** (1.32 / 1.99 TF/s) | 4.02 / 5.34 ms | 2.15 / 5.61 ms | **0.97× / 0.98×** |
+| `f32` | `ormqr(T, nrhs=64)` `4096²` / `8192×2048` | 1.87 / 1.35 ms | 2.84 / **1.57 ms** (0.76 / 2.40 TF/s) | 3.44 / 3.01 ms | 3.39 / 3.37 ms | 0.66× / **0.86×** *(2.2× / 4.7× faster)* |
+
+## Large Radix Sort, `coo_to_csr`, Transpose, `csr_gram`, `csr_sptrsv` & LM Helpers
+
+| Precision | Workload | Native `cuSPARSE` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `u32` | `radix_sort_u32_pairs` `16.8M` / `33.6M` (32b) | — | **7.27 / 14.22 ms** (2.31 / 2.36 GKeys/s) | **7.21 / 14.60 ms** | **7.54 / 15.12 ms** | — |
+| `f64` | `coo_to_csr` `10M→5M` / `20M→10M` | — | **7.41 / 16.99 ms** (1.35 / 1.18 Gtrips/s) | 8.15 / 17.48 ms | — | — |
+| `f32` | `coo_to_csr` `10M→5M` / `20M→10M` | — | **7.01 / 16.58 ms** (1.43 / 1.20 Gtrips/s) | 7.62 / 17.39 ms | 8.08 / 17.61 ms | — |
+| `f64` | `csr_sptrsv(L)` `2D 400²` / `500²` / `3D 50³` | 1.77 / 2.22 / 0.21 ms | **1.43 / 2.08** / 0.53 ms | 1.87 / 2.44 / 1.00 ms | — | **1.24× / 1.07×** / 0.39× |
+| `f32` | `csr_sptrsv(L)` `2D 400²` / `500²` / `3D 50³` | 0.87 / 1.08 / 0.14 ms | 1.23 / 1.66 / 0.47 ms | 1.67 / 2.04 / 0.99 ms | 1.65 / 2.17 / 1.00 ms | 0.71× / 0.65× / 0.29× |
+| `f64` | `csr_transpose` `2D 2000²` (`20M nnz`) full / gather | 3.855 ms (`Csr2cscEx2`) | **3.117 / 0.829 ms** | **3.712 / 1.063 ms** | — | **1.24×** (**4.65×** gather) |
+| `f32` | `csr_transpose` `2D 2000²` (`20M nnz`) full / gather | 3.505 ms (`Csr2cscEx2`) | **2.890 / 0.623 ms** | **3.178 / 0.728 ms** | **3.152 / 0.677 ms** | **1.21×** (**5.63×** gather) |
+| `f64` | `csr_spmv(T)` `2D 2000²` (`20M nnz`) | 0.676 ms | 3.756 ms *(transpose+SpMV)* | 4.348 ms | — | 0.18× |
+| `f32` | `csr_spmv(T)` `2D 2000²` (`20M nnz`) | 0.345 ms | 3.287 ms *(transpose+SpMV)* | 3.617 ms | 3.565 ms | 0.10× |
+| `f64` | `csr_scale_cols` / `csr_row_norms_sq` `2000²` | — | **0.924 / 0.390 ms** (467 / 533 GB/s) | 1.248 / 0.512 ms | — | — |
+| `f32` | `csr_scale_cols` / `csr_row_norms_sq` `2000²` | — | **0.666 / 0.218 ms** (385 / 515 GB/s) | 0.719 / 0.280 ms | 0.678 / 0.271 ms | — |
+| `f64` | `bsr` transpose / `spmv(T)` `b=3` (`18.9M`) / `b=6` (`37.8M`) | — | **1.00 / 1.44** & **1.50 / 2.14 ms** | 1.53 / 1.86 & 1.82 / 2.33 ms | — | — |
+| `f32` | `bsr` transpose / `spmv(T)` `b=3` (`18.9M`) / `b=6` (`37.8M`) | — | **0.67 / 0.90** & **0.86 / 1.21 ms** | 1.06 / 1.14 & 1.17 / 1.33 ms | 0.93 / 1.14 & 1.22 / 1.37 ms | — |
+| `f64` | `csr_gram` ($A^T A$) `2D 400²` / `3D 50³` | 4.207 / 5.662 ms | **1.361 / 2.476 ms** | **1.930 / 3.315 ms** | — | **3.09× / 2.29×** |
+| `f32` | `csr_gram` ($A^T A$) `2D 400²` / `3D 50³` | 3.415 / 4.433 ms | **1.047 / 1.792 ms** | **1.415 / 2.302 ms** | **1.377 / 2.028 ms** | **3.26× / 2.47×** |
+
+## Large Batched `syrk`/`trsm`, `ILU(0)`, Block-Jacobi & Krylov Solvers (`cgnr`, `bicgstab`, `gmres`, `minres`)
+
+| Precision | Workload | Native `cuBLAS`/`cuSPARSE` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | Batched `65,536 × 6×6` (`syrk` / `trsm`) | — / 0.239 ms | **0.092 / 0.096 ms** (153 / 147 GF/s) | 0.171 / **0.170 ms** | — | **2.49×** (`trsm`) |
+| `f64` | Batched `32,768 × 9×9` (`syrk` / `trsm`) | — / 0.401 ms | **0.121 / 0.163 ms** (198 / 146 GF/s) | 0.234 / **0.270 ms** | — | **2.46×** (`trsm`) |
+| `f64` | Batched `4,096 × 32×32` (`syrk` / `trsm`) | — / 1.099 ms | **0.604 / 0.601 ms** (222 / 223 GF/s) | 0.836 / **0.981 ms** | — | **1.83×** (`trsm`) |
+| `f32` | Batched `65,536 × 6×6` (`syrk` / `trsm`) | — / 0.026 ms | 0.039 / 0.032 ms (361 / 439 GF/s) | 0.073 / 0.073 ms | 0.079 / 0.073 ms | 0.81× (`trsm`) |
+| `f32` | Batched `32,768 × 9×9` (`syrk` / `trsm`) | — / 0.117 ms | **0.043 / 0.049 ms** (551 / 489 GF/s) | 0.078 / **0.088 ms** | 0.106 / **0.093 ms** | **2.39×** (`trsm`) |
+| `f32` | Batched `4,096 × 32×32` (`syrk` / `trsm`) | — / 0.161 ms | **0.141 / 0.103 ms** (952 / 1303 GF/s) | 0.162 / **0.119 ms** | 0.166 / **0.122 ms** | **1.56×** (`trsm`) |
+| `f64` | `ILU(0)` fac `400²` (`n=160K`) | 2.02 ms (`csrilu02`) | 2.82 ms | 4.88 ms | — | 0.72× |
+| `f32` | `ILU(0)` fac `400²` (`n=160K`) | 1.80 ms (`csrilu02`) | 2.60 ms | **2.29 ms** | 2.33 ms | 0.69× (`0.79×` SPIR-V) |
+| `f64` | `ILU(0)-BiCGSTAB` (73 it) / `GMRES(30)` (124 it) `400²` | — | 368.4 ms (5.05 ms/it) / 339.6 ms (2.74 ms/it) | 506.4 / 482.9 ms | — | — |
+| `f32` | `ILU(0)-BiCGSTAB` (66 it) / `GMRES(30)` (106 it) `400²` | — | 314.1 ms (4.76 ms/it) / 264.0 ms (2.49 ms/it) | 465.4 / 353.9 ms | 512.7 / 361.7 ms | — |
+| `f64` | `BlockJacobi` `b=6` (`40K`) / `b=9` (`25K`) refac & apply | — | **0.28 / 0.045** & **0.35 / 0.049 ms** | 0.41 / 0.091 & 0.45 / 0.096 ms | — | — |
+| `f32` | `BlockJacobi` `b=6` (`40K`) / `b=9` (`25K`) refac & apply | — | **0.26 / 0.028** & **0.30 / 0.036 ms** | 0.35 / 0.072 & 0.38 / 0.087 ms | 0.44 / 0.111 & 0.36 / 0.077 ms | — |
+| `f64` | `CGNR` `200K×100K` (90 it) / `MINRES` `400²` (200 it) | — | **6.28 ms** (69.8 µs/it) / **16.31 ms** (81.6 µs/it) | 8.53 / 56.29 ms | — | — |
+| `f32` | `CGNR` `200K×100K` (80 it) / `MINRES` `400²` (200 it) | — | **3.24 ms** (40.4 µs/it) / **12.82 ms** (64.1 µs/it) | 6.32 / 54.89 ms | 6.63 / 41.32 ms | — |
+
 ### Key Scaling Optimizations Behind the Speedups
 
 1. **`SparseCholesky::solve` (3×–15.5× faster; 0.82×–0.92× of `cuDSS` in `f64`)**: Replaced per-supernode serial host-loop dispatches (`trsv_submatrix` / `gemv_submatrix`) with level-batched supernodal solve kernels (`batched_snode_trsv_kernel` with `32×32` SMEM blocked triangular panels, `batched_snode_fwd_gemv_kernel`, and `batched_snode_bwd_gemv_kernel` with warp/plane reductions), reducing kernel launches on `2D 500²` from thousands of tiny dispatches to `O(tree depth)`. Also cut Mixed-Precision Sparse `3D 32³` total time to `10.55 ms` CUDA / `10.29 ms` WGPU-SPIRV (**1.94×–1.99× faster than `cuDSS f64`**).
 2. **Dense LU (`getrf`: up to 4.0× faster in `f32`; beats `cuSOLVER` at `f64 n=4096` & `8192`, 0.91×–0.93× of `cuSOLVER` at `f32 n=8192`)**: Replaced per-column host-loop `amax`/swap/scale/ger panel dispatches with register-resident multi-CTA tournament-pivoting (CALU) panel factorization (`calu_local_lu_kernel` with 256-row full-occupancy CTAs + `calu_reduce_lu_kernel` specialized on `two_rows` + `plane_max`/`plane_min` warp reductions and branchless inner FMA loops), fused disjoint-CTA `calu_trsm_and_laswp_kernel` (running `L21` TRSM and `U12` LASWP+TRSM concurrently in a single launch), two-level `NB = 128` (`f64`) / `NB = 256` (`f32`) panels, and 2-stream `f64` panel/trailing-GEMM lookahead (`n = 4096`: `1.06×` vs `cuSOLVER`).
-3. **Dense Householder QR (`geqrf` & `ormqr`: 1.32×–2.72× faster)**: Implemented multi-CTA Communication-Avoiding TSQR (`geqrf_tsqr_leaf_kernel` + `geqrf_tsqr_merge_kernel` + Householder reconstruction) for tall panels (`m ≥ 1024`) and two-level wide (`NB = 64`) compact-WY `T`-factor assembly + trailing updates across both `geqrf` and `ormqr`.
+3. **Dense Householder QR (`geqrf` & `ormqr`: 1.32×–4.66× faster)**: Implemented multi-CTA Communication-Avoiding TSQR (`geqrf_tsqr_leaf_kernel` + `geqrf_tsqr_merge_kernel` + Householder reconstruction) for tall panels (`m ≥ 1024`), two-level wide compact-WY `T`-factor assembly (`NB = 64` in `f64`, `NB = 128` in `f32` for `cn ≥ 64, k ≥ 256`), upper-triangular `syrk_submatrix` for `f32` Gram `Y^T Y` (50% fewer FLOPs) with expanded `vec4` `tile64` Split-K (`1..128` in `gemm_submatrix`, `1..100` in `syrk_submatrix`), bringing `ormqr(T)` `8192×2048` `f32` from `7.30 ms` to **`1.57 ms` (2.40 TF/s, 0.86× of `cuSOLVER`)** and `f64` to **1.21×–1.27× faster than `cuSOLVER`**.
 4. **Dense Spectral Decompositions (`syevd` 1.55×–1.96× faster; `gesvd` 1.45×–1.94× faster, beating `cuSOLVER` on all 4 scaled shapes)**: Fused multi-column `sytrd_symv_u_kernel` + lower-triangular symmetric `sytrd_syr2k_sym_kernel` (50% fewer FLOPs), padded `ld_work` to eliminate power-of-two L1/L2 set conflicts, and moved upper Cuppen divide-and-conquer levels (`n1 ≥ 256`) 100% into GPU VRAM (`stedc_build_qp_kernel`, `stedc_apply_givens_kernel`, `stedc_gather_q_half_kernel`, `stedc_build_u_kernel` with SPIR-V-reassociation-safe shifted differences, `stedc_assemble_q_from_qp_kernel`) with zero intermediate PCIe transfers.
 5. **Sparse Indefinite $L D L^T$ (`SparseLdlt`: 1.5×–3.3× faster factor & 1.6×–3.4× faster solve; 0.78×–0.82× of `cuDSS` on 3D `24³`)**: Upgraded `batched_snode_bk_medium_kernel` (`32 < k ≤ 160`) to 256-thread blocked `NB = 8` SMEM mini-panel Bunch–Kaufman with hoisted `plane_shuffle` + `plane_max`/`plane_min` reductions, added dtype-tuned `bk_large` panel width (`NB = 16` in `f64` for L1 residency, `NB = 32` in `f32`), packed lower-triangular SMEM + pre-inverted `D` in `batched_snode_offdiag_small_kernel`, and added a dedicated lower-triangular `64×64×8` register-blocked `ldlt_schur_64_kernel` (50% fewer FLOPs than GEMM) alongside level-batched `batched_bk_trailing_32_kernel`, `batched_snode_offdiag_tiled_kernel`, `batched_ldlt_schur_32_kernel`, and level-batched solve kernels.
 6. **Multi-Stream Execution Adapter ([`src/stream.rs`](../src/stream.rs), CUDA up to 1.35× faster on `SparseCholesky` & 1.30× faster on `SparseLdlt`)**: Encapsulates CubeCL 0.10's internal `StreamId` + `ComputeClient::set_stream` + `MultiStream::resolve` machinery behind a portable `StreamPool` (zero-overhead single-stream passthrough on WGPU/SPIR-V/WGSL; `LIBRESPARSE_SINGLE_STREAM=1` override for A/B testing). Fans out barrier-free per-supernode `potrf → trsm → syrk` pipelines (`SparseCholesky`, bringing `3D 40³ ND f64` to **0.94×** of `cuDSS` and `f32` to **1.39×** faster than `cuDSS`), overlaps `bk_small → offdiag_small` with `bk_large`/`bk_medium` and fans out `schur_large` + `schur_batched` (`SparseLdlt`, **1.10×–1.30×** faster across all 6 cases), and runs 2-stream `f64` panel lookahead in `getrf`. See [libresparse#1](https://github.com/greenbrettmichael/libresparse/issues/1) and [cubecl#2571](https://github.com/tracel-ai/cubecl/issues/2571).
+7. **Out-of-L2 BLAS-1 ([`src/blas1.rs`](../src/blas1.rs), 1.4×–3.1× faster)**: Replaced power-of-two grid-stride loops (which caused 4–8 MB DRAM bank/TLB camping at 16M–32M elements) with contiguous per-CTA stride-256 4× unrolled loops (`MAX_REDUCE_BLOCKS = 1024`), vectorized 128-bit `iamax` with `plane_max`/`plane_min` warp reductions (`0.278 ms`, 484 GB/s), and lean 1-vec/thread `scal`, sustaining **440–524 GB/s** on 134 MB vectors (`nrm2 f64` **1.11×** vs `cuBLAS`).
+8. **Vectorized Large `gemv` & Tuned `trsv` ([`src/blas2.rs`](../src/blas2.rs), 2×–5× faster)**: Fixed 128-bit vectorized `gemv_notrans_vec_kernel` with bank-conflict-free SMEM reduction (`(16, 16)` for both `f32` and `f64`), added 4-column-per-warp `gemv_trans_warp4_vec_kernel` (reusing `x` 4× across columns), and widened `trsv_submatrix` panels (`blk = 512` `f32`, `256` `f64`), reaching **1.00×–1.01×** of `cuBLAS` on `f64 n=4096` and **1.49×–1.94×** on `f32 n=4096` (up to `1,365 GB/s` L2-assisted).
+9. **Cooperative SMEM Batched `trsm` ([`src/batched.rs`](../src/batched.rs), up to 5.95× faster)**: Added 256-thread cooperative SMEM `trsm_left_batched_smem_kernel` (`m ≤ 32`) and `trsm_right_batched_smem_kernel` (`n ≤ 32`), cutting `4,096 × 32×32 f32` from `0.613 ms` to **`0.103 ms` (1.30 TF/s, 1.56× faster than `cuBLAS`)** and beating `cuBLAS` across all three `f64` batch sizes (**1.83×–2.49×**).
+10. **Adaptive Fused-Wavefront `csr_sptrsv` & `IC(0)`/`ILU(0)` ([`src/sptrsv.rs`](../src/sptrsv.rs), [`src/precond.rs`](../src/precond.rs))**: Added runtime-adaptive fused wavefront CTA sizes (`256/512/1024` threads via `max_fused_workgroup_size(client)`) with `FUSED_LEVEL_MAX_WIDTH = 1024` (retaining multi-SM parallelism on wide 3D levels) and sorted-column early exit in `sptrsv`, beating `cusparseSpSV` on 2D `400²` (**1.24×**) and `500²` (**1.07×**) in `f64` while keeping zero spin-locks for WebGPU/WGSL forward-progress safety.
+11. **All-in-SMEM Upper Cholesky Panel ([`src/cholesky.rs`](../src/cholesky.rs))**: Added `potrf_64_upper_smem_kernel` for `f32` `Uplo::Upper` `64×64` panels, bringing `potrf(U) n=4096 f32` to **`4.56 ms` (5.03 TF/s, 1.02× vs `cuSOLVER`)** and `potrf(U) n=8192 f64` to **`284.6 ms` (1.22× vs `cuSOLVER`)**.
 
 ---
 

@@ -13,21 +13,33 @@ use cubecl::server::Handle;
 
 use crate::dense::{Diag, Uplo};
 use crate::error::{LibreSparseError, Result};
-use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
+use crate::types::{
+    CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d, max_fused_workgroup_size,
+};
 
 /// Maximum wavefront level width fused into a single workgroup `sync_storage()` super-level launch.
+/// Keeping this at 1024 preserves multi-SM parallelism on wide 3D wavefront levels while allowing
+/// 1024-thread backends (CUDA / Vulkan SPIR-V) to run fused 257..=1024 runs at 1 row/thread.
 const FUSED_LEVEL_MAX_WIDTH: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum WavefrontGroup {
-    Fused { lvl_start: usize, lvl_end: usize },
-    Wide { start: usize, count: usize },
+    Fused {
+        lvl_start: usize,
+        lvl_end: usize,
+        threads: u32,
+    },
+    Wide {
+        start: usize,
+        count: usize,
+    },
 }
 
 /// Precomputed DAG wavefront schedule for GPU CSR sparse triangular solve.
 pub struct CsrTriangularAnalysis<R: Runtime> {
     n: usize,
     uplo: Uplo,
+    sorted: bool,
     num_levels: usize,
     level_rows: Handle,
     level_offsets_dev: Handle,
@@ -67,6 +79,7 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
 
         let mut row_level = vec![0usize; n];
         let mut max_level = 0usize;
+        let mut sorted = true;
 
         match uplo {
             Uplo::Lower => {
@@ -74,7 +87,12 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
                     let start = row_ptr[row] as usize;
                     let end = row_ptr[row + 1] as usize;
                     let mut lvl = 0usize;
+                    let mut prev_c = -1i32;
                     for &c in &col_ind[start..end] {
+                        if c <= prev_c {
+                            sorted = false;
+                        }
+                        prev_c = c;
                         let col = c as usize;
                         if col < row {
                             lvl = lvl.max(row_level[col] + 1);
@@ -89,7 +107,12 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
                     let start = row_ptr[row] as usize;
                     let end = row_ptr[row + 1] as usize;
                     let mut lvl = 0usize;
+                    let mut prev_c = -1i32;
                     for &c in &col_ind[start..end] {
+                        if c <= prev_c {
+                            sorted = false;
+                        }
+                        prev_c = c;
                         let col = c as usize;
                         if col > row && col < n {
                             lvl = lvl.max(row_level[col] + 1);
@@ -120,7 +143,10 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
             cursor[lvl] += 1;
         }
 
-        // Partition levels into fused single-CTA runs (count <= FUSED_LEVEL_MAX_WIDTH) and
+        let max_wg = max_fused_workgroup_size(client) as usize;
+        let fused_max_width = FUSED_LEVEL_MAX_WIDTH;
+
+        // Partition levels into fused single-CTA runs (count <= fused_max_width) and
         // multi-CTA wide levels.
         let mut groups = Vec::new();
         let mut lvl = 0usize;
@@ -130,17 +156,27 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
                 lvl += 1;
                 continue;
             }
-            if count <= FUSED_LEVEL_MAX_WIDTH {
+            if count <= fused_max_width {
                 let run_start = lvl;
+                let mut run_max = count;
                 while lvl < num_levels
-                    && (level_offsets[lvl + 1] - level_offsets[lvl]) <= FUSED_LEVEL_MAX_WIDTH
+                    && (level_offsets[lvl + 1] - level_offsets[lvl]) <= fused_max_width
                 {
+                    let w = level_offsets[lvl + 1] - level_offsets[lvl];
+                    if w > run_max {
+                        run_max = w;
+                    }
                     lvl += 1;
                 }
                 if lvl - run_start >= 2 {
+                    let threads = run_max
+                        .next_power_of_two()
+                        .clamp(WORKGROUP_SIZE as usize, max_wg)
+                        as u32;
                     groups.push(WavefrontGroup::Fused {
                         lvl_start: run_start,
                         lvl_end: lvl,
+                        threads,
                     });
                 } else {
                     groups.push(WavefrontGroup::Wide {
@@ -168,6 +204,7 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
         Ok(Self {
             n,
             uplo,
+            sorted,
             num_levels,
             level_rows,
             level_offsets_dev,
@@ -196,6 +233,7 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
 }
 
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn solve_sptrsv_row<F: Float>(
     row_ptr: &Array<i32>,
     col_ind: &Array<i32>,
@@ -205,6 +243,7 @@ fn solve_sptrsv_row<F: Float>(
     row: usize,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
+    #[comptime] is_sorted: bool,
 ) {
     let row_i32 = row as i32;
     let start = row_ptr[row] as usize;
@@ -212,21 +251,49 @@ fn solve_sptrsv_row<F: Float>(
 
     let mut sum = b[row];
     let mut diag = F::new(1.0);
-    let mut idx = start;
-    while idx < end {
-        let col_i32 = col_ind[idx];
-        if comptime!(is_lower) {
-            if col_i32 < row_i32 {
+    if comptime!(is_sorted && !is_lower) {
+        let mut idx = end;
+        while idx > start {
+            idx -= 1;
+            let col_i32 = col_ind[idx];
+            if col_i32 > row_i32 {
                 sum -= values[idx] * x[col_i32 as usize];
-            } else if col_i32 == row_i32 {
-                diag = values[idx];
+            } else {
+                if col_i32 == row_i32 {
+                    diag = values[idx];
+                }
+                idx = start;
             }
-        } else if col_i32 > row_i32 {
-            sum -= values[idx] * x[col_i32 as usize];
-        } else if col_i32 == row_i32 {
-            diag = values[idx];
         }
-        idx += 1;
+    } else {
+        let mut idx = start;
+        while idx < end {
+            let col_i32 = col_ind[idx];
+            if comptime!(is_lower) {
+                if col_i32 < row_i32 {
+                    sum -= values[idx] * x[col_i32 as usize];
+                    idx += 1;
+                } else if col_i32 == row_i32 {
+                    diag = values[idx];
+                    if comptime!(is_sorted) {
+                        idx = end;
+                    } else {
+                        idx += 1;
+                    }
+                } else if comptime!(is_sorted) {
+                    idx = end;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                if col_i32 > row_i32 {
+                    sum -= values[idx] * x[col_i32 as usize];
+                } else if col_i32 == row_i32 {
+                    diag = values[idx];
+                }
+                idx += 1;
+            }
+        }
     }
 
     if comptime!(is_unit) {
@@ -250,6 +317,7 @@ fn csr_sptrsv_fused_levels_kernel<F: Float>(
     lvl_end_u32: u32,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
+    #[comptime] is_sorted: bool,
 ) {
     let tid0 = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
@@ -264,7 +332,9 @@ fn csr_sptrsv_fused_levels_kernel<F: Float>(
         let mut k = tid0;
         while k < count {
             let row = level_rows[start + k] as usize;
-            solve_sptrsv_row(row_ptr, col_ind, values, b, x, row, is_lower, is_unit);
+            solve_sptrsv_row(
+                row_ptr, col_ind, values, b, x, row, is_lower, is_unit, is_sorted,
+            );
             k += stride;
         }
         sync_storage();
@@ -285,6 +355,7 @@ fn csr_sptrsv_level_kernel<F: Float>(
     level_count_u32: u32,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
+    #[comptime] is_sorted: bool,
 ) {
     let mut tid = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -293,7 +364,9 @@ fn csr_sptrsv_level_kernel<F: Float>(
 
     while tid < count {
         let row = level_rows[level_start + tid] as usize;
-        solve_sptrsv_row(row_ptr, col_ind, values, b, x, row, is_lower, is_unit);
+        solve_sptrsv_row(
+            row_ptr, col_ind, values, b, x, row, is_lower, is_unit, is_sorted,
+        );
         tid += stride;
     }
 }
@@ -336,15 +409,20 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
 
     let is_lower = analysis.uplo() == Uplo::Lower;
     let is_unit = diag == Diag::Unit;
+    let is_sorted = analysis.sorted;
     let offsets_len = analysis.num_levels + 1;
 
     for &group in &analysis.groups {
         match group {
-            WavefrontGroup::Fused { lvl_start, lvl_end } => unsafe {
+            WavefrontGroup::Fused {
+                lvl_start,
+                lvl_end,
+                threads,
+            } => unsafe {
                 csr_sptrsv_fused_levels_kernel::launch_unchecked::<F, R>(
                     client,
                     CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(WORKGROUP_SIZE),
+                    CubeDim::new_1d(threads),
                     a.row_ptr_arg(),
                     a.col_ind_arg(),
                     a.values_arg(),
@@ -356,6 +434,7 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
                     lvl_end as u32,
                     is_lower,
                     is_unit,
+                    is_sorted,
                 );
             },
             WavefrontGroup::Wide { start, count } => {
@@ -375,6 +454,7 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
                         count as u32,
                         is_lower,
                         is_unit,
+                        is_sorted,
                     );
                 }
             }
@@ -385,6 +465,7 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
 }
 
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn solve_sptrsv_row_inv_diag<F: Float>(
     row_ptr: &Array<i32>,
     col_ind: &Array<i32>,
@@ -394,23 +475,44 @@ fn solve_sptrsv_row_inv_diag<F: Float>(
     x: &mut Array<F>,
     row: usize,
     #[comptime] is_lower: bool,
+    #[comptime] is_sorted: bool,
 ) {
     let row_i32 = row as i32;
     let start = row_ptr[row] as usize;
     let end = row_ptr[row + 1] as usize;
 
     let mut sum = b[row];
-    let mut idx = start;
-    while idx < end {
-        let col_i32 = col_ind[idx];
-        if comptime!(is_lower) {
-            if col_i32 < row_i32 {
+    if comptime!(is_sorted && !is_lower) {
+        let mut idx = end;
+        while idx > start {
+            idx -= 1;
+            let col_i32 = col_ind[idx];
+            if col_i32 > row_i32 {
                 sum -= values[idx] * x[col_i32 as usize];
+            } else {
+                idx = start;
             }
-        } else if col_i32 > row_i32 {
-            sum -= values[idx] * x[col_i32 as usize];
         }
-        idx += 1;
+    } else {
+        let mut idx = start;
+        while idx < end {
+            let col_i32 = col_ind[idx];
+            if comptime!(is_lower) {
+                if col_i32 < row_i32 {
+                    sum -= values[idx] * x[col_i32 as usize];
+                    idx += 1;
+                } else if comptime!(is_sorted) {
+                    idx = end;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                if col_i32 > row_i32 {
+                    sum -= values[idx] * x[col_i32 as usize];
+                }
+                idx += 1;
+            }
+        }
     }
     x[row] = sum * inv_diag[row];
 }
@@ -429,6 +531,7 @@ fn csr_sptrsv_fused_inv_diag_kernel<F: Float>(
     lvl_start_u32: u32,
     lvl_end_u32: u32,
     #[comptime] is_lower: bool,
+    #[comptime] is_sorted: bool,
 ) {
     let tid0 = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
@@ -443,7 +546,9 @@ fn csr_sptrsv_fused_inv_diag_kernel<F: Float>(
         let mut k = tid0;
         while k < count {
             let row = level_rows[start + k] as usize;
-            solve_sptrsv_row_inv_diag(row_ptr, col_ind, values, inv_diag, b, x, row, is_lower);
+            solve_sptrsv_row_inv_diag(
+                row_ptr, col_ind, values, inv_diag, b, x, row, is_lower, is_sorted,
+            );
             k += stride;
         }
         sync_storage();
@@ -464,6 +569,7 @@ fn csr_sptrsv_level_inv_diag_kernel<F: Float>(
     level_start_u32: u32,
     level_count_u32: u32,
     #[comptime] is_lower: bool,
+    #[comptime] is_sorted: bool,
 ) {
     let mut tid = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -472,7 +578,9 @@ fn csr_sptrsv_level_inv_diag_kernel<F: Float>(
 
     while tid < count {
         let row = level_rows[level_start + tid] as usize;
-        solve_sptrsv_row_inv_diag(row_ptr, col_ind, values, inv_diag, b, x, row, is_lower);
+        solve_sptrsv_row_inv_diag(
+            row_ptr, col_ind, values, inv_diag, b, x, row, is_lower, is_sorted,
+        );
         tid += stride;
     }
 }
@@ -491,15 +599,20 @@ pub(crate) fn csr_sptrsv_inv_diag<R: Runtime, F: Float + CubeElement>(
         return Ok(());
     }
     let is_lower = analysis.uplo() == Uplo::Lower;
+    let is_sorted = analysis.sorted;
     let offsets_len = analysis.num_levels + 1;
 
     for &group in &analysis.groups {
         match group {
-            WavefrontGroup::Fused { lvl_start, lvl_end } => unsafe {
+            WavefrontGroup::Fused {
+                lvl_start,
+                lvl_end,
+                threads,
+            } => unsafe {
                 csr_sptrsv_fused_inv_diag_kernel::launch_unchecked::<F, R>(
                     client,
                     CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(WORKGROUP_SIZE),
+                    CubeDim::new_1d(threads),
                     a.row_ptr_arg(),
                     a.col_ind_arg(),
                     a.values_arg(),
@@ -511,6 +624,7 @@ pub(crate) fn csr_sptrsv_inv_diag<R: Runtime, F: Float + CubeElement>(
                     lvl_start as u32,
                     lvl_end as u32,
                     is_lower,
+                    is_sorted,
                 );
             },
             WavefrontGroup::Wide { start, count } => {
@@ -530,6 +644,7 @@ pub(crate) fn csr_sptrsv_inv_diag<R: Runtime, F: Float + CubeElement>(
                         start as u32,
                         count as u32,
                         is_lower,
+                        is_sorted,
                     );
                 }
             }

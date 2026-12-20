@@ -18,15 +18,24 @@ use crate::error::{LibreSparseError, Result};
 use crate::pcg::Preconditioner;
 use crate::spmm::CsrTransposePlan;
 use crate::sptrsv::{CsrTriangularAnalysis, csr_sptrsv, csr_sptrsv_inv_diag};
-use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
+use crate::types::{
+    CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d, max_fused_workgroup_size,
+};
 
 /// Maximum wavefront level width fused into a single workgroup `sync_storage()` launch.
 const FUSED_LEVEL_MAX_WIDTH: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum FactorWaveGroup {
-    Fused { lvl_start: usize, lvl_end: usize },
-    Wide { start: usize, count: usize },
+    Fused {
+        lvl_start: usize,
+        lvl_end: usize,
+        threads: u32,
+    },
+    Wide {
+        start: usize,
+        count: usize,
+    },
 }
 
 /// Build lower-triangular DAG wavefront schedule (same dependencies for both IC(0) and ILU(0)).
@@ -71,6 +80,9 @@ fn build_lower_wavefront_schedule<R: Runtime>(
         cursor[lvl] += 1;
     }
 
+    let max_wg = max_fused_workgroup_size(client) as usize;
+    let fused_max_width = FUSED_LEVEL_MAX_WIDTH;
+
     let mut groups = Vec::new();
     let mut lvl = 0usize;
     while lvl < num_levels {
@@ -79,17 +91,26 @@ fn build_lower_wavefront_schedule<R: Runtime>(
             lvl += 1;
             continue;
         }
-        if count <= FUSED_LEVEL_MAX_WIDTH {
+        if count <= fused_max_width {
             let run_start = lvl;
+            let mut run_max = count;
             while lvl < num_levels
-                && (level_offsets[lvl + 1] - level_offsets[lvl]) <= FUSED_LEVEL_MAX_WIDTH
+                && (level_offsets[lvl + 1] - level_offsets[lvl]) <= fused_max_width
             {
+                let w = level_offsets[lvl + 1] - level_offsets[lvl];
+                if w > run_max {
+                    run_max = w;
+                }
                 lvl += 1;
             }
             if lvl - run_start >= 2 {
+                let threads = run_max
+                    .next_power_of_two()
+                    .clamp(WORKGROUP_SIZE as usize, max_wg) as u32;
                 groups.push(FactorWaveGroup::Fused {
                     lvl_start: run_start,
                     lvl_end: lvl,
+                    threads,
                 });
             } else {
                 groups.push(FactorWaveGroup::Wide {
@@ -466,11 +487,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
 
         for &group in &self.groups {
             match group {
-                FactorWaveGroup::Fused { lvl_start, lvl_end } => unsafe {
+                FactorWaveGroup::Fused {
+                    lvl_start,
+                    lvl_end,
+                    threads,
+                } => unsafe {
                     ic0_fused_levels_kernel::launch_unchecked::<F, R>(
                         client,
                         CubeCount::Static(1, 1, 1),
-                        CubeDim::new_1d(WORKGROUP_SIZE),
+                        CubeDim::new_1d(threads),
                         self.l.row_ptr_arg(),
                         ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
                         ArrayArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
@@ -916,11 +941,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
 
         for &group in &self.groups {
             match group {
-                FactorWaveGroup::Fused { lvl_start, lvl_end } => unsafe {
+                FactorWaveGroup::Fused {
+                    lvl_start,
+                    lvl_end,
+                    threads,
+                } => unsafe {
                     ilu0_fused_levels_kernel::launch_unchecked::<F, R>(
                         client,
                         CubeCount::Static(1, 1, 1),
-                        CubeDim::new_1d(WORKGROUP_SIZE),
+                        CubeDim::new_1d(threads),
                         ArrayArg::from_raw_parts(self.row_info.clone(), self.row_info_len),
                         ArrayArg::from_raw_parts(self.lower_meta.clone(), self.lower_meta_len),
                         ArrayArg::from_raw_parts(self.upd_pairs.clone(), self.upd_pairs_len),

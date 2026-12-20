@@ -16,12 +16,19 @@ pub(crate) const REDUCE_BLOCK_SIZE: u32 = WORKGROUP_SIZE;
 
 /// Maximum number of workgroups launched in a single reduction stage.
 ///
-/// 512 blocks saturates GPUs up to 128 SMs while guaranteeing that the second reduction
-/// stage always fits in a single workgroup (`512 <= SINGLE_BLOCK_MAX_VECS`).
-pub(crate) const MAX_REDUCE_BLOCKS: u32 = 512;
+/// 1024 blocks saturates high-SM GPUs with minimal wave-tail loss while guaranteeing that the
+/// second reduction stage always fits in a single workgroup (`1024 <= MAX_REDUCE_BLOCKS`).
+pub(crate) const MAX_REDUCE_BLOCKS: u32 = 1024;
 
 /// Run a single-block reduction when the vectorized input fits in one workgroup.
 const SINGLE_BLOCK_MAX_VECS: usize = REDUCE_BLOCK_SIZE as usize;
+
+/// Launch config for 4x contiguous-chunk unrolled streaming BLAS-1 kernels (`scal`, `axpy`,
+/// `hadamard_mul`), where each workgroup processes `4 * WORKGROUP_SIZE` contiguous vectors.
+#[inline]
+fn launch_config_stream_1d(n_vecs: usize) -> (CubeCount, CubeDim) {
+    launch_config_1d(n_vecs.div_ceil(4))
+}
 
 #[inline]
 pub(crate) fn reduce_blocks_vecs(n_vecs: usize) -> u32 {
@@ -197,12 +204,36 @@ fn axpy_kernel<F: Float + CubeElement, N: Size>(
     n_vecs: u32,
 ) {
     let a = Vector::<F, N>::new(alpha);
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let dim = CUBE_DIM_X as usize;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
+    let mut base = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
-    while i < limit {
-        y[i] = a * x[i] + y[i];
-        i += stride;
+    while base + dim3 < limit {
+        let x0 = x[base];
+        let y0 = y[base];
+        let x1 = x[base + dim];
+        let y1 = y[base + dim];
+        let x2 = x[base + dim2];
+        let y2 = y[base + dim2];
+        let x3 = x[base + dim3];
+        let y3 = y[base + dim3];
+        y[base] = a * x0 + y0;
+        y[base + dim] = a * x1 + y1;
+        y[base + dim2] = a * x2 + y2;
+        y[base + dim3] = a * x3 + y3;
+        base += grid_step;
+    }
+    if base < limit {
+        y[base] = a * x[base] + y[base];
+        if base + dim < limit {
+            y[base + dim] = a * x[base + dim] + y[base + dim];
+            if base + dim2 < limit {
+                y[base + dim2] = a * x[base + dim2] + y[base + dim2];
+            }
+        }
     }
 }
 
@@ -214,12 +245,36 @@ fn axpy_device_kernel<F: Float, N: Size>(
     n_vecs: u32,
 ) {
     let a = Vector::<F, N>::new(alpha[0]);
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let dim = CUBE_DIM_X as usize;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
+    let mut base = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
-    while i < limit {
-        y[i] = a * x[i] + y[i];
-        i += stride;
+    while base + dim3 < limit {
+        let x0 = x[base];
+        let y0 = y[base];
+        let x1 = x[base + dim];
+        let y1 = y[base + dim];
+        let x2 = x[base + dim2];
+        let y2 = y[base + dim2];
+        let x3 = x[base + dim3];
+        let y3 = y[base + dim3];
+        y[base] = a * x0 + y0;
+        y[base + dim] = a * x1 + y1;
+        y[base + dim2] = a * x2 + y2;
+        y[base + dim3] = a * x3 + y3;
+        base += grid_step;
+    }
+    if base < limit {
+        y[base] = a * x[base] + y[base];
+        if base + dim < limit {
+            y[base + dim] = a * x[base + dim] + y[base + dim];
+            if base + dim2 < limit {
+                y[base + dim2] = a * x[base + dim2] + y[base + dim2];
+            }
+        }
     }
 }
 
@@ -230,12 +285,36 @@ fn hadamard_mul_kernel<F: Float, N: Size>(
     out: &mut Array<Vector<F, N>>,
     n_vecs: u32,
 ) {
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let dim = CUBE_DIM_X as usize;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
+    let mut base = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
-    while i < limit {
-        out[i] = a[i] * b[i];
-        i += stride;
+    while base + dim3 < limit {
+        let a0 = a[base];
+        let b0 = b[base];
+        let a1 = a[base + dim];
+        let b1 = b[base + dim];
+        let a2 = a[base + dim2];
+        let b2 = b[base + dim2];
+        let a3 = a[base + dim3];
+        let b3 = b[base + dim3];
+        out[base] = a0 * b0;
+        out[base + dim] = a1 * b1;
+        out[base + dim2] = a2 * b2;
+        out[base + dim3] = a3 * b3;
+        base += grid_step;
+    }
+    if base < limit {
+        out[base] = a[base] * b[base];
+        if base + dim < limit {
+            out[base + dim] = a[base + dim] * b[base + dim];
+            if base + dim2 < limit {
+                out[base + dim2] = a[base + dim2] * b[base + dim2];
+            }
+        }
     }
 }
 
@@ -253,15 +332,35 @@ fn dot_stage1_kernel<F: Float, N: Size>(
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let dim = CUBE_DIM_X as usize;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
+    let mut base = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
 
-    let mut acc_vec = Vector::<F, N>::new(F::new(0.0));
-    while i < limit {
-        acc_vec += x[i] * y[i];
-        i += stride;
+    let mut acc0 = Vector::<F, N>::new(F::new(0.0));
+    let mut acc1 = Vector::<F, N>::new(F::new(0.0));
+    let mut acc2 = Vector::<F, N>::new(F::new(0.0));
+    let mut acc3 = Vector::<F, N>::new(F::new(0.0));
+    while base + dim3 < limit {
+        acc0 += x[base] * y[base];
+        acc1 += x[base + dim] * y[base + dim];
+        acc2 += x[base + dim2] * y[base + dim2];
+        acc3 += x[base + dim3] * y[base + dim3];
+        base += grid_step;
     }
+    if base < limit {
+        acc0 += x[base] * y[base];
+        if base + dim < limit {
+            acc1 += x[base + dim] * y[base + dim];
+            if base + dim2 < limit {
+                acc2 += x[base + dim2] * y[base + dim2];
+            }
+        }
+    }
+    let acc_vec = (acc0 + acc1) + (acc2 + acc3);
 
     let mut acc = F::new(0.0);
     #[unroll]
@@ -340,24 +439,54 @@ fn inf_norm_stage1_kernel<F: Float, N: Size>(
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let dim = CUBE_DIM_X as usize;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
+    let mut base = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
 
-    let mut best_vec = Vector::<F, N>::new(F::new(0.0));
-    while i < limit {
-        let v = x[i];
+    let mut best0 = Vector::<F, N>::new(F::new(0.0));
+    let mut best1 = Vector::<F, N>::new(F::new(0.0));
+    while base + dim3 < limit {
+        let v0 = x[base];
+        let v1 = x[base + dim];
+        let v2 = x[base + dim2];
+        let v3 = x[base + dim3];
         #[unroll]
         for k in 0..N::value() {
-            best_vec[k] = F::max(best_vec[k], F::abs(v[k]));
+            best0[k] = F::max(best0[k], F::max(F::abs(v0[k]), F::abs(v2[k])));
+            best1[k] = F::max(best1[k], F::max(F::abs(v1[k]), F::abs(v3[k])));
         }
-        i += stride;
+        base += grid_step;
+    }
+    if base < limit {
+        let v0 = x[base];
+        #[unroll]
+        for k in 0..N::value() {
+            best0[k] = F::max(best0[k], F::abs(v0[k]));
+        }
+        if base + dim < limit {
+            let v1 = x[base + dim];
+            #[unroll]
+            for k in 0..N::value() {
+                best1[k] = F::max(best1[k], F::abs(v1[k]));
+            }
+            if base + dim2 < limit {
+                let v2 = x[base + dim2];
+                #[unroll]
+                for k in 0..N::value() {
+                    best0[k] = F::max(best0[k], F::abs(v2[k]));
+                }
+            }
+        }
     }
 
     let mut best = F::new(0.0);
     #[unroll]
     for k in 0..N::value() {
-        best = F::max(best, best_vec[k]);
+        best = F::max(best, F::max(best0[k], best1[k]));
     }
 
     let total = block_reduce_max::<F>(best, block_size, use_plane, num_warps);
@@ -391,61 +520,169 @@ fn reduce_max_stage_kernel<F: Float>(
     }
 }
 
-#[cube(launch_unchecked)]
-fn iamax_stage1_kernel<F: Float>(
-    x: &Array<F>,
+/// Reduce `(val, idx)` across a workgroup, picking the largest `val` with smallest-index
+/// tie-breaking, and write the block winner from thread 0.
+#[cube]
+fn block_reduce_argmax_write<F: Float>(
+    best_val: F,
+    best_idx: u32,
     out_vals: &mut Array<F>,
     out_idxs: &mut Array<u32>,
-    n: u32,
     #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
 ) {
-    let tid = UNIT_POS_X as usize;
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let limit = n as usize;
-
-    let mut best_val = F::new(-1.0);
-    let mut best_idx = 0xFFFF_FFFFu32;
-
-    while i < limit {
-        let v = F::abs(x[i]);
-        let idx = i as u32;
-        if v > best_val || (v == best_val && idx < best_idx) {
-            best_val = v;
-            best_idx = idx;
+    if comptime!(use_plane) {
+        let lane = UNIT_POS_PLANE as usize;
+        let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
+        let w_max = plane_max(best_val);
+        let mut cand_idx = 0xFFFF_FFFFu32;
+        if best_val == w_max {
+            cand_idx = best_idx;
         }
-        i += stride;
-    }
+        let w_idx = plane_min(cand_idx);
 
-    let mut svals = SharedMemory::<F>::new(block_size);
-    let mut sidxs = SharedMemory::<u32>::new(block_size);
-    svals[tid] = best_val;
-    sidxs[tid] = best_idx;
-    sync_cube();
-
-    #[unroll]
-    for step in 0..8usize {
-        let s = block_size >> (step + 1);
-        if tid < s {
-            let cur_val = svals[tid];
-            let cur_idx = sidxs[tid];
-            let oth_val = svals[tid + s];
-            let oth_idx = sidxs[tid + s];
-            if oth_val > cur_val || (oth_val == cur_val && oth_idx < cur_idx) {
-                svals[tid] = oth_val;
-                sidxs[tid] = oth_idx;
-            }
+        let mut svals = SharedMemory::<F>::new(num_warps);
+        let mut sidxs = SharedMemory::<u32>::new(num_warps);
+        if lane == 0 {
+            svals[warp_id] = w_max;
+            sidxs[warp_id] = w_idx;
         }
         sync_cube();
-    }
 
-    if tid == 0 {
-        out_vals[CUBE_POS_X as usize] = svals[0];
-        out_idxs[CUBE_POS_X as usize] = sidxs[0];
+        if warp_id == 0 {
+            let mut v = F::new(-1.0);
+            let mut idx = 0xFFFF_FFFFu32;
+            if lane < num_warps {
+                v = svals[lane];
+                idx = sidxs[lane];
+            }
+            let b_max = plane_max(v);
+            let mut b_cand = 0xFFFF_FFFFu32;
+            if v == b_max {
+                b_cand = idx;
+            }
+            let b_idx = plane_min(b_cand);
+            if lane == 0 {
+                out_vals[CUBE_POS_X as usize] = b_max;
+                out_idxs[CUBE_POS_X as usize] = b_idx;
+            }
+        }
+    } else {
+        let tid = UNIT_POS_X as usize;
+        let mut svals = SharedMemory::<F>::new(block_size);
+        let mut sidxs = SharedMemory::<u32>::new(block_size);
+        svals[tid] = best_val;
+        sidxs[tid] = best_idx;
+        sync_cube();
+
+        #[unroll]
+        for step in 0..8usize {
+            let s = block_size >> (step + 1);
+            if tid < s {
+                let cur_val = svals[tid];
+                let cur_idx = sidxs[tid];
+                let oth_val = svals[tid + s];
+                let oth_idx = sidxs[tid + s];
+                if oth_val > cur_val || (oth_val == cur_val && oth_idx < cur_idx) {
+                    svals[tid] = oth_val;
+                    sidxs[tid] = oth_idx;
+                }
+            }
+            sync_cube();
+        }
+
+        if tid == 0 {
+            out_vals[CUBE_POS_X as usize] = svals[0];
+            out_idxs[CUBE_POS_X as usize] = sidxs[0];
+        }
     }
 }
 
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn iamax_stage1_kernel<F: Float, N: Size>(
+    x: &Array<Vector<F, N>>,
+    out_vals: &mut Array<F>,
+    out_idxs: &mut Array<u32>,
+    n_vecs: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let dim = CUBE_DIM_X as usize;
+    let chunk = dim * 2;
+    let mut base_i = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
+    let limit = n_vecs as usize;
+
+    let mut best_val = F::new(-1.0);
+    let mut best_idx = 0xFFFF_FFFFu32;
+
+    while base_i + dim < limit {
+        let v0 = x[base_i];
+        let v1 = x[base_i + dim];
+        let mut m0 = F::abs(v0[0]);
+        let mut m1 = F::abs(v1[0]);
+        #[unroll]
+        for k in 1..N::value() {
+            m0 = F::max(m0, F::abs(v0[k]));
+            m1 = F::max(m1, F::abs(v1[k]));
+        }
+        if m0 >= best_val {
+            let base = (base_i * N::value()) as u32;
+            #[unroll]
+            for k in 0..N::value() {
+                let av = F::abs(v0[k]);
+                let idx = base + (k as u32);
+                if av > best_val || (av == best_val && idx < best_idx) {
+                    best_val = av;
+                    best_idx = idx;
+                }
+            }
+        }
+        if m1 >= best_val {
+            let base = ((base_i + dim) * N::value()) as u32;
+            #[unroll]
+            for k in 0..N::value() {
+                let av = F::abs(v1[k]);
+                let idx = base + (k as u32);
+                if av > best_val || (av == best_val && idx < best_idx) {
+                    best_val = av;
+                    best_idx = idx;
+                }
+            }
+        }
+        base_i += grid_step;
+    }
+    if base_i < limit {
+        let v = x[base_i];
+        let mut mv = F::abs(v[0]);
+        #[unroll]
+        for k in 1..N::value() {
+            mv = F::max(mv, F::abs(v[k]));
+        }
+        if mv >= best_val {
+            let base = (base_i * N::value()) as u32;
+            #[unroll]
+            for k in 0..N::value() {
+                let av = F::abs(v[k]);
+                let idx = base + (k as u32);
+                if av > best_val || (av == best_val && idx < best_idx) {
+                    best_val = av;
+                    best_idx = idx;
+                }
+            }
+        }
+    }
+
+    block_reduce_argmax_write::<F>(
+        best_val, best_idx, out_vals, out_idxs, block_size, use_plane, num_warps,
+    );
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn iamax_stage2_kernel<F: Float>(
     in_vals: &Array<F>,
     in_idxs: &Array<u32>,
@@ -453,8 +690,9 @@ fn iamax_stage2_kernel<F: Float>(
     out_idxs: &mut Array<u32>,
     n: u32,
     #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
 ) {
-    let tid = UNIT_POS_X as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -472,32 +710,9 @@ fn iamax_stage2_kernel<F: Float>(
         i += stride;
     }
 
-    let mut svals = SharedMemory::<F>::new(block_size);
-    let mut sidxs = SharedMemory::<u32>::new(block_size);
-    svals[tid] = best_val;
-    sidxs[tid] = best_idx;
-    sync_cube();
-
-    #[unroll]
-    for step in 0..8usize {
-        let s = block_size >> (step + 1);
-        if tid < s {
-            let cur_val = svals[tid];
-            let cur_idx = sidxs[tid];
-            let oth_val = svals[tid + s];
-            let oth_idx = sidxs[tid + s];
-            if oth_val > cur_val || (oth_val == cur_val && oth_idx < cur_idx) {
-                svals[tid] = oth_val;
-                sidxs[tid] = oth_idx;
-            }
-        }
-        sync_cube();
-    }
-
-    if tid == 0 {
-        out_vals[CUBE_POS_X as usize] = svals[0];
-        out_idxs[CUBE_POS_X as usize] = sidxs[0];
-    }
+    block_reduce_argmax_write::<F>(
+        best_val, best_idx, out_vals, out_idxs, block_size, use_plane, num_warps,
+    );
 }
 
 // ============================================================================
@@ -1050,7 +1265,7 @@ pub fn axpy<R: Runtime, F: Float + CubeElement>(
     }
     let vec_size = best_vector_size::<F>(x.len());
     let n_vecs = x.len() / vec_size;
-    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    let (cube_count, cube_dim) = launch_config_stream_1d(n_vecs);
     unsafe {
         axpy_kernel::launch_unchecked::<F, R>(
             client,
@@ -1085,7 +1300,7 @@ pub fn axpy_device<R: Runtime, F: Float + CubeElement>(
     }
     let vec_size = best_vector_size::<F>(x.len());
     let n_vecs = x.len() / vec_size;
-    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    let (cube_count, cube_dim) = launch_config_stream_1d(n_vecs);
     unsafe {
         axpy_device_kernel::launch_unchecked::<F, R>(
             client,
@@ -1127,7 +1342,7 @@ pub fn hadamard_mul<R: Runtime, F: Float + CubeElement>(
     }
     let vec_size = best_vector_size::<F>(a.len());
     let n_vecs = a.len() / vec_size;
-    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    let (cube_count, cube_dim) = launch_config_stream_1d(n_vecs);
     unsafe {
         hadamard_mul_kernel::launch_unchecked::<F, R>(
             client,
@@ -1242,8 +1457,11 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
     out_idx: &Handle,
 ) {
     let n = x.len();
-    let blocks1 = reduce_blocks_scalar(n);
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let blocks1 = reduce_blocks_vecs(n_vecs);
     let block_size = REDUCE_BLOCK_SIZE as usize;
+    let (use_plane, num_warps) = plane_reduce_params(client);
 
     let out_idx_arg = || unsafe { ArrayArg::from_raw_parts(out_idx.clone(), 1) };
 
@@ -1253,11 +1471,14 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vec_size,
                 x.as_array_arg(),
                 out_val.as_array_arg(),
                 out_idx_arg(),
-                n as u32,
+                n_vecs as u32,
                 block_size,
+                use_plane,
+                num_warps,
             );
         }
         return;
@@ -1272,11 +1493,14 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
             client,
             CubeCount::Static(blocks1, 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            vec_size,
             x.as_array_arg(),
             vals_a.as_array_arg(),
             ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
-            n as u32,
+            n_vecs as u32,
             block_size,
+            use_plane,
+            num_warps,
         );
     }
 
@@ -1310,6 +1534,8 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
                     out_idx_arg(),
                     cur_n as u32,
                     block_size,
+                    use_plane,
+                    num_warps,
                 );
             }
             break;
@@ -1334,6 +1560,8 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
                     ArrayArg::from_raw_parts(ib.clone(), *ib_len),
                     cur_n as u32,
                     block_size,
+                    use_plane,
+                    num_warps,
                 );
             }
         } else {
@@ -1355,6 +1583,8 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
                     ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
                     cur_n as u32,
                     block_size,
+                    use_plane,
+                    num_warps,
                 );
             }
         }

@@ -159,6 +159,12 @@ impl<'a> RawBuf<'a> {
         // SAFETY: callers guarantee `handle` has at least `len` scalar elements (aligned to 4).
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), (self.len / 4).max(1)) }
     }
+
+    #[inline]
+    pub fn as_vec_arg<R: Runtime>(self, vec_size: usize) -> ArrayArg<R> {
+        // SAFETY: callers guarantee `handle` has at least `len` scalar elements (aligned to `vec_size`).
+        unsafe { ArrayArg::from_raw_parts(self.handle.clone(), (self.len / vec_size).max(1)) }
+    }
 }
 
 /// Scale or zero an `nrows x ncols` column-major submatrix in-place on device.

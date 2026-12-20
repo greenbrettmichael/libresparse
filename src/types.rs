@@ -53,6 +53,21 @@ pub(crate) fn plane_reduction_dim<R: Runtime>(client: &ComputeClient<R>) -> Opti
     }
 }
 
+/// Largest power-of-two 1D workgroup size supported by the device up to 1024 threads
+/// (`1024` on CUDA / Vulkan SPIR-V, `256` on WebGPU/WGSL).
+#[inline]
+pub(crate) fn max_fused_workgroup_size<R: Runtime>(client: &ComputeClient<R>) -> u32 {
+    let hw = &client.properties().hardware;
+    let limit = hw.max_units_per_cube.min(hw.max_cube_dim.0).min(1024);
+    if limit >= 1024 {
+        1024
+    } else if limit >= 512 {
+        512
+    } else {
+        WORKGROUP_SIZE
+    }
+}
+
 /// Compute a 1D `(CubeCount, CubeDim)` suitable for grid-stride kernels over `n` items.
 #[inline]
 pub(crate) fn launch_config_1d(n: usize) -> (CubeCount, CubeDim) {

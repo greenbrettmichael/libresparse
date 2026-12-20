@@ -13,7 +13,7 @@ use cubecl::prelude::*;
 
 use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
 use crate::blas2::trsv_submatrix;
-use crate::blas3::{gemm_submatrix, trsm_submatrix};
+use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
 use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::types::{DeviceVec, launch_config_1d};
@@ -2431,26 +2431,46 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
         );
     }
 
-    // 2. Full Gram matrix G = Y^T * Y (jb x jb) across all SMs.
-    gemm_submatrix(
-        client,
-        Transpose::Trans,
-        Transpose::NoTrans,
-        jb,
-        jb,
-        pm,
-        F::new(1.0),
-        y_buf,
-        0,
-        pm,
-        y_buf,
-        0,
-        pm,
-        F::new(0.0),
-        g_buf,
-        0,
-        jb,
-    );
+    // 2. Gram matrix G = Y^T * Y (jb x jb) across all SMs:
+    //    - f32 uses upper-triangular Split-K vec4 SYRK (2x fewer FLOPs).
+    //    - f64 uses Split-K GEMM (since f64 SYRK does not Split-K small jb x jb outputs).
+    if core::mem::size_of::<F>() == 4 {
+        syrk_submatrix(
+            client,
+            Uplo::Upper,
+            Transpose::Trans,
+            jb,
+            pm,
+            F::new(1.0),
+            y_buf,
+            0,
+            pm,
+            F::new(0.0),
+            g_buf,
+            0,
+            jb,
+        );
+    } else {
+        gemm_submatrix(
+            client,
+            Transpose::Trans,
+            Transpose::NoTrans,
+            jb,
+            jb,
+            pm,
+            F::new(1.0),
+            y_buf,
+            0,
+            pm,
+            y_buf,
+            0,
+            pm,
+            F::new(0.0),
+            g_buf,
+            0,
+            jb,
+        );
+    }
 
     // 3. Build all 32x32 diagonal blocks of T in parallel + zero strictly lower blocks.
     let num_diag = jb.div_ceil(QR_BLOCK_SIZE) as u32;
@@ -2552,12 +2572,22 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     }
 
     let wide_nb = if core::mem::size_of::<F>() == 4 {
-        QR_MACRO_NB_F32
+        if cn >= 64 && k >= 256 {
+            128
+        } else {
+            QR_MACRO_NB_F32
+        }
     } else {
         QR_MACRO_NB_F64
     };
 
-    if cn > 128 && k > QR_BLOCK_SIZE {
+    let wide_cn_min = if core::mem::size_of::<F>() == 4 {
+        32
+    } else {
+        64
+    };
+
+    if cn >= wide_cn_min && k > QR_BLOCK_SIZE {
         let t_scratch = DeviceVec::<R, F>::uninit(client, wide_nb * wide_nb);
         let g_scratch = DeviceVec::<R, F>::uninit(client, wide_nb * wide_nb);
         let tmp_scratch = DeviceVec::<R, F>::uninit(client, wide_nb * wide_nb);

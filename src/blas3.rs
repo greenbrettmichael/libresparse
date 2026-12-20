@@ -3947,10 +3947,10 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 }
                 return;
             }
-            if (4..128).contains(&blocks64) && k >= 256 {
+            if (1..128).contains(&blocks64) && k >= 256 {
                 let gx64 = m.div_ceil(TILE_M);
                 let gy64 = n.div_ceil(TILE_N);
-                let max_slices = (k / 64).clamp(2, 8);
+                let max_slices = (k / 64).clamp(2, 64);
                 let slices = 152usize.div_ceil(blocks64).clamp(2, max_slices);
                 let k_chunk = k.div_ceil(slices).div_ceil(TILE_K) * TILE_K;
                 let m4 = m >> 2;
@@ -4360,8 +4360,8 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             }
             let tiles64 = n.div_ceil(TILE_M);
             let tri64 = tiles64 * (tiles64 + 1) / 2;
-            if (10..100).contains(&tri64) && k >= 256 {
-                let max_slices = (k / 64).clamp(2, 8);
+            if (1..100).contains(&tri64) && k >= 256 {
+                let max_slices = (k / 64).clamp(2, 64);
                 let slices = 152usize.div_ceil(tri64).clamp(2, max_slices);
                 let k_chunk = k.div_ceil(slices).div_ceil(TILE_K) * TILE_K;
                 let n4 = n >> 2;

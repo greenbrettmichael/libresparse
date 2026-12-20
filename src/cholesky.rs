@@ -1199,6 +1199,304 @@ fn potrf_upper_single_cta_kernel<F: Float>(
     );
 }
 
+/// All-in-SMEM single-CTA (`32 x 8 = 256` threads) upper-triangular Cholesky factorization
+/// ($A = U^T U$) for `n <= 64` in `f32`.
+///
+/// Keeps all three `32x32` upper-triangular blocks (`U_00`, `U_01`, `U_11`) resident in
+/// `3 * 32 * 33 * 4 = 12,672 B` of shared memory (`< 16 KB` WebGPU limit) with zero intermediate
+/// global memory round-trips.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn potrf_64_upper_smem_kernel<F: Float>(
+    a: &mut Array<F>,
+    info: &mut Array<i32>,
+    a_offset: u32,
+    global_col_base: u32,
+    n_u32: u32,
+    lda_u32: u32,
+    #[comptime] use_plane: bool,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * POTRF_BLOCK_SIZE + lane;
+    let a_off = a_offset as usize;
+    let g_base = global_col_base as usize;
+    let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
+
+    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    if tid == 0 {
+        s_flag[0] = info[0];
+    }
+    sync_cube();
+    if s_flag[0] != 0 {
+        terminate!();
+    }
+
+    let mut s00 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+    let mut s01 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+    let mut s11 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+
+    let mut n0 = n;
+    if n0 > POTRF_BLOCK_SIZE {
+        n0 = POTRF_BLOCK_SIZE;
+    }
+    let n1 = n - n0;
+
+    // 1. Load A_00, A_01, A_11 from global memory once (coalesced along lane = row).
+    if lane < n0 {
+        let mut c = warp;
+        while c < n0 {
+            if lane <= c {
+                s00[c * POTRF_SMEM_STRIDE + lane] = a[a_off + lane + c * lda];
+            }
+            c += 8;
+        }
+    }
+    if n1 > 0 {
+        let mut c = warp;
+        while c < POTRF_BLOCK_SIZE {
+            s01[c * POTRF_SMEM_STRIDE + lane] = if c < n1 {
+                a[a_off + lane + (POTRF_BLOCK_SIZE + c) * lda]
+            } else {
+                F::new(0.0)
+            };
+            c += 8;
+        }
+        if lane < n1 {
+            let mut c = warp;
+            while c < n1 {
+                if lane <= c {
+                    s11[c * POTRF_SMEM_STRIDE + lane] =
+                        a[a_off + (POTRF_BLOCK_SIZE + lane) + (POTRF_BLOCK_SIZE + c) * lda];
+                }
+                c += 8;
+            }
+        }
+    }
+    sync_cube();
+
+    // 2. Factor U_00 = chol_upper(A_00) in SMEM (1 barrier per k).
+    let mut k = 0usize;
+    while k < n0 {
+        let diag = s00[k * POTRF_SMEM_STRIDE + k];
+        let is_pos = diag > F::new(0.0);
+        if !is_pos {
+            if tid == 0 {
+                info[0] = (g_base + k + 1) as i32;
+            }
+            terminate!();
+        }
+        let r = F::sqrt(diag);
+        let inv = F::new(1.0) / r;
+        let mut u_kl = F::new(0.0);
+        if lane > k && lane < n0 {
+            u_kl = s00[lane * POTRF_SMEM_STRIDE + k] * inv;
+            let mut row = k + 1 + warp;
+            while row <= lane {
+                let u_kr = s00[row * POTRF_SMEM_STRIDE + k] * inv;
+                let idx = lane * POTRF_SMEM_STRIDE + row;
+                let cur = s00[idx];
+                s00[idx] = cur - u_kr * u_kl;
+                row += 8;
+            }
+        }
+        sync_cube();
+        if tid == 0 {
+            s00[k * POTRF_SMEM_STRIDE + k] = r;
+        }
+        if warp == 0 && lane > k && lane < n0 {
+            s00[lane * POTRF_SMEM_STRIDE + k] = u_kl;
+        }
+        k += 1;
+    }
+    sync_cube();
+
+    // Write U_00 to global memory and pre-invert its diagonal in SMEM.
+    if lane < n0 {
+        let mut c = warp;
+        while c < n0 {
+            if lane <= c {
+                let val = s00[c * POTRF_SMEM_STRIDE + lane];
+                a[a_off + lane + c * lda] = val;
+                if lane == c {
+                    s00[c * POTRF_SMEM_STRIDE + c] = F::new(1.0) / val;
+                }
+            }
+            c += 8;
+        }
+    }
+    sync_cube();
+
+    if n1 > 0 {
+        // 3. Solve U_00^T * U_01 = A_01 directly in SMEM.
+        if comptime!(use_plane) {
+            let c0 = warp;
+            let c1 = warp + 8;
+            let c2 = warp + 16;
+            let c3 = warp + 24;
+            let mut x0 = if c0 < n1 {
+                s01[c0 * POTRF_SMEM_STRIDE + lane]
+            } else {
+                F::new(0.0)
+            };
+            let mut x1 = if c1 < n1 {
+                s01[c1 * POTRF_SMEM_STRIDE + lane]
+            } else {
+                F::new(0.0)
+            };
+            let mut x2 = if c2 < n1 {
+                s01[c2 * POTRF_SMEM_STRIDE + lane]
+            } else {
+                F::new(0.0)
+            };
+            let mut x3 = if c3 < n1 {
+                s01[c3 * POTRF_SMEM_STRIDE + lane]
+            } else {
+                F::new(0.0)
+            };
+
+            let mut kk = 0usize;
+            while kk < POTRF_BLOCK_SIZE {
+                if lane == kk {
+                    let inv_d = s00[kk * POTRF_SMEM_STRIDE + kk];
+                    x0 *= inv_d;
+                    x1 *= inv_d;
+                    x2 *= inv_d;
+                    x3 *= inv_d;
+                }
+                let xk0 = plane_shuffle(x0, kk as u32);
+                let xk1 = plane_shuffle(x1, kk as u32);
+                let xk2 = plane_shuffle(x2, kk as u32);
+                let xk3 = plane_shuffle(x3, kk as u32);
+                if lane > kk {
+                    // U_00^T[lane, kk] = U_00[kk, lane] = s00[lane * 33 + kk].
+                    let u_kl = s00[lane * POTRF_SMEM_STRIDE + kk];
+                    x0 -= u_kl * xk0;
+                    x1 -= u_kl * xk1;
+                    x2 -= u_kl * xk2;
+                    x3 -= u_kl * xk3;
+                }
+                kk += 1;
+            }
+
+            if c0 < n1 {
+                s01[c0 * POTRF_SMEM_STRIDE + lane] = x0;
+            }
+            if c1 < n1 {
+                s01[c1 * POTRF_SMEM_STRIDE + lane] = x1;
+            }
+            if c2 < n1 {
+                s01[c2 * POTRF_SMEM_STRIDE + lane] = x2;
+            }
+            if c3 < n1 {
+                s01[c3 * POTRF_SMEM_STRIDE + lane] = x3;
+            }
+        } else if tid < n1 {
+            let col_base = tid * POTRF_SMEM_STRIDE;
+            let mut row = 0usize;
+            while row < POTRF_BLOCK_SIZE {
+                let mut sum = s01[col_base + row];
+                let mut jj = 0usize;
+                while jj < row {
+                    sum -= s00[row * POTRF_SMEM_STRIDE + jj] * s01[col_base + jj];
+                    jj += 1;
+                }
+                s01[col_base + row] = sum * s00[row * POTRF_SMEM_STRIDE + row];
+                row += 1;
+            }
+        }
+        sync_cube();
+
+        // Write U_01 to global memory.
+        let mut c = warp;
+        while c < n1 {
+            a[a_off + lane + (POTRF_BLOCK_SIZE + c) * lda] = s01[c * POTRF_SMEM_STRIDE + lane];
+            c += 8;
+        }
+
+        // 4. In-SMEM upper SYRK: A_11 <- A_11 - U_01^T * U_01 (upper triangle).
+        let tx = tid & 15;
+        let ty = tid >> 4;
+        let mut c00 = F::new(0.0);
+        let mut c10 = F::new(0.0);
+        let mut c01 = F::new(0.0);
+        let mut c11 = F::new(0.0);
+        #[unroll]
+        for kk in 0..32usize {
+            let a0 = s01[tx * POTRF_SMEM_STRIDE + kk];
+            let a1 = s01[(tx + 16) * POTRF_SMEM_STRIDE + kk];
+            let b0 = s01[ty * POTRF_SMEM_STRIDE + kk];
+            let b1 = s01[(ty + 16) * POTRF_SMEM_STRIDE + kk];
+            c00 += a0 * b0;
+            c10 += a1 * b0;
+            c01 += a0 * b1;
+            c11 += a1 * b1;
+        }
+        if ty < n1 && tx <= ty {
+            s11[ty * POTRF_SMEM_STRIDE + tx] -= c00;
+        }
+        if ty < n1 && tx + 16 <= ty {
+            s11[ty * POTRF_SMEM_STRIDE + (tx + 16)] -= c10;
+        }
+        if ty + 16 < n1 && tx <= ty + 16 {
+            s11[(ty + 16) * POTRF_SMEM_STRIDE + tx] -= c01;
+        }
+        if ty + 16 < n1 && tx + 16 <= ty + 16 {
+            s11[(ty + 16) * POTRF_SMEM_STRIDE + (tx + 16)] -= c11;
+        }
+        sync_cube();
+
+        // 5. Factor U_11 = chol_upper(A_11) in SMEM (1 barrier per k).
+        let mut k2 = 0usize;
+        while k2 < n1 {
+            let diag = s11[k2 * POTRF_SMEM_STRIDE + k2];
+            let is_pos = diag > F::new(0.0);
+            if !is_pos {
+                if tid == 0 {
+                    info[0] = (g_base + POTRF_BLOCK_SIZE + k2 + 1) as i32;
+                }
+                terminate!();
+            }
+            let r = F::sqrt(diag);
+            let inv = F::new(1.0) / r;
+            let mut u_kl = F::new(0.0);
+            if lane > k2 && lane < n1 {
+                u_kl = s11[lane * POTRF_SMEM_STRIDE + k2] * inv;
+                let mut row = k2 + 1 + warp;
+                while row <= lane {
+                    let u_kr = s11[row * POTRF_SMEM_STRIDE + k2] * inv;
+                    let idx = lane * POTRF_SMEM_STRIDE + row;
+                    let cur = s11[idx];
+                    s11[idx] = cur - u_kr * u_kl;
+                    row += 8;
+                }
+            }
+            sync_cube();
+            if tid == 0 {
+                s11[k2 * POTRF_SMEM_STRIDE + k2] = r;
+            }
+            if warp == 0 && lane > k2 && lane < n1 {
+                s11[lane * POTRF_SMEM_STRIDE + k2] = u_kl;
+            }
+            k2 += 1;
+        }
+        sync_cube();
+
+        // Write U_11 to global memory.
+        if lane < n1 {
+            let mut c = warp;
+            while c < n1 {
+                if lane <= c {
+                    a[a_off + (POTRF_BLOCK_SIZE + lane) + (POTRF_BLOCK_SIZE + c) * lda] =
+                        s11[c * POTRF_SMEM_STRIDE + lane];
+                }
+                c += 8;
+            }
+        }
+    }
+}
+
 /// Blocked upper-triangular Cholesky factorization ($A = U^T U$) on an arbitrary column-major
 /// submatrix `(a_buf, a_offset, lda)`.
 #[allow(clippy::too_many_arguments)]
@@ -1235,19 +1533,36 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
         };
         let panel_off = a_offset + j0 + j0 * lda;
 
-        unsafe {
-            potrf_upper_single_cta_kernel::launch_unchecked::<F, R>(
-                client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
-                a_buf.as_arg(),
-                info_buf.as_arg(),
-                panel_off as u32,
-                (global_col_base + j0) as u32,
-                jb as u32,
-                lda as u32,
-                use_plane,
-            );
+        if is_f32 && jb <= 64 {
+            unsafe {
+                potrf_64_upper_smem_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                    a_buf.as_arg(),
+                    info_buf.as_arg(),
+                    panel_off as u32,
+                    (global_col_base + j0) as u32,
+                    jb as u32,
+                    lda as u32,
+                    use_plane,
+                );
+            }
+        } else {
+            unsafe {
+                potrf_upper_single_cta_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                    a_buf.as_arg(),
+                    info_buf.as_arg(),
+                    panel_off as u32,
+                    (global_col_base + j0) as u32,
+                    jb as u32,
+                    lda as u32,
+                    use_plane,
+                );
+            }
         }
 
         let rem = n - (j0 + jb);

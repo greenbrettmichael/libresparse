@@ -290,7 +290,7 @@ fn test_dense_container<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 fn test_gemv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let tol = if F::is_f64() { 1e-12 } else { 1e-5 };
 
-    for &(m, n) in &[(1, 1), (17, 29), (300, 197), (512, 260)] {
+    for &(m, n) in &[(1, 1), (17, 29), (300, 197), (512, 260), (1024, 1024)] {
         let (a64, af) = gen_col_major::<F>(m, n, 200 + (m * 31 + n) as u64);
         let a_dev = DenseMatrix::from_col_major(client, m, n, &af).unwrap();
 

@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,20 @@
 #include <cudss.h>
 #include <cusolverDn.h>
 #include <cusparse.h>
+#ifdef __CUDACC__
+#include <cub/cub.cuh>
+#endif
+
+static bool should_run(int sec) {
+    const char* env = std::getenv("SCALE_ONLY");
+    if (!env || env[0] == '\0') return true;
+    std::stringstream ss(env);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (!tok.empty() && std::atoi(tok.c_str()) == sec) return true;
+    }
+    return false;
+}
 
 #define CHECK_CUDA(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
     fprintf(stderr, "CUDA err %d (%s) at %d\n", (int)e, cudaGetErrorString(e), __LINE__); exit(1); } } while (0)
@@ -375,6 +391,150 @@ static cusparseStatus_t call_csric02_fac(cusparseHandle_t h, int n, int nnz, cus
     return cusparseScsric02(h, n, nnz, d, v, rp, ci, info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, buf);
 }
 
+// Extra builders matching benches/scale.rs
+template <typename T>
+static void build_convdiff_2d(int g, double shift, double conv, std::vector<int>& rp, std::vector<int>& ci, std::vector<T>& vals) {
+    int n = g * g;
+    rp.clear(); ci.clear(); vals.clear();
+    rp.reserve((size_t)n + 1); ci.reserve((size_t)5 * n); vals.reserve((size_t)5 * n);
+    rp.push_back(0);
+    T diag = T(4.0 + shift);
+    T wm = T(-1.0 - conv);
+    T wp = T(-1.0 + conv);
+    for (int y = 0; y < g; ++y) {
+        for (int x = 0; x < g; ++x) {
+            int u = y * g + x;
+            if (y > 0) { ci.push_back(u - g); vals.push_back(wm); }
+            if (x > 0) { ci.push_back(u - 1); vals.push_back(wm); }
+            ci.push_back(u); vals.push_back(diag);
+            if (x + 1 < g) { ci.push_back(u + 1); vals.push_back(wp); }
+            if (y + 1 < g) { ci.push_back(u + g); vals.push_back(wp); }
+            rp.push_back((int)ci.size());
+        }
+    }
+}
+
+template <typename T>
+static void extract_lower_csr(int n, const std::vector<int>& rp, const std::vector<int>& ci, const std::vector<T>& vals,
+                              std::vector<int>& l_rp, std::vector<int>& l_ci, std::vector<T>& l_vals) {
+    l_rp.clear(); l_ci.clear(); l_vals.clear();
+    l_rp.reserve((size_t)n + 1);
+    l_rp.push_back(0);
+    for (int r = 0; r < n; ++r) {
+        for (int k = rp[r]; k < rp[r + 1]; ++k) {
+            if (ci[k] <= r) {
+                l_ci.push_back(ci[k]);
+                l_vals.push_back(vals[k]);
+            }
+        }
+        l_rp.push_back((int)l_ci.size());
+    }
+}
+
+// BLAS-1 overloads
+static cublasStatus_t call_dot(cublasHandle_t h, int n, const double* x, const double* y, double* out) {
+    return cublasDdot(h, n, x, 1, y, 1, out);
+}
+static cublasStatus_t call_dot(cublasHandle_t h, int n, const float* x, const float* y, float* out) {
+    return cublasSdot(h, n, x, 1, y, 1, out);
+}
+static cublasStatus_t call_axpy(cublasHandle_t h, int n, const double* a, const double* x, double* y) {
+    return cublasDaxpy(h, n, a, x, 1, y, 1);
+}
+static cublasStatus_t call_axpy(cublasHandle_t h, int n, const float* a, const float* x, float* y) {
+    return cublasSaxpy(h, n, a, x, 1, y, 1);
+}
+static cublasStatus_t call_scal(cublasHandle_t h, int n, const double* a, double* x) {
+    return cublasDscal(h, n, a, x, 1);
+}
+static cublasStatus_t call_scal(cublasHandle_t h, int n, const float* a, float* x) {
+    return cublasSscal(h, n, a, x, 1);
+}
+static cublasStatus_t call_nrm2(cublasHandle_t h, int n, const double* x, double* out) {
+    return cublasDnrm2(h, n, x, 1, out);
+}
+static cublasStatus_t call_nrm2(cublasHandle_t h, int n, const float* x, float* out) {
+    return cublasSnrm2(h, n, x, 1, out);
+}
+static cublasStatus_t call_iamax(cublasHandle_t h, int n, const double* x, int* out) {
+    return cublasIdamax(h, n, x, 1, out);
+}
+static cublasStatus_t call_iamax(cublasHandle_t h, int n, const float* x, int* out) {
+    return cublasIsamax(h, n, x, 1, out);
+}
+
+// BLAS-2 / TRSM / Upper Cholesky / ormqr / csrilu02 overloads
+static cublasStatus_t call_gemv(cublasHandle_t h, cublasOperation_t op, int n, const double* a, const double* x, double* y) {
+    double one = 1.0, zero = 0.0;
+    return cublasDgemv(h, op, n, n, &one, a, n, x, 1, &zero, y, 1);
+}
+static cublasStatus_t call_gemv(cublasHandle_t h, cublasOperation_t op, int n, const float* a, const float* x, float* y) {
+    float one = 1.0f, zero = 0.0f;
+    return cublasSgemv(h, op, n, n, &one, a, n, x, 1, &zero, y, 1);
+}
+static cublasStatus_t call_trsv(cublasHandle_t h, int n, const double* a, double* x) {
+    return cublasDtrsv(h, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, n, a, n, x, 1);
+}
+static cublasStatus_t call_trsv(cublasHandle_t h, int n, const float* a, float* x) {
+    return cublasStrsv(h, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, n, a, n, x, 1);
+}
+static cublasStatus_t call_trsm(cublasHandle_t h, int n, int nrhs, const double* a, double* b) {
+    double one = 1.0;
+    return cublasDtrsm(h, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, n, nrhs, &one, a, n, b, n);
+}
+static cublasStatus_t call_trsm(cublasHandle_t h, int n, int nrhs, const float* a, float* b) {
+    float one = 1.0f;
+    return cublasStrsm(h, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, n, nrhs, &one, a, n, b, n);
+}
+static cusolverStatus_t call_potrf_u_buf(cusolverDnHandle_t h, int n, double* a, int* sz) {
+    return cusolverDnDpotrf_bufferSize(h, CUBLAS_FILL_MODE_UPPER, n, a, n, sz);
+}
+static cusolverStatus_t call_potrf_u_buf(cusolverDnHandle_t h, int n, float* a, int* sz) {
+    return cusolverDnSpotrf_bufferSize(h, CUBLAS_FILL_MODE_UPPER, n, a, n, sz);
+}
+static cusolverStatus_t call_potrf_u(cusolverDnHandle_t h, int n, double* a, double* w, int lwork, int* info) {
+    return cusolverDnDpotrf(h, CUBLAS_FILL_MODE_UPPER, n, a, n, w, lwork, info);
+}
+static cusolverStatus_t call_potrf_u(cusolverDnHandle_t h, int n, float* a, float* w, int lwork, int* info) {
+    return cusolverDnSpotrf(h, CUBLAS_FILL_MODE_UPPER, n, a, n, w, lwork, info);
+}
+static cusolverStatus_t call_potrs_u(cusolverDnHandle_t h, int n, int nrhs, const double* a, double* b, int* info) {
+    return cusolverDnDpotrs(h, CUBLAS_FILL_MODE_UPPER, n, nrhs, a, n, b, n, info);
+}
+static cusolverStatus_t call_potrs_u(cusolverDnHandle_t h, int n, int nrhs, const float* a, float* b, int* info) {
+    return cusolverDnSpotrs(h, CUBLAS_FILL_MODE_UPPER, n, nrhs, a, n, b, n, info);
+}
+static cusolverStatus_t call_ormqr_buf(cusolverDnHandle_t h, int m, int n, int k, const double* a, const double* tau, const double* c, int* sz) {
+    return cusolverDnDormqr_bufferSize(h, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, m, n, k, a, m, tau, c, m, sz);
+}
+static cusolverStatus_t call_ormqr_buf(cusolverDnHandle_t h, int m, int n, int k, const float* a, const float* tau, const float* c, int* sz) {
+    return cusolverDnSormqr_bufferSize(h, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, m, n, k, a, m, tau, c, m, sz);
+}
+static cusolverStatus_t call_ormqr(cusolverDnHandle_t h, int m, int n, int k, const double* a, const double* tau, double* c, double* w, int lwork, int* info) {
+    return cusolverDnDormqr(h, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, m, n, k, a, m, tau, c, m, w, lwork, info);
+}
+static cusolverStatus_t call_ormqr(cusolverDnHandle_t h, int m, int n, int k, const float* a, const float* tau, float* c, float* w, int lwork, int* info) {
+    return cusolverDnSormqr(h, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, m, n, k, a, m, tau, c, m, w, lwork, info);
+}
+static cusparseStatus_t call_csrilu02_buf(cusparseHandle_t h, int n, int nnz, cusparseMatDescr_t d, double* v, const int* rp, const int* ci, csrilu02Info_t info, int* sz) {
+    return cusparseDcsrilu02_bufferSize(h, n, nnz, d, v, rp, ci, info, sz);
+}
+static cusparseStatus_t call_csrilu02_buf(cusparseHandle_t h, int n, int nnz, cusparseMatDescr_t d, float* v, const int* rp, const int* ci, csrilu02Info_t info, int* sz) {
+    return cusparseScsrilu02_bufferSize(h, n, nnz, d, v, rp, ci, info, sz);
+}
+static cusparseStatus_t call_csrilu02_an(cusparseHandle_t h, int n, int nnz, cusparseMatDescr_t d, const double* v, const int* rp, const int* ci, csrilu02Info_t info, void* buf) {
+    return cusparseDcsrilu02_analysis(h, n, nnz, d, v, rp, ci, info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, buf);
+}
+static cusparseStatus_t call_csrilu02_an(cusparseHandle_t h, int n, int nnz, cusparseMatDescr_t d, const float* v, const int* rp, const int* ci, csrilu02Info_t info, void* buf) {
+    return cusparseScsrilu02_analysis(h, n, nnz, d, v, rp, ci, info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, buf);
+}
+static cusparseStatus_t call_csrilu02_fac(cusparseHandle_t h, int n, int nnz, cusparseMatDescr_t d, double* v, const int* rp, const int* ci, csrilu02Info_t info, void* buf) {
+    return cusparseDcsrilu02(h, n, nnz, d, v, rp, ci, info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, buf);
+}
+static cusparseStatus_t call_csrilu02_fac(cusparseHandle_t h, int n, int nnz, cusparseMatDescr_t d, float* v, const int* rp, const int* ci, csrilu02Info_t info, void* buf) {
+    return cusparseScsrilu02(h, n, nnz, d, v, rp, ci, info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, buf);
+}
+
 template <typename T>
 static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle_t sol, cudssHandle_t dss) {
     using clock = std::chrono::steady_clock;
@@ -392,9 +552,13 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
     CHECK_CUSPARSE(cusparseSetMatType(descr, CUSPARSE_MATRIX_TYPE_GENERAL));
     CHECK_CUSPARSE(cusparseSetMatIndexBase(descr, CUSPARSE_INDEX_BASE_ZERO));
 
+    struct SpMvCase { const char* label; int kind; int g; };
+    struct DirectCase { const char* label; int kind; int g; double shift; };
+
     // ------------------------------------------------------------------------
     // [1] Large Dense BLAS-3 (gemm & syrk at n = 4096, 8192)
     // ------------------------------------------------------------------------
+    if (should_run(1)) {
     printf("\n[1] Large Dense BLAS-3 (cublas*gemm & syrk)\n");
     for (int n : {4096, 8192}) {
         auto a_h = make_nonsym_dense<T>(n, n, 11);
@@ -434,7 +598,10 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [2] Large Dense Direct Solvers (potrf/potrs & getrf/getrs, nrhs=64)
+    } // end [1]
+
     // ------------------------------------------------------------------------
+    if (should_run(2)) {
     printf("\n[2] Large Dense Direct Solvers (potrf/potrs & getrf/getrs, nrhs=64)\n");
     for (int n : {4096, 8192}) {
         int nrhs = 64;
@@ -541,7 +708,10 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [3] Large Dense Householder QR (cusolverDn*geqrf)
+    } // end [2]
+
     // ------------------------------------------------------------------------
+    if (should_run(3)) {
     printf("\n[3] Large Dense Householder QR (cusolverDn*geqrf)\n");
     for (auto [m, n] : std::vector<std::pair<int,int>>{{4096, 4096}, {8192, 2048}}) {
         auto a_h = make_nonsym_dense<T>(m, n, 66);
@@ -578,7 +748,10 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [4] Large Dense Spectral Decompositions (syevd & gesvd)
+    } // end [3]
+
     // ------------------------------------------------------------------------
+    if (should_run(4)) {
     printf("\n[4] Large Dense Spectral Decompositions (syevd & gesvd)\n");
     {
         int n = 2048;
@@ -646,9 +819,11 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [5] Out-of-L2 Large Sparse SpMV (CSR i32 / i64 & BSR)
+    } // end [4]
+
     // ------------------------------------------------------------------------
+    if (should_run(5)) {
     printf("\n[5] Out-of-L2 Large Sparse SpMV (CSR i32 / i64 & BSR)\n");
-    struct SpMvCase { const char* label; int kind; int g; };
     for (auto sc : std::vector<SpMvCase>{{"2D 2000^2", 2, 2000}, {"3D 150^3 ", 3, 150}}) {
         std::vector<int> rp, ci; std::vector<T> vals;
         if (sc.kind == 2) build_poisson_2d(sc.g, 0.1, rp, ci, vals);
@@ -783,7 +958,10 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [6] Large Sparse SpMM, GeAM & SpGEMM
+    } // end [5]
+
     // ------------------------------------------------------------------------
+    if (should_run(6)) {
     printf("\n[6] Large Sparse SpMM, GeAM & SpGEMM\n");
     {
         int g = 500, n = g * g, ncols = 64;
@@ -996,7 +1174,10 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [7] Large Strided-Batched Dense (gemm, potrf, potrs)
+    } // end [6]
+
     // ------------------------------------------------------------------------
+    if (should_run(7)) {
     printf("\n[7] Large Strided-Batched Dense (gemm, potrfBatched, trsmBatched x2)\n");
     for (auto [batch, n] : std::vector<std::pair<int,int>>{{65536, 6}, {32768, 9}, {4096, 32}}) {
         size_t stride = (size_t)n * n;
@@ -1068,9 +1249,11 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [8] Large Sparse Direct SPD Cholesky (cuDSS 0.7.0 CUDSS_MTYPE_SPD)
+    } // end [7]
+
     // ------------------------------------------------------------------------
+    if (should_run(8)) {
     printf("\n[8] Large Sparse Direct SPD Cholesky (Native cuDSS CUDSS_MTYPE_SPD)\n");
-    struct DirectCase { const char* label; int kind; int g; double shift; };
     for (auto c : std::vector<DirectCase>{
             {"2D 500x500", 2, 500, 0.1},
             {"3D 32x32x32", 3, 32, 0.1},
@@ -1141,7 +1324,10 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [9] Large Sparse Indefinite L D L^T (cuDSS 0.7.0 CUDSS_MTYPE_SYMMETRIC)
+    } // end [8]
+
     // ------------------------------------------------------------------------
+    if (should_run(9)) {
     printf("\n[9] Large Sparse Indefinite L D L^T (Native cuDSS CUDSS_MTYPE_SYMMETRIC)\n");
     for (auto c : std::vector<DirectCase>{
             {"2D Helmholtz 200^2", 2, 200, -0.8},
@@ -1211,7 +1397,10 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
 
     // ------------------------------------------------------------------------
     // [10] Large IC(0) Refactorization (cusparse*csric02 on 400^2)
+    } // end [9]
+
     // ------------------------------------------------------------------------
+    if (should_run(10)) {
     printf("\n[10] Large IC(0) Factorization (cusparse*csric02 on 400^2)\n");
     {
         int g = 400, n = g * g;
@@ -1258,6 +1447,577 @@ static void run_suite(cublasHandle_t blas, cusparseHandle_t sp, cusolverDnHandle
         cusparseDestroyCsric02Info(info);
         cusparseDestroyMatDescr(m_ic);
         cudaFree(d_buf); cudaFree(d_rp); cudaFree(d_ci); cudaFree(d_vs); cudaFree(d_v);
+    }
+    } // end [10]
+
+    // ------------------------------------------------------------------------
+    // [12] Out-of-L2 BLAS-1 (dot, axpy, scal, nrm2, iamax)
+    // ------------------------------------------------------------------------
+    if (should_run(12)) {
+        printf("\n[12] Out-of-L2 BLAS-1 (cuBLAS, CUBLAS_POINTER_MODE_DEVICE)\n");
+        int n_vec = (sizeof(T) == 8) ? 16777216 : 33554432;
+        std::vector<T> xh(n_vec), yh(n_vec);
+        for (int i = 0; i < n_vec; ++i) {
+            xh[i] = T(det_val((uint64_t)i + 17));
+            yh[i] = T(det_val((uint64_t)i + 101));
+        }
+        T *d_x, *d_y, *d_alpha, *d_out;
+        int *d_idx;
+        CHECK_CUDA(cudaMalloc(&d_x, sizeof(T) * (size_t)n_vec));
+        CHECK_CUDA(cudaMalloc(&d_y, sizeof(T) * (size_t)n_vec));
+        CHECK_CUDA(cudaMalloc(&d_alpha, sizeof(T)));
+        CHECK_CUDA(cudaMalloc(&d_out, sizeof(T)));
+        CHECK_CUDA(cudaMalloc(&d_idx, sizeof(int)));
+        CHECK_CUDA(cudaMemcpy(d_x, xh.data(), sizeof(T) * (size_t)n_vec, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_y, yh.data(), sizeof(T) * (size_t)n_vec, cudaMemcpyHostToDevice));
+        T alpha_h = T(1.375);
+        CHECK_CUDA(cudaMemcpy(d_alpha, &alpha_h, sizeof(T), cudaMemcpyHostToDevice));
+
+        CHECK_CUBLAS(cublasSetPointerMode(blas, CUBLAS_POINTER_MODE_DEVICE));
+        CHECK_CUBLAS(call_dot(blas, n_vec, d_x, d_y, d_out));
+        CHECK_CUBLAS(call_axpy(blas, n_vec, d_alpha, d_x, d_y));
+        CHECK_CUBLAS(call_scal(blas, n_vec, d_alpha, d_y));
+        CHECK_CUBLAS(call_nrm2(blas, n_vec, d_x, d_out));
+        CHECK_CUBLAS(call_iamax(blas, n_vec, d_x, d_idx));
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<double> td, ta, ts, tn, tm;
+        for (int it = 0; it < 9; ++it) {
+            auto t0 = clock::now();
+            CHECK_CUBLAS(call_dot(blas, n_vec, d_x, d_y, d_out));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            td.push_back(elapsed_s(t0));
+        }
+        for (int it = 0; it < 9; ++it) {
+            auto t0 = clock::now();
+            CHECK_CUBLAS(call_axpy(blas, n_vec, d_alpha, d_x, d_y));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            ta.push_back(elapsed_s(t0));
+        }
+        for (int it = 0; it < 9; ++it) {
+            auto t0 = clock::now();
+            CHECK_CUBLAS(call_scal(blas, n_vec, d_alpha, d_y));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            ts.push_back(elapsed_s(t0));
+        }
+        for (int it = 0; it < 9; ++it) {
+            auto t0 = clock::now();
+            CHECK_CUBLAS(call_nrm2(blas, n_vec, d_x, d_out));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            tn.push_back(elapsed_s(t0));
+        }
+        for (int it = 0; it < 9; ++it) {
+            auto t0 = clock::now();
+            CHECK_CUBLAS(call_iamax(blas, n_vec, d_x, d_idx));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            tm.push_back(elapsed_s(t0));
+        }
+        CHECK_CUBLAS(cublasSetPointerMode(blas, CUBLAS_POINTER_MODE_HOST));
+
+        double vb = double((size_t)n_vec * sizeof(T));
+        double sd = median(td), sa = median(ta), ss = median(ts), sn = median(tn), sm = median(tm);
+        printf("  n=%d (%.0f MB/vec):\n", n_vec, vb / 1e6);
+        printf("    dot   (2R  ): %6.3f ms (%5.1f GB/s)\n", sd * 1e3, 2.0 * vb / sd / 1e9);
+        printf("    axpy  (2R1W): %6.3f ms (%5.1f GB/s)\n", sa * 1e3, 3.0 * vb / sa / 1e9);
+        printf("    scal  (1R1W): %6.3f ms (%5.1f GB/s)\n", ss * 1e3, 2.0 * vb / ss / 1e9);
+        printf("    nrm2  (1R  ): %6.3f ms (%5.1f GB/s)\n", sn * 1e3, 1.0 * vb / sn / 1e9);
+        printf("    iamax (1R  ): %6.3f ms (%5.1f GB/s)\n", sm * 1e3, 1.0 * vb / sm / 1e9);
+        cudaFree(d_x); cudaFree(d_y); cudaFree(d_alpha); cudaFree(d_out); cudaFree(d_idx);
+    }
+
+    // ------------------------------------------------------------------------
+    // [13] Large Dense BLAS-2, TRSM, ormqr & Upper Cholesky
+    // ------------------------------------------------------------------------
+    if (should_run(13)) {
+        printf("\n[13] Large Dense BLAS-2, TRSM, ormqr & Upper Cholesky (n=4096, 8192)\n");
+        int nrhs = 64;
+        for (int n : {4096, 8192}) {
+            int iters = (n >= 8192 && sizeof(T) == 8) ? 3 : 5;
+            size_t abytes = sizeof(T) * (size_t)n * n;
+            size_t bbytes = sizeof(T) * (size_t)n * nrhs;
+            auto a_h = make_spd_dense<T>(n);
+            auto b_h = make_nonsym_dense<T>(n, nrhs, 29);
+            std::vector<T> xh(n);
+            for (int i = 0; i < n; ++i) xh[i] = T(det_val((uint64_t)i + 19));
+
+            T *d_as, *d_a, *d_xs, *d_x, *d_y, *d_bs, *d_b;
+            CHECK_CUDA(cudaMalloc(&d_as, abytes));
+            CHECK_CUDA(cudaMalloc(&d_a, abytes));
+            CHECK_CUDA(cudaMalloc(&d_xs, sizeof(T) * n));
+            CHECK_CUDA(cudaMalloc(&d_x, sizeof(T) * n));
+            CHECK_CUDA(cudaMalloc(&d_y, sizeof(T) * n));
+            CHECK_CUDA(cudaMalloc(&d_bs, bbytes));
+            CHECK_CUDA(cudaMalloc(&d_b, bbytes));
+            CHECK_CUDA(cudaMemcpy(d_as, a_h.data(), abytes, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_xs, xh.data(), sizeof(T) * n, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_bs, b_h.data(), bbytes, cudaMemcpyHostToDevice));
+
+            CHECK_CUBLAS(call_gemv(blas, CUBLAS_OP_N, n, d_as, d_xs, d_y));
+            CHECK_CUBLAS(call_gemv(blas, CUBLAS_OP_T, n, d_as, d_xs, d_y));
+            CHECK_CUDA(cudaMemcpy(d_x, d_xs, sizeof(T) * n, cudaMemcpyDeviceToDevice));
+            CHECK_CUBLAS(call_trsv(blas, n, d_as, d_x));
+            CHECK_CUDA(cudaMemcpy(d_b, d_bs, bbytes, cudaMemcpyDeviceToDevice));
+            CHECK_CUBLAS(call_trsm(blas, n, nrhs, d_as, d_b));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<double> tgn, tgt, ttv, ttm;
+            for (int it = 0; it < iters; ++it) {
+                auto t0 = clock::now();
+                CHECK_CUBLAS(call_gemv(blas, CUBLAS_OP_N, n, d_as, d_xs, d_y));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                tgn.push_back(elapsed_s(t0));
+            }
+            for (int it = 0; it < iters; ++it) {
+                auto t0 = clock::now();
+                CHECK_CUBLAS(call_gemv(blas, CUBLAS_OP_T, n, d_as, d_xs, d_y));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                tgt.push_back(elapsed_s(t0));
+            }
+            for (int it = 0; it < iters; ++it) {
+                CHECK_CUDA(cudaMemcpy(d_x, d_xs, sizeof(T) * n, cudaMemcpyDeviceToDevice));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                auto t0 = clock::now();
+                CHECK_CUBLAS(call_trsv(blas, n, d_as, d_x));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                ttv.push_back(elapsed_s(t0));
+            }
+            for (int it = 0; it < iters; ++it) {
+                CHECK_CUDA(cudaMemcpy(d_b, d_bs, bbytes, cudaMemcpyDeviceToDevice));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                auto t0 = clock::now();
+                CHECK_CUBLAS(call_trsm(blas, n, nrhs, d_as, d_b));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                ttm.push_back(elapsed_s(t0));
+            }
+            double sgn = median(tgn), sgt = median(tgt), stv = median(ttv), stm = median(ttm);
+            double mb = double(abytes);
+            printf("  n=%4d: gemv(N)=%6.3f ms (%5.1f GB/s) | gemv(T)=%6.3f ms (%5.1f GB/s) | trsv(L)=%6.3f ms | trsm(L,64)=%6.3f ms (%6.1f GF/s)\n",
+                   n, sgn * 1e3, mb / sgn / 1e9, sgt * 1e3, mb / sgt / 1e9, stv * 1e3, stm * 1e3, (double(n) * n * nrhs) / stm / 1e9);
+
+            // potrf(U) & potrs(U)
+            int lwork = 0;
+            CHECK_CUSOLVER(call_potrf_u_buf(sol, n, d_a, &lwork));
+            T* d_w = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_w, sizeof(T) * std::max(lwork, 1)));
+            CHECK_CUDA(cudaMemcpy(d_a, d_as, abytes, cudaMemcpyDeviceToDevice));
+            CHECK_CUSOLVER(call_potrf_u(sol, n, d_a, d_w, lwork, d_info));
+            CHECK_CUDA(cudaMemcpy(d_b, d_bs, bbytes, cudaMemcpyDeviceToDevice));
+            CHECK_CUSOLVER(call_potrs_u(sol, n, nrhs, d_a, d_b, d_info));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<double> tpf, tps;
+            for (int it = 0; it < iters; ++it) {
+                CHECK_CUDA(cudaMemcpy(d_a, d_as, abytes, cudaMemcpyDeviceToDevice));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                auto t0 = clock::now();
+                CHECK_CUSOLVER(call_potrf_u(sol, n, d_a, d_w, lwork, d_info));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                tpf.push_back(elapsed_s(t0));
+            }
+            for (int it = 0; it < iters; ++it) {
+                CHECK_CUDA(cudaMemcpy(d_b, d_bs, bbytes, cudaMemcpyDeviceToDevice));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                auto t0 = clock::now();
+                CHECK_CUSOLVER(call_potrs_u(sol, n, nrhs, d_a, d_b, d_info));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                tps.push_back(elapsed_s(t0));
+            }
+            double spf = median(tpf), sps = median(tps);
+            printf("  potrf(U) n=%4d: %8.3f ms (%7.1f GF/s) | potrs(U): %7.3f ms (%6.1f GF/s)\n",
+                   n, spf * 1e3, (double(n) * n * n / 3.0) / spf / 1e9, sps * 1e3, (2.0 * double(n) * n * nrhs) / sps / 1e9);
+            cudaFree(d_w); cudaFree(d_as); cudaFree(d_a); cudaFree(d_xs); cudaFree(d_x); cudaFree(d_y); cudaFree(d_bs); cudaFree(d_b);
+        }
+
+        // ormqr(T) at 4096x4096 & 8192x2048 (nrhs=64)
+        for (auto [m, n] : std::vector<std::pair<int,int>>{{4096, 4096}, {8192, 2048}}) {
+            int k = std::min(m, n);
+            auto a_h = make_nonsym_dense<T>(m, n, 66);
+            auto b_h = make_nonsym_dense<T>(m, nrhs, 77);
+            size_t abytes = sizeof(T) * (size_t)m * n;
+            size_t bbytes = sizeof(T) * (size_t)m * nrhs;
+            T *d_a, *d_tau, *d_bs, *d_b;
+            CHECK_CUDA(cudaMalloc(&d_a, abytes));
+            CHECK_CUDA(cudaMalloc(&d_tau, sizeof(T) * k));
+            CHECK_CUDA(cudaMalloc(&d_bs, bbytes));
+            CHECK_CUDA(cudaMalloc(&d_b, bbytes));
+            CHECK_CUDA(cudaMemcpy(d_a, a_h.data(), abytes, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_bs, b_h.data(), bbytes, cudaMemcpyHostToDevice));
+            int lw_q = 0, lw_o = 0;
+            CHECK_CUSOLVER(call_geqrf_buf(sol, m, n, d_a, &lw_q));
+            CHECK_CUSOLVER(call_ormqr_buf(sol, m, nrhs, k, d_a, d_tau, d_b, &lw_o));
+            T* d_w = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_w, sizeof(T) * std::max({lw_q, lw_o, 1})));
+            CHECK_CUSOLVER(call_geqrf(sol, m, n, d_a, d_tau, d_w, lw_q, d_info));
+            CHECK_CUDA(cudaMemcpy(d_b, d_bs, bbytes, cudaMemcpyDeviceToDevice));
+            CHECK_CUSOLVER(call_ormqr(sol, m, nrhs, k, d_a, d_tau, d_b, d_w, lw_o, d_info));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<double> t_orm;
+            for (int it = 0; it < 5; ++it) {
+                CHECK_CUDA(cudaMemcpy(d_b, d_bs, bbytes, cudaMemcpyDeviceToDevice));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                auto t0 = clock::now();
+                CHECK_CUSOLVER(call_ormqr(sol, m, nrhs, k, d_a, d_tau, d_b, d_w, lw_o, d_info));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                t_orm.push_back(elapsed_s(t0));
+            }
+            double s = median(t_orm);
+            double flops = (4.0 * double(m) * n - 2.0 * double(n) * n) * double(nrhs);
+            printf("  ormqr(T) %4dx%-4d (nrhs=%d): %7.3f ms (%6.1f GF/s)\n", m, n, nrhs, s * 1e3, flops / s / 1e9);
+            cudaFree(d_w); cudaFree(d_a); cudaFree(d_tau); cudaFree(d_bs); cudaFree(d_b);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // [14] Large CUB Radix Sort & Standalone cusparseSpSV
+    // ------------------------------------------------------------------------
+    if (should_run(14)) {
+        printf("\n[14] Large Radix Sort (CUB) & Standalone cusparseSpSV\n");
+#ifdef __CUDACC__
+        if (sizeof(T) == 4) {
+            for (int n_pairs : {16777216, 33554432}) {
+                std::vector<uint32_t> kh(n_pairs), vh(n_pairs);
+                for (int i = 0; i < n_pairs; ++i) {
+                    kh[i] = (uint32_t)splitmix64((uint64_t)i + 777);
+                    vh[i] = (uint32_t)i;
+                }
+                uint32_t *d_ki, *d_ko, *d_vi, *d_vo;
+                CHECK_CUDA(cudaMalloc(&d_ki, sizeof(uint32_t) * n_pairs));
+                CHECK_CUDA(cudaMalloc(&d_ko, sizeof(uint32_t) * n_pairs));
+                CHECK_CUDA(cudaMalloc(&d_vi, sizeof(uint32_t) * n_pairs));
+                CHECK_CUDA(cudaMalloc(&d_vo, sizeof(uint32_t) * n_pairs));
+                CHECK_CUDA(cudaMemcpy(d_ki, kh.data(), sizeof(uint32_t) * n_pairs, cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_vi, vh.data(), sizeof(uint32_t) * n_pairs, cudaMemcpyHostToDevice));
+                void* d_tmp = nullptr;
+                size_t tmp_bytes = 0;
+                CHECK_CUDA(cub::DeviceRadixSort::SortPairs(d_tmp, tmp_bytes, d_ki, d_ko, d_vi, d_vo, n_pairs));
+                CHECK_CUDA(cudaMalloc(&d_tmp, tmp_bytes));
+                CHECK_CUDA(cub::DeviceRadixSort::SortPairs(d_tmp, tmp_bytes, d_ki, d_ko, d_vi, d_vo, n_pairs));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                std::vector<double> times;
+                for (int it = 0; it < 5; ++it) {
+                    auto t0 = clock::now();
+                    CHECK_CUDA(cub::DeviceRadixSort::SortPairs(d_tmp, tmp_bytes, d_ki, d_ko, d_vi, d_vo, n_pairs));
+                    CHECK_CUDA(cudaDeviceSynchronize());
+                    times.push_back(elapsed_s(t0));
+                }
+                double s = median(times);
+                printf("  cub::SortPairs       (n=%8d, 32b): %7.3f ms (%6.2f GKeys/s)\n",
+                       n_pairs, s * 1e3, double(n_pairs) / s / 1e9);
+                cudaFree(d_tmp); cudaFree(d_ki); cudaFree(d_ko); cudaFree(d_vi); cudaFree(d_vo);
+            }
+        }
+#endif
+        struct SpSvCase { const char* label; int kind; int g; };
+        for (auto sc : std::vector<SpSvCase>{{"2D 400^2", 2, 400}, {"2D 500^2", 2, 500}, {"3D 50^3 ", 3, 50}}) {
+            std::vector<int> rp, ci, lrp, lci; std::vector<T> vals, lvals;
+            if (sc.kind == 2) build_poisson_2d(sc.g, 0.1, rp, ci, vals);
+            else build_poisson_3d(sc.g, sc.g, sc.g, 0.1, rp, ci, vals);
+            int n = (int)rp.size() - 1;
+            extract_lower_csr(n, rp, ci, vals, lrp, lci, lvals);
+            int nnz = (int)lvals.size();
+            std::vector<T> bh(n);
+            for (int i = 0; i < n; ++i) bh[i] = T(det_val((uint64_t)i + 55));
+
+            int *d_rp, *d_ci; T *d_v, *d_b, *d_x;
+            CHECK_CUDA(cudaMalloc(&d_rp, sizeof(int) * (n + 1)));
+            CHECK_CUDA(cudaMalloc(&d_ci, sizeof(int) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_v, sizeof(T) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_b, sizeof(T) * n));
+            CHECK_CUDA(cudaMalloc(&d_x, sizeof(T) * n));
+            CHECK_CUDA(cudaMemcpy(d_rp, lrp.data(), sizeof(int) * (n + 1), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_ci, lci.data(), sizeof(int) * nnz, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_v, lvals.data(), sizeof(T) * nnz, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_b, bh.data(), sizeof(T) * n, cudaMemcpyHostToDevice));
+
+            cusparseSpMatDescr_t matL;
+            cusparseDnVecDescr_t vecB, vecX;
+            CHECK_CUSPARSE(cusparseCreateCsr(&matL, n, n, nnz, d_rp, d_ci, d_v,
+                CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, cuda_dtype<T>()));
+            cusparseFillMode_t fm = CUSPARSE_FILL_MODE_LOWER;
+            cusparseDiagType_t dt = CUSPARSE_DIAG_TYPE_NON_UNIT;
+            CHECK_CUSPARSE(cusparseSpMatSetAttribute(matL, CUSPARSE_SPMAT_FILL_MODE, &fm, sizeof(fm)));
+            CHECK_CUSPARSE(cusparseSpMatSetAttribute(matL, CUSPARSE_SPMAT_DIAG_TYPE, &dt, sizeof(dt)));
+            CHECK_CUSPARSE(cusparseCreateDnVec(&vecB, n, d_b, cuda_dtype<T>()));
+            CHECK_CUSPARSE(cusparseCreateDnVec(&vecX, n, d_x, cuda_dtype<T>()));
+            cusparseSpSVDescr_t svd;
+            CHECK_CUSPARSE(cusparseSpSV_createDescr(&svd));
+            T alpha = T(1.0);
+            size_t bsz = 0;
+            CHECK_CUSPARSE(cusparseSpSV_bufferSize(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, &alpha, matL, vecB, vecX,
+                cuda_dtype<T>(), CUSPARSE_SPSV_ALG_DEFAULT, svd, &bsz));
+            void* d_buf = nullptr;
+            if (bsz) CHECK_CUDA(cudaMalloc(&d_buf, bsz));
+            CHECK_CUSPARSE(cusparseSpSV_analysis(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, &alpha, matL, vecB, vecX,
+                cuda_dtype<T>(), CUSPARSE_SPSV_ALG_DEFAULT, svd, d_buf));
+            CHECK_CUSPARSE(cusparseSpSV_solve(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, &alpha, matL, vecB, vecX,
+                cuda_dtype<T>(), CUSPARSE_SPSV_ALG_DEFAULT, svd));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<double> times;
+            for (int it = 0; it < 7; ++it) {
+                auto t0 = clock::now();
+                CHECK_CUSPARSE(cusparseSpSV_solve(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, &alpha, matL, vecB, vecX,
+                    cuda_dtype<T>(), CUSPARSE_SPSV_ALG_DEFAULT, svd));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                times.push_back(elapsed_s(t0));
+            }
+            printf("  cusparseSpSV(L) %s (n=%6d, nnz=%7d): %7.3f ms\n", sc.label, n, nnz, median(times) * 1e3);
+            cusparseSpSV_destroyDescr(svd);
+            cusparseDestroySpMat(matL); cusparseDestroyDnVec(vecB); cusparseDestroyDnVec(vecX);
+            if (d_buf) cudaFree(d_buf);
+            cudaFree(d_rp); cudaFree(d_ci); cudaFree(d_v); cudaFree(d_b); cudaFree(d_x);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // [15] Large CSR Transpose, Trans-SpMV & csr_gram (A^T A)
+    // ------------------------------------------------------------------------
+    if (should_run(15)) {
+        printf("\n[15] Large CSR Transpose, Trans-SpMV & csr_gram (cuSPARSE)\n");
+        // CSR transpose & SpMV(T) on 2D 2000^2 (20M nnz)
+        {
+            std::vector<int> rp, ci; std::vector<T> vals;
+            build_poisson_2d(2000, 0.1, rp, ci, vals);
+            int n = (int)rp.size() - 1, nnz = (int)vals.size();
+            std::vector<T> xh(n);
+            for (int i = 0; i < n; ++i) xh[i] = T(det_val((uint64_t)i + 31));
+            int *d_rp, *d_ci, *d_trp, *d_tci; T *d_v, *d_tv, *d_x, *d_y;
+            CHECK_CUDA(cudaMalloc(&d_rp, sizeof(int) * (n + 1)));
+            CHECK_CUDA(cudaMalloc(&d_ci, sizeof(int) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_v, sizeof(T) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_trp, sizeof(int) * (n + 1)));
+            CHECK_CUDA(cudaMalloc(&d_tci, sizeof(int) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_tv, sizeof(T) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_x, sizeof(T) * n));
+            CHECK_CUDA(cudaMalloc(&d_y, sizeof(T) * n));
+            CHECK_CUDA(cudaMemcpy(d_rp, rp.data(), sizeof(int) * (n + 1), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_ci, ci.data(), sizeof(int) * nnz, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_v, vals.data(), sizeof(T) * nnz, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_x, xh.data(), sizeof(T) * n, cudaMemcpyHostToDevice));
+
+            size_t bsz = 0;
+            CHECK_CUSPARSE(cusparseCsr2cscEx2_bufferSize(sp, n, n, nnz, d_v, d_rp, d_ci, d_tv, d_trp, d_tci,
+                cuda_dtype<T>(), CUSPARSE_ACTION_NUMERIC, CUSPARSE_INDEX_BASE_ZERO, CUSPARSE_CSR2CSC_ALG1, &bsz));
+            void* d_buf = nullptr;
+            if (bsz) CHECK_CUDA(cudaMalloc(&d_buf, bsz));
+            CHECK_CUSPARSE(cusparseCsr2cscEx2(sp, n, n, nnz, d_v, d_rp, d_ci, d_tv, d_trp, d_tci,
+                cuda_dtype<T>(), CUSPARSE_ACTION_NUMERIC, CUSPARSE_INDEX_BASE_ZERO, CUSPARSE_CSR2CSC_ALG1, d_buf));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<double> t_tr;
+            for (int it = 0; it < 5; ++it) {
+                auto t0 = clock::now();
+                CHECK_CUSPARSE(cusparseCsr2cscEx2(sp, n, n, nnz, d_v, d_rp, d_ci, d_tv, d_trp, d_tci,
+                    cuda_dtype<T>(), CUSPARSE_ACTION_NUMERIC, CUSPARSE_INDEX_BASE_ZERO, CUSPARSE_CSR2CSC_ALG1, d_buf));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                t_tr.push_back(elapsed_s(t0));
+            }
+            printf("  cusparseCsr2cscEx2 2D 2000^2 (n=%7d, nnz=%8d): %7.3f ms\n", n, nnz, median(t_tr) * 1e3);
+            if (d_buf) cudaFree(d_buf);
+
+            cusparseSpMatDescr_t matA;
+            cusparseDnVecDescr_t vecX, vecY;
+            CHECK_CUSPARSE(cusparseCreateCsr(&matA, n, n, nnz, d_rp, d_ci, d_v,
+                CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, cuda_dtype<T>()));
+            CHECK_CUSPARSE(cusparseCreateDnVec(&vecX, n, d_x, cuda_dtype<T>()));
+            CHECK_CUSPARSE(cusparseCreateDnVec(&vecY, n, d_y, cuda_dtype<T>()));
+            T alpha = T(1.0), beta = T(0.0);
+            size_t mbsz = 0;
+            CHECK_CUSPARSE(cusparseSpMV_bufferSize(sp, CUSPARSE_OPERATION_TRANSPOSE, &alpha, matA, vecX, &beta, vecY,
+                cuda_dtype<T>(), CUSPARSE_SPMV_ALG_DEFAULT, &mbsz));
+            void* d_mbuf = nullptr;
+            if (mbsz) CHECK_CUDA(cudaMalloc(&d_mbuf, mbsz));
+            CHECK_CUSPARSE(cusparseSpMV(sp, CUSPARSE_OPERATION_TRANSPOSE, &alpha, matA, vecX, &beta, vecY,
+                cuda_dtype<T>(), CUSPARSE_SPMV_ALG_DEFAULT, d_mbuf));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<double> t_mv;
+            for (int it = 0; it < 5; ++it) {
+                auto t0 = clock::now();
+                CHECK_CUSPARSE(cusparseSpMV(sp, CUSPARSE_OPERATION_TRANSPOSE, &alpha, matA, vecX, &beta, vecY,
+                    cuda_dtype<T>(), CUSPARSE_SPMV_ALG_DEFAULT, d_mbuf));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                t_mv.push_back(elapsed_s(t0));
+            }
+            printf("  cusparseSpMV(T)    2D 2000^2 (n=%7d, nnz=%8d): %7.3f ms\n", n, nnz, median(t_mv) * 1e3);
+            if (d_mbuf) cudaFree(d_mbuf);
+            cusparseDestroySpMat(matA); cusparseDestroyDnVec(vecX); cusparseDestroyDnVec(vecY);
+            cudaFree(d_rp); cudaFree(d_ci); cudaFree(d_v); cudaFree(d_trp); cudaFree(d_tci); cudaFree(d_tv); cudaFree(d_x); cudaFree(d_y);
+        }
+
+        // csr_gram (A^T A = Csr2csc + SpGEMM) on 2D 400^2 conv-diff & 3D 50^3
+        struct GramCase { const char* label; int kind; int g; };
+        for (auto gc : std::vector<GramCase>{{"2D 400^2", 2, 400}, {"3D 50^3 ", 3, 50}}) {
+            std::vector<int> rp, ci; std::vector<T> vals;
+            if (gc.kind == 2) build_convdiff_2d(gc.g, 0.25, 0.2, rp, ci, vals);
+            else build_poisson_3d(gc.g, gc.g, gc.g, 0.25, rp, ci, vals);
+            int n = (int)rp.size() - 1, nnz = (int)vals.size();
+            int *d_rp, *d_ci; T *d_v;
+            CHECK_CUDA(cudaMalloc(&d_rp, sizeof(int) * (n + 1)));
+            CHECK_CUDA(cudaMalloc(&d_ci, sizeof(int) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_v, sizeof(T) * nnz));
+            CHECK_CUDA(cudaMemcpy(d_rp, rp.data(), sizeof(int) * (n + 1), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_ci, ci.data(), sizeof(int) * nnz, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_v, vals.data(), sizeof(T) * nnz, cudaMemcpyHostToDevice));
+            T alpha = T(1.0), beta = T(0.0);
+
+            auto run_gram = [&](int64_t& out_nnzg) {
+                int *d_trp, *d_tci; T *d_tv;
+                CHECK_CUDA(cudaMalloc(&d_trp, sizeof(int) * (n + 1)));
+                CHECK_CUDA(cudaMalloc(&d_tci, sizeof(int) * nnz));
+                CHECK_CUDA(cudaMalloc(&d_tv, sizeof(T) * nnz));
+                size_t tbsz = 0;
+                CHECK_CUSPARSE(cusparseCsr2cscEx2_bufferSize(sp, n, n, nnz, d_v, d_rp, d_ci, d_tv, d_trp, d_tci,
+                    cuda_dtype<T>(), CUSPARSE_ACTION_NUMERIC, CUSPARSE_INDEX_BASE_ZERO, CUSPARSE_CSR2CSC_ALG1, &tbsz));
+                void* d_tbuf = nullptr;
+                if (tbsz) CHECK_CUDA(cudaMalloc(&d_tbuf, tbsz));
+                CHECK_CUSPARSE(cusparseCsr2cscEx2(sp, n, n, nnz, d_v, d_rp, d_ci, d_tv, d_trp, d_tci,
+                    cuda_dtype<T>(), CUSPARSE_ACTION_NUMERIC, CUSPARSE_INDEX_BASE_ZERO, CUSPARSE_CSR2CSC_ALG1, d_tbuf));
+
+                cusparseSpMatDescr_t matA, matAT, matG;
+                CHECK_CUSPARSE(cusparseCreateCsr(&matA, n, n, nnz, d_rp, d_ci, d_v,
+                    CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, cuda_dtype<T>()));
+                CHECK_CUSPARSE(cusparseCreateCsr(&matAT, n, n, nnz, d_trp, d_tci, d_tv,
+                    CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, cuda_dtype<T>()));
+                CHECK_CUSPARSE(cusparseCreateCsr(&matG, n, n, 0, nullptr, nullptr, nullptr,
+                    CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_BASE_ZERO, cuda_dtype<T>()));
+                cusparseSpGEMMDescr_t gdesc;
+                CHECK_CUSPARSE(cusparseSpGEMM_createDescr(&gdesc));
+                size_t b1 = 0, b2 = 0;
+                CHECK_CUSPARSE(cusparseSpGEMM_workEstimation(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    &alpha, matAT, matA, &beta, matG, cuda_dtype<T>(), CUSPARSE_SPGEMM_DEFAULT, gdesc, &b1, nullptr));
+                void* p1 = nullptr; if (b1) CHECK_CUDA(cudaMalloc(&p1, b1));
+                CHECK_CUSPARSE(cusparseSpGEMM_workEstimation(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    &alpha, matAT, matA, &beta, matG, cuda_dtype<T>(), CUSPARSE_SPGEMM_DEFAULT, gdesc, &b1, p1));
+                CHECK_CUSPARSE(cusparseSpGEMM_compute(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    &alpha, matAT, matA, &beta, matG, cuda_dtype<T>(), CUSPARSE_SPGEMM_DEFAULT, gdesc, &b2, nullptr));
+                void* p2 = nullptr; if (b2) CHECK_CUDA(cudaMalloc(&p2, b2));
+                CHECK_CUSPARSE(cusparseSpGEMM_compute(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    &alpha, matAT, matA, &beta, matG, cuda_dtype<T>(), CUSPARSE_SPGEMM_DEFAULT, gdesc, &b2, p2));
+                int64_t gr, gc2, gnnz;
+                CHECK_CUSPARSE(cusparseSpMatGetSize(matG, &gr, &gc2, &gnnz));
+                out_nnzg = gnnz;
+                int *grp, *gci; T *gv;
+                CHECK_CUDA(cudaMalloc(&grp, sizeof(int) * (n + 1)));
+                CHECK_CUDA(cudaMalloc(&gci, sizeof(int) * gnnz));
+                CHECK_CUDA(cudaMalloc(&gv, sizeof(T) * gnnz));
+                CHECK_CUSPARSE(cusparseCsrSetPointers(matG, grp, gci, gv));
+                CHECK_CUSPARSE(cusparseSpGEMM_copy(sp, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    &alpha, matAT, matA, &beta, matG, cuda_dtype<T>(), CUSPARSE_SPGEMM_DEFAULT, gdesc));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                cudaFree(grp); cudaFree(gci); cudaFree(gv);
+                if (p1) cudaFree(p1); if (p2) cudaFree(p2);
+                cusparseSpGEMM_destroyDescr(gdesc);
+                cusparseDestroySpMat(matA); cusparseDestroySpMat(matAT); cusparseDestroySpMat(matG);
+                if (d_tbuf) cudaFree(d_tbuf);
+                cudaFree(d_trp); cudaFree(d_tci); cudaFree(d_tv);
+            };
+            int64_t nnzg = 0;
+            run_gram(nnzg);
+            std::vector<double> times;
+            for (int it = 0; it < 5; ++it) {
+                auto t0 = clock::now();
+                run_gram(nnzg);
+                times.push_back(elapsed_s(t0));
+            }
+            printf("  csr_gram   %s (n=%6d, nnz_a=%7d, nnz_g=%7lld): %7.3f ms\n",
+                   gc.label, n, nnz, (long long)nnzg, median(times) * 1e3);
+            cudaFree(d_rp); cudaFree(d_ci); cudaFree(d_v);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // [16] Batched TRSM & ILU(0) Factorization (cuBLAS + cuSPARSE)
+    // ------------------------------------------------------------------------
+    if (should_run(16)) {
+        printf("\n[16] Batched TRSM (cublas*trsmBatched) & ILU(0) (cusparse*csrilu02)\n");
+        for (auto [batch, n] : std::vector<std::pair<int,int>>{{65536, 6}, {32768, 9}, {4096, 32}}) {
+            size_t stride = (size_t)n * n;
+            size_t total = (size_t)batch * stride;
+            auto a_h = make_batched_spd<T>(batch, n);
+            auto b_h = make_batched_rect<T>(batch, n, n, 2002);
+            T *d_a, *d_bs, *d_b;
+            CHECK_CUDA(cudaMalloc(&d_a, sizeof(T) * total));
+            CHECK_CUDA(cudaMalloc(&d_bs, sizeof(T) * total));
+            CHECK_CUDA(cudaMalloc(&d_b, sizeof(T) * total));
+            CHECK_CUDA(cudaMemcpy(d_a, a_h.data(), sizeof(T) * total, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_bs, b_h.data(), sizeof(T) * total, cudaMemcpyHostToDevice));
+            std::vector<T*> a_ptrs_h(batch), b_ptrs_h(batch);
+            for (int b = 0; b < batch; ++b) {
+                a_ptrs_h[b] = d_a + (size_t)b * stride;
+                b_ptrs_h[b] = d_b + (size_t)b * stride;
+            }
+            T **d_a_ptrs, **d_b_ptrs;
+            int* d_binfo;
+            CHECK_CUDA(cudaMalloc(&d_a_ptrs, sizeof(T*) * batch));
+            CHECK_CUDA(cudaMalloc(&d_b_ptrs, sizeof(T*) * batch));
+            CHECK_CUDA(cudaMalloc(&d_binfo, sizeof(int) * batch));
+            CHECK_CUDA(cudaMemcpy(d_a_ptrs, a_ptrs_h.data(), sizeof(T*) * batch, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_b_ptrs, b_ptrs_h.data(), sizeof(T*) * batch, cudaMemcpyHostToDevice));
+            CHECK_CUSOLVER(call_potrf_batched(sol, n, d_a_ptrs, d_binfo, batch));
+            CHECK_CUDA(cudaMemcpy(d_b, d_bs, sizeof(T) * total, cudaMemcpyDeviceToDevice));
+            CHECK_CUBLAS(call_trsm_batched(blas, CUBLAS_OP_N, n, n, (const T* const*)d_a_ptrs, d_b_ptrs, batch));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<double> t_tr;
+            for (int it = 0; it < 7; ++it) {
+                CHECK_CUDA(cudaMemcpy(d_b, d_bs, sizeof(T) * total, cudaMemcpyDeviceToDevice));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                auto t0 = clock::now();
+                CHECK_CUBLAS(call_trsm_batched(blas, CUBLAS_OP_N, n, n, (const T* const*)d_a_ptrs, d_b_ptrs, batch));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                t_tr.push_back(elapsed_s(t0));
+            }
+            double st = median(t_tr);
+            printf("  batched %5d x %2dx%-2d: trsm=%6.3f ms (%6.1f GF/s)\n",
+                   batch, n, n, st * 1e3, (double(batch) * n * n * n) / st / 1e9);
+            cudaFree(d_binfo); cudaFree(d_a_ptrs); cudaFree(d_b_ptrs);
+            cudaFree(d_a); cudaFree(d_bs); cudaFree(d_b);
+        }
+
+        // csrilu02 on 2D conv-diff 400^2 (n=160K)
+        {
+            int g = 400, n = g * g;
+            std::vector<int> rp, ci; std::vector<T> vals;
+            build_convdiff_2d(g, 1e-2, 0.25, rp, ci, vals);
+            int nnz = (int)vals.size();
+            int *d_rp, *d_ci; T *d_vs, *d_v;
+            CHECK_CUDA(cudaMalloc(&d_rp, sizeof(int) * (n + 1)));
+            CHECK_CUDA(cudaMalloc(&d_ci, sizeof(int) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_vs, sizeof(T) * nnz));
+            CHECK_CUDA(cudaMalloc(&d_v, sizeof(T) * nnz));
+            CHECK_CUDA(cudaMemcpy(d_rp, rp.data(), sizeof(int) * (n + 1), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_ci, ci.data(), sizeof(int) * nnz, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_vs, vals.data(), sizeof(T) * nnz, cudaMemcpyHostToDevice));
+
+            cusparseMatDescr_t m_ilu;
+            CHECK_CUSPARSE(cusparseCreateMatDescr(&m_ilu));
+            CHECK_CUSPARSE(cusparseSetMatType(m_ilu, CUSPARSE_MATRIX_TYPE_GENERAL));
+            CHECK_CUSPARSE(cusparseSetMatIndexBase(m_ilu, CUSPARSE_INDEX_BASE_ZERO));
+
+            csrilu02Info_t info;
+            CHECK_CUSPARSE(cusparseCreateCsrilu02Info(&info));
+            int bsz = 0;
+            CHECK_CUSPARSE(call_csrilu02_buf(sp, n, nnz, m_ilu, d_v, d_rp, d_ci, info, &bsz));
+            void* d_buf = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_buf, std::max(bsz, 1)));
+            CHECK_CUDA(cudaMemcpy(d_v, d_vs, sizeof(T) * nnz, cudaMemcpyDeviceToDevice));
+            CHECK_CUSPARSE(call_csrilu02_an(sp, n, nnz, m_ilu, d_v, d_rp, d_ci, info, d_buf));
+            CHECK_CUSPARSE(call_csrilu02_fac(sp, n, nnz, m_ilu, d_v, d_rp, d_ci, info, d_buf));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<double> t_fac;
+            for (int it = 0; it < 5; ++it) {
+                CHECK_CUDA(cudaMemcpy(d_v, d_vs, sizeof(T) * nnz, cudaMemcpyDeviceToDevice));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                auto t0 = clock::now();
+                CHECK_CUSPARSE(call_csrilu02_fac(sp, n, nnz, m_ilu, d_v, d_rp, d_ci, info, d_buf));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                t_fac.push_back(elapsed_s(t0));
+            }
+            printf("  csrilu02 400^2 (n=%6d, nnz=%7d): fac=%5.2f ms\n", n, nnz, median(t_fac) * 1e3);
+            cusparseDestroyCsrilu02Info(info);
+            cusparseDestroyMatDescr(m_ilu);
+            cudaFree(d_buf); cudaFree(d_rp); cudaFree(d_ci); cudaFree(d_vs); cudaFree(d_v);
+        }
     }
 
     cusparseDestroyMatDescr(descr);
