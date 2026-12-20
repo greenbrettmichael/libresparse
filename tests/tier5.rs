@@ -18,7 +18,7 @@ use libresparse::{
     BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec, EigJob,
     IdentityPreconditioner, Inertia, JacobiPreconditioner, LdltConfig, Ordering, PcgConfig,
     SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv, bsr_spmv_op,
-    bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gesvd, getrf,
+    bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm, gesvd, getrf,
     getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, nested_dissection_order,
     pcg_solve, potrf_uplo, potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
 };
@@ -919,6 +919,49 @@ fn test_sparse_ldlt<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     .unwrap();
     let inertia_reg = ldlt_reg.factorize(client, &sing_a).unwrap();
     assert_eq!(inertia_reg.zero, 0, "Expected regularized non-zero pivots: {inertia_reg:?}");
+
+    // 6d. Larger indefinite 2D Helmholtz 48x48 (n = 2304, diag = 4.0 - 0.55 = 3.45 -> many
+    // negative eigenvalues, medium supernodes > 32 cols exercising batched BK-medium,
+    // batched offdiag_tiled, batched schur_32, and batched solve kernels).
+    let (n_helm, rp_helm, ci_helm, vals_helm) = build_poisson_2d::<F>(48, 48, -0.55);
+    let a_helm =
+        CsrMatrix::from_host(client, n_helm, n_helm, &rp_helm, &ci_helm, &vals_helm).unwrap();
+    let mut ldlt_helm = SparseLdlt::<R, F>::analyze(
+        client,
+        n_helm,
+        &rp_helm,
+        &ci_helm,
+        Ordering::NestedDissection,
+    )
+    .unwrap();
+    let inertia_helm = ldlt_helm.factorize(client, &a_helm).unwrap();
+    assert_eq!(inertia_helm.positive + inertia_helm.negative + inertia_helm.zero, n_helm);
+    assert!(
+        inertia_helm.negative > 50 && inertia_helm.positive > 100,
+        "Expected strongly indefinite Helmholtz inertia, got {inertia_helm:?}"
+    );
+    let x_helm_true: Vec<F> = (0..n_helm)
+        .map(|i| F::from_f64_lossy(det_val(i as u64 + 777)))
+        .collect();
+    let x_helm_dev = DeviceVec::from_slice(client, &x_helm_true);
+    let mut b_helm = DeviceVec::zeros(client, n_helm);
+    csr_spmv(
+        client,
+        F::from_f64_lossy(1.0),
+        &a_helm,
+        &x_helm_dev,
+        F::from_f64_lossy(0.0),
+        &mut b_helm,
+    )
+    .unwrap();
+    let mut x_helm_sol = DeviceVec::zeros(client, n_helm);
+    ldlt_helm.solve(client, &b_helm, &mut x_helm_sol).unwrap();
+    let helm_tol = if F::is_f64() { 1e-9 } else { 5e-2 };
+    let helm_err = rel_err(&x_helm_sol.to_vec(client).unwrap(), &x_helm_true);
+    assert!(
+        helm_err < helm_tol,
+        "Helmholtz 48x48 solve rel_err={helm_err} (tol={helm_tol})"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -927,7 +970,7 @@ fn test_sparse_ldlt<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 fn test_dense_lu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let tol = if F::is_f64() { 1e-10 } else { 1e-3 };
 
-    for &n in &[17usize, 70, 195] {
+    for &n in &[17usize, 70, 195, 577] {
         // Non-symmetric matrix with ZERO diagonal (forces partial pivoting on every step!).
         let mut a_host = vec![F::from_f64_lossy(0.0); n * n];
         for j in 0..n {
@@ -1038,7 +1081,7 @@ fn test_dense_lu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 fn test_syevd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
-    for &n in &[1usize, 2, 16, 70, 150] {
+    for &n in &[1usize, 2, 16, 70, 150, 512] {
         // Build symmetric matrix with repeated/clustered + negative/positive eigenvalues
         let mut a_sym = vec![0.0f64; n * n];
         if n == 16 {
@@ -1090,7 +1133,7 @@ fn test_syevd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
         // Test both Lower and Upper (putting garbage in unread triangle)
         for &uplo in &[Uplo::Lower, Uplo::Upper] {
-            if n == 150 && uplo == Uplo::Upper {
+            if n >= 150 && uplo == Uplo::Upper {
                 continue; // keep test runtime brisk
             }
             let mut a_in = vec![F::from_f64_lossy(0.0); n * n];
@@ -1111,7 +1154,8 @@ fn test_syevd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
             let res_v = syevd(client, EigJob::ValuesAndVectors, uplo, &a_dev).unwrap();
             let evals = res_v.eigenvalues.to_vec(client).unwrap();
-            let q = res_v.eigenvectors.unwrap().to_col_major_vec(client).unwrap();
+            let q_dev = res_v.eigenvectors.unwrap();
+            let q = q_dev.to_col_major_vec(client).unwrap();
 
             // Eigenvalues ascending
             for i in 1..n {
@@ -1129,38 +1173,89 @@ fn test_syevd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
             // Check ||Q^T Q - I||_max and ||A Q - Q Lambda||_F / (||A||_F + 1)
             let mut max_orth = 0.0f64;
-            for c1 in 0..n {
-                for c2 in 0..=c1 {
-                    let mut dot = 0.0;
-                    for r in 0..n {
-                        dot += q[r + c1 * n].to_f64_val() * q[r + c2 * n].to_f64_val();
+            let rel_res;
+            if n > 150 {
+                let mut qtq = DenseMatrix::<R, F>::zeros(client, n, n);
+                gemm(
+                    client,
+                    Transpose::Trans,
+                    Transpose::NoTrans,
+                    F::from_f64_lossy(1.0),
+                    &q_dev,
+                    &q_dev,
+                    F::from_f64_lossy(0.0),
+                    &mut qtq,
+                )
+                .unwrap();
+                let qtq_h = qtq.to_col_major_vec(client).unwrap();
+                for c2 in 0..n {
+                    for c1 in 0..n {
+                        let target = if c1 == c2 { 1.0 } else { 0.0 };
+                        max_orth = max_orth.max((qtq_h[c1 + c2 * n].to_f64_val() - target).abs());
                     }
-                    let target = if c1 == c2 { 1.0 } else { 0.0 };
-                    max_orth = max_orth.max((dot - target).abs());
                 }
+                let a_full_f: Vec<F> = a_sym.iter().map(|&v| F::from_f64_lossy(v)).collect();
+                let a_full_dev = DenseMatrix::from_col_major(client, n, n, &a_full_f).unwrap();
+                let mut aq_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+                gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    F::from_f64_lossy(1.0),
+                    &a_full_dev,
+                    &q_dev,
+                    F::from_f64_lossy(0.0),
+                    &mut aq_dev,
+                )
+                .unwrap();
+                let aq_h = aq_dev.to_col_major_vec(client).unwrap();
+                let mut res_sq = 0.0f64;
+                let mut a_sq = 0.0f64;
+                for v in &a_sym {
+                    a_sq += v * v;
+                }
+                for col in 0..n {
+                    let lam = evals[col].to_f64_val();
+                    for row in 0..n {
+                        let diff = aq_h[row + col * n].to_f64_val()
+                            - lam * q[row + col * n].to_f64_val();
+                        res_sq += diff * diff;
+                    }
+                }
+                rel_res = res_sq.sqrt() / a_sq.sqrt().max(1.0);
+            } else {
+                for c1 in 0..n {
+                    for c2 in 0..=c1 {
+                        let mut dot = 0.0;
+                        for r in 0..n {
+                            dot += q[r + c1 * n].to_f64_val() * q[r + c2 * n].to_f64_val();
+                        }
+                        let target = if c1 == c2 { 1.0 } else { 0.0 };
+                        max_orth = max_orth.max((dot - target).abs());
+                    }
+                }
+                let mut res_sq = 0.0f64;
+                let mut a_sq = 0.0f64;
+                for v in &a_sym {
+                    a_sq += v * v;
+                }
+                for col in 0..n {
+                    let lam = evals[col].to_f64_val();
+                    for row in 0..n {
+                        let mut aq = 0.0;
+                        for k in 0..n {
+                            aq += a_sym[row + k * n] * q[k + col * n].to_f64_val();
+                        }
+                        let diff = aq - lam * q[row + col * n].to_f64_val();
+                        res_sq += diff * diff;
+                    }
+                }
+                rel_res = res_sq.sqrt() / a_sq.sqrt().max(1.0);
             }
             assert!(
                 max_orth < tol,
-                "syevd n={n} uplo={uplo:?} orthogonality error={max_orth}"
+                "syevd n={n} uplo={uplo:?} orthogonality error={max_orth} rel_res={rel_res}"
             );
-
-            let mut res_sq = 0.0f64;
-            let mut a_sq = 0.0f64;
-            for v in &a_sym {
-                a_sq += v * v;
-            }
-            for col in 0..n {
-                let lam = evals[col].to_f64_val();
-                for row in 0..n {
-                    let mut aq = 0.0;
-                    for k in 0..n {
-                        aq += a_sym[row + k * n] * q[k + col * n].to_f64_val();
-                    }
-                    let diff = aq - lam * q[row + col * n].to_f64_val();
-                    res_sq += diff * diff;
-                }
-            }
-            let rel_res = res_sq.sqrt() / a_sq.sqrt().max(1.0);
             assert!(
                 rel_res < tol,
                 "syevd n={n} uplo={uplo:?} residual={rel_res}"

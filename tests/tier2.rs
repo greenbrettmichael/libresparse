@@ -1079,22 +1079,127 @@ fn test_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         assert!(m_err < tol, "qr_solve_mat ({m}x{n}) err={m_err:e}");
     }
 
-    // Zero column edge case: must produce finite Q and R without NaNs.
-    let mut z_col = vec![F::from_f64_lossy(0.0); 40 * 35];
-    for col in 0..35 {
-        if col != 5 && col != 33 {
-            for row in 0..40 {
-                z_col[row + col * 40] = F::from_f64_lossy(det_val(3000 + (row + col * 40) as u64));
+    // Tall TSQR + two-level wide WY test (m = 1600 >= TSQR_MIN_M, n = 150 > NB=64) + wide ormqr.
+    {
+        let (m, n) = (1600usize, 150usize);
+        let (a64, af) = gen_col_major::<F>(m, n, 2700);
+        let mut qr_dev = DenseMatrix::from_col_major(client, m, n, &af).unwrap();
+        let tau = geqrf(client, &mut qr_dev).unwrap();
+
+        // Check wide ormqr (cn = 160 > 128) roundtrip: Q * (Q^T * C) == C.
+        let cn = 160usize;
+        let (c64, cf) = gen_col_major::<F>(m, cn, 2750);
+        let mut c_dev = DenseMatrix::from_col_major(client, m, cn, &cf).unwrap();
+        ormqr(client, Transpose::Trans, &qr_dev, &tau, &mut c_dev).unwrap();
+        ormqr(client, Transpose::NoTrans, &qr_dev, &tau, &mut c_dev).unwrap();
+        let rt_err = rel_inf_err(&c_dev.to_col_major_vec(client).unwrap(), &c64);
+        assert!(rt_err < tol, "tall wide ormqr roundtrip err={rt_err:e}");
+
+        // Check Q_thin = Q * [I_n; 0] orthogonality and Q_thin * R == A.
+        let mut eye_n = vec![F::from_f64_lossy(0.0); m * n];
+        for i in 0..n {
+            eye_n[i + i * m] = F::from_f64_lossy(1.0);
+        }
+        let mut q_dev = DenseMatrix::from_col_major(client, m, n, &eye_n).unwrap();
+        ormqr(client, Transpose::NoTrans, &qr_dev, &tau, &mut q_dev).unwrap();
+        let q64: Vec<f64> = q_dev
+            .to_col_major_vec(client)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_f64_val())
+            .collect();
+
+        let mut qtq = vec![0.0; n * n];
+        cpu_gemm(
+            Transpose::Trans,
+            Transpose::NoTrans,
+            n,
+            n,
+            m,
+            1.0,
+            &q64,
+            m,
+            &q64,
+            m,
+            0.0,
+            &mut qtq,
+            n,
+        );
+        let mut max_orth = 0.0f64;
+        for col in 0..n {
+            for row in 0..n {
+                let target = if row == col { 1.0 } else { 0.0 };
+                max_orth = max_orth.max((qtq[row + col * n] - target).abs());
             }
         }
+        assert!(max_orth < tol, "tall TSQR orthogonality max_err={max_orth:e}");
+
+        let qr_host = qr_dev.to_col_major_vec(client).unwrap();
+        let mut r64 = vec![0.0; n * n];
+        for col in 0..n {
+            for row in 0..=col {
+                r64[row + col * n] = qr_host[row + col * m].to_f64_val();
+            }
+        }
+        let mut recon = vec![0.0; m * n];
+        cpu_gemm(
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            m,
+            n,
+            n,
+            1.0,
+            &q64,
+            m,
+            &r64,
+            n,
+            0.0,
+            &mut recon,
+            m,
+        );
+        let recon_f: Vec<F> = recon.iter().map(|&v| F::from_f64_lossy(v)).collect();
+        let recon_err = rel_inf_err(&recon_f, &a64);
+        assert!(
+            recon_err < tol,
+            "tall TSQR reconstruction ||Q R - A|| err={recon_err:e}"
+        );
     }
-    let mut z_dev = DenseMatrix::from_col_major(client, 40, 35, &z_col).unwrap();
-    let tau_z = geqrf(client, &mut z_dev).unwrap();
-    for v in tau_z.to_vec(client).unwrap() {
-        assert!(v.to_f64_val().is_finite());
-    }
-    for v in z_dev.to_col_major_vec(client).unwrap() {
-        assert!(v.to_f64_val().is_finite());
+
+    // Zero column & rank-deficient edge cases (both small and tall TSQR paths).
+    for &(m, n) in &[(40usize, 35usize), (1600, 64)] {
+        let mut z_col = vec![F::from_f64_lossy(0.0); m * n];
+        let mut z64 = vec![0.0f64; m * n];
+        for col in 0..n {
+            if col != 5 && col != 33 {
+                for row in 0..m {
+                    let v = det_val(3000 + (row + col * m) as u64);
+                    z_col[row + col * m] = F::from_f64_lossy(v);
+                    z64[row + col * m] = v;
+                }
+            }
+        }
+        let mut z_dev = DenseMatrix::from_col_major(client, m, n, &z_col).unwrap();
+        let tau_z = geqrf(client, &mut z_dev).unwrap();
+        for v in tau_z.to_vec(client).unwrap() {
+            assert!(v.to_f64_val().is_finite());
+        }
+        let qr_z = z_dev.to_col_major_vec(client).unwrap();
+        for v in &qr_z {
+            assert!(v.to_f64_val().is_finite());
+        }
+        if m == 1600 {
+            // Verify Q * R == A even with exact zero columns on the TSQR path!
+            let mut r_mat = vec![F::from_f64_lossy(0.0); m * n];
+            for col in 0..n {
+                for row in 0..=col {
+                    r_mat[row + col * m] = qr_z[row + col * m];
+                }
+            }
+            let mut recon_dev = DenseMatrix::from_col_major(client, m, n, &r_mat).unwrap();
+            ormqr(client, Transpose::NoTrans, &z_dev, &tau_z, &mut recon_dev).unwrap();
+            let err = rel_inf_err(&recon_dev.to_col_major_vec(client).unwrap(), &z64);
+            assert!(err < tol, "tall rank-deficient TSQR ||QR-A|| err={err:e}");
+        }
     }
 }
 

@@ -46,18 +46,21 @@ pub struct EigenResult<R: Runtime, F: Float> {
     pub eigenvectors: Option<DenseMatrix<R, F>>,
 }
 
-/// Copy triangle `uplo` of `src` (`n x n`, leading dimension `ld_src`) into a full tightly-packed
-/// symmetric `n x n` matrix `dst` (`ld_dst = n`).
+/// Copy triangle `uplo` of `src` (`n x n`, leading dimension `ld_src`) into a full symmetric
+/// `n x n` matrix `dst` with padded leading dimension `ld_dst` (breaking power-of-two L1/L2 set
+/// conflicts).
 #[cube(launch_unchecked)]
 fn symmetrize_copy_kernel<F: Float>(
     src: &Array<F>,
     dst: &mut Array<F>,
     n_u32: u32,
     ld_src_u32: u32,
+    ld_dst_u32: u32,
     #[comptime] is_lower: bool,
 ) {
     let n = n_u32 as usize;
     let ld_src = ld_src_u32 as usize;
+    let ld_dst = ld_dst_u32 as usize;
     let total = n * n;
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -75,14 +78,14 @@ fn symmetrize_copy_kernel<F: Float>(
         } else {
             src[c + r * ld_src]
         };
-        dst[r + c * n] = val;
+        dst[r + c * ld_dst] = val;
         idx += stride;
     }
 }
 
 /// Initial column Householder reflector for column `c = 0` of a `latrd` panel (`j = j0`).
 /// Writes `v_0` into both `vw_panel[:, 0]` and `wv_panel[:, nb]` so the trailing rank-2k update
-/// runs as a single `K = 2 * nb` `gemm_submatrix` (`A_trail -= [V, W] * [W, V]^T`).
+/// runs as a single `K = 2 * nb` symmetric update (`A_trail -= [V, W] * [W, V]^T`).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn latrd_col0_householder_kernel<F: Float>(
@@ -93,6 +96,7 @@ fn latrd_col0_householder_kernel<F: Float>(
     e_out: &mut Array<F>,
     tau_out: &mut Array<F>,
     n_u32: u32,
+    lda_u32: u32,
     j0_u32: u32,
     nb_u32: u32,
     #[comptime] block_size: usize,
@@ -101,6 +105,7 @@ fn latrd_col0_householder_kernel<F: Float>(
 ) {
     let tid = UNIT_POS_X as usize;
     let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
     let j0 = j0_u32 as usize;
     let nb = nb_u32 as usize;
     let pm = n - j0;
@@ -108,11 +113,11 @@ fn latrd_col0_householder_kernel<F: Float>(
     let mut s_scalar = SharedMemory::<F>::new(4usize);
 
     if tid == 0 {
-        d_out[j0] = a[j0 + j0 * n];
+        d_out[j0] = a[j0 + j0 * lda];
     }
 
     if j0 + 1 < n {
-        let col_base = j0 * n;
+        let col_base = j0 * lda;
         let mut local_max = F::new(0.0);
         let mut r = 1 + tid;
         while r < pm {
@@ -229,6 +234,116 @@ fn warp_reduce_sum<F: Float>(
     }
 }
 
+/// Fused multi-column symmetric GEMV + panel dot-product kernel for `latrd` (32-lane plane
+/// backends: CUDA & Vulkan SPIR-V).
+///
+/// Launched with `grid_x = grid_a + c`, `CubeDim::new_2d(32, 4)` (128 threads = 4 warps):
+/// - Blocks `0..grid_a`: each warp computes 2 columns of `y = A[j+1..n, j+1..n]^T * v_c` (8 cols
+///   per CTA), reusing every `v_c[r]` register across 2 columns and 2x unrolled coalesced loads
+///   with zero shared-memory barriers.
+/// - Blocks `grid_a..grid_a + c`: block `grid_a + k` computes `u1[k] = W[:, k]^T * v_c` and
+///   `u2[k] = V[:, k]^T * v_c` across all 128 threads in parallel, removing the sequential `u1/u2`
+///   loop from the single-CTA `latrd_finish_w_and_next_col_kernel`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn sytrd_symv_u_kernel<F: Float>(
+    a: &Array<F>,
+    vw_panel: &Array<F>,
+    wv_panel: &mut Array<F>,
+    u12_out: &mut Array<F>,
+    a_off_u32: u32,
+    lda_u32: u32,
+    m_rem_u32: u32,
+    pm_u32: u32,
+    c_u32: u32,
+    grid_a_u32: u32,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let bx = CUBE_POS_X as usize;
+    let grid_a = grid_a_u32 as usize;
+    let m_rem = m_rem_u32 as usize;
+    let pm = pm_u32 as usize;
+    let c = c_u32 as usize;
+    let v_off = (c + 1) + c * pm;
+
+    let mut sw = SharedMemory::<F>::new(8usize);
+
+    if bx < grid_a {
+        let a_off = a_off_u32 as usize;
+        let lda = lda_u32 as usize;
+        let col0 = bx * 8 + warp * 2;
+        let col1 = col0 + 1;
+        if col1 < m_rem {
+            let base0 = a_off + col0 * lda;
+            let base1 = a_off + col1 * lda;
+            let mut acc0 = F::new(0.0);
+            let mut acc1 = F::new(0.0);
+            let mut r = lane;
+            while r + 32 < m_rem {
+                let x0 = vw_panel[v_off + r];
+                let x1 = vw_panel[v_off + r + 32];
+                acc0 += a[base0 + r] * x0 + a[base0 + r + 32] * x1;
+                acc1 += a[base1 + r] * x0 + a[base1 + r + 32] * x1;
+                r += 64;
+            }
+            while r < m_rem {
+                let x0 = vw_panel[v_off + r];
+                acc0 += a[base0 + r] * x0;
+                acc1 += a[base1 + r] * x0;
+                r += 32;
+            }
+            let s0 = plane_sum(acc0);
+            let s1 = plane_sum(acc1);
+            if lane == 0 {
+                wv_panel[v_off + col0] = s0;
+                wv_panel[v_off + col1] = s1;
+            }
+        } else if col0 < m_rem {
+            let base0 = a_off + col0 * lda;
+            let mut acc0 = F::new(0.0);
+            let mut r = lane;
+            while r + 32 < m_rem {
+                acc0 += a[base0 + r] * vw_panel[v_off + r]
+                    + a[base0 + r + 32] * vw_panel[v_off + r + 32];
+                r += 64;
+            }
+            while r < m_rem {
+                acc0 += a[base0 + r] * vw_panel[v_off + r];
+                r += 32;
+            }
+            let s0 = plane_sum(acc0);
+            if lane == 0 {
+                wv_panel[v_off + col0] = s0;
+            }
+        }
+    } else {
+        let k = bx - grid_a;
+        let k_base = (c + 1) + k * pm;
+        let tid = warp * 32 + lane;
+        let mut acc1 = F::new(0.0);
+        let mut acc2 = F::new(0.0);
+        let mut r = tid;
+        while r < m_rem {
+            let vc = vw_panel[v_off + r];
+            acc1 += wv_panel[k_base + r] * vc;
+            acc2 += vw_panel[k_base + r] * vc;
+            r += 128;
+        }
+        let d1 = plane_sum(acc1);
+        let d2 = plane_sum(acc2);
+        if lane == 0 {
+            sw[warp] = d1;
+            sw[4 + warp] = d2;
+        }
+        sync_cube();
+        if warp == 0 && lane == 0 {
+            u12_out[k] = sw[0] + sw[1] + sw[2] + sw[3];
+            u12_out[SYTRD_BLOCK_SIZE + k] = sw[4] + sw[5] + sw[6] + sw[7];
+        }
+    }
+}
+
 /// Fused `latrd` step:
 /// 1. Finalize `w_c = p - 0.5 * tau_c * (p^T v_c) * v_c` in both `wv_panel[:, c]` and
 ///    `vw_panel[:, nb + c]`.
@@ -241,10 +356,12 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
     a: &mut Array<F>,
     vw_panel: &mut Array<F>,
     wv_panel: &mut Array<F>,
+    u12_in: &Array<F>,
     d_out: &mut Array<F>,
     e_out: &mut Array<F>,
     tau_out: &mut Array<F>,
     n_u32: u32,
+    lda_u32: u32,
     j0_u32: u32,
     nb_u32: u32,
     c_u32: u32,
@@ -252,12 +369,14 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
     #[comptime] sred_len: usize,
+    #[comptime] precomputed_u: bool,
     #[comptime] do_next: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let lane = tid & 31usize;
     let warp = tid >> 5usize;
     let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
     let j0 = j0_u32 as usize;
     let nb = nb_u32 as usize;
     let c = c_u32 as usize;
@@ -291,44 +410,66 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
             r += block_size;
         }
     } else {
-        // 1. Compute u1[k] = W[c+1..pm, k]^T * v_c and u2[k] = V[c+1..pm, k]^T * v_c for k < c.
+        // 1. Load precomputed u1/u2 (from sytrd_symv_u_kernel) or compute them on-the-fly.
         if c > 0 {
-            let iters = (c + 7) / 8;
-            let mut step = 0usize;
-            while step < iters {
-                let k = warp + step * 8;
-                let mut acc1 = F::new(0.0);
-                let mut acc2 = F::new(0.0);
-                if k < c {
-                    let k_base = k * pm;
-                    let mut r = c + 1 + lane;
-                    while r < pm {
-                        let vc = vw_panel[v_col_base + r];
-                        acc1 += wv_panel[k_base + r] * vc;
-                        acc2 += vw_panel[k_base + r] * vc;
-                        r += 32;
+            if comptime!(precomputed_u) {
+                if tid < c {
+                    s_u1[tid] = u12_in[tid];
+                    s_u2[tid] = u12_in[SYTRD_BLOCK_SIZE + tid];
+                }
+            } else {
+                let iters = (c + num_warps - 1) / num_warps;
+                let mut step = 0usize;
+                while step < iters {
+                    let k = warp + step * num_warps;
+                    let mut acc1 = F::new(0.0);
+                    let mut acc2 = F::new(0.0);
+                    if k < c {
+                        let k_base = k * pm;
+                        let mut r = c + 1 + lane;
+                        while r < pm {
+                            let vc = vw_panel[v_col_base + r];
+                            acc1 += wv_panel[k_base + r] * vc;
+                            acc2 += vw_panel[k_base + r] * vc;
+                            r += 32;
+                        }
                     }
+                    let d1 = warp_reduce_sum::<F>(acc1, lane, warp, &mut sred, use_plane);
+                    let d2 = warp_reduce_sum::<F>(acc2, lane, warp, &mut sred, use_plane);
+                    if k < c && lane == 0 {
+                        s_u1[k] = d1;
+                        s_u2[k] = d2;
+                    }
+                    step += 1;
                 }
-                let d1 = warp_reduce_sum::<F>(acc1, lane, warp, &mut sred, use_plane);
-                let d2 = warp_reduce_sum::<F>(acc2, lane, warp, &mut sred, use_plane);
-                if k < c && lane == 0 {
-                    s_u1[k] = d1;
-                    s_u2[k] = d2;
-                }
-                step += 1;
             }
         }
         sync_cube();
 
-        // 2. Subtract V*u1 + W*u2, scale by tau_c, and accumulate dot(p, v_c).
+        // 2. Subtract V*u1 + W*u2 (4x unrolled), scale by tau_c, and accumulate dot(p, v_c).
         let mut local_pv = F::new(0.0);
         let mut r = c + 1 + tid;
         while r < pm {
             let mut y = wv_panel[w_col_base + r];
             let mut k = 0usize;
+            while k + 4 <= c {
+                let k0 = k * pm + r;
+                let k1 = k0 + pm;
+                let k2 = k1 + pm;
+                let k3 = k2 + pm;
+                y -= vw_panel[k0] * s_u1[k]
+                    + wv_panel[k0] * s_u2[k]
+                    + vw_panel[k1] * s_u1[k + 1]
+                    + wv_panel[k1] * s_u2[k + 1]
+                    + vw_panel[k2] * s_u1[k + 2]
+                    + wv_panel[k2] * s_u2[k + 2]
+                    + vw_panel[k3] * s_u1[k + 3]
+                    + wv_panel[k3] * s_u2[k + 3];
+                k += 4;
+            }
             while k < c {
-                let k_base = k * pm;
-                y -= vw_panel[k_base + r] * s_u1[k] + wv_panel[k_base + r] * s_u2[k];
+                let k_base = k * pm + r;
+                y -= vw_panel[k_base] * s_u1[k] + wv_panel[k_base] * s_u2[k];
                 k += 1;
             }
             let p = tau_c * y;
@@ -367,15 +508,30 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
         }
         sync_cube();
 
-        // Apply accumulated rank-2*cn update to column `jn` in rows `jn..n`.
-        let col_base = jn * n;
+        // Apply accumulated rank-2*cn update to column `jn` in rows `jn..n` (4x unrolled).
+        let col_base = jn * lda;
         let mut r = cn + tid;
         while r < pm {
             let mut val = a[(j0 + r) + col_base];
             let mut k = 0usize;
+            while k + 4 <= cn {
+                let k0 = k * pm + r;
+                let k1 = k0 + pm;
+                let k2 = k1 + pm;
+                let k3 = k2 + pm;
+                val -= vw_panel[k0] * s_u2[k]
+                    + wv_panel[k0] * s_u1[k]
+                    + vw_panel[k1] * s_u2[k + 1]
+                    + wv_panel[k1] * s_u1[k + 1]
+                    + vw_panel[k2] * s_u2[k + 2]
+                    + wv_panel[k2] * s_u1[k + 2]
+                    + vw_panel[k3] * s_u2[k + 3]
+                    + wv_panel[k3] * s_u1[k + 3];
+                k += 4;
+            }
             while k < cn {
-                let k_base = k * pm;
-                val -= vw_panel[k_base + r] * s_u2[k] + wv_panel[k_base + r] * s_u1[k];
+                let k_base = k * pm + r;
+                val -= vw_panel[k_base] * s_u2[k] + wv_panel[k_base] * s_u1[k];
                 k += 1;
             }
             a[(j0 + r) + col_base] = val;
@@ -473,33 +629,371 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
     }
 }
 
+/// Symmetric lower-triangular rank-2k trailing update (`A_trail -= [V, W] * [W, V]^T`) that
+/// mirrors strictly-lower outputs to the upper triangle so `A_trail` remains bit-for-bit symmetric
+/// while performing 50% fewer FLOPs and CTAs than full square `gemm_submatrix`.
+///
+/// Uses `64 x 64` output tiles (`16 x 16` threads, `4 x 4` register blocking, `BK = 16`, padded
+/// SMEM stride 65: `8.3 KB` in `f32`, `16.6 KB` in `f64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn sytrd_syr2k_sym_kernel<F: Float>(
+    vw_panel: &Array<F>,
+    wv_panel: &Array<F>,
+    a: &mut Array<F>,
+    trail_u32: u32,
+    k_dim_u32: u32,
+    v_off_u32: u32,
+    pm_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16 + tx;
+    let idx = CUBE_POS_X as usize;
+
+    // Decode lower-triangular block coordinates (bi >= bj) from 1D index idx.
+    let disc = (8u32 * (idx as u32) + 1u32) as f32;
+    let bi_init = ((f32::sqrt(disc) - 1.0f32) * 0.5f32) as u32;
+    let mut bi = bi_init as usize;
+    while (bi + 1) * (bi + 2) / 2 <= idx {
+        bi += 1;
+    }
+    while bi * (bi + 1) / 2 > idx {
+        bi -= 1;
+    }
+    let bj = idx - bi * (bi + 1) / 2;
+
+    let trail = trail_u32 as usize;
+    let k_dim = k_dim_u32 as usize;
+    let v_off = v_off_u32 as usize;
+    let pm = pm_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+
+    let row0 = bi * 64;
+    let col0 = bj * 64;
+
+    let mut sa = SharedMemory::<F>::new(16usize * 65usize);
+    let mut sb = SharedMemory::<F>::new(16usize * 65usize);
+
+    let mut acc00 = F::new(0.0);
+    let mut acc01 = F::new(0.0);
+    let mut acc02 = F::new(0.0);
+    let mut acc03 = F::new(0.0);
+    let mut acc10 = F::new(0.0);
+    let mut acc11 = F::new(0.0);
+    let mut acc12 = F::new(0.0);
+    let mut acc13 = F::new(0.0);
+    let mut acc20 = F::new(0.0);
+    let mut acc21 = F::new(0.0);
+    let mut acc22 = F::new(0.0);
+    let mut acc23 = F::new(0.0);
+    let mut acc30 = F::new(0.0);
+    let mut acc31 = F::new(0.0);
+    let mut acc32 = F::new(0.0);
+    let mut acc33 = F::new(0.0);
+
+    // 256 threads load 64 x 16 = 1024 elements (4 elements/thread, coalesced along row/col).
+    let l_row = tid & 63usize;
+    let l_k0 = tid >> 6usize;
+
+    let mut k0 = 0usize;
+    while k0 < k_dim {
+        #[unroll]
+        for s in 0usize..4usize {
+            let lk = l_k0 + s * 4;
+            let gk = k0 + lk;
+            let gr = row0 + l_row;
+            let gc = col0 + l_row;
+            sa[lk * 65 + l_row] = if gr < trail && gk < k_dim {
+                vw_panel[v_off + gr + gk * pm]
+            } else {
+                F::new(0.0)
+            };
+            sb[lk * 65 + l_row] = if gc < trail && gk < k_dim {
+                wv_panel[v_off + gc + gk * pm]
+            } else {
+                F::new(0.0)
+            };
+        }
+        sync_cube();
+
+        #[unroll]
+        for p in 0usize..16usize {
+            let base = p * 65;
+            let a0 = sa[base + tx];
+            let a1 = sa[base + tx + 16];
+            let a2 = sa[base + tx + 32];
+            let a3 = sa[base + tx + 48];
+            let b0 = sb[base + ty];
+            let b1 = sb[base + ty + 16];
+            let b2 = sb[base + ty + 32];
+            let b3 = sb[base + ty + 48];
+
+            acc00 += a0 * b0;
+            acc01 += a0 * b1;
+            acc02 += a0 * b2;
+            acc03 += a0 * b3;
+            acc10 += a1 * b0;
+            acc11 += a1 * b1;
+            acc12 += a1 * b2;
+            acc13 += a1 * b3;
+            acc20 += a2 * b0;
+            acc21 += a2 * b1;
+            acc22 += a2 * b2;
+            acc23 += a2 * b3;
+            acc30 += a3 * b0;
+            acc31 += a3 * b1;
+            acc32 += a3 * b2;
+            acc33 += a3 * b3;
+        }
+        sync_cube();
+        k0 += 16;
+    }
+
+    let r0 = row0 + tx;
+    let r1 = r0 + 16;
+    let r2 = r0 + 32;
+    let r3 = r0 + 48;
+    let c0 = col0 + ty;
+    let c1 = c0 + 16;
+    let c2 = c0 + 32;
+    let c3 = c0 + 48;
+
+    if bi > bj {
+        if r0 < trail && c0 < trail {
+            let v = a[a_off + r0 + c0 * lda] - acc00;
+            a[a_off + r0 + c0 * lda] = v;
+            a[a_off + c0 + r0 * lda] = v;
+        }
+        if r0 < trail && c1 < trail {
+            let v = a[a_off + r0 + c1 * lda] - acc01;
+            a[a_off + r0 + c1 * lda] = v;
+            a[a_off + c1 + r0 * lda] = v;
+        }
+        if r0 < trail && c2 < trail {
+            let v = a[a_off + r0 + c2 * lda] - acc02;
+            a[a_off + r0 + c2 * lda] = v;
+            a[a_off + c2 + r0 * lda] = v;
+        }
+        if r0 < trail && c3 < trail {
+            let v = a[a_off + r0 + c3 * lda] - acc03;
+            a[a_off + r0 + c3 * lda] = v;
+            a[a_off + c3 + r0 * lda] = v;
+        }
+        if r1 < trail && c0 < trail {
+            let v = a[a_off + r1 + c0 * lda] - acc10;
+            a[a_off + r1 + c0 * lda] = v;
+            a[a_off + c0 + r1 * lda] = v;
+        }
+        if r1 < trail && c1 < trail {
+            let v = a[a_off + r1 + c1 * lda] - acc11;
+            a[a_off + r1 + c1 * lda] = v;
+            a[a_off + c1 + r1 * lda] = v;
+        }
+        if r1 < trail && c2 < trail {
+            let v = a[a_off + r1 + c2 * lda] - acc12;
+            a[a_off + r1 + c2 * lda] = v;
+            a[a_off + c2 + r1 * lda] = v;
+        }
+        if r1 < trail && c3 < trail {
+            let v = a[a_off + r1 + c3 * lda] - acc13;
+            a[a_off + r1 + c3 * lda] = v;
+            a[a_off + c3 + r1 * lda] = v;
+        }
+        if r2 < trail && c0 < trail {
+            let v = a[a_off + r2 + c0 * lda] - acc20;
+            a[a_off + r2 + c0 * lda] = v;
+            a[a_off + c0 + r2 * lda] = v;
+        }
+        if r2 < trail && c1 < trail {
+            let v = a[a_off + r2 + c1 * lda] - acc21;
+            a[a_off + r2 + c1 * lda] = v;
+            a[a_off + c1 + r2 * lda] = v;
+        }
+        if r2 < trail && c2 < trail {
+            let v = a[a_off + r2 + c2 * lda] - acc22;
+            a[a_off + r2 + c2 * lda] = v;
+            a[a_off + c2 + r2 * lda] = v;
+        }
+        if r2 < trail && c3 < trail {
+            let v = a[a_off + r2 + c3 * lda] - acc23;
+            a[a_off + r2 + c3 * lda] = v;
+            a[a_off + c3 + r2 * lda] = v;
+        }
+        if r3 < trail && c0 < trail {
+            let v = a[a_off + r3 + c0 * lda] - acc30;
+            a[a_off + r3 + c0 * lda] = v;
+            a[a_off + c0 + r3 * lda] = v;
+        }
+        if r3 < trail && c1 < trail {
+            let v = a[a_off + r3 + c1 * lda] - acc31;
+            a[a_off + r3 + c1 * lda] = v;
+            a[a_off + c1 + r3 * lda] = v;
+        }
+        if r3 < trail && c2 < trail {
+            let v = a[a_off + r3 + c2 * lda] - acc32;
+            a[a_off + r3 + c2 * lda] = v;
+            a[a_off + c2 + r3 * lda] = v;
+        }
+        if r3 < trail && c3 < trail {
+            let v = a[a_off + r3 + c3 * lda] - acc33;
+            a[a_off + r3 + c3 * lda] = v;
+            a[a_off + c3 + r3 * lda] = v;
+        }
+    } else {
+        // Diagonal tile (bi == bj): write lower triangle + diagonal and mirror to upper triangle.
+        if r0 < trail && c0 < trail && r0 >= c0 {
+            let v = a[a_off + r0 + c0 * lda] - acc00;
+            a[a_off + r0 + c0 * lda] = v;
+            if r0 > c0 {
+                a[a_off + c0 + r0 * lda] = v;
+            }
+        }
+        if r0 < trail && c1 < trail && r0 >= c1 {
+            let v = a[a_off + r0 + c1 * lda] - acc01;
+            a[a_off + r0 + c1 * lda] = v;
+            if r0 > c1 {
+                a[a_off + c1 + r0 * lda] = v;
+            }
+        }
+        if r0 < trail && c2 < trail && r0 >= c2 {
+            let v = a[a_off + r0 + c2 * lda] - acc02;
+            a[a_off + r0 + c2 * lda] = v;
+            if r0 > c2 {
+                a[a_off + c2 + r0 * lda] = v;
+            }
+        }
+        if r0 < trail && c3 < trail && r0 >= c3 {
+            let v = a[a_off + r0 + c3 * lda] - acc03;
+            a[a_off + r0 + c3 * lda] = v;
+            if r0 > c3 {
+                a[a_off + c3 + r0 * lda] = v;
+            }
+        }
+        if r1 < trail && c0 < trail && r1 >= c0 {
+            let v = a[a_off + r1 + c0 * lda] - acc10;
+            a[a_off + r1 + c0 * lda] = v;
+            if r1 > c0 {
+                a[a_off + c0 + r1 * lda] = v;
+            }
+        }
+        if r1 < trail && c1 < trail && r1 >= c1 {
+            let v = a[a_off + r1 + c1 * lda] - acc11;
+            a[a_off + r1 + c1 * lda] = v;
+            if r1 > c1 {
+                a[a_off + c1 + r1 * lda] = v;
+            }
+        }
+        if r1 < trail && c2 < trail && r1 >= c2 {
+            let v = a[a_off + r1 + c2 * lda] - acc12;
+            a[a_off + r1 + c2 * lda] = v;
+            if r1 > c2 {
+                a[a_off + c2 + r1 * lda] = v;
+            }
+        }
+        if r1 < trail && c3 < trail && r1 >= c3 {
+            let v = a[a_off + r1 + c3 * lda] - acc13;
+            a[a_off + r1 + c3 * lda] = v;
+            if r1 > c3 {
+                a[a_off + c3 + r1 * lda] = v;
+            }
+        }
+        if r2 < trail && c0 < trail && r2 >= c0 {
+            let v = a[a_off + r2 + c0 * lda] - acc20;
+            a[a_off + r2 + c0 * lda] = v;
+            if r2 > c0 {
+                a[a_off + c0 + r2 * lda] = v;
+            }
+        }
+        if r2 < trail && c1 < trail && r2 >= c1 {
+            let v = a[a_off + r2 + c1 * lda] - acc21;
+            a[a_off + r2 + c1 * lda] = v;
+            if r2 > c1 {
+                a[a_off + c1 + r2 * lda] = v;
+            }
+        }
+        if r2 < trail && c2 < trail && r2 >= c2 {
+            let v = a[a_off + r2 + c2 * lda] - acc22;
+            a[a_off + r2 + c2 * lda] = v;
+            if r2 > c2 {
+                a[a_off + c2 + r2 * lda] = v;
+            }
+        }
+        if r2 < trail && c3 < trail && r2 >= c3 {
+            let v = a[a_off + r2 + c3 * lda] - acc23;
+            a[a_off + r2 + c3 * lda] = v;
+            if r2 > c3 {
+                a[a_off + c3 + r2 * lda] = v;
+            }
+        }
+        if r3 < trail && c0 < trail && r3 >= c0 {
+            let v = a[a_off + r3 + c0 * lda] - acc30;
+            a[a_off + r3 + c0 * lda] = v;
+            if r3 > c0 {
+                a[a_off + c0 + r3 * lda] = v;
+            }
+        }
+        if r3 < trail && c1 < trail && r3 >= c1 {
+            let v = a[a_off + r3 + c1 * lda] - acc31;
+            a[a_off + r3 + c1 * lda] = v;
+            if r3 > c1 {
+                a[a_off + c1 + r3 * lda] = v;
+            }
+        }
+        if r3 < trail && c2 < trail && r3 >= c2 {
+            let v = a[a_off + r3 + c2 * lda] - acc32;
+            a[a_off + r3 + c2 * lda] = v;
+            if r3 > c2 {
+                a[a_off + c2 + r3 * lda] = v;
+            }
+        }
+        if r3 < trail && c3 < trail && r3 >= c3 {
+            let v = a[a_off + r3 + c3 * lda] - acc33;
+            a[a_off + r3 + c3 * lda] = v;
+            if r3 > c3 {
+                a[a_off + c3 + r3 * lda] = v;
+            }
+        }
+    }
+}
+
 /// GPU blocked Householder symmetric tridiagonalization (`sytrd`).
 ///
-/// Symmetrizes `a` (reading `uplo`) into a working `n x n` matrix `work`, reduces `work` to
-/// tridiagonal `(d, e)`, and leaves the Householder reflectors `v_j` in `work[j+2..n, j]` with
-/// scalars `tau[0..n-1]`.
+/// Symmetrizes `a` (reading `uplo`) into a padded `ld_work x n` working buffer `work`, reduces
+/// `work` to tridiagonal `(d, e)`, and leaves the Householder reflectors `v_j` in
+/// `work[j+2..n, j]` (leading dimension `ld_work`) with scalars `tau[0..n-1]`.
 #[allow(clippy::type_complexity)]
 fn sytrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
     a: &DenseMatrix<R, F>,
 ) -> Result<(
-    DenseMatrix<R, F>,
+    DeviceVec<R, F>,
+    usize,
     DeviceVec<R, F>,
     DeviceVec<R, F>,
     DeviceVec<R, F>,
 )> {
     let n = a.nrows();
-    let work = DenseMatrix::<R, F>::uninit(client, n, n);
+    // Pad power-of-two leading dimensions by 8 elements (64 B in f64) to eliminate L1/L2 set conflicts.
+    let ld_work = if n >= 256 && n.is_multiple_of(16) {
+        n + 8
+    } else {
+        n
+    };
+    let work = DeviceVec::<R, F>::uninit(client, (ld_work * n).max(1));
     let d_dev = DeviceVec::<R, F>::uninit(client, n);
     let e_dev = DeviceVec::<R, F>::uninit(client, n.saturating_sub(1).max(1));
     let tau_dev = DeviceVec::<R, F>::uninit(client, n.saturating_sub(1).max(1));
 
     if n == 0 {
-        return Ok((work, d_dev, e_dev, tau_dev));
+        return Ok((work, ld_work, d_dev, e_dev, tau_dev));
     }
 
-    // 1. Copy and symmetrize into tightly-packed `work` (ld = n).
+    // 1. Copy and symmetrize into `work` (leading dimension `ld_work`).
     let (grid, dim) = launch_config_1d(n * n);
     unsafe {
         symmetrize_copy_kernel::launch_unchecked::<F, R>(
@@ -510,46 +1004,54 @@ fn sytrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             work.as_array_arg(),
             n as u32,
             a.ld() as u32,
+            ld_work as u32,
             uplo == Uplo::Lower,
         );
     }
 
     if n == 1 {
-        let a_host = work.to_col_major_vec(client)?;
+        let a_host = work.to_vec(client)?;
         let d_out = DeviceVec::from_slice(client, &a_host[..1]);
-        return Ok((work, d_out, e_dev, tau_dev));
+        return Ok((work, ld_work, d_out, e_dev, tau_dev));
     }
 
     let (use_plane, num_warps) = plane_reduce_params(client);
+    let use_fast_symv = use_plane && num_warps == 8;
     let sred_len = if use_plane { 1usize } else { 256usize };
 
-    // Double-width panel buffers for fused K = 2*nb trailing GEMM:
+    // Double-width panel buffers for fused K = 2*nb trailing symmetric rank-2k update:
     // vw_panel = [V, W], wv_panel = [W, V].
     let vw_panel = DeviceVec::<R, F>::uninit(client, n * 2 * SYTRD_BLOCK_SIZE);
     let wv_panel = DeviceVec::<R, F>::uninit(client, n * 2 * SYTRD_BLOCK_SIZE);
+    let u12_panel = DeviceVec::<R, F>::uninit(client, 2 * SYTRD_BLOCK_SIZE);
 
-    let a_buf = work.raw_buf();
+    let a_buf = RawBuf::new(work.handle(), work.len());
     let vw_buf = RawBuf::new(vw_panel.handle(), vw_panel.len());
     let wv_buf = RawBuf::new(wv_panel.handle(), wv_panel.len());
+    let u12_buf = RawBuf::new(u12_panel.handle(), u12_panel.len());
     let d_buf = RawBuf::new(d_dev.handle(), d_dev.len());
     let e_buf = RawBuf::new(e_dev.handle(), e_dev.len());
     let tau_buf = RawBuf::new(tau_dev.handle(), tau_dev.len());
 
     let one = F::new(1.0);
     let zero = F::new(0.0);
-    let neg_one = F::new(-1.0);
 
     let mut j0 = 0usize;
     while j0 < n {
         let pm = n - j0;
         let nb = SYTRD_BLOCK_SIZE.min(pm);
+        let (panel_threads, panel_warps) = if use_fast_symv && pm >= 512 {
+            (512u32, 16usize)
+        } else {
+            (REDUCE_BLOCK_SIZE, num_warps)
+        };
 
         // Initial column c = 0 Householder reflector.
         unsafe {
             latrd_col0_householder_kernel::launch_unchecked::<F, R>(
                 client,
                 CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                CubeDim::new_1d(panel_threads),
                 a_buf.as_arg(),
                 vw_buf.as_arg(),
                 wv_buf.as_arg(),
@@ -557,11 +1059,12 @@ fn sytrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 e_buf.as_arg(),
                 tau_buf.as_arg(),
                 n as u32,
+                ld_work as u32,
                 j0 as u32,
                 nb as u32,
-                REDUCE_BLOCK_SIZE as usize,
+                panel_threads as usize,
                 use_plane,
-                num_warps,
+                panel_warps,
             );
         }
 
@@ -569,23 +1072,44 @@ fn sytrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let j = j0 + c;
             let m_rem = n - (j + 1);
             if m_rem > 0 {
-                // Step 2: y = A_orig[j+1..n, j+1..n]^T * v_c (= A * v_c since A is symmetric!).
-                // Transpose::Trans hits the coalesced warp-per-column GEMV kernel.
-                gemv_submatrix(
-                    client,
-                    Transpose::Trans,
-                    m_rem,
-                    m_rem,
-                    one,
-                    a_buf,
-                    (j + 1) + (j + 1) * n,
-                    n,
-                    vw_buf,
-                    (c + 1) + c * pm,
-                    zero,
-                    wv_buf,
-                    (c + 1) + c * pm,
-                );
+                // Step 2: y = A[j+1..n, j+1..n]^T * v_c (and u1/u2 dot products in parallel!).
+                if use_fast_symv {
+                    let grid_a = m_rem.div_ceil(8);
+                    let grid_total = (grid_a + c) as u32;
+                    unsafe {
+                        sytrd_symv_u_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(grid_total, 1, 1),
+                            CubeDim::new_2d(32, 4),
+                            a_buf.as_arg(),
+                            vw_buf.as_arg(),
+                            wv_buf.as_arg(),
+                            u12_buf.as_arg(),
+                            ((j + 1) + (j + 1) * ld_work) as u32,
+                            ld_work as u32,
+                            m_rem as u32,
+                            pm as u32,
+                            c as u32,
+                            grid_a as u32,
+                        );
+                    }
+                } else {
+                    gemv_submatrix(
+                        client,
+                        Transpose::Trans,
+                        m_rem,
+                        m_rem,
+                        one,
+                        a_buf,
+                        (j + 1) + (j + 1) * ld_work,
+                        ld_work,
+                        vw_buf,
+                        (c + 1) + c * pm,
+                        zero,
+                        wv_buf,
+                        (c + 1) + c * pm,
+                    );
+                }
 
                 // Step 3 (fused): finish w_c + update & Householder next column (c + 1 < nb).
                 let do_next = c + 1 < nb;
@@ -593,57 +1117,59 @@ fn sytrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     latrd_finish_w_and_next_col_kernel::launch_unchecked::<F, R>(
                         client,
                         CubeCount::Static(1, 1, 1),
-                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        CubeDim::new_1d(panel_threads),
                         a_buf.as_arg(),
                         vw_buf.as_arg(),
                         wv_buf.as_arg(),
+                        u12_buf.as_arg(),
                         d_buf.as_arg(),
                         e_buf.as_arg(),
                         tau_buf.as_arg(),
                         n as u32,
+                        ld_work as u32,
                         j0 as u32,
                         nb as u32,
                         c as u32,
-                        REDUCE_BLOCK_SIZE as usize,
+                        panel_threads as usize,
                         use_plane,
-                        num_warps,
+                        panel_warps,
                         sred_len,
+                        use_fast_symv,
                         do_next,
                     );
                 }
             }
         }
 
-        // Single fused trailing rank-2k update (K = 2 * nb):
-        // A_trail -= [V_trail, W_trail] * [W_trail, V_trail]^T.
+        // Symmetric lower-triangle trailing rank-2k update (50% FLOPs of full GEMM, mirrors to
+        // upper triangle so A_trail stays bit-for-bit symmetric).
         let trail = n - (j0 + nb);
         if trail > 0 {
-            let trail_off = (j0 + nb) + (j0 + nb) * n;
-            gemm_submatrix(
-                client,
-                Transpose::NoTrans,
-                Transpose::Trans,
-                trail,
-                trail,
-                2 * nb,
-                neg_one,
-                vw_buf,
-                nb,
-                pm,
-                wv_buf,
-                nb,
-                pm,
-                one,
-                a_buf,
-                trail_off,
-                n,
-            );
+            let trail_off = (j0 + nb) + (j0 + nb) * ld_work;
+            let nt = trail.div_ceil(64);
+            let num_tri = (nt * (nt + 1)) / 2;
+            unsafe {
+                sytrd_syr2k_sym_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(num_tri as u32, 1, 1),
+                    CubeDim::new_2d(16, 16),
+                    vw_buf.as_arg(),
+                    wv_buf.as_arg(),
+                    a_buf.as_arg(),
+                    trail as u32,
+                    (2 * nb) as u32,
+                    nb as u32,
+                    pm as u32,
+                    trail_off as u32,
+                    ld_work as u32,
+                );
+            }
         }
 
         j0 += nb;
     }
 
-    Ok((work, d_dev, e_dev, tau_dev))
+    Ok((work, ld_work, d_dev, e_dev, tau_dev))
 }
 
 // ================================================================================================
@@ -1022,7 +1548,7 @@ impl StedcPool {
         let n_workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .clamp(1, 8);
+            .clamp(1, 16);
         let shared = std::sync::Arc::new(PoolShared {
             state: std::sync::Mutex::new(PoolState {
                 generation: 0,
@@ -1372,17 +1898,216 @@ fn matmul_cpu(
     c
 }
 
-/// Assemble the root `stedc` eigenvector matrix `Q (n x n)` directly on device from GPU GEMM
-/// outputs `q_new_top (n1 x k)` and `q_new_bot (n2 x k)` plus packed deflated columns `q_defl`.
-///
-/// `col_src[col] >= 0` selects active column `col_src[col]` from `(q_new_top, q_new_bot)`;
-/// `col_src[col] < 0` selects deflated column `(-1 - col_src[col])` from `q_defl`.
+/// Build permuted block-diagonal `Q_p (n x n)` directly in GPU VRAM from child eigenvector
+/// matrices `q1 (n1 x n1)` and `q2 (n2 x n2)` using column permutation `perm`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn stedc_assemble_q_kernel<F: Float>(
+fn stedc_build_qp_kernel<F: Float>(
+    q1: &Array<F>,
+    q2: &Array<F>,
+    perm: &Array<u32>,
+    q_p: &mut Array<F>,
+    n_u32: u32,
+    n1_u32: u32,
+    n2_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let n1 = n1_u32 as usize;
+    let n2 = n2_u32 as usize;
+    let total = n * n;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let row = idx % n;
+        let col = idx / n;
+        let orig = perm[col] as usize;
+        let val = if orig < n1 {
+            if row < n1 {
+                q1[row + orig * n1]
+            } else {
+                F::new(0.0)
+            }
+        } else if row >= n1 {
+            let j2 = orig - n1;
+            q2[(row - n1) + j2 * n2]
+        } else {
+            F::new(0.0)
+        };
+        q_p[row + col * n] = val;
+        idx += stride;
+    }
+}
+
+/// Apply sequential Givens deflation rotations `(col_a, col_b, c, s)` to `q_p (n x n)` in-place
+/// in GPU VRAM (one thread per row, preserving exact chain ordering across rotations).
+#[cube(launch_unchecked)]
+fn stedc_apply_givens_kernel<F: Float>(
+    q_p: &mut Array<F>,
+    rot_cols: &Array<u32>,
+    rot_cs: &Array<F>,
+    n_u32: u32,
+    num_rot_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let num_rot = num_rot_u32 as usize;
+    let mut row = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while row < n {
+        let mut t = 0usize;
+        while t < num_rot {
+            let ca = rot_cols[t * 2] as usize;
+            let cb = rot_cols[t * 2 + 1] as usize;
+            let c = rot_cs[t * 2];
+            let s = rot_cs[t * 2 + 1];
+            let ia = row + ca * n;
+            let ib = row + cb * n;
+            let qp = q_p[ia];
+            let qi = q_p[ib];
+            q_p[ia] = c * qp + s * qi;
+            q_p[ib] = (F::new(0.0) - s) * qp + c * qi;
+            t += 1;
+        }
+        row += stride;
+    }
+}
+
+/// Gather `rows x k_half` active columns from `q_p[row_off..row_off+rows, cols[p]]` into dense
+/// column-major `q_half` directly in GPU VRAM.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn stedc_gather_q_half_kernel<F: Float>(
+    q_p: &Array<F>,
+    cols: &Array<u32>,
+    q_half: &mut Array<F>,
+    n_u32: u32,
+    row_off_u32: u32,
+    rows_u32: u32,
+    k_half_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let row_off = row_off_u32 as usize;
+    let rows = rows_u32 as usize;
+    let k_half = k_half_u32 as usize;
+    let total = rows * k_half;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % rows;
+        let p = idx / rows;
+        let src_col = cols[p] as usize;
+        q_half[r + p * rows] = q_p[(row_off + r) + src_col * n];
+        idx += stride;
+    }
+}
+
+/// Compute `(d_j - d_orig) - tau_c` without allowing SPIR-V / Vulkan LICM passes to reassociate
+/// loop-invariant `(d_orig + tau_c)` and destroy Gu–Eisenstat cancellation for close eigenvalues.
+#[cube]
+fn stedc_shifted_diff<F: Float>(d_j: F, d_orig: F, tau_c: F) -> F {
+    let delta = d_j - d_orig;
+    if delta == F::new(0.0) {
+        F::new(0.0) - tau_c
+    } else {
+        let s = F::abs(delta) + F::abs(tau_c);
+        s * (delta / s - tau_c / s)
+    }
+}
+
+/// Build normalized Gu–Eisenstat eigenvector matrices `U_top (k_top x k)` and `U_bot (k_bot x k)`
+/// directly in GPU VRAM from the `O(k)` secular outputs `(d_act, z_tilde, root_d_orig, root_tau)`
+/// for `F = f64`, eliminating host allocation and `O(k^2)` PCIe uploads.
+///
+/// Uses 8 storage buffers (`<= 8` WGSL limit). One 256-thread CTA per column `col = 0..k`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn stedc_build_u_kernel<F: Float>(
+    d_act: &Array<F>,
+    z_tilde: &Array<F>,
+    root_d_orig: &Array<F>,
+    root_tau: &Array<F>,
+    top_rows: &Array<u32>,
+    bot_rows: &Array<u32>,
+    u_top: &mut Array<F>,
+    u_bot: &mut Array<F>,
+    k_u32: u32,
+    k_top_u32: u32,
+    k_bot_u32: u32,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let col = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let k = k_u32 as usize;
+    let k_top = k_top_u32 as usize;
+    let k_bot = k_bot_u32 as usize;
+
+    let d_orig = root_d_orig[col];
+    let tau_c = root_tau[col];
+
+    let mut local_sq = F::new(0.0);
+    let mut j = tid;
+    while j < k {
+        let diff = stedc_shifted_diff::<F>(d_act[j], d_orig, tau_c);
+        let val = if diff == F::new(0.0) {
+            F::new(1.0)
+        } else {
+            z_tilde[j] / diff
+        };
+        local_sq += val * val;
+        j += 256;
+    }
+
+    let norm_sq = block_reduce_sum::<F>(local_sq, 256usize, use_plane, num_warps);
+    let mut s_inv = SharedMemory::<F>::new(1usize);
+    if tid == 0 {
+        let nrm = F::sqrt(norm_sq);
+        s_inv[0] = if nrm > F::new(0.0) {
+            F::new(1.0) / nrm
+        } else {
+            F::new(1.0)
+        };
+    }
+    sync_cube();
+    let inv_n = s_inv[0];
+
+    let mut p = tid;
+    while p < k_top {
+        let jj = top_rows[p] as usize;
+        let diff = stedc_shifted_diff::<F>(d_act[jj], d_orig, tau_c);
+        let val = if diff == F::new(0.0) {
+            F::new(1.0)
+        } else {
+            z_tilde[jj] / diff
+        };
+        u_top[p + col * k_top] = val * inv_n;
+        p += 256;
+    }
+
+    let mut p2 = tid;
+    while p2 < k_bot {
+        let jj = bot_rows[p2] as usize;
+        let diff = stedc_shifted_diff::<F>(d_act[jj], d_orig, tau_c);
+        let val = if diff == F::new(0.0) {
+            F::new(1.0)
+        } else {
+            z_tilde[jj] / diff
+        };
+        u_bot[p2 + col * k_bot] = val * inv_n;
+        p2 += 256;
+    }
+}
+
+/// Assemble merged `stedc` eigenvector matrix `Q_out (n x n)` directly in GPU VRAM from GPU GEMM
+/// outputs `q_new_top (n1 x k)` and `q_new_bot (n2 x k)` plus deflated columns directly from `q_p`.
+///
+/// `col_src[col] >= 0` selects active column `col_src[col]` from `(q_new_top, q_new_bot)`;
+/// `col_src[col] < 0` selects deflated column `(-1 - col_src[col])` directly from `q_p`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn stedc_assemble_q_from_qp_kernel<F: Float>(
     q_new_top: &Array<F>,
     q_new_bot: &Array<F>,
-    q_defl: &Array<F>,
+    q_p: &Array<F>,
     col_src: &Array<i32>,
     q_out: &mut Array<F>,
     n_u32: u32,
@@ -1404,7 +2129,7 @@ fn stedc_assemble_q_kernel<F: Float>(
         let mut val = F::new(0.0);
         if src < 0i32 {
             let d_col = (-1i32 - src) as usize;
-            val = q_defl[row + d_col * n];
+            val = q_p[row + d_col * n];
         } else {
             let a_col = src as usize;
             if row < n1 {
@@ -1420,79 +2145,57 @@ fn stedc_assemble_q_kernel<F: Float>(
     }
 }
 
-/// Launch both halves of the block-diagonal `dlaed3` merge on GPU via `gemm_submatrix`,
-/// returning optional device handles for `Q_new_top (n1 x k)` and `Q_new_bot (n2 x k)`.
-#[allow(clippy::too_many_arguments)]
-fn matmul_dc_pair_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    n1: usize,
-    k_top: usize,
-    q_top: &[f64],
-    u_top: &[f64],
-    n2: usize,
-    k_bot: usize,
-    q_bot: &[f64],
-    u_bot: &[f64],
-    k: usize,
+/// Compute Gu–Eisenstat Löwner weights `z_tilde[0..k]` with contiguous shifted-root arrays and
+/// pairwise numerator/denominator batching (2x fewer FP64 divisions, zero indirect lookups).
+fn compute_loewner_z_tilde(
+    d_act: &[f64],
+    z_act: &[f64],
+    root_d_orig: &[f64],
+    root_tau: &[f64],
+    sigma_hat: f64,
     pool: Option<&StedcPool>,
-) -> (Option<Handle>, Option<Handle>) {
-    let top_handle = if k_top > 0 {
-        let qt_h = upload_f64_as_handle::<R, F>(client, q_top, pool);
-        let ut_h = upload_f64_as_handle::<R, F>(client, u_top, pool);
-        let ct_h = client.empty((n1 * k).max(1) * core::mem::size_of::<F>());
-        gemm_submatrix::<R, F>(
-            client,
-            Transpose::NoTrans,
-            Transpose::NoTrans,
-            n1,
-            k,
-            k_top,
-            F::new(1.0),
-            RawBuf::new(&qt_h, n1 * k_top),
-            0,
-            n1,
-            RawBuf::new(&ut_h, k_top * k),
-            0,
-            k_top,
-            F::new(0.0),
-            RawBuf::new(&ct_h, n1 * k),
-            0,
-            n1,
-        );
-        Some(ct_h)
-    } else {
-        None
+) -> Vec<f64> {
+    let k = d_act.len();
+    let mut z_tilde = vec![0.0f64; k];
+    let compute_z_chunk = |start: usize, out: &mut [f64]| {
+        let d_last = root_d_orig[k - 1];
+        let t_last = root_tau[k - 1];
+        for (local, slot) in out.iter_mut().enumerate() {
+            let j = start + local;
+            let dj = d_act[j];
+            let mut prod = ((d_last - dj) + t_last) / sigma_hat;
+            let mut r = 0usize;
+            while r + 2 <= j {
+                let num = ((root_d_orig[r] - dj) + root_tau[r])
+                    * ((root_d_orig[r + 1] - dj) + root_tau[r + 1]);
+                let den = (d_act[r] - dj) * (d_act[r + 1] - dj);
+                prod *= num / den;
+                r += 2;
+            }
+            if r < j {
+                prod *= ((root_d_orig[r] - dj) + root_tau[r]) / (d_act[r] - dj);
+            }
+            let mut r2 = j + 1;
+            while r2 + 2 <= k {
+                let num = ((root_d_orig[r2 - 1] - dj) + root_tau[r2 - 1])
+                    * ((root_d_orig[r2] - dj) + root_tau[r2]);
+                let den = (d_act[r2] - dj) * (d_act[r2 + 1] - dj);
+                prod *= num / den;
+                r2 += 2;
+            }
+            if r2 < k {
+                prod *= ((root_d_orig[r2 - 1] - dj) + root_tau[r2 - 1]) / (d_act[r2] - dj);
+            }
+            *slot = prod.max(0.0).sqrt().copysign(z_act[j]);
+        }
     };
-
-    let bot_handle = if k_bot > 0 {
-        let qb_h = upload_f64_as_handle::<R, F>(client, q_bot, pool);
-        let ub_h = upload_f64_as_handle::<R, F>(client, u_bot, pool);
-        let cb_h = client.empty((n2 * k).max(1) * core::mem::size_of::<F>());
-        gemm_submatrix::<R, F>(
-            client,
-            Transpose::NoTrans,
-            Transpose::NoTrans,
-            n2,
-            k,
-            k_bot,
-            F::new(1.0),
-            RawBuf::new(&qb_h, n2 * k_bot),
-            0,
-            n2,
-            RawBuf::new(&ub_h, k_bot * k),
-            0,
-            k_bot,
-            F::new(0.0),
-            RawBuf::new(&cb_h, n2 * k),
-            0,
-            n2,
-        );
-        Some(cb_h)
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && k >= 64) {
+        let chunk = k.div_ceil(pool.n_workers * 4).max(8);
+        pool.parallel_chunks_mut(&mut z_tilde, chunk, compute_z_chunk);
     } else {
-        None
-    };
-
-    (top_handle, bot_handle)
+        compute_z_chunk(0, &mut z_tilde);
+    }
+    z_tilde
 }
 
 /// Binary split tree node for bottom-up flat level-parallel Cuppen Divide-and-Conquer (`dlaed0`).
@@ -1548,30 +2251,9 @@ fn build_cuppen_tree(
     (id, height)
 }
 
-/// Prepared Cuppen merge state prior to the `Q_top * U_top` and `Q_bot * U_bot` matrix products.
-enum PreparedMerge {
-    Immediate(Vec<f64>, Vec<f64>),
-    Active {
-        n: usize,
-        n1: usize,
-        n2: usize,
-        k: usize,
-        k_top: usize,
-        k_bot: usize,
-        q_p: Vec<f64>,
-        q_top: Vec<f64>,
-        u_top: Vec<f64>,
-        q_bot: Vec<f64>,
-        u_bot: Vec<f64>,
-        final_entries: Vec<(f64, bool, usize)>,
-        d_out: Vec<f64>,
-    },
-}
-
-/// Perform Cuppen deflation, secular root finding, Gu–Eisenstat Löwner weights, and `U_top`/`U_bot`
-/// construction for merging `(d1, q1)` and `(d2, q2)` coupled by off-diagonal `rho`.
+/// Host CPU Cuppen merge for small subtrees (`n1 < STEDC_GPU_GEMM_THRESHOLD`).
 #[allow(clippy::too_many_arguments)]
-fn prepare_cuppen_merge(
+fn cuppen_merge_cpu(
     n1: usize,
     n2: usize,
     rho: f64,
@@ -1580,10 +2262,9 @@ fn prepare_cuppen_merge(
     d2: &[f64],
     q2: &[f64],
     pool: Option<&StedcPool>,
-) -> PreparedMerge {
+) -> (Vec<f64>, Vec<f64>) {
     let n = n1 + n2;
 
-    // Exact zero off-diagonal: decoupled direct sum.
     if rho == 0.0 {
         let mut combined: Vec<(f64, bool, usize)> = Vec::with_capacity(n);
         for (i, &val) in d1.iter().enumerate() {
@@ -1606,14 +2287,12 @@ fn prepare_cuppen_merge(
                     .copy_from_slice(&q2[src_col * n2..(src_col + 1) * n2]);
             }
         }
-        return PreparedMerge::Immediate(d_out, q_out);
+        return (d_out, q_out);
     }
 
     let sigma_raw = rho.abs();
     let sign_rho = if rho >= 0.0 { 1.0f64 } else { -1.0f64 };
 
-    // Form merged diagonal `d_all` and rank-1 vector `z_all`:
-    // z_all[0..n1] = last row of Q1; z_all[n1..n] = sign_rho * first row of Q2.
     let mut d_all = Vec::with_capacity(n);
     d_all.extend_from_slice(d1);
     d_all.extend_from_slice(d2);
@@ -1626,22 +2305,17 @@ fn prepare_cuppen_merge(
         z_all.push(sign_rho * q2[col * n2]);
     }
 
-    // Sort indices by ascending d_all.
     let mut perm: Vec<usize> = (0..n).collect();
     perm.sort_by(|&a, &b| d_all[a].total_cmp(&d_all[b]));
 
     let mut d_p: Vec<f64> = perm.iter().map(|&idx| d_all[idx]).collect();
     let mut z_p: Vec<f64> = perm.iter().map(|&idx| z_all[idx]).collect();
 
-    // Scale for numerical stability.
     let max_d = d_p.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
     let z_norm = z_p.iter().map(|&v| v * v).sum::<f64>().sqrt();
     let scale = max_d.max(sigma_raw * z_norm * z_norm).max(1e-300);
-
     let tol = 8.0 * f64::EPSILON * scale;
 
-    // Build permuted block-diagonal Q_p and track each column's nonzero support:
-    // 0 = Top (rows 0..n1), 1 = Bottom (rows n1..n), 2 = Both (rotated across top & bottom).
     let mut q_p = vec![0.0f64; n * n];
     let mut col_type = vec![0u8; n];
     for (new_col, &orig_idx) in perm.iter().enumerate() {
@@ -1656,12 +2330,8 @@ fn prepare_cuppen_merge(
         }
     }
 
-    // Deflation pass (Gu & Eisenstat 1995):
-    // 1. Deflate tiny |z_p[i]|.
-    // 2. Deflate close eigenvalues d_p[j] - d_p[i] <= tol via Givens rotation in Q_p.
     let mut is_deflated = vec![false; n];
     let mut active: Vec<usize> = Vec::with_capacity(n);
-
     for i in 0..n {
         if (sigma_raw * z_p[i].abs()).abs() <= tol || z_p[i].abs() <= 8.0 * f64::EPSILON * z_norm {
             is_deflated[i] = true;
@@ -1701,10 +2371,9 @@ fn prepare_cuppen_merge(
 
     let k = active.len();
     if k == 0 {
-        return PreparedMerge::Immediate(d_p, q_p);
+        return (d_p, q_p);
     }
 
-    // Extract active scaled subproblem: d_act[0..k], z_act[0..k] normalized to ||z_act|| = 1.
     let mut d_act = Vec::with_capacity(k);
     let mut z_act = Vec::with_capacity(k);
     let mut z_act_sq_sum = 0.0f64;
@@ -1721,7 +2390,6 @@ fn prepare_cuppen_merge(
         z2_hat.push((*z) * (*z));
     }
 
-    // Solve k secular roots in shifted coordinates.
     let mut roots = vec![(0usize, 0.0f64, 0.0f64); k];
     if let Some(pool) = pool.filter(|p| p.n_workers > 1 && k >= 64) {
         let chunk = k.div_ceil(pool.n_workers * 4).max(8);
@@ -1741,39 +2409,10 @@ fn prepare_cuppen_merge(
         }
     }
 
-    // Gu-Eisenstat Löwner weights z_tilde[j] for exact orthogonality of eigenvectors.
-    let mut z_tilde = vec![0.0f64; k];
-    {
-        let d_ref = &d_act;
-        let z_ref = &z_act;
-        let r_ref = &roots;
-        let compute_z_chunk = |start: usize, out: &mut [f64]| {
-            let (o_last, t_last, _) = r_ref[k - 1];
-            let d_last = d_ref[o_last];
-            for (local, slot) in out.iter_mut().enumerate() {
-                let j = start + local;
-                let dj = d_ref[j];
-                let mut prod = ((d_last - dj) + t_last) / sigma_hat;
-                for r in 0..j {
-                    let (or, tr, _) = r_ref[r];
-                    prod *= ((d_ref[or] - dj) + tr) / (d_ref[r] - dj);
-                }
-                for r in (j + 1)..k {
-                    let (or, tr, _) = r_ref[r - 1];
-                    prod *= ((d_ref[or] - dj) + tr) / (d_ref[r] - dj);
-                }
-                *slot = prod.max(0.0).sqrt().copysign(z_ref[j]);
-            }
-        };
-        if let Some(pool) = pool.filter(|p| p.n_workers > 1 && k >= 64) {
-            let chunk = k.div_ceil(pool.n_workers * 4).max(8);
-            pool.parallel_chunks_mut(&mut z_tilde, chunk, compute_z_chunk);
-        } else {
-            compute_z_chunk(0, &mut z_tilde);
-        }
-    }
+    let root_d_orig: Vec<f64> = roots.iter().map(|&(o, _, _)| d_act[o]).collect();
+    let root_tau: Vec<f64> = roots.iter().map(|&(_, t, _)| t).collect();
+    let z_tilde = compute_loewner_z_tilde(&d_act, &z_act, &root_d_orig, &root_tau, sigma_hat, pool);
 
-    // Partition active indices by block-diagonal support (`dlaed3`).
     let mut top_rows: Vec<usize> = Vec::with_capacity(k);
     let mut bot_rows: Vec<usize> = Vec::with_capacity(k);
     for (j, &orig_col) in active.iter().enumerate() {
@@ -1788,71 +2427,32 @@ fn prepare_cuppen_merge(
     let k_top = top_rows.len();
     let k_bot = bot_rows.len();
 
-    // Form U_top (k_top x k) and U_bot (k_bot x k) directly without allocating full U.
     let mut u_top = vec![0.0f64; k_top * k];
     let mut u_bot = vec![0.0f64; k_bot * k];
     {
-        let d_ref = &d_act;
-        let zt_ref = &z_tilde;
-        let r_ref = &roots;
-        let top_ref = &top_rows;
-        let bot_ref = &bot_rows;
-
-        let build_u_cols =
-            |col_start: usize, col_count: usize, ut_slice: &mut [f64], ub_slice: &mut [f64]| {
-                let mut col_buf = vec![0.0f64; k];
-                for lc in 0..col_count {
-                    let col = col_start + lc;
-                    let (orig_c, tau_c, _) = r_ref[col];
-                    let d_orig = d_ref[orig_c];
-                    let mut norm_sq = 0.0f64;
-                    for j in 0..k {
-                        let diff = (d_ref[j] - d_orig) - tau_c;
-                        let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
-                        col_buf[j] = val;
-                        norm_sq += val * val;
-                    }
-                    let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
-                    let ut_base = lc * k_top;
-                    for (p, &j) in top_ref.iter().enumerate() {
-                        ut_slice[ut_base + p] = col_buf[j] * inv_n;
-                    }
-                    let ub_base = lc * k_bot;
-                    for (p, &j) in bot_ref.iter().enumerate() {
-                        ub_slice[ub_base + p] = col_buf[j] * inv_n;
-                    }
-                }
-            };
-
-        if let Some(pool) = pool.filter(|p| p.n_workers > 1 && k >= 64) {
-            let n_chunks = (pool.n_workers * 4).min(k / 8).max(1);
-            let cols_per = k.div_ceil(n_chunks);
-            let ut_ptr = u_top.as_mut_ptr() as usize;
-            let ub_ptr = u_bot.as_mut_ptr() as usize;
-            pool.parallel_for(k.div_ceil(cols_per), |ci| {
-                let col_start = ci * cols_per;
-                let col_count = (k - col_start).min(cols_per);
-                // SAFETY: distinct `ci` values address disjoint column slabs of `u_top` and `u_bot`.
-                let ut_c = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        (ut_ptr as *mut f64).add(col_start * k_top),
-                        col_count * k_top,
-                    )
-                };
-                let ub_c = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        (ub_ptr as *mut f64).add(col_start * k_bot),
-                        col_count * k_bot,
-                    )
-                };
-                build_u_cols(col_start, col_count, ut_c, ub_c);
-            });
-        } else {
-            build_u_cols(0, k, &mut u_top, &mut u_bot);
+        let mut col_buf = vec![0.0f64; k];
+        for col in 0..k {
+            let d_orig = root_d_orig[col];
+            let tau_c = root_tau[col];
+            let mut norm_sq = 0.0f64;
+            for j in 0..k {
+                let diff = (d_act[j] - d_orig) - tau_c;
+                let val = if diff == 0.0 { 1.0 } else { z_tilde[j] / diff };
+                col_buf[j] = val;
+                norm_sq += val * val;
+            }
+            let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
+            let ut_base = col * k_top;
+            for (p, &j) in top_rows.iter().enumerate() {
+                u_top[ut_base + p] = col_buf[j] * inv_n;
+            }
+            let ub_base = col * k_bot;
+            for (p, &j) in bot_rows.iter().enumerate() {
+                u_bot[ub_base + p] = col_buf[j] * inv_n;
+            }
         }
     }
 
-    // Pack Q_top (n1 x k_top) and Q_bot (n2 x k_bot).
     let mut q_top = vec![0.0f64; n1 * k_top];
     for (p, &j) in top_rows.iter().enumerate() {
         let orig_col = active[j];
@@ -1863,6 +2463,645 @@ fn prepare_cuppen_merge(
         let orig_col = active[j];
         q_bot[p * n2..(p + 1) * n2].copy_from_slice(&q_p[orig_col * n + n1..(orig_col + 1) * n]);
     }
+
+    let q_new_top = matmul_cpu(n1, k, k_top, &q_top, &u_top, pool);
+    let q_new_bot = matmul_cpu(n2, k, k_bot, &q_bot, &u_bot, pool);
+
+    let mut final_entries: Vec<(f64, bool, usize)> = Vec::with_capacity(n);
+    for (i, &defl) in is_deflated.iter().enumerate() {
+        if defl {
+            final_entries.push((d_p[i], true, i));
+        }
+    }
+    for (ac, &(_, _, lam)) in roots.iter().enumerate() {
+        final_entries.push((lam * scale, false, ac));
+    }
+    final_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let d_out: Vec<f64> = final_entries.iter().map(|&(val, _, _)| val).collect();
+    let mut q_out = vec![0.0f64; n * n];
+    for (col, &(_, is_defl, src)) in final_entries.iter().enumerate() {
+        let dst = &mut q_out[col * n..(col + 1) * n];
+        if is_defl {
+            dst.copy_from_slice(&q_p[src * n..(src + 1) * n]);
+        } else {
+            dst[..n1].copy_from_slice(&q_new_top[src * n1..(src + 1) * n1]);
+            dst[n1..].copy_from_slice(&q_new_bot[src * n2..(src + 1) * n2]);
+        }
+    }
+    (d_out, q_out)
+}
+
+/// Eigenvector representation for a Cuppen subtree node: host `f64` for small subtrees
+/// (`n < 2 * STEDC_GPU_GEMM_THRESHOLD`), and GPU-resident `Handle` + host boundary rows
+/// (`first_row`, `last_row` in `f64`) for all large levels so `Q` never crosses PCIe again.
+enum SubtreeResult {
+    Host {
+        d: Vec<f64>,
+        q: Vec<f64>,
+    },
+    Device {
+        d: Vec<f64>,
+        q: Handle,
+        first_row: Vec<f64>,
+        last_row: Vec<f64>,
+    },
+}
+
+/// Lift a subtree result onto the GPU (zero-cost move if already `Device`; uploads once when
+/// transitioning from CPU leaves/subtrees to the GPU-resident upper tree).
+fn ensure_device_subtree<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    sub: SubtreeResult,
+    n: usize,
+    pool: &StedcPool,
+) -> (Vec<f64>, Handle, Vec<f64>, Vec<f64>) {
+    match sub {
+        SubtreeResult::Device {
+            d,
+            q,
+            first_row,
+            last_row,
+        } => (d, q, first_row, last_row),
+        SubtreeResult::Host { d, q } => {
+            let mut first_row = Vec::with_capacity(n);
+            let mut last_row = Vec::with_capacity(n);
+            for col in 0..n {
+                first_row.push(q[col * n]);
+                last_row.push(q[(n - 1) + col * n]);
+            }
+            let q_h = upload_f64_as_handle::<R, F>(client, &q, Some(pool));
+            (d, q_h, first_row, last_row)
+        }
+    }
+}
+
+/// GPU-resident Cuppen merge with zero host `n x n` eigenvector allocations and zero GPU-to-CPU
+/// readbacks. Tracks `first_row` and `last_row` in full `f64` precision purely on CPU (`O(k^2)`
+/// vector-matrix update when `need_boundary_rows` is true) while keeping all `Q` permutations,
+/// Givens rotations, gathers, GEMMs, and assembly asynchronously in GPU VRAM.
+#[allow(clippy::too_many_arguments)]
+fn cuppen_merge_device<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    n1: usize,
+    n2: usize,
+    rho: f64,
+    d1: &[f64],
+    q1_h: &Handle,
+    first1: &[f64],
+    last1: &[f64],
+    d2: &[f64],
+    q2_h: &Handle,
+    first2: &[f64],
+    last2: &[f64],
+    need_boundary_rows: bool,
+    pool: &StedcPool,
+) -> SubtreeResult {
+    let n = n1 + n2;
+    let elem_f = core::mem::size_of::<F>();
+
+    // Exact zero off-diagonal: decoupled direct sum assembled purely in VRAM.
+    if rho == 0.0 {
+        let mut d_all = Vec::with_capacity(n);
+        d_all.extend_from_slice(d1);
+        d_all.extend_from_slice(d2);
+        let mut perm: Vec<usize> = (0..n).collect();
+        perm.sort_by(|&a, &b| d_all[a].total_cmp(&d_all[b]));
+
+        let d_out: Vec<f64> = perm.iter().map(|&idx| d_all[idx]).collect();
+        let (first_row, last_row) = if need_boundary_rows {
+            let fr: Vec<f64> = perm
+                .iter()
+                .map(|&orig| if orig < n1 { first1[orig] } else { 0.0 })
+                .collect();
+            let lr: Vec<f64> = perm
+                .iter()
+                .map(|&orig| if orig >= n1 { last2[orig - n1] } else { 0.0 })
+                .collect();
+            (fr, lr)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let perm_u32: Vec<u32> = perm.iter().map(|&p| p as u32).collect();
+        let perm_h = client.create_from_slice(u32::as_bytes(&perm_u32));
+        let q_out_h = client.empty((n * n).max(1) * elem_f);
+        let (grid, dim) = launch_config_1d(n * n);
+        unsafe {
+            stedc_build_qp_kernel::launch_unchecked::<F, R>(
+                client,
+                grid,
+                dim,
+                RawBuf::new(q1_h, n1 * n1).as_arg(),
+                RawBuf::new(q2_h, n2 * n2).as_arg(),
+                RawBuf::new(&perm_h, n).as_arg(),
+                RawBuf::new(&q_out_h, n * n).as_arg(),
+                n as u32,
+                n1 as u32,
+                n2 as u32,
+            );
+        }
+        return SubtreeResult::Device {
+            d: d_out,
+            q: q_out_h,
+            first_row,
+            last_row,
+        };
+    }
+
+    let sigma_raw = rho.abs();
+    let sign_rho = if rho >= 0.0 { 1.0f64 } else { -1.0f64 };
+
+    let mut d_all = Vec::with_capacity(n);
+    d_all.extend_from_slice(d1);
+    d_all.extend_from_slice(d2);
+
+    let mut z_all = Vec::with_capacity(n);
+    z_all.extend_from_slice(last1);
+    for &v in first2 {
+        z_all.push(sign_rho * v);
+    }
+
+    let mut perm: Vec<usize> = (0..n).collect();
+    perm.sort_by(|&a, &b| d_all[a].total_cmp(&d_all[b]));
+
+    let mut d_p: Vec<f64> = perm.iter().map(|&idx| d_all[idx]).collect();
+    let mut z_p: Vec<f64> = perm.iter().map(|&idx| z_all[idx]).collect();
+    let mut col_type: Vec<u8> = perm.iter().map(|&orig| if orig < n1 { 0 } else { 1 }).collect();
+
+    let mut first_p = if need_boundary_rows {
+        perm.iter()
+            .map(|&orig| if orig < n1 { first1[orig] } else { 0.0 })
+            .collect::<Vec<f64>>()
+    } else {
+        Vec::new()
+    };
+    let mut last_p = if need_boundary_rows {
+        perm.iter()
+            .map(|&orig| if orig >= n1 { last2[orig - n1] } else { 0.0 })
+            .collect::<Vec<f64>>()
+    } else {
+        Vec::new()
+    };
+
+    let max_d = d_p.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
+    let z_norm = z_p.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let scale = max_d.max(sigma_raw * z_norm * z_norm).max(1e-300);
+    let tol = 8.0 * f64::EPSILON * scale;
+
+    // Deflation pass recording Givens rotations `(col_a, col_b, c, s)` for GPU replay.
+    let mut is_deflated = vec![false; n];
+    let mut active: Vec<usize> = Vec::with_capacity(n);
+    let mut rot_cols: Vec<u32> = Vec::new();
+    let mut rot_cs: Vec<f64> = Vec::new();
+
+    for i in 0..n {
+        if (sigma_raw * z_p[i].abs()).abs() <= tol || z_p[i].abs() <= 8.0 * f64::EPSILON * z_norm {
+            is_deflated[i] = true;
+            continue;
+        }
+        if let Some(&prev) = active.last()
+            && (d_p[i] - d_p[prev]) <= tol
+        {
+            let r = z_p[prev].hypot(z_p[i]);
+            let c = z_p[i] / r;
+            let s = -z_p[prev] / r;
+            if col_type[prev] != col_type[i] {
+                col_type[prev] = 2;
+                col_type[i] = 2;
+            }
+            rot_cols.push(prev as u32);
+            rot_cols.push(i as u32);
+            rot_cs.push(c);
+            rot_cs.push(s);
+            if need_boundary_rows {
+                let fp = first_p[prev];
+                let fi = first_p[i];
+                first_p[prev] = c * fp + s * fi;
+                first_p[i] = -s * fp + c * fi;
+                let lp = last_p[prev];
+                let li = last_p[i];
+                last_p[prev] = c * lp + s * li;
+                last_p[i] = -s * lp + c * li;
+            }
+            z_p[prev] = 0.0;
+            z_p[i] = r;
+            d_p[i] = 0.5 * (d_p[prev] + d_p[i]);
+            is_deflated[prev] = true;
+            active.pop();
+        }
+        active.push(i);
+    }
+
+    // Build Q_p directly in GPU VRAM and replay any Givens rotations (overlaps with CPU secular
+    // solver immediately after submission!).
+    let perm_u32: Vec<u32> = perm.iter().map(|&p| p as u32).collect();
+    let perm_h = client.create_from_slice(u32::as_bytes(&perm_u32));
+    let q_p_h = client.empty((n * n).max(1) * elem_f);
+    let (grid_nn, dim_nn) = launch_config_1d(n * n);
+    unsafe {
+        stedc_build_qp_kernel::launch_unchecked::<F, R>(
+            client,
+            grid_nn.clone(),
+            dim_nn,
+            RawBuf::new(q1_h, n1 * n1).as_arg(),
+            RawBuf::new(q2_h, n2 * n2).as_arg(),
+            RawBuf::new(&perm_h, n).as_arg(),
+            RawBuf::new(&q_p_h, n * n).as_arg(),
+            n as u32,
+            n1 as u32,
+            n2 as u32,
+        );
+    }
+    let num_rot = rot_cols.len() / 2;
+    if num_rot > 0 {
+        let rot_cols_h = client.create_from_slice(u32::as_bytes(&rot_cols));
+        let rot_cs_h = upload_f64_as_handle::<R, F>(client, &rot_cs, None);
+        let (grid_n, dim_n) = launch_config_1d(n);
+        unsafe {
+            stedc_apply_givens_kernel::launch_unchecked::<F, R>(
+                client,
+                grid_n,
+                dim_n,
+                RawBuf::new(&q_p_h, n * n).as_arg(),
+                RawBuf::new(&rot_cols_h, num_rot * 2).as_arg(),
+                RawBuf::new(&rot_cs_h, num_rot * 2).as_arg(),
+                n as u32,
+                num_rot as u32,
+            );
+        }
+    }
+
+    let k = active.len();
+    if k == 0 {
+        return SubtreeResult::Device {
+            d: d_p,
+            q: q_p_h,
+            first_row: first_p,
+            last_row: last_p,
+        };
+    }
+
+    // Partition active indices by block-diagonal support (`dlaed3`) and kick off VRAM gathers for
+    // Q_top and Q_bot BEFORE the CPU secular solver runs (maximizing CPU-GPU overlap!).
+    let mut top_rows: Vec<usize> = Vec::with_capacity(k);
+    let mut bot_rows: Vec<usize> = Vec::with_capacity(k);
+    let mut top_cols_u32: Vec<u32> = Vec::with_capacity(k);
+    let mut bot_cols_u32: Vec<u32> = Vec::with_capacity(k);
+    for (j, &orig_col) in active.iter().enumerate() {
+        let ct = col_type[orig_col];
+        if ct != 1 {
+            top_rows.push(j);
+            top_cols_u32.push(orig_col as u32);
+        }
+        if ct != 0 {
+            bot_rows.push(j);
+            bot_cols_u32.push(orig_col as u32);
+        }
+    }
+    let k_top = top_rows.len();
+    let k_bot = bot_rows.len();
+
+    let q_top_h = if k_top > 0 {
+        let cols_h = client.create_from_slice(u32::as_bytes(&top_cols_u32));
+        let h = client.empty((n1 * k_top).max(1) * elem_f);
+        let (g, d) = launch_config_1d(n1 * k_top);
+        unsafe {
+            stedc_gather_q_half_kernel::launch_unchecked::<F, R>(
+                client,
+                g,
+                d,
+                RawBuf::new(&q_p_h, n * n).as_arg(),
+                RawBuf::new(&cols_h, k_top).as_arg(),
+                RawBuf::new(&h, n1 * k_top).as_arg(),
+                n as u32,
+                0u32,
+                n1 as u32,
+                k_top as u32,
+            );
+        }
+        Some(h)
+    } else {
+        None
+    };
+
+    let q_bot_h = if k_bot > 0 {
+        let cols_h = client.create_from_slice(u32::as_bytes(&bot_cols_u32));
+        let h = client.empty((n2 * k_bot).max(1) * elem_f);
+        let (g, d) = launch_config_1d(n2 * k_bot);
+        unsafe {
+            stedc_gather_q_half_kernel::launch_unchecked::<F, R>(
+                client,
+                g,
+                d,
+                RawBuf::new(&q_p_h, n * n).as_arg(),
+                RawBuf::new(&cols_h, k_bot).as_arg(),
+                RawBuf::new(&h, n2 * k_bot).as_arg(),
+                n as u32,
+                n1 as u32,
+                n2 as u32,
+                k_bot as u32,
+            );
+        }
+        Some(h)
+    } else {
+        None
+    };
+
+    // Solve active scaled secular subproblem in f64 on host worker pool.
+    let mut d_act = Vec::with_capacity(k);
+    let mut z_act = Vec::with_capacity(k);
+    let mut z_act_sq_sum = 0.0f64;
+    for &idx in &active {
+        d_act.push(d_p[idx] / scale);
+        z_act.push(z_p[idx]);
+        z_act_sq_sum += z_p[idx] * z_p[idx];
+    }
+    let z_act_norm = z_act_sq_sum.sqrt();
+    let sigma_hat = (sigma_raw * z_act_sq_sum) / scale;
+    let mut z2_hat = Vec::with_capacity(k);
+    for z in &mut z_act {
+        *z /= z_act_norm;
+        z2_hat.push((*z) * (*z));
+    }
+
+    let mut roots = vec![(0usize, 0.0f64, 0.0f64); k];
+    if pool.n_workers > 1 && k >= 64 {
+        let chunk = k.div_ceil(pool.n_workers * 4).max(8);
+        let d_ref = &d_act;
+        let z2_ref = &z2_hat;
+        pool.parallel_chunks_mut(&mut roots, chunk, |start, out| {
+            for (local, slot) in out.iter_mut().enumerate() {
+                let i = start + local;
+                let (orig, tau) = solve_secular_root(d_ref, z2_ref, sigma_hat, i);
+                *slot = (orig, tau, d_ref[orig] + tau);
+            }
+        });
+    } else {
+        for (i, slot) in roots.iter_mut().enumerate() {
+            let (orig, tau) = solve_secular_root(&d_act, &z2_hat, sigma_hat, i);
+            *slot = (orig, tau, d_act[orig] + tau);
+        }
+    }
+
+    let root_d_orig: Vec<f64> = roots.iter().map(|&(o, _, _)| d_act[o]).collect();
+    let root_tau: Vec<f64> = roots.iter().map(|&(_, t, _)| t).collect();
+    let z_tilde = compute_loewner_z_tilde(
+        &d_act,
+        &z_act,
+        &root_d_orig,
+        &root_tau,
+        sigma_hat,
+        Some(pool),
+    );
+
+    // Prepare active boundary rows (if non-root) and GPU handles for U_top (k_top x k) & U_bot (k_bot x k).
+    let first_act_src: Vec<f64> = if need_boundary_rows {
+        active.iter().map(|&orig| first_p[orig]).collect()
+    } else {
+        Vec::new()
+    };
+    let last_act_src: Vec<f64> = if need_boundary_rows {
+        active.iter().map(|&orig| last_p[orig]).collect()
+    } else {
+        Vec::new()
+    };
+    let mut first_act_out = if need_boundary_rows {
+        vec![0.0f64; k]
+    } else {
+        Vec::new()
+    };
+    let mut last_act_out = if need_boundary_rows {
+        vec![0.0f64; k]
+    } else {
+        Vec::new()
+    };
+
+    let (u_top_h, u_bot_h) = if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>() {
+        // F = f64: build U_top and U_bot directly in GPU VRAM from O(k) secular vectors (zero
+        // O(k^2) host allocation or PCIe upload!).
+        let (use_plane, num_warps) = plane_reduce_params(client);
+        let d_act_h = upload_f64_as_handle::<R, F>(client, &d_act, None);
+        let z_tilde_h = upload_f64_as_handle::<R, F>(client, &z_tilde, None);
+        let rd_h = upload_f64_as_handle::<R, F>(client, &root_d_orig, None);
+        let rt_h = upload_f64_as_handle::<R, F>(client, &root_tau, None);
+        let top_u32: Vec<u32> = if k_top > 0 {
+            top_rows.iter().map(|&v| v as u32).collect()
+        } else {
+            vec![0u32]
+        };
+        let bot_u32: Vec<u32> = if k_bot > 0 {
+            bot_rows.iter().map(|&v| v as u32).collect()
+        } else {
+            vec![0u32]
+        };
+        let top_rows_h = client.create_from_slice(u32::as_bytes(&top_u32));
+        let bot_rows_h = client.create_from_slice(u32::as_bytes(&bot_u32));
+        let ut_h = client.empty((k_top * k).max(1) * elem_f);
+        let ub_h = client.empty((k_bot * k).max(1) * elem_f);
+        unsafe {
+            stedc_build_u_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(k as u32, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                RawBuf::new(&d_act_h, k).as_arg(),
+                RawBuf::new(&z_tilde_h, k).as_arg(),
+                RawBuf::new(&rd_h, k).as_arg(),
+                RawBuf::new(&rt_h, k).as_arg(),
+                RawBuf::new(&top_rows_h, top_u32.len()).as_arg(),
+                RawBuf::new(&bot_rows_h, bot_u32.len()).as_arg(),
+                RawBuf::new(&ut_h, (k_top * k).max(1)).as_arg(),
+                RawBuf::new(&ub_h, (k_bot * k).max(1)).as_arg(),
+                k as u32,
+                k_top as u32,
+                k_bot as u32,
+                use_plane,
+                num_warps,
+            );
+        }
+        // While GPU builds U_top/U_bot, compute the two scalar boundary rows on CPU if non-root.
+        if need_boundary_rows {
+            let d_ref = &d_act;
+            let zt_ref = &z_tilde;
+            let rd_ref = &root_d_orig;
+            let rt_ref = &root_tau;
+            let fa_ref = &first_act_src;
+            let la_ref = &last_act_src;
+            let fa_ptr = first_act_out.as_mut_ptr() as usize;
+            let la_ptr = last_act_out.as_mut_ptr() as usize;
+            let chunk = k.div_ceil(pool.n_workers * 4).max(8);
+            pool.parallel_for(k.div_ceil(chunk), |ci| {
+                let start = ci * chunk;
+                let end = (start + chunk).min(k);
+                for col in start..end {
+                    let d_orig = rd_ref[col];
+                    let tau_c = rt_ref[col];
+                    let mut norm_sq = 0.0f64;
+                    let mut f_sum = 0.0f64;
+                    let mut l_sum = 0.0f64;
+                    for j in 0..k {
+                        let diff = (d_ref[j] - d_orig) - tau_c;
+                        let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
+                        norm_sq += val * val;
+                        f_sum += fa_ref[j] * val;
+                        l_sum += la_ref[j] * val;
+                    }
+                    let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
+                    // SAFETY: distinct `col` across disjoint chunks.
+                    unsafe {
+                        *(fa_ptr as *mut f64).add(col) = f_sum * inv_n;
+                        *(la_ptr as *mut f64).add(col) = l_sum * inv_n;
+                    }
+                }
+            });
+        }
+        (
+            if k_top > 0 { Some(ut_h) } else { None },
+            if k_bot > 0 { Some(ub_h) } else { None },
+        )
+    } else {
+        // F = f32 (or other): compute normalized U columns in f64 on host pool and store directly
+        // into compact f32 buffers (plus boundary rows in one pass — zero f64 U allocation!).
+        let mut u_top_f = vec![0.0f32; k_top * k];
+        let mut u_bot_f = vec![0.0f32; k_bot * k];
+        let d_ref = &d_act;
+        let zt_ref = &z_tilde;
+        let rd_ref = &root_d_orig;
+        let rt_ref = &root_tau;
+        let top_ref = &top_rows;
+        let bot_ref = &bot_rows;
+        let fa_ref = &first_act_src;
+        let la_ref = &last_act_src;
+        let ut_ptr = u_top_f.as_mut_ptr() as usize;
+        let ub_ptr = u_bot_f.as_mut_ptr() as usize;
+        let fa_ptr = first_act_out.as_mut_ptr() as usize;
+        let la_ptr = last_act_out.as_mut_ptr() as usize;
+        let n_chunks = (pool.n_workers * 4).min(k / 8).max(1);
+        let cols_per = k.div_ceil(n_chunks);
+        pool.parallel_for(k.div_ceil(cols_per), |ci| {
+            let col_start = ci * cols_per;
+            let col_count = (k - col_start).min(cols_per);
+            let mut col_buf = vec![0.0f64; k];
+            for lc in 0..col_count {
+                let col = col_start + lc;
+                let d_orig = rd_ref[col];
+                let tau_c = rt_ref[col];
+                let mut norm_sq = 0.0f64;
+                for j in 0..k {
+                    let diff = (d_ref[j] - d_orig) - tau_c;
+                    let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
+                    col_buf[j] = val;
+                    norm_sq += val * val;
+                }
+                let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
+                // SAFETY: distinct `col` slabs per chunk `ci`.
+                unsafe {
+                    if k_top > 0 {
+                        let dst = (ut_ptr as *mut f32).add(col * k_top);
+                        for (p, &j) in top_ref.iter().enumerate() {
+                            *dst.add(p) = (col_buf[j] * inv_n) as f32;
+                        }
+                    }
+                    if k_bot > 0 {
+                        let dst = (ub_ptr as *mut f32).add(col * k_bot);
+                        for (p, &j) in bot_ref.iter().enumerate() {
+                            *dst.add(p) = (col_buf[j] * inv_n) as f32;
+                        }
+                    }
+                    if need_boundary_rows {
+                        let mut f_sum = 0.0f64;
+                        let mut l_sum = 0.0f64;
+                        for j in 0..k {
+                            f_sum += fa_ref[j] * col_buf[j];
+                            l_sum += la_ref[j] * col_buf[j];
+                        }
+                        *(fa_ptr as *mut f64).add(col) = f_sum * inv_n;
+                        *(la_ptr as *mut f64).add(col) = l_sum * inv_n;
+                    }
+                }
+            }
+        });
+        let ut_h = if k_top > 0 {
+            if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
+                Some(client.create_from_slice(f32::as_bytes(&u_top_f)))
+            } else {
+                let tmp: Vec<F> = u_top_f
+                    .iter()
+                    .map(|&v| num_traits::NumCast::from(v).unwrap())
+                    .collect();
+                Some(client.create_from_slice(F::as_bytes(&tmp)))
+            }
+        } else {
+            None
+        };
+        let ub_h = if k_bot > 0 {
+            if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
+                Some(client.create_from_slice(f32::as_bytes(&u_bot_f)))
+            } else {
+                let tmp: Vec<F> = u_bot_f
+                    .iter()
+                    .map(|&v| num_traits::NumCast::from(v).unwrap())
+                    .collect();
+                Some(client.create_from_slice(F::as_bytes(&tmp)))
+            }
+        } else {
+            None
+        };
+        (ut_h, ub_h)
+    };
+
+    // Launch GPU GEMMs: Q_new_top = Q_top * U_top and Q_new_bot = Q_bot * U_bot.
+    let top_res_h = if let (Some(qt_h), Some(ut_h)) = (&q_top_h, &u_top_h) {
+        let ct_h = client.empty((n1 * k).max(1) * elem_f);
+        gemm_submatrix::<R, F>(
+            client,
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            n1,
+            k,
+            k_top,
+            F::new(1.0),
+            RawBuf::new(qt_h, n1 * k_top),
+            0,
+            n1,
+            RawBuf::new(ut_h, k_top * k),
+            0,
+            k_top,
+            F::new(0.0),
+            RawBuf::new(&ct_h, n1 * k),
+            0,
+            n1,
+        );
+        Some(ct_h)
+    } else {
+        None
+    };
+
+    let bot_res_h = if let (Some(qb_h), Some(ub_h)) = (&q_bot_h, &u_bot_h) {
+        let cb_h = client.empty((n2 * k).max(1) * elem_f);
+        gemm_submatrix::<R, F>(
+            client,
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            n2,
+            k,
+            k_bot,
+            F::new(1.0),
+            RawBuf::new(qb_h, n2 * k_bot),
+            0,
+            n2,
+            RawBuf::new(ub_h, k_bot * k),
+            0,
+            k_bot,
+            F::new(0.0),
+            RawBuf::new(&cb_h, n2 * k),
+            0,
+            n2,
+        );
+        Some(cb_h)
+    } else {
+        None
+    };
 
     // Combine deflated + active eigenvalues and sort ascending.
     let mut final_entries: Vec<(f64, bool, usize)> = Vec::with_capacity(n);
@@ -1877,234 +3116,91 @@ fn prepare_cuppen_merge(
     final_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let d_out: Vec<f64> = final_entries.iter().map(|&(val, _, _)| val).collect();
-
-    PreparedMerge::Active {
-        n,
-        n1,
-        n2,
-        k,
-        k_top,
-        k_bot,
-        q_p,
-        q_top,
-        u_top,
-        q_bot,
-        u_bot,
-        final_entries,
-        d_out,
-    }
-}
-
-/// Complete a prepared Cuppen merge onto host `(d_out, q_out)`.
-fn finish_cuppen_merge_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    prepared: PreparedMerge,
-    client_opt: Option<&ComputeClient<R>>,
-    pool: Option<&StedcPool>,
-) -> (Vec<f64>, Vec<f64>) {
-    match prepared {
-        PreparedMerge::Immediate(d_out, q_out) => (d_out, q_out),
-        PreparedMerge::Active {
-            n,
-            n1,
-            n2,
-            k,
-            k_top,
-            k_bot,
-            q_p,
-            q_top,
-            u_top,
-            q_bot,
-            u_bot,
-            final_entries,
-            d_out,
-        } => {
-            let (q_new_top, q_new_bot) = if let Some(client) = client_opt
-                && n1 >= STEDC_GPU_GEMM_THRESHOLD
-                && k >= STEDC_GPU_GEMM_THRESHOLD
-            {
-                let (top_h, bot_h) = matmul_dc_pair_gpu::<R, F>(
-                    client, n1, k_top, &q_top, &u_top, n2, k_bot, &q_bot, &u_bot, k, pool,
-                );
-                let qt = match top_h {
-                    Some(h) => download_handle_as_f64::<R, F>(client, h, pool),
-                    None => vec![0.0f64; n1 * k],
-                };
-                let qb = match bot_h {
-                    Some(h) => download_handle_as_f64::<R, F>(client, h, pool),
-                    None => vec![0.0f64; n2 * k],
-                };
-                (qt, qb)
-            } else {
-                (
-                    matmul_cpu(n1, k, k_top, &q_top, &u_top, pool),
-                    matmul_cpu(n2, k, k_bot, &q_bot, &u_bot, pool),
-                )
-            };
-
-            let mut q_out = vec![0.0f64; n * n];
-            if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 256) {
-                let cols_per = n.div_ceil(pool.n_workers);
-                let entries_ref = &final_entries;
-                let qp_ref = &q_p;
-                let qt_ref = &q_new_top;
-                let qb_ref = &q_new_bot;
-                pool.parallel_chunks_mut(&mut q_out, cols_per * n, |elem_start, chunk| {
-                    let col_start = elem_start / n;
-                    let take = chunk.len() / n;
-                    for lc in 0..take {
-                        let &(_, is_defl, src) = &entries_ref[col_start + lc];
-                        let dst = &mut chunk[lc * n..(lc + 1) * n];
-                        if is_defl {
-                            dst.copy_from_slice(&qp_ref[src * n..(src + 1) * n]);
-                        } else {
-                            dst[..n1].copy_from_slice(&qt_ref[src * n1..(src + 1) * n1]);
-                            dst[n1..].copy_from_slice(&qb_ref[src * n2..(src + 1) * n2]);
-                        }
-                    }
-                });
-            } else {
-                for (col, &(_, is_defl, src)) in final_entries.iter().enumerate() {
-                    let dst = &mut q_out[col * n..(col + 1) * n];
-                    if is_defl {
-                        dst.copy_from_slice(&q_p[src * n..(src + 1) * n]);
-                    } else {
-                        dst[..n1].copy_from_slice(&q_new_top[src * n1..(src + 1) * n1]);
-                        dst[n1..].copy_from_slice(&q_new_bot[src * n2..(src + 1) * n2]);
-                    }
-                }
+    let mut col_src: Vec<i32> = Vec::with_capacity(n);
+    let mut first_row = if need_boundary_rows {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    let mut last_row = if need_boundary_rows {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    for &(_, is_defl, src) in &final_entries {
+        if is_defl {
+            col_src.push(-1i32 - (src as i32));
+            if need_boundary_rows {
+                first_row.push(first_p[src]);
+                last_row.push(last_p[src]);
             }
-            (d_out, q_out)
-        }
-    }
-}
-
-/// Complete the root Cuppen merge directly onto device `DenseMatrix<R, F>`, avoiding a host
-/// round-trip of the `n x n` eigenvector matrix when GPU GEMM is used.
-fn finish_cuppen_merge_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    prepared: PreparedMerge,
-    pool: Option<&StedcPool>,
-) -> (Vec<f64>, DenseMatrix<R, F>) {
-    match prepared {
-        PreparedMerge::Immediate(d_out, q_out) => {
-            let n = d_out.len();
-            let q_h = upload_f64_as_handle::<R, F>(client, &q_out, pool);
-            (d_out, DenseMatrix::from_raw_handle(q_h, n, n))
-        }
-        PreparedMerge::Active {
-            n,
-            n1,
-            n2,
-            k,
-            k_top,
-            k_bot,
-            q_p,
-            q_top,
-            u_top,
-            q_bot,
-            u_bot,
-            final_entries,
-            d_out,
-        } => {
-            if n1 >= STEDC_GPU_GEMM_THRESHOLD && k >= STEDC_GPU_GEMM_THRESHOLD {
-                let (top_h, bot_h) = matmul_dc_pair_gpu::<R, F>(
-                    client, n1, k_top, &q_top, &u_top, n2, k_bot, &q_bot, &u_bot, k, pool,
-                );
-
-                // Pack only deflated columns (usually a tiny fraction of n) + column map.
-                let mut col_src = Vec::with_capacity(n);
-                let mut q_defl = Vec::new();
-                let mut n_defl = 0usize;
-                for &(_, is_defl, src) in &final_entries {
-                    if is_defl {
-                        col_src.push(-1i32 - (n_defl as i32));
-                        q_defl.extend_from_slice(&q_p[src * n..(src + 1) * n]);
-                        n_defl += 1;
-                    } else {
-                        col_src.push(src as i32);
-                    }
-                }
-
-                let has_top = top_h.is_some();
-                let has_bot = bot_h.is_some();
-                let dummy_top = if !has_top {
-                    Some(client.empty(core::mem::size_of::<F>()))
-                } else {
-                    None
-                };
-                let dummy_bot = if !has_bot {
-                    Some(client.empty(core::mem::size_of::<F>()))
-                } else {
-                    None
-                };
-                let top_ref = top_h.as_ref().or(dummy_top.as_ref()).unwrap();
-                let bot_ref = bot_h.as_ref().or(dummy_bot.as_ref()).unwrap();
-                let defl_h = upload_f64_as_handle::<R, F>(client, &q_defl, pool);
-                let col_src_h = client.create_from_slice(i32::as_bytes(&col_src));
-
-                let q_dev = DenseMatrix::<R, F>::uninit(client, n, n);
-                let (grid, dim) = launch_config_1d(n * n);
-                unsafe {
-                    stedc_assemble_q_kernel::launch_unchecked::<F, R>(
-                        client,
-                        grid,
-                        dim,
-                        RawBuf::new(top_ref, if has_top { n1 * k } else { 1 }).as_arg(),
-                        RawBuf::new(bot_ref, if has_bot { n2 * k } else { 1 }).as_arg(),
-                        RawBuf::new(&defl_h, (n * n_defl).max(1)).as_arg(),
-                        RawBuf::new(&col_src_h, n).as_arg(),
-                        q_dev.as_array_arg(),
-                        n as u32,
-                        n1 as u32,
-                        n2 as u32,
-                        has_top,
-                        has_bot,
-                    );
-                }
-                return (d_out, q_dev);
+        } else {
+            col_src.push(src as i32);
+            if need_boundary_rows {
+                first_row.push(first_act_out[src]);
+                last_row.push(last_act_out[src]);
             }
-
-            let (d_out, q_out) = finish_cuppen_merge_host::<R, F>(
-                PreparedMerge::Active {
-                    n,
-                    n1,
-                    n2,
-                    k,
-                    k_top,
-                    k_bot,
-                    q_p,
-                    q_top,
-                    u_top,
-                    q_bot,
-                    u_bot,
-                    final_entries,
-                    d_out,
-                },
-                None,
-                pool,
-            );
-            let q_h = upload_f64_as_handle::<R, F>(client, &q_out, pool);
-            (d_out, DenseMatrix::from_raw_handle(q_h, n, n))
         }
+    }
+
+    let has_top = top_res_h.is_some();
+    let has_bot = bot_res_h.is_some();
+    let dummy_top = if !has_top {
+        Some(client.empty(elem_f))
+    } else {
+        None
+    };
+    let dummy_bot = if !has_bot {
+        Some(client.empty(elem_f))
+    } else {
+        None
+    };
+    let top_ref = top_res_h.as_ref().or(dummy_top.as_ref()).unwrap();
+    let bot_ref = bot_res_h.as_ref().or(dummy_bot.as_ref()).unwrap();
+    let col_src_h = client.create_from_slice(i32::as_bytes(&col_src));
+
+    let q_out_h = client.empty((n * n).max(1) * elem_f);
+    unsafe {
+        stedc_assemble_q_from_qp_kernel::launch_unchecked::<F, R>(
+            client,
+            grid_nn,
+            dim_nn,
+            RawBuf::new(top_ref, if has_top { n1 * k } else { 1 }).as_arg(),
+            RawBuf::new(bot_ref, if has_bot { n2 * k } else { 1 }).as_arg(),
+            RawBuf::new(&q_p_h, n * n).as_arg(),
+            RawBuf::new(&col_src_h, n).as_arg(),
+            RawBuf::new(&q_out_h, n * n).as_arg(),
+            n as u32,
+            n1 as u32,
+            n2 as u32,
+            has_top,
+            has_bot,
+        );
+    }
+
+    SubtreeResult::Device {
+        d: d_out,
+        q: q_out_h,
+        first_row,
+        last_row,
     }
 }
 
-type CuppenResultSlot = std::sync::Mutex<Option<(Vec<f64>, Vec<f64>)>>;
+type CuppenResultSlot = std::sync::Mutex<Option<SubtreeResult>>;
 
-/// Shared bottom-up flat level-parallel Cuppen execution up to (and optionally excluding) the root.
-/// Returns `(nodes, results_up_to_root, root_id)` where every child of `root_id` is populated.
-fn run_cuppen_tree_below_root<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+/// Execute the full bottom-up flat level-parallel Cuppen tree, keeping all large levels
+/// (`n1 >= STEDC_GPU_GEMM_THRESHOLD`) 100% GPU-resident with zero intermediate PCIe downloads.
+fn run_cuppen_tree<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     d: &[f64],
     e: &[f64],
     pool: &StedcPool,
-) -> (Vec<CuppenNode>, Vec<CuppenResultSlot>, usize) {
+) -> SubtreeResult {
     let n = d.len();
     let mut nodes: Vec<CuppenNode> = Vec::new();
     let mut levels: Vec<Vec<usize>> = Vec::new();
     let (root_id, root_height) = build_cuppen_tree(0, n, e, &mut nodes, &mut levels);
 
-    // Pre-adjust diagonal entries for all internal Cuppen rank-1 splits (matching LAPACK `dlaed0`).
     let mut d_work = d.to_vec();
     for node in &nodes {
         if node.left != usize::MAX && node.rho != 0.0 {
@@ -2132,56 +3228,96 @@ fn run_cuppen_tree_below_root<R: Runtime, F: Float + CubeElement + num_traits::F
             } else {
                 &[]
             };
-            let pair = tridiag_ql(&d_ref[node.start..node.start + node.len], e_slice, true);
-            *res_ref[id].lock().unwrap() = Some(pair);
+            let (dl, ql) = tridiag_ql(&d_ref[node.start..node.start + node.len], e_slice, true);
+            *res_ref[id].lock().unwrap() = Some(SubtreeResult::Host { d: dl, q: ql });
         });
     }
 
-    // Internal levels 1 .. root_height (excluding root).
-    for level_nodes in &levels[1..root_height] {
+    // Internal levels 1 ..= root_height.
+    for (lvl_idx, level_nodes) in levels.iter().enumerate().skip(1) {
+        let is_root_level = lvl_idx == root_height;
         let max_n1 = level_nodes
             .iter()
             .map(|&id| nodes[id].len / 2)
             .max()
             .unwrap_or(0);
-        if level_nodes.len() >= 4 && max_n1 < STEDC_GPU_GEMM_THRESHOLD {
-            // Coarse-grained node parallelism: each worker merges its node serially with 4x4 tiled
-            // CPU GEMM — zero nested parallelism, zero GPU syncs.
-            let nodes_ref = &nodes;
-            let res_ref = &results;
-            pool.parallel_for(level_nodes.len(), |ni| {
-                let id = level_nodes[ni];
-                let node = &nodes_ref[id];
-                let n1 = node.len / 2;
-                let n2 = node.len - n1;
-                let (d1, q1) = res_ref[node.left].lock().unwrap().take().unwrap();
-                let (d2, q2) = res_ref[node.right].lock().unwrap().take().unwrap();
-                let prep = prepare_cuppen_merge(n1, n2, node.rho, &d1, &q1, &d2, &q2, None);
-                drop((d1, q1, d2, q2));
-                let merged = finish_cuppen_merge_host::<R, F>(prep, None, None);
-                *res_ref[id].lock().unwrap() = Some(merged);
-            });
+        if max_n1 < STEDC_GPU_GEMM_THRESHOLD {
+            if level_nodes.len() >= 4 {
+                // Coarse-grained node parallelism on CPU (zero nested parallelism, zero GPU syncs).
+                let nodes_ref = &nodes;
+                let res_ref = &results;
+                pool.parallel_for(level_nodes.len(), |ni| {
+                    let id = level_nodes[ni];
+                    let node = &nodes_ref[id];
+                    let n1 = node.len / 2;
+                    let n2 = node.len - n1;
+                    let left = res_ref[node.left].lock().unwrap().take().unwrap();
+                    let right = res_ref[node.right].lock().unwrap().take().unwrap();
+                    let (SubtreeResult::Host { d: d1, q: q1 }, SubtreeResult::Host { d: d2, q: q2 }) =
+                        (left, right)
+                    else {
+                        unreachable!();
+                    };
+                    let (d_out, q_out) = cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, None);
+                    *res_ref[id].lock().unwrap() = Some(SubtreeResult::Host { d: d_out, q: q_out });
+                });
+            } else {
+                // Fine-grained intra-node CPU parallelism.
+                for &id in level_nodes {
+                    let node = &nodes[id];
+                    let n1 = node.len / 2;
+                    let n2 = node.len - n1;
+                    let left = results[node.left].lock().unwrap().take().unwrap();
+                    let right = results[node.right].lock().unwrap().take().unwrap();
+                    let (SubtreeResult::Host { d: d1, q: q1 }, SubtreeResult::Host { d: d2, q: q2 }) =
+                        (left, right)
+                    else {
+                        unreachable!();
+                    };
+                    let (d_out, q_out) =
+                        cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, Some(pool));
+                    *results[id].lock().unwrap() = Some(SubtreeResult::Host { d: d_out, q: q_out });
+                }
+            }
         } else {
-            // Fine-grained intra-node parallelism (pool secular/z_tilde/U + GPU GEMM when large).
+            // GPU-resident levels: Q stays in VRAM from first GPU level all the way to the root!
             for &id in level_nodes {
                 let node = &nodes[id];
                 let n1 = node.len / 2;
                 let n2 = node.len - n1;
-                let (d1, q1) = results[node.left].lock().unwrap().take().unwrap();
-                let (d2, q2) = results[node.right].lock().unwrap().take().unwrap();
-                let prep = prepare_cuppen_merge(n1, n2, node.rho, &d1, &q1, &d2, &q2, Some(pool));
-                drop((d1, q1, d2, q2));
-                let merged = finish_cuppen_merge_host::<R, F>(prep, Some(client), Some(pool));
+                let left = results[node.left].lock().unwrap().take().unwrap();
+                let right = results[node.right].lock().unwrap().take().unwrap();
+                let (d1, q1_h, first1, last1) =
+                    ensure_device_subtree::<R, F>(client, left, n1, pool);
+                let (d2, q2_h, first2, last2) =
+                    ensure_device_subtree::<R, F>(client, right, n2, pool);
+                let merged = cuppen_merge_device::<R, F>(
+                    client,
+                    n1,
+                    n2,
+                    node.rho,
+                    &d1,
+                    &q1_h,
+                    &first1,
+                    &last1,
+                    &d2,
+                    &q2_h,
+                    &first2,
+                    &last2,
+                    !is_root_level,
+                    pool,
+                );
                 *results[id].lock().unwrap() = Some(merged);
             }
         }
     }
 
-    (nodes, results, root_id)
+    results[root_id].lock().unwrap().take().unwrap()
 }
 
 /// Cuppen Divide-and-Conquer symmetric tridiagonal eigensolver (`stedc`) with persistent worker
-/// pool, bottom-up level-parallel merging, Gu–Eisenstat secular solver, and GPU GEMM offload.
+/// pool, bottom-up level-parallel merging, Gu–Eisenstat secular solver, and GPU-resident upper
+/// tree merging.
 ///
 /// Returns `(eigenvalues_ascending, Q_col_major)` in `f64`.
 pub(crate) fn tridiag_stedc<R: Runtime, F: Float + CubeElement + num_traits::Float>(
@@ -2194,19 +3330,17 @@ pub(crate) fn tridiag_stedc<R: Runtime, F: Float + CubeElement + num_traits::Flo
         return tridiag_ql(d, e, true);
     }
     let pool = stedc_pool();
-    let (nodes, results, root_id) = run_cuppen_tree_below_root::<R, F>(client, d, e, pool);
-    let root = &nodes[root_id];
-    let n1 = root.len / 2;
-    let n2 = root.len - n1;
-    let (d1, q1) = results[root.left].lock().unwrap().take().unwrap();
-    let (d2, q2) = results[root.right].lock().unwrap().take().unwrap();
-    let prep = prepare_cuppen_merge(n1, n2, root.rho, &d1, &q1, &d2, &q2, Some(pool));
-    drop((d1, q1, d2, q2));
-    finish_cuppen_merge_host::<R, F>(prep, Some(client), Some(pool))
+    match run_cuppen_tree::<R, F>(client, d, e, pool) {
+        SubtreeResult::Host { d, q } => (d, q),
+        SubtreeResult::Device { d, q, .. } => {
+            let q_host = download_handle_as_f64::<R, F>(client, q, Some(pool));
+            (d, q_host)
+        }
+    }
 }
 
 /// GPU-resident variant of [`tridiag_stedc`] that leaves the root eigenvector matrix `Q` directly
-/// on device as a [`DenseMatrix<R, F>`], eliminating the root PCIe download/re-upload in [`syevd`].
+/// on device as a [`DenseMatrix<R, F>`], eliminating all intermediate and root PCIe downloads.
 fn tridiag_stedc_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     d: &[f64],
@@ -2219,15 +3353,13 @@ fn tridiag_stedc_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return (vals, DenseMatrix::from_raw_handle(q_h, n, n));
     }
     let pool = stedc_pool();
-    let (nodes, results, root_id) = run_cuppen_tree_below_root::<R, F>(client, d, e, pool);
-    let root = &nodes[root_id];
-    let n1 = root.len / 2;
-    let n2 = root.len - n1;
-    let (d1, q1) = results[root.left].lock().unwrap().take().unwrap();
-    let (d2, q2) = results[root.right].lock().unwrap().take().unwrap();
-    let prep = prepare_cuppen_merge(n1, n2, root.rho, &d1, &q1, &d2, &q2, Some(pool));
-    drop((d1, q1, d2, q2));
-    finish_cuppen_merge_gpu::<R, F>(client, prep, Some(pool))
+    match run_cuppen_tree::<R, F>(client, d, e, pool) {
+        SubtreeResult::Host { d, q } => {
+            let q_h = upload_f64_as_handle::<R, F>(client, &q, Some(pool));
+            (d, DenseMatrix::from_raw_handle(q_h, n, n))
+        }
+        SubtreeResult::Device { d, q, .. } => (d, DenseMatrix::from_raw_handle(q, n, n)),
+    }
 }
 
 /// Compute all eigenvalues (and optionally orthonormal eigenvectors) of a real symmetric `n x n`
@@ -2237,11 +3369,12 @@ fn tridiag_stedc_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// # Algorithm
 /// 1. GPU blocked Householder tridiagonalization (`sytrd`, panel width 32) reducing $A = Q_T T Q_T^T$
-///    using `gemv_submatrix` and `gemm_submatrix`.
+///    using fused multi-column `symv` + panel dot products and symmetric lower-triangle rank-2k
+///    updates (`syr2k`).
 /// 2. Tridiagonal eigensolver in `f64`: implicit QL (`tql1`) for [`EigJob::ValuesOnly`] or small
 ///    `n <= 32`, and bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with Gu–Eisenstat
-///    secular solver and GPU-resident root GEMM assembly for [`EigJob::ValuesAndVectors`].
-/// 3. GPU blocked compact-WY back-transformation (`ormtr`) $Q \leftarrow Q_T Z$.
+///    secular solver and GPU-resident upper-tree merging for [`EigJob::ValuesAndVectors`].
+/// 3. GPU two-level wide (`NB = 64`) blocked compact-WY back-transformation (`ormtr`) $Q \leftarrow Q_T Z$.
 pub fn syevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     job: EigJob,
@@ -2279,7 +3412,7 @@ pub fn syevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // 1. GPU blocked Householder tridiagonalization.
-    let (work, d_dev, e_dev, tau_dev) = sytrd_gpu(client, uplo, a)?;
+    let (work, ld_work, d_dev, e_dev, tau_dev) = sytrd_gpu(client, uplo, a)?;
 
     // 2. Read tridiagonal (d, e) to host (2n scalars) and solve in f64.
     let d_host_f = d_dev.to_vec(client)?;
@@ -2302,8 +3435,9 @@ pub fn syevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let (vals, q_dev) = tridiag_stedc_gpu::<R, F>(client, &d_f64, &e_f64);
 
             // 3. GPU blocked compact-WY back-transformation: Q <- Q_trid * Q.
-            // Reflectors v_j (0 <= j < n - 1) live in work[1..n, 0..n-1] (offset = 1, ld = n)
+            // Reflectors v_j (0 <= j < n - 1) live in work[1..n, 0..n-1] (offset = 1, ld = ld_work)
             // and act on rows 1..n of q_dev (c_base_offset = 1, ld = n).
+            let work_buf = RawBuf::new(work.handle(), work.len());
             let tau_buf = RawBuf::new(tau_dev.handle(), n - 1);
             ormqr_submatrix::<R, F>(
                 client,
@@ -2311,9 +3445,9 @@ pub fn syevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 n - 1,
                 n - 1,
                 n,
-                work.raw_buf(),
+                work_buf,
                 1,
-                n,
+                ld_work,
                 tau_buf,
                 q_dev.raw_buf(),
                 1,

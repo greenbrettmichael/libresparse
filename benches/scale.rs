@@ -361,6 +361,16 @@ fn make_batched_rect<F: BenchFloat>(batch: usize, m: usize, n: usize, seed_off: 
     out
 }
 
+fn should_run(section: usize) -> bool {
+    match std::env::var("SCALE_ONLY") {
+        Ok(val) if !val.trim().is_empty() => val
+            .split(',')
+            .filter_map(|s| s.trim().parse::<usize>().ok())
+            .any(|id| id == section),
+        _ => true,
+    }
+}
+
 fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name: &str) {
     println!("\n======================================================================");
     println!(
@@ -375,6 +385,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
     // ------------------------------------------------------------------------
     // 1. Large Dense BLAS-3 (gemm & syrk at n = 4096, 8192)
     // ------------------------------------------------------------------------
+    if should_run(1) {
     println!("\n[1] Large Dense BLAS-3 (gemm & syrk)");
     for &n in &[4096usize, 8192] {
         let a_h = make_nonsym_dense::<F>(n, n, 11);
@@ -456,10 +467,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             s_gf
         );
     }
+    }
 
     // ------------------------------------------------------------------------
     // 2. Large Dense Direct Factorizations: Cholesky (potrf/potrs) & LU (getrf/getrs)
     // ------------------------------------------------------------------------
+    if should_run(2) {
     println!("\n[2] Large Dense Direct Solvers (potrf/potrs & getrf/getrs, nrhs=64)");
     cleanup_pool(client);
     for &n in &[4096usize, 8192] {
@@ -560,10 +573,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             );
         }
     }
+    }
 
     // ------------------------------------------------------------------------
     // 3. Large Dense Householder QR (geqrf)
     // ------------------------------------------------------------------------
+    if should_run(3) {
     cleanup_pool(client);
     println!("\n[3] Large Dense Householder QR (geqrf)");
     for &(m, n) in &[(4096usize, 4096usize), (8192, 2048)] {
@@ -593,10 +608,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             flops / s / 1e9
         );
     }
+    }
 
     // ------------------------------------------------------------------------
     // 4. Large Dense Spectral Decompositions (syevd & gesvd)
     // ------------------------------------------------------------------------
+    if should_run(4) {
     cleanup_pool(client);
     println!("\n[4] Large Dense Spectral Decompositions (syevd & gesvd)");
     {
@@ -630,10 +647,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         }
         println!("  gesvd {m:4}x{n:<4} (Thin)          : {:8.3} ms", median_secs(times) * 1e3);
     }
+    }
 
     // ------------------------------------------------------------------------
     // 5. Out-of-L2 Large Sparse SpMV (CSR i32, CSR i64, BSR b=3/6)
     // ------------------------------------------------------------------------
+    if should_run(5) {
     cleanup_pool(client);
     println!("\n[5] Out-of-L2 Large Sparse SpMV (CSR i32 / i64 & BSR)");
     {
@@ -839,10 +858,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         drop((bsr, x, y));
         cleanup_pool(client);
     }
+    }
 
     // ------------------------------------------------------------------------
     // 6. Large Sparse SpMM, GeAM & SpGEMM
     // ------------------------------------------------------------------------
+    if should_run(6) {
     cleanup_pool(client);
     println!("\n[6] Large Sparse SpMM, GeAM & SpGEMM");
     {
@@ -972,10 +993,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             median_secs(t_plan) * 1e3
         );
     }
+    }
 
     // ------------------------------------------------------------------------
     // 7. Large Strided-Batched Dense (Bundle Adjustment Scale)
     // ------------------------------------------------------------------------
+    if should_run(7) {
     cleanup_pool(client);
     println!("\n[7] Large Strided-Batched Dense (gemm, potrf, potrs)");
     for &(batch, n) in &[(65_536usize, 6usize), (32_768, 9), (4_096, 32)] {
@@ -1056,10 +1079,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             ps * 1e3
         );
     }
+    }
 
     // ------------------------------------------------------------------------
     // 8. Large Sparse Direct SPD Cholesky (AMD vs NestedDissection)
     // ------------------------------------------------------------------------
+    if should_run(8) {
     println!("\n[8] Large Sparse Direct SPD Cholesky (AMD vs NestedDissection)");
     for &(label, kind, g) in &[
         ("2D 500x500", 2usize, 500usize),
@@ -1111,10 +1136,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             );
         }
     }
+    }
 
     // ------------------------------------------------------------------------
     // 9. Large Sparse Indefinite L D L^T (SparseLdlt)
     // ------------------------------------------------------------------------
+    if should_run(9) {
     println!("\n[9] Large Sparse Indefinite L D L^T (SparseLdlt)");
     for &(label, kind, g, shift) in &[
         ("2D Helmholtz 200^2", 2usize, 200usize, -0.8f64),
@@ -1165,10 +1192,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             median_secs(t_slv) * 1e3
         );
     }
+    }
 
     // ------------------------------------------------------------------------
     // 10. Large Iterative Solvers (Jacobi-PCG 1000^2 & IC(0)-PCG 400^2)
     // ------------------------------------------------------------------------
+    if should_run(10) {
     println!("\n[10] Large Iterative Solvers (Jacobi-PCG 1000^2 & IC(0)-PCG 400^2)");
     {
         let (n, rp, ci, vals) = build_poisson_2d::<F>(1000, 1e-3);
@@ -1246,10 +1275,14 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         );
     }
     cleanup_pool(client);
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
 fn run_mixed_precision<R: Runtime>(client: &ComputeClient<R>, backend_name: &str) {
+    if !should_run(11) {
+        return;
+    }
     println!("\n[11] Large Mixed-Precision Iterative Refinement (f32 factor + f64 refine, {backend_name})");
     let cfg = RefinementConfig::default();
 
