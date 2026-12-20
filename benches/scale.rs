@@ -1143,9 +1143,10 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
     // ------------------------------------------------------------------------
     if should_run(9) {
     println!("\n[9] Large Sparse Indefinite L D L^T (SparseLdlt)");
-    for &(label, kind, g, shift) in &[
-        ("2D Helmholtz 200^2", 2usize, 200usize, -0.8f64),
-        ("3D Indefinite 24^3", 3, 24, -1.0),
+    for &(label, kind, g, shift, use_nd, ord_name) in &[
+        ("2D Helmholtz 200^2", 2usize, 200usize, -0.8f64, false, "AMD"),
+        ("2D Helmholtz 200^2", 2usize, 200usize, -0.8f64, true, "ND "),
+        ("3D Indefinite 24^3", 3, 24, -1.0, true, "ND "),
     ] {
         let (n, rp, ci, vals) = if kind == 2 {
             build_poisson_2d::<F>(g, shift)
@@ -1157,11 +1158,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let b = DeviceVec::from_slice(client, &b_h);
         let mut x = DeviceVec::<R, F>::zeros(client, n);
 
-        let ord = if kind == 3 {
+        let ord = if use_nd {
             Ordering::NestedDissection
         } else {
             Ordering::Amd
         };
+
         let t_an = Instant::now();
         let mut solver = SparseLdlt::<R, F>::analyze(client, n, &rp, &ci, ord).unwrap();
         let an_ms = t_an.elapsed().as_secs_f64() * 1e3;
@@ -1185,7 +1187,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             t_slv.push(t0.elapsed().as_secs_f64());
         }
         println!(
-            "  {label:18} (n={n:5}, nnz_l={nnz_l:7}, +{:5}/-{:4}): analyze={an_ms:6.1} ms, fac={:7.2} ms, solve={:5.2} ms",
+            "  {label:18} [{ord_name}] (n={n:5}, nnz_l={nnz_l:7}, +{:5}/-{:4}): analyze={an_ms:6.1} ms, fac={:7.2} ms, solve={:5.2} ms",
             inertia.positive,
             inertia.negative,
             median_secs(t_fac) * 1e3,

@@ -23,7 +23,6 @@ use cubecl::server::Handle;
 
 use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv_submatrix;
-use crate::blas3::gemm_submatrix;
 use crate::dense::{DenseMatrix, Diag, RawBuf, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::symbolic::{Ordering, SupernodeConfig, SymbolicCholesky};
@@ -35,9 +34,13 @@ const BK_MEDIUM_MAX_COLS: usize = 160;
 const BK_MEDIUM_THREADS: usize = 256;
 const BK_MEDIUM_NB: usize = 8;
 const BK_MEDIUM_PANEL_COLS: usize = BK_MEDIUM_NB + 1; // 8-col mini-panel + 1 optional 2x2 straddle col
-const BK_PANEL_NB: usize = 32;
-const BK_PANEL_COLS: usize = BK_PANEL_NB + 2; // 0..32 panel + col 32 straddle 2x2 + col 33 scratch col_r
+const BK_PANEL_NB_F64: usize = 16;
+const BK_PANEL_NB_F32: usize = 32;
 const SCHUR_HALF_SMEM: usize = 16 * SMALL_SMEM_STRIDE; // 528 elements (32 x 16 padded)
+const SCHUR64_TILE: usize = 64;
+const SCHUR64_STRIDE: usize = SCHUR64_TILE + 1;
+const SCHUR64_K: usize = 8;
+const SCHUR64_SMEM: usize = SCHUR64_K * SCHUR64_STRIDE; // 520 elements (64 x 8 padded, 8.3 KB total in f64)
 const BATCHED_SCHUR_MAX_MOFF: usize = 384;
 const SMALL_CB_MOFF: usize = 64;
 const SOLVE_TRSV_MAX_COLS: usize = 512;
@@ -410,6 +413,7 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
     let mut s_d_type = SharedMemory::<u32>::new(SMALL_SNODE_COLS);
     // Scratch scalars for pivot decision: [0]=step_mode (1=1x1, 2=2x2, 0=zero), [1]=swap_a, [2]=swap_b, [3]=pos, [4]=neg, [5]=zero
     let mut s_ctrl = SharedMemory::<u32>::new(6usize);
+    let mut s_inv_d = SharedMemory::<F>::new(1usize);
 
     if tid < k {
         s_perm[tid] = tid as u32;
@@ -429,9 +433,11 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
 
     let mut j = 0usize;
     while j < k {
-        // Thread 0 chooses 1x1 or 2x2 Bunch-Kaufman pivot inside the <= 32x32 SMEM block.
+        // Thread 0 chooses 1x1 or 2x2 Bunch-Kaufman pivot inside the <= 32x32 SMEM block
+        // and pre-inverts 1/d or 1/det once for all 32 threads.
         if tid == 0 {
-            let ajj = F::abs(sm[j * SMALL_SMEM_STRIDE + j]);
+            let d_jj = sm[j * SMALL_SMEM_STRIDE + j];
+            let ajj = F::abs(d_jj);
             let mut omega1 = F::new(0.0);
             let mut r = j;
             let mut i = j + 1;
@@ -457,9 +463,11 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
                 s_ctrl[0] = 1u32;
                 s_ctrl[1] = j as u32;
                 s_ctrl[2] = j as u32;
+                s_inv_d[0] = F::new(1.0) / d_jj;
             } else {
                 // Scan row/col r for largest off-diagonal entry omega_r.
-                let arr = F::abs(sm[r * SMALL_SMEM_STRIDE + r]);
+                let d_rr = sm[r * SMALL_SMEM_STRIDE + r];
+                let arr = F::abs(d_rr);
                 let mut omega_r = F::new(0.0);
                 let mut ii = j;
                 while ii < k {
@@ -481,11 +489,14 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
                     s_ctrl[0] = 1u32;
                     s_ctrl[1] = j as u32;
                     s_ctrl[2] = r as u32;
+                    s_inv_d[0] = F::new(1.0) / d_rr;
                 } else {
                     // 2x2 pivot on (j, r) -> swap (j+1, r).
+                    let b_jr = sm[j * SMALL_SMEM_STRIDE + r];
                     s_ctrl[0] = 2u32;
                     s_ctrl[1] = (j + 1) as u32;
                     s_ctrl[2] = r as u32;
+                    s_inv_d[0] = F::new(1.0) / (d_jj * d_rr - b_jr * b_jr);
                 }
             }
         }
@@ -532,6 +543,7 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
             j += 1;
         } else if mode == 1u32 {
             let d = sm[j * SMALL_SMEM_STRIDE + j];
+            let inv_d = s_inv_d[0];
             if tid == 0 {
                 s_d_diag[j] = d;
                 s_d_sub[j] = F::new(0.0);
@@ -545,8 +557,7 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
             }
             if tid > j && tid < k {
                 let w_i = sm[j * SMALL_SMEM_STRIDE + tid];
-                let l_i = w_i / d;
-                sm[j * SMALL_SMEM_STRIDE + tid] = l_i;
+                sm[j * SMALL_SMEM_STRIDE + tid] = w_i * inv_d;
             }
             sync_cube();
 
@@ -570,6 +581,7 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
             let b = sm[j * SMALL_SMEM_STRIDE + (j + 1)];
             let c_val = sm[(j + 1) * SMALL_SMEM_STRIDE + (j + 1)];
             let det = a * c_val - b * b;
+            let inv_det = s_inv_d[0];
 
             if tid == 0 {
                 s_d_diag[j] = a;
@@ -602,7 +614,6 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
                 sm[(j + 1) * SMALL_SMEM_STRIDE + (j + 1)] = F::new(1.0);
             }
 
-            let inv_det = F::new(1.0) / det;
             if tid > j + 1 && tid < k {
                 let w0 = sm[j * SMALL_SMEM_STRIDE + tid];
                 let w1 = sm[(j + 1) * SMALL_SMEM_STRIDE + tid];
@@ -767,6 +778,8 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
     let mut s_max_idx = SharedMemory::<u32>::new(red_len);
     // [0]=mode, [1]=sw_a, [2]=sw_b, [3]=pos, [4]=neg, [5]=zero, [6]=need_r
     let mut s_ctrl = SharedMemory::<u32>::new(7usize);
+    let mut s_diag = SharedMemory::<F>::new(1usize);
+    let mut s_inv_d = SharedMemory::<F>::new(1usize);
 
     if tid < k {
         p_meta[(col_start + tid) * 2 + 1] = tid as u32;
@@ -788,25 +801,12 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
         while c < jb {
             let j = j0 + c;
 
-            // 1a. Compute row j of W_panel = L_panel * D_panel into s_wrow[0..c].
-            if c > 0 && tid < c {
-                let dt = s_dt[tid];
-                let lj = s_l[tid * BK_MEDIUM_MAX_COLS + j];
-                let wv = if dt == 1u32 {
-                    lj * s_da[tid]
-                } else if dt == 2u32 {
-                    lj * s_da[tid] + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + j] * s_db[tid]
-                } else if dt == 3u32 {
-                    s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + j] * s_db[tid - 1] + lj * s_da[tid]
-                } else {
-                    F::new(0.0)
-                };
-                s_wrow[tid] = wv;
-            }
-            sync_cube();
-
-            // Compute updated column j into s_wcur[j..k] (k <= 160 <= 256 -> 1 iteration!).
+            // 1a+1b fused: compute updated column j into s_wcur[j..k] (k <= 160 < 256)
+            // and immediately run max-abs search for (omega1, r) with zero intermediate barrier.
+            // Invariant: for c > 0, s_wrow[0..c] was already preloaded before the prior sync_cube().
             let i_cur = j + tid;
+            let mut best_v = F::new(-1.0);
+            let mut best_r = k as u32;
             if i_cur < k {
                 let mut val = l_values[val_off + i_cur + j * nrows];
                 let mut p = 0usize;
@@ -815,18 +815,20 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                     p += 1;
                 }
                 s_wcur[i_cur] = val;
+                if tid == 0 {
+                    s_diag[0] = val;
+                    s_inv_d[0] = if F::abs(val) > zero_tol {
+                        F::new(1.0) / val
+                    } else {
+                        F::new(0.0)
+                    };
+                } else {
+                    best_v = F::abs(val);
+                    best_r = i_cur as u32;
+                }
             }
-            sync_cube();
 
-            // 1b. Parallel max-abs search for (omega1, r) in s_wcur[j+1..k].
-            let i_srch = j + 1 + tid;
-            let best_v = if i_srch < k {
-                F::abs(s_wcur[i_srch])
-            } else {
-                F::new(-1.0)
-            };
-            let best_r = if i_srch < k { i_srch as u32 } else { k as u32 };
-
+            let mut handled_fast = false;
             if comptime!(use_plane) {
                 let wmax = plane_max(best_v);
                 let cand = if best_v == wmax { best_r } else { k as u32 };
@@ -836,29 +838,75 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                     s_max_idx[warp] = widx;
                 }
                 sync_cube();
-                if tid == 0 {
-                    let mut mv = s_max_val[0];
-                    let mut mi = s_max_idx[0];
-                    #[unroll]
-                    for w in 1usize..8usize {
-                        let wv = s_max_val[w];
-                        let wi = s_max_idx[w];
-                        if wv > mv || (wv == mv && wi < mi) {
-                            mv = wv;
-                            mi = wi;
+
+                // All 256 threads independently reduce the 8 warp winners -> zero s_ctrl barrier!
+                let mut mv = s_max_val[0];
+                let mut mi = s_max_idx[0];
+                let mut w = 1usize;
+                while w < 8usize {
+                    let wv = s_max_val[w];
+                    let wi = s_max_idx[w];
+                    if wv > mv || (wv == mv && wi < mi) {
+                        mv = wv;
+                        mi = wi;
+                    }
+                    w += 1;
+                }
+                let d0 = s_diag[0];
+                let ajj = F::abs(d0);
+                let omega1 = if j + 1 < k { mv } else { F::new(0.0) };
+                let r_idx = if j + 1 < k { mi } else { j as u32 };
+                let max_col = if omega1 > ajj { omega1 } else { ajj };
+
+                if max_col > zero_tol && ajj >= alpha * omega1 && ajj > zero_tol {
+                    // 95%+ fast path: 1x1 unswapped diagonal pivot (2 barriers total, 1 div).
+                    handled_fast = true;
+                    let inv_d = s_inv_d[0];
+                    if tid == 0 {
+                        let gcol = col_start + j;
+                        d_data[gcol * 2] = d0;
+                        d_data[gcol * 2 + 1] = F::new(0.0);
+                        p_meta[gcol * 2] = 1u32;
+                        s_da[c] = d0;
+                        s_db[c] = F::new(0.0);
+                        s_dt[c] = 1u32;
+                        if d0 > F::new(0.0) {
+                            s_ctrl[3] += 1u32;
+                        } else {
+                            s_ctrl[4] += 1u32;
+                        }
+                        l_values[val_off + j + j * nrows] = F::new(1.0);
+                    } else if i_cur < k {
+                        let lv = s_wcur[i_cur] * inv_d;
+                        l_values[val_off + i_cur + j * nrows] = lv;
+                        s_l[c * BK_MEDIUM_MAX_COLS + i_cur] = lv;
+                    }
+                    // Preload s_wrow[0..c+1] for next column j+1 before the single end-of-step barrier.
+                    if c + 1 < jb {
+                        let next_j = j + 1;
+                        if tid < c {
+                            let dt = s_dt[tid];
+                            let lj = s_l[tid * BK_MEDIUM_MAX_COLS + next_j];
+                            let wv = if dt == 1u32 {
+                                lj * s_da[tid]
+                            } else if dt == 2u32 {
+                                lj * s_da[tid] + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid]
+                            } else if dt == 3u32 {
+                                s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid - 1] + lj * s_da[tid]
+                            } else {
+                                F::new(0.0)
+                            };
+                            s_wrow[tid] = wv;
+                        }
+                        if tid == c {
+                            s_wrow[c] = s_wcur[next_j];
                         }
                     }
-                    let ajj = F::abs(s_wcur[j]);
-                    let omega1 = if j + 1 < k { mv } else { F::new(0.0) };
-                    let r_idx = if j + 1 < k { mi } else { j as u32 };
-                    let max_col = if omega1 > ajj { omega1 } else { ajj };
+                    sync_cube();
+                    c += 1;
+                } else if tid == 0 {
                     if max_col <= zero_tol {
                         s_ctrl[0] = 0u32;
-                        s_ctrl[1] = j as u32;
-                        s_ctrl[2] = j as u32;
-                        s_ctrl[6] = 0u32;
-                    } else if ajj >= alpha * omega1 && ajj > zero_tol {
-                        s_ctrl[0] = 1u32;
                         s_ctrl[1] = j as u32;
                         s_ctrl[2] = j as u32;
                         s_ctrl[6] = 0u32;
@@ -867,7 +915,9 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                         s_ctrl[6] = 1u32;
                     }
                 }
-                sync_cube();
+                if !handled_fast {
+                    sync_cube();
+                }
             } else {
                 s_max_val[tid] = best_v;
                 s_max_idx[tid] = best_r;
@@ -911,302 +961,376 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                 sync_cube();
             }
 
-            // 1c. If needed, compute updated column r into s_walt[j..k] and find omega_r.
-            if s_ctrl[6] == 1u32 {
-                let r = s_ctrl[2] as usize;
-                if c > 0 && tid < c {
-                    let dt = s_dt[tid];
-                    let lr = s_l[tid * BK_MEDIUM_MAX_COLS + r];
-                    let wv = if dt == 1u32 {
-                        lr * s_da[tid]
-                    } else if dt == 2u32 {
-                        lr * s_da[tid] + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + r] * s_db[tid]
-                    } else if dt == 3u32 {
-                        s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + r] * s_db[tid - 1] + lr * s_da[tid]
-                    } else {
-                        F::new(0.0)
-                    };
-                    s_wrow[tid] = wv;
-                }
-                sync_cube();
-
-                let ii = j + tid;
-                let mut best_vr = F::new(0.0);
-                if ii < k {
-                    let mut val = if ii >= r {
-                        l_values[val_off + ii + r * nrows]
-                    } else {
-                        l_values[val_off + r + ii * nrows]
-                    };
-                    let mut p = 0usize;
-                    while p < c {
-                        val -= s_l[p * BK_MEDIUM_MAX_COLS + ii] * s_wrow[p];
-                        p += 1;
-                    }
-                    s_walt[ii] = val;
-                    if ii != r {
-                        best_vr = F::abs(val);
-                    }
-                }
-
-                if comptime!(use_plane) {
-                    let wmax = plane_max(best_vr);
-                    if lane == 0 {
-                        s_max_val[warp] = wmax;
-                    }
-                    sync_cube();
-                    if tid == 0 {
-                        let mut omega_r = s_max_val[0];
-                        #[unroll]
-                        for w in 1usize..8usize {
-                            let wv = s_max_val[w];
-                            if wv > omega_r {
-                                omega_r = wv;
-                            }
-                        }
-                        let arr = F::abs(s_walt[r]);
-                        if arr >= alpha * omega_r && arr > zero_tol {
-                            s_ctrl[0] = 1u32;
-                            s_ctrl[1] = j as u32;
-                            s_ctrl[2] = r as u32;
+            if !handled_fast {
+                // 1c. If needed, compute updated column r into s_walt[j..k] and find omega_r.
+                if s_ctrl[6] == 1u32 {
+                    let r = s_ctrl[2] as usize;
+                    if c > 0 && tid < c {
+                        let dt = s_dt[tid];
+                        let lr = s_l[tid * BK_MEDIUM_MAX_COLS + r];
+                        let wv = if dt == 1u32 {
+                            lr * s_da[tid]
+                        } else if dt == 2u32 {
+                            lr * s_da[tid] + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + r] * s_db[tid]
+                        } else if dt == 3u32 {
+                            s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + r] * s_db[tid - 1] + lr * s_da[tid]
                         } else {
-                            s_ctrl[0] = 2u32;
-                            s_ctrl[1] = (j + 1) as u32;
-                            s_ctrl[2] = r as u32;
-                        }
+                            F::new(0.0)
+                        };
+                        s_wrow[tid] = wv;
                     }
                     sync_cube();
-                } else {
-                    s_max_val[tid] = best_vr;
-                    sync_cube();
 
-                    let mut s2 = nthreads >> 1;
-                    while s2 > 0 {
-                        if tid < s2 {
-                            let va = s_max_val[tid];
-                            let vb = s_max_val[tid + s2];
-                            if vb > va {
-                                s_max_val[tid] = vb;
+                    let ii = j + tid;
+                    let mut best_vr = F::new(0.0);
+                    if ii < k {
+                        let mut val_r = if ii >= r {
+                            l_values[val_off + ii + r * nrows]
+                        } else {
+                            l_values[val_off + r + ii * nrows]
+                        };
+                        let mut p = 0usize;
+                        while p < c {
+                            val_r -= s_l[p * BK_MEDIUM_MAX_COLS + ii] * s_wrow[p];
+                            p += 1;
+                        }
+                        s_walt[ii] = val_r;
+                        if ii != r {
+                            best_vr = F::abs(val_r);
+                        }
+                    }
+
+                    if comptime!(use_plane) {
+                        let wmax = plane_max(best_vr);
+                        if lane == 0 {
+                            s_max_val[warp] = wmax;
+                        }
+                        sync_cube();
+                        if tid == 0 {
+                            let mut omega_r = s_max_val[0];
+                            #[unroll]
+                            for w in 1usize..8usize {
+                                let wv = s_max_val[w];
+                                if wv > omega_r {
+                                    omega_r = wv;
+                                }
+                            }
+                            let d_rr = s_walt[r];
+                            let arr = F::abs(d_rr);
+                            if arr >= alpha * omega_r && arr > zero_tol {
+                                s_ctrl[0] = 1u32;
+                                s_ctrl[1] = j as u32;
+                                s_ctrl[2] = r as u32;
+                                s_inv_d[0] = F::new(1.0) / d_rr;
+                            } else {
+                                let a_jj = s_wcur[j];
+                                let b_jr = s_wcur[r];
+                                s_ctrl[0] = 2u32;
+                                s_ctrl[1] = (j + 1) as u32;
+                                s_ctrl[2] = r as u32;
+                                s_inv_d[0] = F::new(1.0) / (a_jj * d_rr - b_jr * b_jr);
                             }
                         }
                         sync_cube();
-                        s2 >>= 1;
-                    }
-                    if tid == 0 {
-                        let arr = F::abs(s_walt[r]);
-                        let omega_r = s_max_val[0];
-                        if arr >= alpha * omega_r && arr > zero_tol {
-                            s_ctrl[0] = 1u32;
-                            s_ctrl[1] = j as u32;
-                            s_ctrl[2] = r as u32;
-                        } else {
-                            s_ctrl[0] = 2u32;
-                            s_ctrl[1] = (j + 1) as u32;
-                            s_ctrl[2] = r as u32;
+                    } else {
+                        s_max_val[tid] = best_vr;
+                        sync_cube();
+
+                        let mut s2 = nthreads >> 1;
+                        while s2 > 0 {
+                            if tid < s2 {
+                                let va = s_max_val[tid];
+                                let vb = s_max_val[tid + s2];
+                                if vb > va {
+                                    s_max_val[tid] = vb;
+                                }
+                            }
+                            sync_cube();
+                            s2 >>= 1;
                         }
+                        if tid == 0 {
+                            let d_rr = s_walt[r];
+                            let arr = F::abs(d_rr);
+                            let omega_r = s_max_val[0];
+                            if arr >= alpha * omega_r && arr > zero_tol {
+                                s_ctrl[0] = 1u32;
+                                s_ctrl[1] = j as u32;
+                                s_ctrl[2] = r as u32;
+                                s_inv_d[0] = F::new(1.0) / d_rr;
+                            } else {
+                                let a_jj = s_wcur[j];
+                                let b_jr = s_wcur[r];
+                                s_ctrl[0] = 2u32;
+                                s_ctrl[1] = (j + 1) as u32;
+                                s_ctrl[2] = r as u32;
+                                s_inv_d[0] = F::new(1.0) / (a_jj * d_rr - b_jr * b_jr);
+                            }
+                        }
+                        sync_cube();
+                    }
+                }
+
+                let mode = s_ctrl[0];
+                let sw_a = s_ctrl[1] as usize;
+                let sw_b = s_ctrl[2] as usize;
+
+                // 1d. Symmetric swap (sw_a, sw_b) in l_values, s_l[0..c], and s_wcur (if mode == 2).
+                if sw_a != sw_b {
+                    global_sym_swap(
+                        l_values, p_meta, val_off, nrows, col_start, sw_a, sw_b, k, tid, nthreads,
+                    );
+                    if tid < c {
+                        let lo = tid * BK_MEDIUM_MAX_COLS;
+                        let la = s_l[lo + sw_a];
+                        let lb = s_l[lo + sw_b];
+                        s_l[lo + sw_a] = lb;
+                        s_l[lo + sw_b] = la;
+                    }
+                    if mode == 2u32 && tid == 0 {
+                        let wa = s_wcur[sw_a];
+                        let wb = s_wcur[sw_b];
+                        s_wcur[sw_a] = wb;
+                        s_wcur[sw_b] = wa;
                     }
                     sync_cube();
                 }
-            }
 
-            let mode = s_ctrl[0];
-            let sw_a = s_ctrl[1] as usize;
-            let sw_b = s_ctrl[2] as usize;
-
-            // 1d. Symmetric swap (sw_a, sw_b) in l_values, s_l[0..c], and s_wcur (if mode == 2).
-            if sw_a != sw_b {
-                global_sym_swap(
-                    l_values, p_meta, val_off, nrows, col_start, sw_a, sw_b, k, tid, nthreads,
-                );
-                if tid < c {
-                    let lo = tid * BK_MEDIUM_MAX_COLS;
-                    let la = s_l[lo + sw_a];
-                    let lb = s_l[lo + sw_b];
-                    s_l[lo + sw_a] = lb;
-                    s_l[lo + sw_b] = la;
-                }
-                if mode == 2u32 && tid == 0 {
-                    let wa = s_wcur[sw_a];
-                    let wb = s_wcur[sw_b];
-                    s_wcur[sw_a] = wb;
-                    s_wcur[sw_b] = wa;
-                }
-                sync_cube();
-            }
-
-            if mode == 0u32 {
-                if tid == 0 {
-                    let diag_orig = s_wcur[j];
-                    let gcol = col_start + j;
-                    if static_reg > F::new(0.0) {
-                        let reg = if diag_orig < F::new(0.0) {
-                            F::new(0.0) - static_reg
+                if mode == 0u32 {
+                    if tid == 0 {
+                        let diag_orig = s_wcur[j];
+                        let gcol = col_start + j;
+                        if static_reg > F::new(0.0) {
+                            let reg = if diag_orig < F::new(0.0) {
+                                F::new(0.0) - static_reg
+                            } else {
+                                static_reg
+                            };
+                            d_data[gcol * 2] = reg;
+                            d_data[gcol * 2 + 1] = F::new(0.0);
+                            p_meta[gcol * 2] = 1u32;
+                            s_da[c] = reg;
+                            s_db[c] = F::new(0.0);
+                            s_dt[c] = 1u32;
+                            if reg > F::new(0.0) {
+                                s_ctrl[3] += 1u32;
+                            } else {
+                                s_ctrl[4] += 1u32;
+                            }
                         } else {
-                            static_reg
-                        };
-                        d_data[gcol * 2] = reg;
+                            d_data[gcol * 2] = F::new(0.0);
+                            d_data[gcol * 2 + 1] = F::new(0.0);
+                            p_meta[gcol * 2] = 0u32;
+                            s_da[c] = F::new(0.0);
+                            s_db[c] = F::new(0.0);
+                            s_dt[c] = 0u32;
+                            s_ctrl[5] += 1u32;
+                        }
+                        l_values[val_off + j + j * nrows] = F::new(1.0);
+                    }
+                    let r0 = j + 1 + tid;
+                    if r0 < k {
+                        l_values[val_off + r0 + j * nrows] = F::new(0.0);
+                        s_l[c * BK_MEDIUM_MAX_COLS + r0] = F::new(0.0);
+                    }
+                    sync_cube();
+                    c += 1;
+                } else if mode == 1u32 {
+                    let d = if sw_a != sw_b { s_walt[sw_b] } else { s_wcur[j] };
+                    let inv_d = s_inv_d[0];
+                    if tid == 0 {
+                        let gcol = col_start + j;
+                        d_data[gcol * 2] = d;
                         d_data[gcol * 2 + 1] = F::new(0.0);
                         p_meta[gcol * 2] = 1u32;
-                        s_da[c] = reg;
+                        s_da[c] = d;
                         s_db[c] = F::new(0.0);
                         s_dt[c] = 1u32;
-                        if reg > F::new(0.0) {
+                        if d > F::new(0.0) {
                             s_ctrl[3] += 1u32;
                         } else {
                             s_ctrl[4] += 1u32;
                         }
-                    } else {
-                        d_data[gcol * 2] = F::new(0.0);
-                        d_data[gcol * 2 + 1] = F::new(0.0);
-                        p_meta[gcol * 2] = 0u32;
-                        s_da[c] = F::new(0.0);
-                        s_db[c] = F::new(0.0);
-                        s_dt[c] = 0u32;
-                        s_ctrl[5] += 1u32;
+                        l_values[val_off + j + j * nrows] = F::new(1.0);
                     }
-                    l_values[val_off + j + j * nrows] = F::new(1.0);
-                }
-                let r0 = j + 1 + tid;
-                if r0 < k {
-                    l_values[val_off + r0 + j * nrows] = F::new(0.0);
-                    s_l[c * BK_MEDIUM_MAX_COLS + r0] = F::new(0.0);
-                }
-                sync_cube();
-                c += 1;
-            } else if mode == 1u32 {
-                let d = if sw_a != sw_b { s_walt[sw_b] } else { s_wcur[j] };
-                let inv_d = F::new(1.0) / d;
-                if tid == 0 {
-                    let gcol = col_start + j;
-                    d_data[gcol * 2] = d;
-                    d_data[gcol * 2 + 1] = F::new(0.0);
-                    p_meta[gcol * 2] = 1u32;
-                    s_da[c] = d;
-                    s_db[c] = F::new(0.0);
-                    s_dt[c] = 1u32;
-                    if d > F::new(0.0) {
-                        s_ctrl[3] += 1u32;
-                    } else {
-                        s_ctrl[4] += 1u32;
-                    }
-                    l_values[val_off + j + j * nrows] = F::new(1.0);
-                }
-                let ri = j + 1 + tid;
-                if ri < k {
-                    let wv = if sw_a != sw_b {
-                        if ri == sw_b { s_walt[j] } else { s_walt[ri] }
-                    } else {
-                        s_wcur[ri]
-                    };
-                    let lv = wv * inv_d;
-                    l_values[val_off + ri + j * nrows] = lv;
-                    s_l[c * BK_MEDIUM_MAX_COLS + ri] = lv;
-                }
-                sync_cube();
-                c += 1;
-            } else {
-                // 2x2 pivot on (j, j+1).
-                let a = s_wcur[j];
-                let b = s_wcur[j + 1];
-                let c_val = s_walt[sw_b];
-                let det = a * c_val - b * b;
-                let inv_det = F::new(1.0) / det;
-
-                if tid == 0 {
-                    let g0 = col_start + j;
-                    let g1 = col_start + j + 1;
-                    d_data[g0 * 2] = a;
-                    d_data[g0 * 2 + 1] = b;
-                    p_meta[g0 * 2] = 2u32;
-                    d_data[g1 * 2] = c_val;
-                    d_data[g1 * 2 + 1] = b;
-                    p_meta[g1 * 2] = 3u32;
-                    s_da[c] = a;
-                    s_db[c] = b;
-                    s_dt[c] = 2u32;
-                    s_da[c + 1] = c_val;
-                    s_db[c + 1] = b;
-                    s_dt[c + 1] = 3u32;
-                    if det < F::new(0.0) {
-                        s_ctrl[3] += 1u32;
-                        s_ctrl[4] += 1u32;
-                    } else if det > F::new(0.0) {
-                        if a + c_val > F::new(0.0) {
-                            s_ctrl[3] += 2u32;
+                    let ri = j + 1 + tid;
+                    if ri < k {
+                        let wv = if sw_a != sw_b {
+                            if ri == sw_b { s_walt[j] } else { s_walt[ri] }
                         } else {
-                            s_ctrl[4] += 2u32;
-                        }
-                    } else if a + c_val > F::new(0.0) {
-                        s_ctrl[3] += 1u32;
-                        s_ctrl[5] += 1u32;
-                    } else if a + c_val < F::new(0.0) {
-                        s_ctrl[4] += 1u32;
-                        s_ctrl[5] += 1u32;
-                    } else {
-                        s_ctrl[5] += 2u32;
+                            s_wcur[ri]
+                        };
+                        let lv = wv * inv_d;
+                        l_values[val_off + ri + j * nrows] = lv;
+                        s_l[c * BK_MEDIUM_MAX_COLS + ri] = lv;
                     }
-                    l_values[val_off + j + j * nrows] = F::new(1.0);
-                    l_values[val_off + (j + 1) + j * nrows] = F::new(0.0);
-                    l_values[val_off + (j + 1) + (j + 1) * nrows] = F::new(1.0);
-                    s_l[c * BK_MEDIUM_MAX_COLS + (j + 1)] = F::new(0.0);
+                    sync_cube();
+                    c += 1;
+                } else {
+                    // 2x2 pivot on (j, j+1).
+                    let a = s_wcur[j];
+                    let b = s_wcur[j + 1];
+                    let c_val = s_walt[sw_b];
+                    let det = a * c_val - b * b;
+                    let inv_det = s_inv_d[0];
+
+                    if tid == 0 {
+                        let g0 = col_start + j;
+                        let g1 = col_start + j + 1;
+                        d_data[g0 * 2] = a;
+                        d_data[g0 * 2 + 1] = b;
+                        p_meta[g0 * 2] = 2u32;
+                        d_data[g1 * 2] = c_val;
+                        d_data[g1 * 2 + 1] = b;
+                        p_meta[g1 * 2] = 3u32;
+                        s_da[c] = a;
+                        s_db[c] = b;
+                        s_dt[c] = 2u32;
+                        s_da[c + 1] = c_val;
+                        s_db[c + 1] = b;
+                        s_dt[c + 1] = 3u32;
+                        if det < F::new(0.0) {
+                            s_ctrl[3] += 1u32;
+                            s_ctrl[4] += 1u32;
+                        } else if det > F::new(0.0) {
+                            if a + c_val > F::new(0.0) {
+                                s_ctrl[3] += 2u32;
+                            } else {
+                                s_ctrl[4] += 2u32;
+                            }
+                        } else if a + c_val > F::new(0.0) {
+                            s_ctrl[3] += 1u32;
+                            s_ctrl[5] += 1u32;
+                        } else if a + c_val < F::new(0.0) {
+                            s_ctrl[4] += 1u32;
+                            s_ctrl[5] += 1u32;
+                        } else {
+                            s_ctrl[5] += 2u32;
+                        }
+                        l_values[val_off + j + j * nrows] = F::new(1.0);
+                        l_values[val_off + (j + 1) + j * nrows] = F::new(0.0);
+                        l_values[val_off + (j + 1) + (j + 1) * nrows] = F::new(1.0);
+                        s_l[c * BK_MEDIUM_MAX_COLS + (j + 1)] = F::new(0.0);
+                    }
+
+                    let r2 = j + 2 + tid;
+                    if r2 < k {
+                        let w0 = s_wcur[r2];
+                        let w1 = if r2 == sw_b { s_walt[j + 1] } else { s_walt[r2] };
+                        let l0 = (c_val * w0 - b * w1) * inv_det;
+                        let l1 = (a * w1 - b * w0) * inv_det;
+                        l_values[val_off + r2 + j * nrows] = l0;
+                        l_values[val_off + r2 + (j + 1) * nrows] = l1;
+                        s_l[c * BK_MEDIUM_MAX_COLS + r2] = l0;
+                        s_l[(c + 1) * BK_MEDIUM_MAX_COLS + r2] = l1;
+                    }
+                    sync_cube();
+                    c += 2;
                 }
 
-                let r2 = j + 2 + tid;
-                if r2 < k {
-                    let w0 = s_wcur[r2];
-                    let w1 = if r2 == sw_b { s_walt[j + 1] } else { s_walt[r2] };
-                    let l0 = (c_val * w0 - b * w1) * inv_det;
-                    let l1 = (a * w1 - b * w0) * inv_det;
-                    l_values[val_off + r2 + j * nrows] = l0;
-                    l_values[val_off + r2 + (j + 1) * nrows] = l1;
-                    s_l[c * BK_MEDIUM_MAX_COLS + r2] = l0;
-                    s_l[(c + 1) * BK_MEDIUM_MAX_COLS + r2] = l1;
+                // Maintain invariant: preload s_wrow[0..c] for next column j0 + c.
+                if c < jb {
+                    let next_j = j0 + c;
+                    if tid < c {
+                        let dt = s_dt[tid];
+                        let lj = s_l[tid * BK_MEDIUM_MAX_COLS + next_j];
+                        let wv = if dt == 1u32 {
+                            lj * s_da[tid]
+                        } else if dt == 2u32 {
+                            lj * s_da[tid] + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid]
+                        } else if dt == 3u32 {
+                            s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid - 1] + lj * s_da[tid]
+                        } else {
+                            F::new(0.0)
+                        };
+                        s_wrow[tid] = wv;
+                    }
+                    sync_cube();
                 }
-                sync_cube();
-                c += 2;
             }
         }
 
         // Blocked lower-triangle rank-`nc` trailing update on l_values[j0+nc..k, j0+nc..k].
-        // Reuses dead `s_wcur[warp * 16 + p]` to cache `W_panel[col, 0..nc]` for 8 warps at once.
         let nc = c;
         let trail_start = j0 + nc;
-        let mut col_base = trail_start;
-        while col_base < k {
-            let col = col_base + warp;
-            if col < k && lane < nc {
-                let dt = s_dt[lane];
-                let lc = s_l[lane * BK_MEDIUM_MAX_COLS + col];
-                let wv = if dt == 1u32 {
-                    lc * s_da[lane]
-                } else if dt == 2u32 {
-                    lc * s_da[lane] + s_l[(lane + 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane]
-                } else if dt == 3u32 {
-                    s_l[(lane - 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane - 1] + lc * s_da[lane]
-                } else {
-                    F::new(0.0)
-                };
-                s_wcur[warp * 16 + lane] = wv;
-            }
-            sync_cube();
-
-            if col < k {
+        if comptime!(use_plane) {
+            // Zero-barrier, zero-register-array warp-shuffle trailing update: each warp owns
+            // independent columns `col` and broadcasts `W_panel[col, p]` on the fly via uniform
+            // `plane_shuffle(wv, p)` across all 32 lanes (avoids 18-reg `f64` array spill).
+            let mut col = trail_start + warp;
+            while col < k {
+                let mut wv = F::new(0.0);
+                if lane < nc {
+                    let dt = s_dt[lane];
+                    let lc = s_l[lane * BK_MEDIUM_MAX_COLS + col];
+                    wv = if dt == 1u32 {
+                        lc * s_da[lane]
+                    } else if dt == 2u32 {
+                        lc * s_da[lane] + s_l[(lane + 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane]
+                    } else if dt == 3u32 {
+                        s_l[(lane - 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane - 1] + lc * s_da[lane]
+                    } else {
+                        F::new(0.0)
+                    };
+                }
+                let mut w_reg = Array::<F>::new(BK_MEDIUM_PANEL_COLS);
+                #[unroll]
+                for p in 0..BK_MEDIUM_PANEL_COLS {
+                    w_reg[p] = plane_shuffle(wv, p as u32);
+                }
                 let col_off = val_off + col * nrows;
-                let wbase = warp * 16;
                 let mut r = col + lane;
                 while r < k {
                     let mut acc = l_values[col_off + r];
-                    let mut p = 0usize;
-                    while p < nc {
-                        acc -= s_wcur[wbase + p] * s_l[p * BK_MEDIUM_MAX_COLS + r];
-                        p += 1;
+                    #[unroll]
+                    for p in 0..BK_MEDIUM_PANEL_COLS {
+                        if p < nc {
+                            acc -= w_reg[p] * s_l[p * BK_MEDIUM_MAX_COLS + r];
+                        }
                     }
                     l_values[col_off + r] = acc;
                     r += 32;
                 }
+                col += 8;
             }
             sync_cube();
-            col_base += 8;
+        } else {
+            let mut col_base = trail_start;
+            while col_base < k {
+                let col = col_base + warp;
+                if col < k && lane < nc {
+                    let dt = s_dt[lane];
+                    let lc = s_l[lane * BK_MEDIUM_MAX_COLS + col];
+                    let wv = if dt == 1u32 {
+                        lc * s_da[lane]
+                    } else if dt == 2u32 {
+                        lc * s_da[lane] + s_l[(lane + 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane]
+                    } else if dt == 3u32 {
+                        s_l[(lane - 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane - 1] + lc * s_da[lane]
+                    } else {
+                        F::new(0.0)
+                    };
+                    s_wcur[warp * 16 + lane] = wv;
+                }
+                sync_cube();
+
+                if col < k {
+                    let col_off = val_off + col * nrows;
+                    let wbase = warp * 16;
+                    let mut r = col + lane;
+                    while r < k {
+                        let mut acc = l_values[col_off + r];
+                        let mut p = 0usize;
+                        while p < nc {
+                            acc -= s_wcur[wbase + p] * s_l[p * BK_MEDIUM_MAX_COLS + r];
+                            p += 1;
+                        }
+                        l_values[col_off + r] = acc;
+                        r += 32;
+                    }
+                }
+                sync_cube();
+                col_base += 8;
+            }
         }
 
         j0 += nc;
@@ -1251,6 +1375,7 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
     static_reg: F,
     #[comptime] use_plane: bool,
     #[comptime] red_len: usize,
+    #[comptime] nb: usize,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_panels as usize {
@@ -1270,20 +1395,23 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
     }
     let rem = k - j0;
     let mut jb = rem;
-    if jb > BK_PANEL_NB {
-        jb = BK_PANEL_NB;
+    if jb > nb {
+        jb = nb;
     }
 
     let tid = UNIT_POS_X as usize;
     let nthreads = CUBE_DIM_X as usize;
     let lane = tid & 31usize;
     let warp = tid >> 5usize;
-    let scratch_col = BK_PANEL_NB + 1; // col 33
+    let scratch_col = nb + 1;
 
     let mut s_max_val = SharedMemory::<F>::new(red_len);
     let mut s_max_idx = SharedMemory::<u32>::new(red_len);
-    let mut s_wrow = SharedMemory::<F>::new(BK_PANEL_COLS);
+    let mut s_wrow = SharedMemory::<F>::new(comptime!(nb + 2));
     let mut s_ctrl = SharedMemory::<u32>::new(8usize); // [mode, sw_a, sw_b, pos, neg, zero, need_r, c_start]
+    let mut s_diag = SharedMemory::<F>::new(1usize);
+    let mut s_inv_d = SharedMemory::<F>::new(1usize);
+    let mut s_wnext = SharedMemory::<F>::new(1usize);
 
     // Initialize local permutation on first panel; otherwise read straddle skip flag.
     if j0 == 0 {
@@ -1328,40 +1456,54 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
         let j = j0 + c;
         let wc_off = w_base + c * k;
 
-        // 1a. Compute updated column j into w_panel[w_base + c*k + j..k].
-        if c > c_start {
-            if tid >= c_start && tid < c {
-                s_wrow[tid] = w_panel[w_base + j + tid * k];
-            }
-        }
-        sync_cube();
-
+        // 1a+1b fused: compute updated column j into w_panel[wc_off + j..k] using a single
+        // 4x-unrolled MLP inner loop (zero warp divergence, minimal register pressure) and
+        // simultaneously accumulate (best_v, best_r). Invariant: s_wrow[c_start..c] is preloaded.
+        let mut best_v = F::new(-1.0);
+        let mut best_r = k as u32;
         let mut i = j + tid;
         while i < k {
             let mut val = l_values[val_off + i + j * nrows];
             let mut p = c_start;
+            while p + 4 <= c {
+                let col_p = val_off + i + (j0 + p) * nrows;
+                let l0 = l_values[col_p];
+                let l1 = l_values[col_p + nrows];
+                let l2 = l_values[col_p + nrows * 2];
+                let l3 = l_values[col_p + nrows * 3];
+                val = val
+                    - l0 * s_wrow[p]
+                    - l1 * s_wrow[p + 1]
+                    - l2 * s_wrow[p + 2]
+                    - l3 * s_wrow[p + 3];
+                p += 4;
+            }
             while p < c {
                 val -= l_values[val_off + i + (j0 + p) * nrows] * s_wrow[p];
                 p += 1;
             }
             w_panel[wc_off + i] = val;
+            if i == j {
+                s_diag[0] = val;
+                s_inv_d[0] = if F::abs(val) > zero_tol {
+                    F::new(1.0) / val
+                } else {
+                    F::new(0.0)
+                };
+            } else {
+                if i == j + 1 {
+                    s_wnext[0] = val;
+                }
+                let av = F::abs(val);
+                if av > best_v || (av == best_v && (i as u32) < best_r) {
+                    best_v = av;
+                    best_r = i as u32;
+                }
+            }
             i += nthreads;
         }
-        sync_cube();
 
-        // 1b. Parallel max-abs search for (omega1, r) in rows j+1..k of updated column j.
-        let mut best_v = F::new(-1.0);
-        let mut best_r = k as u32;
-        let mut ir = j + 1 + tid;
-        while ir < k {
-            let v = F::abs(w_panel[wc_off + ir]);
-            if v > best_v || (v == best_v && (ir as u32) < best_r) {
-                best_v = v;
-                best_r = ir as u32;
-            }
-            ir += nthreads;
-        }
-
+        let mut handled_fast = false;
         if comptime!(use_plane) {
             let wmax = plane_max(best_v);
             let cand = if best_v == wmax { best_r } else { k as u32 };
@@ -1371,29 +1513,61 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
                 s_max_idx[warp] = widx;
             }
             sync_cube();
-            if tid == 0 {
-                let mut mv = s_max_val[0];
-                let mut mi = s_max_idx[0];
-                #[unroll]
-                for w in 1usize..8usize {
-                    let wv = s_max_val[w];
-                    let wi = s_max_idx[w];
-                    if wv > mv || (wv == mv && wi < mi) {
-                        mv = wv;
-                        mi = wi;
+
+            // All 256 threads reduce the 8 warp winners -> zero s_ctrl barrier in the 95%+ fast path!
+            let mut mv = s_max_val[0];
+            let mut mi = s_max_idx[0];
+            let mut w = 1usize;
+            while w < 8usize {
+                let wv = s_max_val[w];
+                let wi = s_max_idx[w];
+                if wv > mv || (wv == mv && wi < mi) {
+                    mv = wv;
+                    mi = wi;
+                }
+                w += 1;
+            }
+            let d0 = s_diag[0];
+            let ajj = F::abs(d0);
+            let omega1 = if j + 1 < k { mv } else { F::new(0.0) };
+            let r_idx = if j + 1 < k { mi } else { j as u32 };
+            let max_col = if omega1 > ajj { omega1 } else { ajj };
+
+            if max_col > zero_tol && ajj >= alpha * omega1 && ajj > zero_tol {
+                // Fast path: 1x1 unswapped diagonal pivot (2 barriers total, 1 div).
+                handled_fast = true;
+                let inv_d = s_inv_d[0];
+                if tid == 0 {
+                    let gcol = col_start + j;
+                    d_data[gcol * 2] = d0;
+                    d_data[gcol * 2 + 1] = F::new(0.0);
+                    p_meta[gcol * 2] = 1u32;
+                    if d0 > F::new(0.0) {
+                        s_ctrl[3] += 1u32;
+                    } else {
+                        s_ctrl[4] += 1u32;
+                    }
+                    l_values[val_off + j + j * nrows] = F::new(1.0);
+                }
+                let mut ri = j + 1 + tid;
+                while ri < k {
+                    l_values[val_off + ri + j * nrows] = w_panel[wc_off + ri] * inv_d;
+                    ri += nthreads;
+                }
+                // Preload s_wrow[c_start..c+1] for next column j+1 before the single end-of-step barrier.
+                if c + 1 < jb {
+                    if tid >= c_start && tid < c {
+                        s_wrow[tid] = w_panel[w_base + (j + 1) + tid * k];
+                    }
+                    if tid == c {
+                        s_wrow[c] = s_wnext[0];
                     }
                 }
-                let ajj = F::abs(w_panel[wc_off + j]);
-                let omega1 = if j + 1 < k { mv } else { F::new(0.0) };
-                let r_idx = if j + 1 < k { mi } else { j as u32 };
-                let max_col = if omega1 > ajj { omega1 } else { ajj };
+                sync_cube();
+                c += 1;
+            } else if tid == 0 {
                 if max_col <= zero_tol {
                     s_ctrl[0] = 0u32;
-                    s_ctrl[1] = j as u32;
-                    s_ctrl[2] = j as u32;
-                    s_ctrl[6] = 0u32;
-                } else if ajj >= alpha * omega1 && ajj > zero_tol {
-                    s_ctrl[0] = 1u32;
                     s_ctrl[1] = j as u32;
                     s_ctrl[2] = j as u32;
                     s_ctrl[6] = 0u32;
@@ -1402,7 +1576,9 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
                     s_ctrl[6] = 1u32;
                 }
             }
-            sync_cube();
+            if !handled_fast {
+                sync_cube();
+            }
         } else {
             s_max_val[tid] = best_v;
             s_max_idx[tid] = best_r;
@@ -1424,7 +1600,7 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
                 stride >>= 1;
             }
             if tid == 0 {
-                let ajj = F::abs(w_panel[wc_off + j]);
+                let ajj = F::abs(s_diag[0]);
                 let omega1 = if j + 1 < k { s_max_val[0] } else { F::new(0.0) };
                 let r_idx = if j + 1 < k { s_max_idx[0] } else { j as u32 };
                 let max_col = if omega1 > ajj { omega1 } else { ajj };
@@ -1446,259 +1622,280 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
             sync_cube();
         }
 
-        // 1c. If needed, compute updated column r into w_panel[w_base + scratch_col*k + j..k] and find omega_r.
-        if s_ctrl[6] == 1u32 {
-            let r = s_ctrl[2] as usize;
-            if c > c_start {
-                if tid >= c_start && tid < c {
-                    s_wrow[tid] = w_panel[w_base + r + tid * k];
-                }
-            }
-            sync_cube();
-
-            let sc_off = w_base + scratch_col * k;
-            let mut best_vr = F::new(0.0);
-            let mut ii = j + tid;
-            while ii < k {
-                let mut val = if ii >= r {
-                    l_values[val_off + ii + r * nrows]
-                } else {
-                    l_values[val_off + r + ii * nrows]
-                };
-                let mut p = c_start;
-                while p < c {
-                    val -= l_values[val_off + ii + (j0 + p) * nrows] * s_wrow[p];
-                    p += 1;
-                }
-                w_panel[sc_off + ii] = val;
-                if ii != r {
-                    let av = F::abs(val);
-                    if av > best_vr {
-                        best_vr = av;
+        if !handled_fast {
+            // 1c. If needed, compute updated column r into w_panel[w_base + scratch_col*k + j..k] and find omega_r.
+            if s_ctrl[6] == 1u32 {
+                let r = s_ctrl[2] as usize;
+                if c > c_start {
+                    if tid >= c_start && tid < c {
+                        s_wrow[tid] = w_panel[w_base + r + tid * k];
                     }
                 }
-                ii += nthreads;
-            }
-
-            if comptime!(use_plane) {
-                let wmax = plane_max(best_vr);
-                if lane == 0 {
-                    s_max_val[warp] = wmax;
-                }
                 sync_cube();
-                if tid == 0 {
-                    let mut omega_r = s_max_val[0];
-                    #[unroll]
-                    for w in 1usize..8usize {
-                        let wv = s_max_val[w];
-                        if wv > omega_r {
-                            omega_r = wv;
+
+                let sc_off = w_base + scratch_col * k;
+                let mut best_vr = F::new(0.0);
+                let mut ii = j + tid;
+                while ii < k {
+                    let mut val = if ii >= r {
+                        l_values[val_off + ii + r * nrows]
+                    } else {
+                        l_values[val_off + r + ii * nrows]
+                    };
+                    let mut p = c_start;
+                    while p < c {
+                        val -= l_values[val_off + ii + (j0 + p) * nrows] * s_wrow[p];
+                        p += 1;
+                    }
+                    w_panel[sc_off + ii] = val;
+                    if ii != r {
+                        let av = F::abs(val);
+                        if av > best_vr {
+                            best_vr = av;
                         }
                     }
-                    let arr = F::abs(w_panel[sc_off + r]);
-                    if arr >= alpha * omega_r && arr > zero_tol {
-                        s_ctrl[0] = 1u32;
-                        s_ctrl[1] = j as u32;
-                        s_ctrl[2] = r as u32;
-                    } else {
-                        s_ctrl[0] = 2u32;
-                        s_ctrl[1] = (j + 1) as u32;
-                        s_ctrl[2] = r as u32;
-                    }
+                    ii += nthreads;
                 }
-                sync_cube();
-            } else {
-                s_max_val[tid] = best_vr;
-                sync_cube();
 
-                let mut s2 = nthreads >> 1;
-                while s2 > 0 {
-                    if tid < s2 {
-                        let va = s_max_val[tid];
-                        let vb = s_max_val[tid + s2];
-                        if vb > va {
-                            s_max_val[tid] = vb;
+                if comptime!(use_plane) {
+                    let wmax = plane_max(best_vr);
+                    if lane == 0 {
+                        s_max_val[warp] = wmax;
+                    }
+                    sync_cube();
+                    if tid == 0 {
+                        let mut omega_r = s_max_val[0];
+                        #[unroll]
+                        for w in 1usize..8usize {
+                            let wv = s_max_val[w];
+                            if wv > omega_r {
+                                omega_r = wv;
+                            }
+                        }
+                        let d_rr = w_panel[sc_off + r];
+                        let arr = F::abs(d_rr);
+                        if arr >= alpha * omega_r && arr > zero_tol {
+                            s_ctrl[0] = 1u32;
+                            s_ctrl[1] = j as u32;
+                            s_ctrl[2] = r as u32;
+                            s_inv_d[0] = F::new(1.0) / d_rr;
+                        } else {
+                            let a_jj = s_diag[0];
+                            let b_jr = w_panel[wc_off + r];
+                            s_ctrl[0] = 2u32;
+                            s_ctrl[1] = (j + 1) as u32;
+                            s_ctrl[2] = r as u32;
+                            s_inv_d[0] = F::new(1.0) / (a_jj * d_rr - b_jr * b_jr);
                         }
                     }
                     sync_cube();
-                    s2 >>= 1;
-                }
-                if tid == 0 {
-                    let arr = F::abs(w_panel[sc_off + r]);
-                    let omega_r = s_max_val[0];
-                    if arr >= alpha * omega_r && arr > zero_tol {
-                        s_ctrl[0] = 1u32;
-                        s_ctrl[1] = j as u32;
-                        s_ctrl[2] = r as u32;
-                    } else {
-                        s_ctrl[0] = 2u32;
-                        s_ctrl[1] = (j + 1) as u32;
-                        s_ctrl[2] = r as u32;
+                } else {
+                    s_max_val[tid] = best_vr;
+                    sync_cube();
+
+                    let mut s2 = nthreads >> 1;
+                    while s2 > 0 {
+                        if tid < s2 {
+                            let va = s_max_val[tid];
+                            let vb = s_max_val[tid + s2];
+                            if vb > va {
+                                s_max_val[tid] = vb;
+                            }
+                        }
+                        sync_cube();
+                        s2 >>= 1;
                     }
+                    if tid == 0 {
+                        let d_rr = w_panel[sc_off + r];
+                        let arr = F::abs(d_rr);
+                        let omega_r = s_max_val[0];
+                        if arr >= alpha * omega_r && arr > zero_tol {
+                            s_ctrl[0] = 1u32;
+                            s_ctrl[1] = j as u32;
+                            s_ctrl[2] = r as u32;
+                            s_inv_d[0] = F::new(1.0) / d_rr;
+                        } else {
+                            let a_jj = s_diag[0];
+                            let b_jr = w_panel[wc_off + r];
+                            s_ctrl[0] = 2u32;
+                            s_ctrl[1] = (j + 1) as u32;
+                            s_ctrl[2] = r as u32;
+                            s_inv_d[0] = F::new(1.0) / (a_jj * d_rr - b_jr * b_jr);
+                        }
+                    }
+                    sync_cube();
+                }
+            }
+
+            let mode = s_ctrl[0];
+            let sw_a = s_ctrl[1] as usize;
+            let sw_b = s_ctrl[2] as usize;
+
+            // 1d. Symmetric swap (sw_a, sw_b) in untouched l_values, prior factored L, and w_panel.
+            if sw_a != sw_b {
+                global_sym_swap(
+                    l_values, p_meta, val_off, nrows, col_start, sw_a, sw_b, k, tid, nthreads,
+                );
+                let w_end = if mode == 2u32 { c + 1 } else { c };
+                if tid >= c_start && tid < w_end {
+                    let po = w_base + tid * k;
+                    let wa = w_panel[po + sw_a];
+                    let wb = w_panel[po + sw_b];
+                    w_panel[po + sw_a] = wb;
+                    w_panel[po + sw_b] = wa;
                 }
                 sync_cube();
             }
-        }
 
-        let mode = s_ctrl[0];
-        let sw_a = s_ctrl[1] as usize;
-        let sw_b = s_ctrl[2] as usize;
-
-        // 1d. Symmetric swap (sw_a, sw_b) in untouched l_values, prior factored L, and w_panel.
-        if sw_a != sw_b {
-            global_sym_swap(
-                l_values, p_meta, val_off, nrows, col_start, sw_a, sw_b, k, tid, nthreads,
-            );
-            let w_end = if mode == 2u32 { c + 1 } else { c };
-            if tid >= c_start && tid < w_end {
-                let po = w_base + tid * k;
-                let wa = w_panel[po + sw_a];
-                let wb = w_panel[po + sw_b];
-                w_panel[po + sw_a] = wb;
-                w_panel[po + sw_b] = wa;
-            }
-            sync_cube();
-        }
-
-        if mode == 0u32 {
-            if tid == 0 {
-                let diag_orig = w_panel[wc_off + j];
-                let gcol = col_start + j;
-                if static_reg > F::new(0.0) {
-                    let reg = if diag_orig < F::new(0.0) {
-                        F::new(0.0) - static_reg
+            if mode == 0u32 {
+                if tid == 0 {
+                    let diag_orig = w_panel[wc_off + j];
+                    let gcol = col_start + j;
+                    if static_reg > F::new(0.0) {
+                        let reg = if diag_orig < F::new(0.0) {
+                            F::new(0.0) - static_reg
+                        } else {
+                            static_reg
+                        };
+                        d_data[gcol * 2] = reg;
+                        d_data[gcol * 2 + 1] = F::new(0.0);
+                        p_meta[gcol * 2] = 1u32;
+                        if reg > F::new(0.0) {
+                            s_ctrl[3] += 1u32;
+                        } else {
+                            s_ctrl[4] += 1u32;
+                        }
                     } else {
-                        static_reg
-                    };
-                    d_data[gcol * 2] = reg;
+                        d_data[gcol * 2] = F::new(0.0);
+                        d_data[gcol * 2 + 1] = F::new(0.0);
+                        p_meta[gcol * 2] = 0u32;
+                        s_ctrl[5] += 1u32;
+                    }
+                    l_values[val_off + j + j * nrows] = F::new(1.0);
+                    w_panel[wc_off + j] = F::new(0.0);
+                }
+                let mut r0 = j + 1 + tid;
+                while r0 < k {
+                    l_values[val_off + r0 + j * nrows] = F::new(0.0);
+                    w_panel[wc_off + r0] = F::new(0.0);
+                    r0 += nthreads;
+                }
+                sync_cube();
+                c += 1;
+            } else if mode == 1u32 {
+                if sw_a != sw_b {
+                    let sc_off = w_base + scratch_col * k;
+                    let mut ri = j + tid;
+                    while ri < k {
+                        let src_i = if ri == j {
+                            sw_b
+                        } else if ri == sw_b {
+                            j
+                        } else {
+                            ri
+                        };
+                        w_panel[wc_off + ri] = w_panel[sc_off + src_i];
+                        ri += nthreads;
+                    }
+                    sync_cube();
+                }
+
+                let d = w_panel[wc_off + j];
+                let inv_d = s_inv_d[0];
+                if tid == 0 {
+                    let gcol = col_start + j;
+                    d_data[gcol * 2] = d;
                     d_data[gcol * 2 + 1] = F::new(0.0);
                     p_meta[gcol * 2] = 1u32;
-                    if reg > F::new(0.0) {
+                    if d > F::new(0.0) {
                         s_ctrl[3] += 1u32;
                     } else {
                         s_ctrl[4] += 1u32;
                     }
-                } else {
-                    d_data[gcol * 2] = F::new(0.0);
-                    d_data[gcol * 2 + 1] = F::new(0.0);
-                    p_meta[gcol * 2] = 0u32;
-                    s_ctrl[5] += 1u32;
+                    l_values[val_off + j + j * nrows] = F::new(1.0);
                 }
-                l_values[val_off + j + j * nrows] = F::new(1.0);
-                w_panel[wc_off + j] = F::new(0.0);
-            }
-            let mut r0 = j + 1 + tid;
-            while r0 < k {
-                l_values[val_off + r0 + j * nrows] = F::new(0.0);
-                w_panel[wc_off + r0] = F::new(0.0);
-                r0 += nthreads;
-            }
-            sync_cube();
-            c += 1;
-        } else if mode == 1u32 {
-            if sw_a != sw_b {
-                let sc_off = w_base + scratch_col * k;
-                let mut ri = j + tid;
+                let mut ri = j + 1 + tid;
                 while ri < k {
-                    let src_i = if ri == j {
-                        sw_b
-                    } else if ri == sw_b {
-                        j
-                    } else {
-                        ri
-                    };
-                    w_panel[wc_off + ri] = w_panel[sc_off + src_i];
+                    l_values[val_off + ri + j * nrows] = w_panel[wc_off + ri] * inv_d;
                     ri += nthreads;
                 }
                 sync_cube();
-            }
-
-            let d = w_panel[wc_off + j];
-            let inv_d = F::new(1.0) / d;
-            if tid == 0 {
-                let gcol = col_start + j;
-                d_data[gcol * 2] = d;
-                d_data[gcol * 2 + 1] = F::new(0.0);
-                p_meta[gcol * 2] = 1u32;
-                if d > F::new(0.0) {
-                    s_ctrl[3] += 1u32;
-                } else {
-                    s_ctrl[4] += 1u32;
-                }
-                l_values[val_off + j + j * nrows] = F::new(1.0);
-            }
-            let mut ri = j + 1 + tid;
-            while ri < k {
-                l_values[val_off + ri + j * nrows] = w_panel[wc_off + ri] * inv_d;
-                ri += nthreads;
-            }
-            sync_cube();
-            c += 1;
-        } else {
-            let wc1_off = w_base + (c + 1) * k;
-            let sc_off = w_base + scratch_col * k;
-            let mut ri = j + tid;
-            while ri < k {
-                let src_i = if ri == j + 1 {
-                    sw_b
-                } else if ri == sw_b {
-                    j + 1
-                } else {
-                    ri
-                };
-                w_panel[wc1_off + ri] = w_panel[sc_off + src_i];
-                ri += nthreads;
-            }
-            sync_cube();
-
-            let a = w_panel[wc_off + j];
-            let b = w_panel[wc_off + (j + 1)];
-            let c_val = w_panel[wc1_off + (j + 1)];
-            let det = a * c_val - b * b;
-            let inv_det = F::new(1.0) / det;
-
-            if tid == 0 {
-                let g0 = col_start + j;
-                let g1 = col_start + j + 1;
-                d_data[g0 * 2] = a;
-                d_data[g0 * 2 + 1] = b;
-                p_meta[g0 * 2] = 2u32;
-                d_data[g1 * 2] = c_val;
-                d_data[g1 * 2 + 1] = b;
-                p_meta[g1 * 2] = 3u32;
-                if det < F::new(0.0) {
-                    s_ctrl[3] += 1u32;
-                    s_ctrl[4] += 1u32;
-                } else if det > F::new(0.0) {
-                    if a + c_val > F::new(0.0) {
-                        s_ctrl[3] += 2u32;
+                c += 1;
+            } else {
+                let wc1_off = w_base + (c + 1) * k;
+                let sc_off = w_base + scratch_col * k;
+                let mut ri = j + tid;
+                while ri < k {
+                    let src_i = if ri == j + 1 {
+                        sw_b
+                    } else if ri == sw_b {
+                        j + 1
                     } else {
-                        s_ctrl[4] += 2u32;
-                    }
-                } else if a + c_val > F::new(0.0) {
-                    s_ctrl[3] += 1u32;
-                    s_ctrl[5] += 1u32;
-                } else if a + c_val < F::new(0.0) {
-                    s_ctrl[4] += 1u32;
-                    s_ctrl[5] += 1u32;
-                } else {
-                    s_ctrl[5] += 2u32;
+                        ri
+                    };
+                    w_panel[wc1_off + ri] = w_panel[sc_off + src_i];
+                    ri += nthreads;
                 }
-                l_values[val_off + j + j * nrows] = F::new(1.0);
-                l_values[val_off + (j + 1) + j * nrows] = F::new(0.0);
-                l_values[val_off + (j + 1) + (j + 1) * nrows] = F::new(1.0);
+                sync_cube();
+
+                let a = w_panel[wc_off + j];
+                let b = w_panel[wc_off + (j + 1)];
+                let c_val = w_panel[wc1_off + (j + 1)];
+                let det = a * c_val - b * b;
+                let inv_det = s_inv_d[0];
+
+                if tid == 0 {
+                    let g0 = col_start + j;
+                    let g1 = col_start + j + 1;
+                    d_data[g0 * 2] = a;
+                    d_data[g0 * 2 + 1] = b;
+                    p_meta[g0 * 2] = 2u32;
+                    d_data[g1 * 2] = c_val;
+                    d_data[g1 * 2 + 1] = b;
+                    p_meta[g1 * 2] = 3u32;
+                    if det < F::new(0.0) {
+                        s_ctrl[3] += 1u32;
+                        s_ctrl[4] += 1u32;
+                    } else if det > F::new(0.0) {
+                        if a + c_val > F::new(0.0) {
+                            s_ctrl[3] += 2u32;
+                        } else {
+                            s_ctrl[4] += 2u32;
+                        }
+                    } else if a + c_val > F::new(0.0) {
+                        s_ctrl[3] += 1u32;
+                        s_ctrl[5] += 1u32;
+                    } else if a + c_val < F::new(0.0) {
+                        s_ctrl[4] += 1u32;
+                        s_ctrl[5] += 1u32;
+                    } else {
+                        s_ctrl[5] += 2u32;
+                    }
+                    l_values[val_off + j + j * nrows] = F::new(1.0);
+                    l_values[val_off + (j + 1) + j * nrows] = F::new(0.0);
+                    l_values[val_off + (j + 1) + (j + 1) * nrows] = F::new(1.0);
+                }
+
+                let mut r2 = j + 2 + tid;
+                while r2 < k {
+                    let w0 = w_panel[wc_off + r2];
+                    let w1 = w_panel[wc1_off + r2];
+                    l_values[val_off + r2 + j * nrows] = (c_val * w0 - b * w1) * inv_det;
+                    l_values[val_off + r2 + (j + 1) * nrows] = (a * w1 - b * w0) * inv_det;
+                    r2 += nthreads;
+                }
+                sync_cube();
+                c += 2;
             }
 
-            let mut r2 = j + 2 + tid;
-            while r2 < k {
-                let w0 = w_panel[wc_off + r2];
-                let w1 = w_panel[wc1_off + r2];
-                l_values[val_off + r2 + j * nrows] = (c_val * w0 - b * w1) * inv_det;
-                l_values[val_off + r2 + (j + 1) * nrows] = (a * w1 - b * w0) * inv_det;
-                r2 += nthreads;
+            // Maintain invariant: preload s_wrow[c_start..c] for next column j0 + c.
+            if c < jb {
+                let next_j = j0 + c;
+                if tid >= c_start && tid < c {
+                    s_wrow[tid] = w_panel[w_base + next_j + tid * k];
+                }
+                sync_cube();
             }
-            sync_cube();
-            c += 2;
         }
     }
 
@@ -1746,6 +1943,7 @@ fn batched_bk_trailing_32_kernel<F: Float>(
     tiles: &Array<u32>,      // [bidx, bi, bj]
     j0_u32: u32,
     num_tiles: u32,
+    #[comptime] nb: usize,
 ) {
     let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if tidx >= num_tiles as usize {
@@ -1763,10 +1961,10 @@ fn batched_bk_trailing_32_kernel<F: Float>(
     let val_off = snode_meta[sbase + 3] as usize;
 
     let j0 = j0_u32 as usize;
-    let t_start = j0 + BK_PANEL_NB;
+    let t_start = j0 + nb;
     let trail = k - t_start;
     let straddled = bk_state[bidx] as usize;
-    let k_panel = BK_PANEL_NB + straddled;
+    let k_panel = nb + straddled;
 
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
@@ -1887,72 +2085,83 @@ fn batched_snode_offdiag_small_kernel<F: Float>(
     let w_off = snode_w_off[s] as usize;
 
     let tid = UNIT_POS_X as usize;
-    let mut s_l = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    // Packed strictly-lower L_s (32*31/2 = 496 elems) + 32-row W tile (32*33 = 1056 elems) = 13.7 KB < 16 KB in f64.
+    let mut s_l = SharedMemory::<F>::new(496usize);
+    let mut s_w = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
     let mut s_perm = SharedMemory::<u32>::new(SMALL_SNODE_COLS);
     let mut s_dtype = SharedMemory::<u32>::new(SMALL_SNODE_COLS);
     let mut s_da = SharedMemory::<F>::new(SMALL_SNODE_COLS);
     let mut s_db = SharedMemory::<F>::new(SMALL_SNODE_COLS);
+    let mut s_inv_d = SharedMemory::<F>::new(SMALL_SNODE_COLS);
 
     if tid < k {
         let gcol = col_start + tid;
-        s_dtype[tid] = p_meta[gcol * 2];
+        let dt = p_meta[gcol * 2];
+        let da = d_data[gcol * 2];
+        let db = d_data[gcol * 2 + 1];
+        s_dtype[tid] = dt;
         s_perm[tid] = p_meta[gcol * 2 + 1];
-        s_da[tid] = d_data[gcol * 2];
-        s_db[tid] = d_data[gcol * 2 + 1];
+        s_da[tid] = da;
+        s_db[tid] = db;
+        s_inv_d[tid] = if dt == 1u32 {
+            F::new(1.0) / da
+        } else if dt == 2u32 {
+            let dc = d_data[(gcol + 1) * 2];
+            F::new(1.0) / (da * dc - db * db)
+        } else {
+            F::new(0.0)
+        };
+        let row_off = tid * (tid - 1) / 2;
         let mut c = 0usize;
-        while c <= tid {
-            s_l[c * SMALL_SMEM_STRIDE + tid] = l_values[val_off + tid + c * nrows];
+        while c < tid {
+            s_l[row_off + c] = l_values[val_off + tid + c * nrows];
             c += 1;
         }
     }
     sync_cube();
 
-    // Process m_off rows in parallel (tid processes rows r = tid, tid+32, ...).
+    // Process m_off rows in parallel (tid owns rows r = tid, tid+32, ... exclusively):
+    // 1. Solve W_10[r, 0..k] in SMEM s_w (zero w_values global re-reads) and store to w_values.
+    // 2. Immediately write L_10[r, 0..k] = W_10[r, 0..k] * D_s^{-1} from s_w using pre-inverted s_inv_d.
     let mut r = tid;
     while r < m_off {
-        // Load permuted row of F_10 into w_values first, then run unit-lower forward sub on L_s^T.
         let mut j = 0usize;
         while j < k {
             let orig_c = s_perm[j] as usize;
             let mut acc = l_values[val_off + (k + r) + orig_c * nrows];
+            let row_off = j * (j - 1) / 2;
             let mut c = 0usize;
             while c < j {
-                acc -= w_values[w_off + r + c * m_off] * s_l[c * SMALL_SMEM_STRIDE + j];
+                acc -= s_w[c * SMALL_SMEM_STRIDE + tid] * s_l[row_off + c];
                 c += 1;
             }
+            s_w[j * SMALL_SMEM_STRIDE + tid] = acc;
             w_values[w_off + r + j * m_off] = acc;
             j += 1;
         }
-        r += SMALL_SNODE_COLS;
-    }
-    sync_cube();
-
-    // Write L_10 = W_10 * D_s^{-1} back to l_values (safe after sync_cube because all orig F_10 read).
-    let mut r2 = tid;
-    while r2 < m_off {
-        let mut j = 0usize;
-        while j < k {
-            let dt = s_dtype[j];
+        let mut j2 = 0usize;
+        while j2 < k {
+            let dt = s_dtype[j2];
             if dt == 1u32 {
-                let d = s_da[j];
-                l_values[val_off + (k + r2) + j * nrows] = w_values[w_off + r2 + j * m_off] / d;
-                j += 1;
+                l_values[val_off + (k + r) + j2 * nrows] =
+                    s_w[j2 * SMALL_SMEM_STRIDE + tid] * s_inv_d[j2];
+                j2 += 1;
             } else if dt == 2u32 {
-                let a = s_da[j];
-                let b = s_db[j];
-                let c_val = s_da[j + 1];
-                let inv_det = F::new(1.0) / (a * c_val - b * b);
-                let w0 = w_values[w_off + r2 + j * m_off];
-                let w1 = w_values[w_off + r2 + (j + 1) * m_off];
-                l_values[val_off + (k + r2) + j * nrows] = (c_val * w0 - b * w1) * inv_det;
-                l_values[val_off + (k + r2) + (j + 1) * nrows] = (a * w1 - b * w0) * inv_det;
-                j += 2;
+                let a = s_da[j2];
+                let b = s_db[j2];
+                let c_val = s_da[j2 + 1];
+                let inv_det = s_inv_d[j2];
+                let w0 = s_w[j2 * SMALL_SMEM_STRIDE + tid];
+                let w1 = s_w[(j2 + 1) * SMALL_SMEM_STRIDE + tid];
+                l_values[val_off + (k + r) + j2 * nrows] = (c_val * w0 - b * w1) * inv_det;
+                l_values[val_off + (k + r) + (j2 + 1) * nrows] = (a * w1 - b * w0) * inv_det;
+                j2 += 2;
             } else {
-                l_values[val_off + (k + r2) + j * nrows] = F::new(0.0);
-                j += 1;
+                l_values[val_off + (k + r) + j2 * nrows] = F::new(0.0);
+                j2 += 1;
             }
         }
-        r2 += SMALL_SNODE_COLS;
+        r += SMALL_SNODE_COLS;
     }
 }
 
@@ -2165,34 +2374,95 @@ fn batched_snode_offdiag_tiled_kernel<F: Float>(
         j0 += SMALL_SNODE_COLS;
     }
 
-    // 5. Fused epilogue: L_10 = W_10 * D_s^{-1} (all original F_10 reads for rows r0..r0+nr finished).
-    if tx < nr {
-        let mut j = ty;
-        while j < ncols {
-            let g0 = col_start + j;
+    // 5. Fused epilogue: L_10 = W_10 * D_s^{-1}, caching pre-inverted 1/d and 1/det once per column
+    // in dead `s_l` SMEM (`[0..32]=inv_d, [32..64]=da, [64..96]=db, [96..128]=dc`, `s_perm[0..32]=dt`)
+    // to eliminate 16x redundant FP64 divisions per strip.
+    let mut je = 0usize;
+    while je < ncols {
+        let rem_e = ncols - je;
+        let mut eb = rem_e;
+        if eb > SMALL_SNODE_COLS {
+            eb = SMALL_SNODE_COLS;
+        }
+        if warp == 0 && lane < eb {
+            let g0 = col_start + je + lane;
             let dt = p_meta[g0 * 2];
-            let l_val = if dt == 1u32 {
-                w_values[w_off + (r0 + tx) + j * m_off] / d_data[g0 * 2]
+            s_perm[lane] = dt;
+            if dt == 1u32 {
+                s_l[lane] = F::new(1.0) / d_data[g0 * 2];
             } else if dt == 2u32 {
                 let a = d_data[g0 * 2];
                 let b = d_data[g0 * 2 + 1];
                 let c_val = d_data[(g0 + 1) * 2];
-                let w0 = w_values[w_off + (r0 + tx) + j * m_off];
-                let w1 = w_values[w_off + (r0 + tx) + (j + 1) * m_off];
-                (c_val * w0 - b * w1) / (a * c_val - b * b)
+                s_l[lane] = F::new(1.0) / (a * c_val - b * b);
+                s_l[32usize + lane] = a;
+                s_l[64usize + lane] = b;
+                s_l[96usize + lane] = c_val;
             } else if dt == 3u32 {
                 let a = d_data[(g0 - 1) * 2];
                 let b = d_data[(g0 - 1) * 2 + 1];
                 let c_val = d_data[g0 * 2];
-                let w0 = w_values[w_off + (r0 + tx) + (j - 1) * m_off];
-                let w1 = w_values[w_off + (r0 + tx) + j * m_off];
-                (a * w1 - b * w0) / (a * c_val - b * b)
+                s_l[lane] = F::new(1.0) / (a * c_val - b * b);
+                s_l[32usize + lane] = a;
+                s_l[64usize + lane] = b;
+                s_l[96usize + lane] = c_val;
             } else {
-                F::new(0.0)
-            };
-            l_values[row_base + tx + j * nrows] = l_val;
-            j += 16;
+                s_l[lane] = F::new(0.0);
+            }
         }
+        sync_cube();
+
+        if tx < nr {
+            if ty < eb {
+                let j = je + ty;
+                let dt = s_perm[ty];
+                let inv_d = s_l[ty];
+                let l_val = if dt == 1u32 {
+                    w_values[w_off + (r0 + tx) + j * m_off] * inv_d
+                } else if dt == 2u32 {
+                    let b = s_l[64usize + ty];
+                    let c_val = s_l[96usize + ty];
+                    let w0 = w_values[w_off + (r0 + tx) + j * m_off];
+                    let w1 = w_values[w_off + (r0 + tx) + (j + 1) * m_off];
+                    (c_val * w0 - b * w1) * inv_d
+                } else if dt == 3u32 {
+                    let a = s_l[32usize + ty];
+                    let b = s_l[64usize + ty];
+                    let w0 = w_values[w_off + (r0 + tx) + (j - 1) * m_off];
+                    let w1 = w_values[w_off + (r0 + tx) + j * m_off];
+                    (a * w1 - b * w0) * inv_d
+                } else {
+                    F::new(0.0)
+                };
+                l_values[row_base + tx + j * nrows] = l_val;
+            }
+            if ty + 16 < eb {
+                let t2 = ty + 16;
+                let j = je + t2;
+                let dt = s_perm[t2];
+                let inv_d = s_l[t2];
+                let l_val = if dt == 1u32 {
+                    w_values[w_off + (r0 + tx) + j * m_off] * inv_d
+                } else if dt == 2u32 {
+                    let b = s_l[64usize + t2];
+                    let c_val = s_l[96usize + t2];
+                    let w0 = w_values[w_off + (r0 + tx) + j * m_off];
+                    let w1 = w_values[w_off + (r0 + tx) + (j + 1) * m_off];
+                    (c_val * w0 - b * w1) * inv_d
+                } else if dt == 3u32 {
+                    let a = s_l[32usize + t2];
+                    let b = s_l[64usize + t2];
+                    let w0 = w_values[w_off + (r0 + tx) + (j - 1) * m_off];
+                    let w1 = w_values[w_off + (r0 + tx) + j * m_off];
+                    (a * w1 - b * w0) * inv_d
+                } else {
+                    F::new(0.0)
+                };
+                l_values[row_base + tx + j * nrows] = l_val;
+            }
+        }
+        sync_cube();
+        je += SMALL_SNODE_COLS;
     }
 }
 
@@ -2307,6 +2577,205 @@ fn batched_ldlt_schur_32_kernel<F: Float>(
     }
     if r_b < m_off && c_b <= r_b {
         cb[cb_off + r_b + c_b * m_off] -= c11;
+    }
+}
+
+/// Map a compact 1D triangular block index `0 <= bid < T*(T+1)/2` to lower-triangular
+/// `(block_row, block_col)` with `block_row >= block_col` (no idle off-triangle workgroups).
+#[cube]
+fn decode_tri_block_lower(bid: usize) -> (usize, usize) {
+    let disc = f32::cast_from(8usize * bid + 1usize);
+    let est = (f32::sqrt(disc) - 1.0f32) * 0.5f32;
+    let mut r = usize::cast_from(est);
+    while (r + 1) * (r + 2) / 2 <= bid {
+        r += 1;
+    }
+    while r * (r + 1) / 2 > bid {
+        r -= 1;
+    }
+    let c = bid - r * (r + 1) / 2;
+    (r, c)
+}
+
+/// Lower-triangular `64x64x8` register-blocked asymmetric Schur complement update
+/// `U <- U - L_10 * W_10^T` for large supernodes (`m_off > BATCHED_SCHUR_MAX_MOFF`).
+///
+/// Computes only the lower triangle (`r >= c`) via compact 1D triangular block dispatch
+/// (`16x16` threads, `4x4` outputs/thread, `8.3 KB` SMEM in `f64`, 3 storage buffers),
+/// halving FLOPs and global writes relative to a full rectangular GEMM.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn ldlt_schur_64_kernel<F: Float>(
+    l_values: &Array<F>,
+    w_values: &Array<F>,
+    cb: &mut Array<F>,
+    l_off_u32: u32,
+    l_ld_u32: u32,
+    w_off_u32: u32,
+    cb_off_u32: u32,
+    m_off_u32: u32,
+    k_u32: u32,
+    total_blocks: u32,
+) {
+    let bid = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bid >= total_blocks as usize {
+        terminate!();
+    }
+    let (bi, bj) = decode_tri_block_lower(bid);
+    let row_base = bi * SCHUR64_TILE;
+    let col_base = bj * SCHUR64_TILE;
+
+    let l_off = l_off_u32 as usize;
+    let l_ld = l_ld_u32 as usize;
+    let w_off = w_off_u32 as usize;
+    let cb_off = cb_off_u32 as usize;
+    let m_off = m_off_u32 as usize;
+    let k = k_u32 as usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16 + tx;
+
+    let mut sa = SharedMemory::<F>::new(SCHUR64_SMEM);
+    let mut sb = SharedMemory::<F>::new(SCHUR64_SMEM);
+
+    let mut c00 = F::new(0.0);
+    let mut c10 = F::new(0.0);
+    let mut c20 = F::new(0.0);
+    let mut c30 = F::new(0.0);
+    let mut c01 = F::new(0.0);
+    let mut c11 = F::new(0.0);
+    let mut c21 = F::new(0.0);
+    let mut c31 = F::new(0.0);
+    let mut c02 = F::new(0.0);
+    let mut c12 = F::new(0.0);
+    let mut c22 = F::new(0.0);
+    let mut c32 = F::new(0.0);
+    let mut c03 = F::new(0.0);
+    let mut c13 = F::new(0.0);
+    let mut c23 = F::new(0.0);
+    let mut c33 = F::new(0.0);
+
+    let load_r = tid & 63usize;
+    let load_k0 = tid >> 6usize; // 0..4
+    let load_k1 = load_k0 + 4; // 4..8
+    let g_r = row_base + load_r;
+    let g_c = col_base + load_r;
+
+    let mut k0 = 0usize;
+    while k0 < k {
+        let g_k0 = k0 + load_k0;
+        let g_k1 = k0 + load_k1;
+        sa[load_k0 * SCHUR64_STRIDE + load_r] = if g_r < m_off && g_k0 < k {
+            l_values[l_off + g_r + g_k0 * l_ld]
+        } else {
+            F::new(0.0)
+        };
+        sa[load_k1 * SCHUR64_STRIDE + load_r] = if g_r < m_off && g_k1 < k {
+            l_values[l_off + g_r + g_k1 * l_ld]
+        } else {
+            F::new(0.0)
+        };
+        sb[load_k0 * SCHUR64_STRIDE + load_r] = if g_c < m_off && g_k0 < k {
+            w_values[w_off + g_c + g_k0 * m_off]
+        } else {
+            F::new(0.0)
+        };
+        sb[load_k1 * SCHUR64_STRIDE + load_r] = if g_c < m_off && g_k1 < k {
+            w_values[w_off + g_c + g_k1 * m_off]
+        } else {
+            F::new(0.0)
+        };
+        sync_cube();
+
+        #[unroll]
+        for kk in 0usize..SCHUR64_K {
+            let off = kk * SCHUR64_STRIDE;
+            let a0 = sa[off + tx];
+            let a1 = sa[off + tx + 16];
+            let a2 = sa[off + tx + 32];
+            let a3 = sa[off + tx + 48];
+            let b0 = sb[off + ty];
+            let b1 = sb[off + ty + 16];
+            let b2 = sb[off + ty + 32];
+            let b3 = sb[off + ty + 48];
+            c00 += a0 * b0;
+            c10 += a1 * b0;
+            c20 += a2 * b0;
+            c30 += a3 * b0;
+            c01 += a0 * b1;
+            c11 += a1 * b1;
+            c21 += a2 * b1;
+            c31 += a3 * b1;
+            c02 += a0 * b2;
+            c12 += a1 * b2;
+            c22 += a2 * b2;
+            c32 += a3 * b2;
+            c03 += a0 * b3;
+            c13 += a1 * b3;
+            c23 += a2 * b3;
+            c33 += a3 * b3;
+        }
+        sync_cube();
+        k0 += SCHUR64_K;
+    }
+
+    let r0 = row_base + tx;
+    let r1 = r0 + 16;
+    let r2 = r0 + 32;
+    let r3 = r0 + 48;
+    let c0 = col_base + ty;
+    let c1 = c0 + 16;
+    let c2 = c0 + 32;
+    let c3 = c0 + 48;
+
+    if r0 < m_off && c0 <= r0 {
+        cb[cb_off + r0 + c0 * m_off] -= c00;
+    }
+    if r1 < m_off && c0 <= r1 {
+        cb[cb_off + r1 + c0 * m_off] -= c10;
+    }
+    if r2 < m_off && c0 <= r2 {
+        cb[cb_off + r2 + c0 * m_off] -= c20;
+    }
+    if r3 < m_off && c0 <= r3 {
+        cb[cb_off + r3 + c0 * m_off] -= c30;
+    }
+    if r0 < m_off && c1 <= r0 {
+        cb[cb_off + r0 + c1 * m_off] -= c01;
+    }
+    if r1 < m_off && c1 <= r1 {
+        cb[cb_off + r1 + c1 * m_off] -= c11;
+    }
+    if r2 < m_off && c1 <= r2 {
+        cb[cb_off + r2 + c1 * m_off] -= c21;
+    }
+    if r3 < m_off && c1 <= r3 {
+        cb[cb_off + r3 + c1 * m_off] -= c31;
+    }
+    if r0 < m_off && c2 <= r0 {
+        cb[cb_off + r0 + c2 * m_off] -= c02;
+    }
+    if r1 < m_off && c2 <= r1 {
+        cb[cb_off + r1 + c2 * m_off] -= c12;
+    }
+    if r2 < m_off && c2 <= r2 {
+        cb[cb_off + r2 + c2 * m_off] -= c22;
+    }
+    if r3 < m_off && c2 <= r3 {
+        cb[cb_off + r3 + c2 * m_off] -= c32;
+    }
+    if r0 < m_off && c3 <= r0 {
+        cb[cb_off + r0 + c3 * m_off] -= c03;
+    }
+    if r1 < m_off && c3 <= r1 {
+        cb[cb_off + r1 + c3 * m_off] -= c13;
+    }
+    if r2 < m_off && c3 <= r2 {
+        cb[cb_off + r2 + c3 * m_off] -= c23;
+    }
+    if r3 < m_off && c3 <= r3 {
+        cb[cb_off + r3 + c3 * m_off] -= c33;
     }
 }
 
@@ -3406,6 +3875,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 let cnt = bk_medium_ids.len();
                 Some((upload_u32_slice(client, &bk_medium_ids), cnt))
             };
+            let bk_panel_nb = if size_of::<F>() == 8 {
+                BK_PANEL_NB_F64
+            } else {
+                BK_PANEL_NB_F32
+            };
+            let bk_panel_cols = bk_panel_nb + 2;
             let bk_large = if bk_large_ids.is_empty() {
                 None
             } else {
@@ -3418,7 +3893,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                     let k = symbolic.snodes[s].ncols;
                     panel_meta_vec.push(s as u32);
                     panel_meta_vec.push(w_off_cur as u32);
-                    w_off_cur += k * BK_PANEL_COLS;
+                    w_off_cur += k * bk_panel_cols;
                     lvl_max_k = lvl_max_k.max(k);
                 }
                 max_bk_w_elems = max_bk_w_elems.max(w_off_cur);
@@ -3428,7 +3903,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                     let mut step_tiles = Vec::new();
                     for (bidx, &s) in bk_large_ids.iter().enumerate() {
                         let k = symbolic.snodes[s].ncols;
-                        let t_start = j0 + BK_PANEL_NB;
+                        let t_start = j0 + bk_panel_nb;
                         if t_start < k {
                             let trail = k - t_start;
                             let nb = trail.div_ceil(SMALL_SNODE_COLS);
@@ -3448,7 +3923,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                         Some((upload_u32_slice(client, &step_tiles), nt))
                     };
                     steps.push((j0, trailing));
-                    j0 += BK_PANEL_NB;
+                    j0 += bk_panel_nb;
                 }
                 Some(BkLargeLevelPlan {
                     panel_meta: upload_u32_slice(client, &panel_meta_vec),
@@ -3672,6 +4147,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         let alpha: F = num_traits::NumCast::from(self.config.pivot_threshold).unwrap();
         let zero_tol: F = num_traits::NumCast::from(self.config.zero_pivot_tol).unwrap();
         let static_reg: F = num_traits::NumCast::from(self.config.static_reg).unwrap();
+        let bk_panel_nb = if size_of::<F>() == 8 {
+            BK_PANEL_NB_F64
+        } else {
+            BK_PANEL_NB_F32
+        };
 
         // 1. Bottom-up level-scheduled multifrontal L D L^T factorization.
         for lvl in &self.levels {
@@ -3786,6 +4266,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                             static_reg,
                             use_plane,
                             large_red_len,
+                            bk_panel_nb,
                         );
                     }
                     if let Some((ref tiles, num_tiles)) = *trailing {
@@ -3802,6 +4283,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                                 ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                                 j0 as u32,
                                 num_tiles as u32,
+                                bk_panel_nb,
                             );
                         }
                     }
@@ -3865,25 +4347,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             for &(s, w_off) in &lvl.schur_large {
                 let sm = &self.symbolic.snodes[s];
                 let m_off = sm.nrows - sm.ncols;
-                gemm_submatrix(
-                    client,
-                    Transpose::NoTrans,
-                    Transpose::Trans,
-                    m_off,
-                    m_off,
-                    sm.ncols,
-                    F::new(-1.0),
-                    l_buf,
-                    sm.val_offset + sm.ncols,
-                    sm.nrows,
-                    w_buf,
-                    w_off,
-                    m_off,
-                    F::new(1.0),
-                    cb_buf,
-                    sm.cb_offset,
-                    m_off,
-                );
+                let nb = m_off.div_ceil(SCHUR64_TILE);
+                let total_blocks = nb * (nb + 1) / 2;
+                unsafe {
+                    ldlt_schur_64_kernel::launch_unchecked::<F, R>(
+                        client,
+                        grid_2d_for_blocks(total_blocks, 1),
+                        CubeDim::new_2d(16, 16),
+                        l_buf.as_arg(),
+                        w_buf.as_arg(),
+                        cb_buf.as_arg(),
+                        (sm.val_offset + sm.ncols) as u32,
+                        sm.nrows as u32,
+                        w_off as u32,
+                        sm.cb_offset as u32,
+                        m_off as u32,
+                        sm.ncols as u32,
+                        total_blocks as u32,
+                    );
+                }
             }
         }
 

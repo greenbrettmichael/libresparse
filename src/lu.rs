@@ -21,9 +21,8 @@ use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 /// Outer macro-panel width for two-level blocked right-looking LU (saturates Tier 2 BLAS-3
 /// `trsm_submatrix` and `gemm_submatrix`).
 const GETRF_NB_F64: usize = 128;
-const GETRF_NB_F32: usize = 128;
-/// Inner micro-panel width (`16` keeps CALU local/reduce SMEM compact and fast while minimizing
-/// per-chunk GEPP work).
+const GETRF_NB_F32: usize = 256;
+/// Inner micro-panel width (`16` keeps CALU local/reduce register-resident with zero spills).
 const GETRF_IB_F64: usize = 16;
 const GETRF_IB_F32: usize = 16;
 const PANEL_THREADS: usize = 256;
@@ -334,20 +333,24 @@ fn getf2_panel_kernel<F: Float>(
 }
 
 /// Maximum parallel row-partition CTAs in multi-CTA Tournament Pivoting (`CALU`).
+/// `32 * 16 = 512` candidates fit in 2 rows/thread inside 256-thread `calu_reduce_lu_kernel`.
 const CALU_MAX_BLOCKS: usize = 32;
-/// Streaming tile height per CTA in `calu_local_lu_kernel` (`64 * 17 * 8 B = 8.7 KB` SMEM in `f64`).
+/// Threads per CTA in `calu_local_lu_kernel` (`256` = WGSL max workgroup size; handles up to
+/// `32 * 256 = 8192` rows in a single pass with zero winner reloads).
+const CALU_LOCAL_THREADS: usize = 256;
+/// Streaming tile height per CTA in `calu_trsm_panel_kernel`.
 const CALU_CHUNK_H: usize = 64;
 const CALU_CHUNK_STRIDE: usize = CALU_CHUNK_H + 1;
 /// Minimum remaining panel height to dispatch multi-CTA CALU over single-CTA `getf2`.
 const CALU_MIN_M: usize = 512;
-/// Columns handled per CTA in `panel_laswp_trsm_kernel` (spreads up to 112 cols across 56 CTAs).
-const PTRS_COLS_PER_CTA: usize = 2;
+/// Columns handled per CTA in `panel_laswp_trsm_kernel`.
+const PTRS_COLS_PER_CTA: usize = 8;
 
 /// Stage 1 of Multi-CTA Tournament Pivoting (CALU): partitions rows `[col_q, m)` across up to
-/// `CALU_MAX_BLOCKS` CTAs running across all SMs. Each 64-thread CTA streams through its row
-/// range in 64-row SMEM chunks (`<= 9.5 KB` SMEM in `f64`), selecting `cb` local pivot rows via
-/// local GEPP and emitting their **original** unfactored values into contiguous `cand_vals`
-/// (`cand_ld x cb`) and row indices into `cand_rows`.
+/// `CALU_MAX_BLOCKS = 32` CTAs running across SMs. Each 256-thread CTA holds 1 row of `ib = 16`
+/// columns in thread-local registers (processing up to `8192` rows in 1 single pass with zero
+/// winner reloads, zero row swaps, and only 2 barriers per pivot step), emitting the `cb` winning
+/// original rows into `cand_vals` (`cand_ld x cb`) and `cand_rows`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn calu_local_lu_kernel<F: Float>(
@@ -362,6 +365,7 @@ fn calu_local_lu_kernel<F: Float>(
     cand_ld_u32: u32,
     #[comptime] ib: usize,
     #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
 ) {
     let b = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -373,44 +377,53 @@ fn calu_local_lu_kernel<F: Float>(
     let cand_ld = cand_ld_u32 as usize;
 
     let m_rem = m - col_q;
-    #[allow(clippy::manual_div_ceil)]
-    let rows_per = (m_rem + num_blocks - 1) / num_blocks;
-    let r_begin = col_q + b * rows_per;
-    let mut r_end = r_begin + rows_per;
-    if r_end > m {
-        r_end = m;
-    }
+    let base_rows = m_rem / num_blocks;
+    let extra_rows = m_rem % num_blocks;
+    let r_begin = if b < extra_rows {
+        col_q + b * (base_rows + 1)
+    } else {
+        col_q + extra_rows * (base_rows + 1) + (b - extra_rows) * base_rows
+    };
+    let r_end = if b < extra_rows {
+        r_begin + base_rows + 1
+    } else {
+        r_begin + base_rows
+    };
 
-    let mut s_work = SharedMemory::<F>::new(comptime!(ib * CALU_CHUNK_STRIDE));
-    let mut s_idx = SharedMemory::<u32>::new(CALU_CHUNK_H);
+    let red_len = comptime!(if use_plane { num_warps } else { CALU_LOCAL_THREADS });
+    let mut s_urow = SharedMemory::<F>::new(ib);
     let mut s_win = SharedMemory::<u32>::new(ib);
-    let mut s_max_v = SharedMemory::<F>::new(CALU_CHUNK_H);
-    let mut s_max_i = SharedMemory::<u32>::new(CALU_CHUNK_H);
-    let mut s_piv = SharedMemory::<u32>::new(1usize);
+    let mut s_max_v = SharedMemory::<F>::new(red_len);
+    let mut s_max_i = SharedMemory::<u32>::new(red_len);
     let mut s_inv_piv = SharedMemory::<F>::new(1usize);
 
+    let mut v = Array::<F>::new(ib);
+    let mut my_gr = r_begin as u32;
     let mut cur = r_begin;
     let mut is_first = true;
 
     while cur < r_end || is_first {
         let mut h = r_end - cur;
+        let mut alive = false;
         if is_first {
-            if h > CALU_CHUNK_H {
-                h = CALU_CHUNK_H;
+            if h > CALU_LOCAL_THREADS {
+                h = CALU_LOCAL_THREADS;
             }
             if tid < h {
                 let gr = cur + tid;
-                s_idx[tid] = gr as u32;
-                let mut c = 0usize;
-                while c < cb {
-                    s_work[c * CALU_CHUNK_STRIDE + tid] = a[gr + (col_q + c) * lda];
-                    c += 1;
+                my_gr = gr as u32;
+                alive = true;
+                #[unroll]
+                for c in 0..ib {
+                    if c < cb {
+                        v[c] = a[gr + (col_q + c) * lda];
+                    }
                 }
             }
             cur += h;
             is_first = false;
         } else {
-            let cap = CALU_CHUNK_H - cb;
+            let cap = CALU_LOCAL_THREADS - cb;
             let mut take = h;
             if take > cap {
                 take = cap;
@@ -418,158 +431,116 @@ fn calu_local_lu_kernel<F: Float>(
             h = cb + take;
             if tid < cb {
                 let gr = s_win[tid] as usize;
-                s_idx[tid] = gr as u32;
-                let mut c = 0usize;
-                while c < cb {
-                    s_work[c * CALU_CHUNK_STRIDE + tid] = a[gr + (col_q + c) * lda];
-                    c += 1;
+                my_gr = gr as u32;
+                alive = true;
+                #[unroll]
+                for c in 0..ib {
+                    if c < cb {
+                        v[c] = a[gr + (col_q + c) * lda];
+                    }
                 }
             } else if tid < h {
                 let gr = cur + (tid - cb);
-                s_idx[tid] = gr as u32;
-                let mut c = 0usize;
-                while c < cb {
-                    s_work[c * CALU_CHUNK_STRIDE + tid] = a[gr + (col_q + c) * lda];
-                    c += 1;
+                my_gr = gr as u32;
+                alive = true;
+                #[unroll]
+                for c in 0..ib {
+                    if c < cb {
+                        v[c] = a[gr + (col_q + c) * lda];
+                    }
                 }
             }
             cur += take;
+            sync_cube();
         }
-        sync_cube();
 
-        // Local GEPP on s_work[0..h, 0..cb] in SMEM to choose `cb` pivot rows.
-        let mut k = 0usize;
-        while k < cb && k < h {
-            let mut best_v = F::new(-1.0);
-            let mut best_i = tid as u32;
-            if tid >= k && tid < h {
-                best_v = F::abs(s_work[k * CALU_CHUNK_STRIDE + tid]);
-            } else {
-                best_i = CALU_CHUNK_H as u32;
-            }
+        // Register-resident no-swap GEPP over `h <= 256` rows (2 barriers per pivot step).
+        #[unroll]
+        for k in 0..ib {
+            if k < cb && k < h {
+                let mut best_v = F::new(-1.0);
+                let mut best_i = (tid + CALU_LOCAL_THREADS) as u32;
+                if alive {
+                    best_v = F::abs(v[k]);
+                    best_i = tid as u32;
+                }
 
-            if comptime!(use_plane) {
-                let lane = tid & 31usize;
-                let warp = tid >> 5usize;
-                let ov16 = plane_shuffle_xor(best_v, 16u32);
-                let oi16 = plane_shuffle_xor(best_i, 16u32);
-                if ov16 > best_v || (ov16 == best_v && oi16 < best_i) {
-                    best_v = ov16;
-                    best_i = oi16;
-                }
-                let ov8 = plane_shuffle_xor(best_v, 8u32);
-                let oi8 = plane_shuffle_xor(best_i, 8u32);
-                if ov8 > best_v || (ov8 == best_v && oi8 < best_i) {
-                    best_v = ov8;
-                    best_i = oi8;
-                }
-                let ov4 = plane_shuffle_xor(best_v, 4u32);
-                let oi4 = plane_shuffle_xor(best_i, 4u32);
-                if ov4 > best_v || (ov4 == best_v && oi4 < best_i) {
-                    best_v = ov4;
-                    best_i = oi4;
-                }
-                let ov2 = plane_shuffle_xor(best_v, 2u32);
-                let oi2 = plane_shuffle_xor(best_i, 2u32);
-                if ov2 > best_v || (ov2 == best_v && oi2 < best_i) {
-                    best_v = ov2;
-                    best_i = oi2;
-                }
-                let ov1 = plane_shuffle_xor(best_v, 1u32);
-                let oi1 = plane_shuffle_xor(best_i, 1u32);
-                if ov1 > best_v || (ov1 == best_v && oi1 < best_i) {
-                    best_v = ov1;
-                    best_i = oi1;
-                }
-                if lane == 0 {
-                    s_max_v[warp] = best_v;
-                    s_max_i[warp] = best_i;
-                }
-                sync_cube();
-                if tid == 0 {
-                    let v0 = s_max_v[0];
-                    let i0 = s_max_i[0];
-                    let v1 = s_max_v[1];
-                    let i1 = s_max_i[1];
-                    if v1 > v0 || (v1 == v0 && i1 < i0) {
-                        s_piv[0] = i1;
+                let piv = if comptime!(use_plane) {
+                    let lane = tid & 31usize;
+                    let warp = tid >> 5usize;
+                    let wmax = plane_max(best_v);
+                    let cand_i = if best_v == wmax {
+                        best_i
                     } else {
-                        s_piv[0] = i0;
-                    }
-                }
-                sync_cube();
-            } else {
-                s_max_v[tid] = best_v;
-                s_max_i[tid] = best_i;
-                sync_cube();
-                let mut stride = CALU_CHUNK_H >> 1;
-                while stride > 0 {
-                    if tid < stride {
-                        let va = s_max_v[tid];
-                        let ia = s_max_i[tid];
-                        let vb = s_max_v[tid + stride];
-                        let ib = s_max_i[tid + stride];
-                        if vb > va || (vb == va && ib < ia) {
-                            s_max_v[tid] = vb;
-                            s_max_i[tid] = ib;
-                        }
+                        (tid + CALU_LOCAL_THREADS) as u32
+                    };
+                    let widx = plane_min(cand_i);
+                    if lane == 0 {
+                        s_max_v[warp] = wmax;
+                        s_max_i[warp] = widx;
                     }
                     sync_cube();
-                    stride >>= 1;
-                }
-                if tid == 0 {
-                    s_piv[0] = s_max_i[0];
-                }
-                sync_cube();
-            }
-
-            let piv = s_piv[0] as usize;
-            if piv != k {
-                if tid < cb {
-                    let p0 = tid * CALU_CHUNK_STRIDE + k;
-                    let p1 = tid * CALU_CHUNK_STRIDE + piv;
-                    let tmp = s_work[p0];
-                    s_work[p0] = s_work[p1];
-                    s_work[p1] = tmp;
-                }
-                if tid == 0 {
-                    let ti = s_idx[k];
-                    s_idx[k] = s_idx[piv];
-                    s_idx[piv] = ti;
-                }
-                sync_cube();
-            }
-
-            if tid == 0 {
-                let pv = s_work[k * CALU_CHUNK_STRIDE + k];
-                s_inv_piv[0] = if pv != F::new(0.0) {
-                    F::new(1.0) / pv
+                    let mut mv = s_max_v[0];
+                    let mut mi = s_max_i[0];
+                    let mut w = 1usize;
+                    while w < num_warps {
+                        let wv = s_max_v[w];
+                        let wi = s_max_i[w];
+                        if wv > mv || (wv == mv && wi < mi) {
+                            mv = wv;
+                            mi = wi;
+                        }
+                        w += 1;
+                    }
+                    mi as usize
                 } else {
-                    F::new(0.0)
+                    s_max_v[tid] = best_v;
+                    s_max_i[tid] = best_i;
+                    sync_cube();
+                    let mut stride = CALU_LOCAL_THREADS >> 1;
+                    while stride > 0 {
+                        if tid < stride {
+                            let va = s_max_v[tid];
+                            let ia = s_max_i[tid];
+                            let vb = s_max_v[tid + stride];
+                            let ib_idx = s_max_i[tid + stride];
+                            if vb > va || (vb == va && ib_idx < ia) {
+                                s_max_v[tid] = vb;
+                                s_max_i[tid] = ib_idx;
+                            }
+                        }
+                        sync_cube();
+                        stride >>= 1;
+                    }
+                    s_max_i[0] as usize
                 };
-            }
-            sync_cube();
 
-            let inv_piv = s_inv_piv[0];
-            if inv_piv != F::new(0.0) && tid > k && tid < h {
-                let l_rk = s_work[k * CALU_CHUNK_STRIDE + tid] * inv_piv;
-                let mut c = k + 1;
-                while c < cb {
-                    let uk = s_work[c * CALU_CHUNK_STRIDE + k];
-                    let pos = c * CALU_CHUNK_STRIDE + tid;
-                    s_work[pos] -= l_rk * uk;
-                    c += 1;
+                if tid == piv {
+                    alive = false;
+                    s_win[k] = my_gr;
+                    let pv = v[k];
+                    s_inv_piv[0] = if pv != F::new(0.0) {
+                        F::new(1.0) / pv
+                    } else {
+                        F::new(0.0)
+                    };
+                    #[unroll]
+                    for c in (k + 1)..ib {
+                        s_urow[c] = v[c];
+                    }
+                }
+                sync_cube();
+
+                let inv_piv = s_inv_piv[0];
+                if alive && inv_piv != F::new(0.0) {
+                    let l_rk = v[k] * inv_piv;
+                    #[unroll]
+                    for c in (k + 1)..ib {
+                        v[c] -= l_rk * s_urow[c];
+                    }
                 }
             }
-            sync_cube();
-
-            k += 1;
         }
-
-        if tid < cb {
-            s_win[tid] = s_idx[tid];
-        }
-        sync_cube();
     }
 
     // Emit the `cb` winning row indices and their ORIGINAL unfactored rows into contiguous scratch.
@@ -584,21 +555,21 @@ fn calu_local_lu_kernel<F: Float>(
         let c = idx / cb;
         let gr = s_win[r] as usize;
         cand_vals[(out_row_base + r) + c * cand_ld] = a[gr + (col_q + c) * lda];
-        idx += CALU_CHUNK_H;
+        idx += CALU_LOCAL_THREADS;
     }
 }
 
-/// Stage 2 of Multi-CTA Tournament Pivoting (CALU): single 256-thread CTA factors the tiny
-/// L2-resident `n_cand x cb` (`n_cand <= 512`) candidate matrix with exact partial pivoting,
-/// converts the `cb` winning global row indices into sequential LAPACK `ipiv[col_q..col_q+cb]`,
-/// applies those `cb` swaps to `A[:, col_q..col_q+cb]`, and writes the factored `L11`/`U11` block
-/// into `A[col_q..col_q+cb, col_q..col_q+cb]`.
+/// Stage 2 of Multi-CTA Tournament Pivoting (CALU): single 256-thread CTA factors the
+/// `n_cand x cb` (`n_cand <= 512`) candidate matrix entirely in thread-local registers (2 rows per
+/// thread, zero global-memory GEPP traffic, 2 barriers per pivot step), converts the `cb` winning
+/// global row indices into sequential LAPACK `ipiv[col_q..col_q+cb]`, applies those `cb` swaps to
+/// `A[:, col_q..col_q+cb]`, and writes the factored `L11`/`U11` block into `A`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn calu_reduce_lu_kernel<F: Float>(
     a: &mut Array<F>,
-    cand_vals: &mut Array<F>,
-    cand_rows: &mut Array<u32>,
+    cand_vals: &Array<F>,
+    cand_rows: &Array<u32>,
     ipiv: &mut Array<i32>,
     info: &mut Array<i32>,
     lda_u32: u32,
@@ -609,6 +580,7 @@ fn calu_reduce_lu_kernel<F: Float>(
     #[comptime] ib: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
+    #[comptime] two_rows: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let lda = lda_u32 as usize;
@@ -616,226 +588,257 @@ fn calu_reduce_lu_kernel<F: Float>(
     let cb = cb_u32 as usize;
     let n_cand = n_cand_u32 as usize;
     let cand_ld = cand_ld_u32 as usize;
+    let ib_stride = comptime!(ib + 1);
 
-    let mut s_max_val = SharedMemory::<F>::new(PANEL_THREADS);
-    let mut s_max_idx = SharedMemory::<u32>::new(PANEL_THREADS);
+    let red_len = comptime!(if use_plane { num_warps } else { PANEL_THREADS });
+    let mut s_max_val = SharedMemory::<F>::new(red_len);
+    let mut s_max_idx = SharedMemory::<u32>::new(red_len);
     let mut s_urow = SharedMemory::<F>::new(ib);
+    let mut s_lu = SharedMemory::<F>::new(comptime!(ib * (ib + 1)));
+    let mut s_win_rows = SharedMemory::<u32>::new(ib);
     let mut s_ipiv = SharedMemory::<u32>::new(ib);
-    let mut s_piv_row = SharedMemory::<u32>::new(1usize);
+    let mut s_top_val = SharedMemory::<u32>::new(ib);
+    let mut s_ext_dst = SharedMemory::<u32>::new(ib);
+    let mut s_ext_src = SharedMemory::<u32>::new(ib);
+    let mut s_n_ext = SharedMemory::<u32>::new(1usize);
     let mut s_inv_piv = SharedMemory::<F>::new(1usize);
-    let mut s_is_zero = SharedMemory::<u32>::new(1usize);
 
-    // 1. Partial-pivoting LU on `cand_vals[0..n_cand, 0..cb]`, permuting `cand_rows`.
-    let mut k = 0usize;
-    while k < cb {
-        let mut best_v = F::new(-1.0);
-        let mut best_r = k as u32;
-        let mut r = k + tid;
-        while r < n_cand {
-            let v = F::abs(cand_vals[r + k * cand_ld]);
-            if v > best_v || (v == best_v && (r as u32) < best_r) {
-                best_v = v;
-                best_r = r as u32;
+    let mut va = Array::<F>::new(ib);
+    let mut vb = Array::<F>::new(comptime!(if two_rows { ib } else { 1usize }));
+
+    let mut alive0 = tid < n_cand;
+    let mut gr0 = col_q_u32;
+    if alive0 {
+        gr0 = cand_rows[tid];
+        #[unroll]
+        for c in 0..ib {
+            if c < cb {
+                va[c] = cand_vals[tid + c * cand_ld];
             }
-            r += PANEL_THREADS;
         }
+    }
 
-        if comptime!(use_plane) {
-            let lane = tid & 31usize;
-            let warp = tid >> 5usize;
-
-            let ov16 = plane_shuffle_xor(best_v, 16u32);
-            let oi16 = plane_shuffle_xor(best_r, 16u32);
-            if ov16 > best_v || (ov16 == best_v && oi16 < best_r) {
-                best_v = ov16;
-                best_r = oi16;
-            }
-            let ov8 = plane_shuffle_xor(best_v, 8u32);
-            let oi8 = plane_shuffle_xor(best_r, 8u32);
-            if ov8 > best_v || (ov8 == best_v && oi8 < best_r) {
-                best_v = ov8;
-                best_r = oi8;
-            }
-            let ov4 = plane_shuffle_xor(best_v, 4u32);
-            let oi4 = plane_shuffle_xor(best_r, 4u32);
-            if ov4 > best_v || (ov4 == best_v && oi4 < best_r) {
-                best_v = ov4;
-                best_r = oi4;
-            }
-            let ov2 = plane_shuffle_xor(best_v, 2u32);
-            let oi2 = plane_shuffle_xor(best_r, 2u32);
-            if ov2 > best_v || (ov2 == best_v && oi2 < best_r) {
-                best_v = ov2;
-                best_r = oi2;
-            }
-            let ov1 = plane_shuffle_xor(best_v, 1u32);
-            let oi1 = plane_shuffle_xor(best_r, 1u32);
-            if ov1 > best_v || (ov1 == best_v && oi1 < best_r) {
-                best_v = ov1;
-                best_r = oi1;
-            }
-
-            if lane == 0 {
-                s_max_val[warp] = best_v;
-                s_max_idx[warp] = best_r;
-            }
-            sync_cube();
-            if warp == 0 {
-                let mut wv = F::new(-1.0);
-                let mut wi = n_cand as u32;
-                if lane < num_warps {
-                    wv = s_max_val[lane];
-                    wi = s_max_idx[lane];
+    let tid1 = tid + PANEL_THREADS;
+    let mut alive1 = false;
+    let mut gr1 = col_q_u32;
+    if comptime!(two_rows) {
+        alive1 = tid1 < n_cand;
+        if alive1 {
+            gr1 = cand_rows[tid1];
+            #[unroll]
+            for c in 0..ib {
+                if c < cb {
+                    vb[c] = cand_vals[tid1 + c * cand_ld];
                 }
-                if comptime!(num_warps >= 8) {
-                    let ov = plane_shuffle_xor(wv, 4u32);
-                    let oi = plane_shuffle_xor(wi, 4u32);
-                    if ov > wv || (ov == wv && oi < wi) {
-                        wv = ov;
-                        wi = oi;
+            }
+        }
+    }
+
+    // 1. Register-resident partial-pivoting LU on `cand_vals[0..n_cand, 0..cb]`.
+    #[unroll]
+    for k in 0..ib {
+        if k < cb {
+            let mut best_v = F::new(-1.0);
+            let mut best_r = n_cand as u32;
+            if alive0 {
+                best_v = F::abs(va[k]);
+                best_r = tid as u32;
+            }
+            if comptime!(two_rows) {
+                if alive1 {
+                    let v1 = F::abs(vb[k]);
+                    if v1 > best_v || (v1 == best_v && (tid1 as u32) < best_r) {
+                        best_v = v1;
+                        best_r = tid1 as u32;
                     }
                 }
-                if comptime!(num_warps >= 4) {
-                    let ov = plane_shuffle_xor(wv, 2u32);
-                    let oi = plane_shuffle_xor(wi, 2u32);
-                    if ov > wv || (ov == wv && oi < wi) {
-                        wv = ov;
-                        wi = oi;
-                    }
-                }
-                if comptime!(num_warps >= 2) {
-                    let ov = plane_shuffle_xor(wv, 1u32);
-                    let oi = plane_shuffle_xor(wi, 1u32);
-                    if ov > wv || (ov == wv && oi < wi) {
-                        wv = ov;
-                        wi = oi;
-                    }
-                }
+            }
+
+            let (max_v, piv_r) = if comptime!(use_plane) {
+                let lane = tid & 31usize;
+                let warp = tid >> 5usize;
+                let wmax = plane_max(best_v);
+                let cand_r = if best_v == wmax { best_r } else { n_cand as u32 };
+                let widx = plane_min(cand_r);
                 if lane == 0 {
-                    s_piv_row[0] = wi;
-                    if wv == F::new(0.0) {
-                        s_is_zero[0] = 1u32;
-                        if info[0] == 0i32 {
-                            info[0] = (col_q + k + 1) as i32;
-                        }
-                    } else {
-                        s_is_zero[0] = 0u32;
-                    }
-                }
-            }
-            sync_cube();
-        } else {
-            s_max_val[tid] = best_v;
-            s_max_idx[tid] = best_r;
-            sync_cube();
-
-            let mut stride = (CUBE_DIM_X as usize) >> 1;
-            while stride > 0 {
-                if tid < stride {
-                    let va = s_max_val[tid];
-                    let ia = s_max_idx[tid];
-                    let vb = s_max_val[tid + stride];
-                    let ib = s_max_idx[tid + stride];
-                    if vb > va || (vb == va && ib < ia) {
-                        s_max_val[tid] = vb;
-                        s_max_idx[tid] = ib;
-                    }
+                    s_max_val[warp] = wmax;
+                    s_max_idx[warp] = widx;
                 }
                 sync_cube();
-                stride >>= 1;
-            }
-            if tid == 0 {
-                s_piv_row[0] = s_max_idx[0];
-                if s_max_val[0] == F::new(0.0) {
-                    s_is_zero[0] = 1u32;
-                    if info[0] == 0i32 {
-                        info[0] = (col_q + k + 1) as i32;
+                let mut mv = s_max_val[0];
+                let mut mi = s_max_idx[0];
+                let mut w = 1usize;
+                while w < num_warps {
+                    let wv = s_max_val[w];
+                    let wi = s_max_idx[w];
+                    if wv > mv || (wv == mv && wi < mi) {
+                        mv = wv;
+                        mi = wi;
                     }
-                } else {
-                    s_is_zero[0] = 0u32;
+                    w += 1;
+                }
+                (mv, mi as usize)
+            } else {
+                s_max_val[tid] = best_v;
+                s_max_idx[tid] = best_r;
+                sync_cube();
+                let mut stride = PANEL_THREADS >> 1;
+                while stride > 0 {
+                    if tid < stride {
+                        let va_s = s_max_val[tid];
+                        let ia_s = s_max_idx[tid];
+                        let vb_s = s_max_val[tid + stride];
+                        let ib_s = s_max_idx[tid + stride];
+                        if vb_s > va_s || (vb_s == va_s && ib_s < ia_s) {
+                            s_max_val[tid] = vb_s;
+                            s_max_idx[tid] = ib_s;
+                        }
+                    }
+                    sync_cube();
+                    stride >>= 1;
+                }
+                (s_max_val[0], s_max_idx[0] as usize)
+            };
+
+            if tid == 0 && max_v == F::new(0.0) {
+                if info[0] == 0i32 {
+                    info[0] = (col_q + k + 1) as i32;
                 }
             }
-            sync_cube();
-        }
 
-        let piv_r = s_piv_row[0] as usize;
-        if piv_r != k {
-            if tid < cb {
-                let p0 = k + tid * cand_ld;
-                let p1 = piv_r + tid * cand_ld;
-                let tmp = cand_vals[p0];
-                cand_vals[p0] = cand_vals[p1];
-                cand_vals[p1] = tmp;
-            }
-            if tid == 0 {
-                let ti = cand_rows[k];
-                cand_rows[k] = cand_rows[piv_r];
-                cand_rows[piv_r] = ti;
-            }
-        }
-        sync_cube();
-
-        if s_is_zero[0] == 0u32 {
-            if tid == 0 {
-                s_inv_piv[0] = F::new(1.0) / cand_vals[k + k * cand_ld];
-            }
-            if tid > k && tid < cb {
-                s_urow[tid] = cand_vals[k + tid * cand_ld];
+            if tid == piv_r {
+                alive0 = false;
+                s_win_rows[k] = gr0;
+                let pv = va[k];
+                s_inv_piv[0] = if pv != F::new(0.0) {
+                    F::new(1.0) / pv
+                } else {
+                    F::new(0.0)
+                };
+                #[unroll]
+                for c in 0..ib {
+                    s_lu[c * ib_stride + k] = va[c];
+                }
+                #[unroll]
+                for c in (k + 1)..ib {
+                    s_urow[c] = va[c];
+                }
+            } else if comptime!(two_rows) {
+                if tid1 == piv_r {
+                    alive1 = false;
+                    s_win_rows[k] = gr1;
+                    let pv = vb[k];
+                    s_inv_piv[0] = if pv != F::new(0.0) {
+                        F::new(1.0) / pv
+                    } else {
+                        F::new(0.0)
+                    };
+                    #[unroll]
+                    for c in 0..ib {
+                        s_lu[c * ib_stride + k] = vb[c];
+                    }
+                    #[unroll]
+                    for c in (k + 1)..ib {
+                        s_urow[c] = vb[c];
+                    }
+                }
             }
             sync_cube();
 
             let inv_piv = s_inv_piv[0];
-            let mut rr = k + 1 + tid;
-            while rr < n_cand {
-                let l_rk = cand_vals[rr + k * cand_ld] * inv_piv;
-                cand_vals[rr + k * cand_ld] = l_rk;
-                let mut c = k + 1;
-                while c < cb {
-                    let pos = rr + c * cand_ld;
-                    cand_vals[pos] -= l_rk * s_urow[c];
-                    c += 1;
+            if inv_piv != F::new(0.0) {
+                if alive0 {
+                    let l0 = va[k] * inv_piv;
+                    va[k] = l0;
+                    #[unroll]
+                    for c in (k + 1)..ib {
+                        va[c] -= l0 * s_urow[c];
+                    }
                 }
-                rr += PANEL_THREADS;
+                if comptime!(two_rows) {
+                    if alive1 {
+                        let l1 = vb[k] * inv_piv;
+                        vb[k] = l1;
+                        #[unroll]
+                        for c in (k + 1)..ib {
+                            vb[c] -= l1 * s_urow[c];
+                        }
+                    }
+                }
             }
         }
-        sync_cube();
-        k += 1;
     }
 
-    // 2. Convert ordered global winning rows `cand_rows[0..cb]` into sequential LAPACK `ipiv`.
+    // 2. Convert ordered global winning rows `s_win_rows[0..cb]` into sequential LAPACK `ipiv`,
+    // and symbolically replay those `cb` swaps to compute the exact original top row
+    // `s_ext_src[e] in 0..cb` landing in each distinct external row `s_ext_dst[e] >= col_q + cb`.
     if tid == 0 {
         let mut s = 0usize;
         while s < cb {
             let target = col_q + s;
-            let pk = cand_rows[s] as usize;
+            let pk = s_win_rows[s] as usize;
             s_ipiv[s] = pk as u32;
             ipiv[target] = pk as i32;
+            s_top_val[s] = s as u32;
             let mut t = s + 1;
             while t < cb {
-                if (cand_rows[t] as usize) == target {
-                    cand_rows[t] = pk as u32;
+                if (s_win_rows[t] as usize) == target {
+                    s_win_rows[t] = pk as u32;
                 }
                 t += 1;
             }
             s += 1;
         }
+        let mut n_ext = 0usize;
+        let mut s2 = 0usize;
+        while s2 < cb {
+            let target = col_q + s2;
+            let piv = s_ipiv[s2] as usize;
+            if piv != target {
+                if piv < col_q + cb {
+                    let other = piv - col_q;
+                    let tmp = s_top_val[s2];
+                    s_top_val[s2] = s_top_val[other];
+                    s_top_val[other] = tmp;
+                } else {
+                    let mut found = n_ext;
+                    let mut e = 0usize;
+                    while e < n_ext {
+                        if (s_ext_dst[e] as usize) == piv {
+                            found = e;
+                        }
+                        e += 1;
+                    }
+                    if found == n_ext {
+                        s_ext_dst[n_ext] = piv as u32;
+                        s_ext_src[n_ext] = cb as u32;
+                        n_ext += 1;
+                    }
+                    let tmp = s_top_val[s2];
+                    s_top_val[s2] = s_ext_src[found];
+                    s_ext_src[found] = tmp;
+                }
+            }
+            s2 += 1;
+        }
+        s_n_ext[0] = n_ext as u32;
     }
     sync_cube();
 
-    // 3. Apply the `cb` sequential row swaps to panel columns `col_q..col_q+cb` of `A`.
-    if tid < cb {
-        let col_off = (col_q + tid) * lda;
-        let mut s = 0usize;
-        while s < cb {
-            let row_s = col_q + s;
-            let piv = s_ipiv[s] as usize;
-            if piv != row_s {
-                let va = a[col_off + row_s];
-                let vb = a[col_off + piv];
-                a[col_off + row_s] = vb;
-                a[col_off + piv] = va;
-            }
-            s += 1;
+    // 3. Copy all displaced top rows to their final external destinations in 1 parallel shot
+    // (top `cb x cb` block is overwritten by `s_lu` in Step 4, so no read/write aliasing).
+    let n_ext = s_n_ext[0] as usize;
+    if n_ext > 0 {
+        let total_copy = n_ext * cb;
+        let mut ci = tid;
+        while ci < total_copy {
+            let e = ci % n_ext;
+            let c = ci / n_ext;
+            let src_r = col_q + (s_ext_src[e] as usize);
+            let dst_r = s_ext_dst[e] as usize;
+            let col_off = (col_q + c) * lda;
+            a[col_off + dst_r] = a[col_off + src_r];
+            ci += PANEL_THREADS;
         }
     }
     sync_cube();
@@ -846,152 +849,142 @@ fn calu_reduce_lu_kernel<F: Float>(
     while ui < total_lu {
         let r = ui % cb;
         let c = ui / cb;
-        a[(col_q + r) + (col_q + c) * lda] = cand_vals[r + c * cand_ld];
+        a[(col_q + r) + (col_q + c) * lda] = s_lu[c * ib_stride + r];
         ui += PANEL_THREADS;
     }
 }
 
-/// Stage 3 of Multi-CTA Tournament Pivoting (CALU): solves `L21 = A21 * U11^{-1}` across all SMs
-/// in a single coalesced pass (`64` rows per CTA, `<= 12.4 KB` SMEM).
+/// Fused Stage 3 of Multi-CTA Tournament Pivoting (CALU) + intra-panel LASWP/TRSM:
+/// - Blocks `0..trsm_blocks` solve `L21 = A21 * U11^{-1}` (`64` rows/CTA, coalesced).
+/// - Blocks `trsm_blocks..trsm_blocks+ptrs_blocks` apply forward row interchanges `ipiv[col_q..col_q+cb]`
+///   and solve `L11 * U12 = P * A12` on remaining panel columns `col_q+cb..j0+jb` (`PTRS_COLS_PER_CTA` cols/CTA).
+///
+/// Because `L21` (columns `col_q..col_q+cb`) and `U12` (columns `col_q+cb..j0+jb`) are disjoint in
+/// memory and only read the already-factored `cb x cb` diagonal block `L11`/`U11`, fusing them
+/// eliminates 1 kernel launch + implicit stream barrier per micro-panel and executes both phases
+/// concurrently across SMs (`<= 10.5 KB` SMEM in `f64`, uniform CTA-level branch).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn calu_trsm_panel_kernel<F: Float>(
+fn calu_trsm_and_laswp_kernel<F: Float>(
     a: &mut Array<F>,
+    ipiv: &Array<i32>,
     m_u32: u32,
     lda_u32: u32,
     col_q_u32: u32,
     cb_u32: u32,
+    rem_p_u32: u32,
+    trsm_blocks_u32: u32,
     #[comptime] ib: usize,
 ) {
+    let b = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
     let m = m_u32 as usize;
     let lda = lda_u32 as usize;
     let col_q = col_q_u32 as usize;
     let cb = cb_u32 as usize;
+    let rem_p = rem_p_u32 as usize;
+    let trsm_blocks = trsm_blocks_u32 as usize;
     let ib_stride = comptime!(ib + 1);
 
-    let mut s_u = SharedMemory::<F>::new(comptime!(ib * (ib + 1)));
+    let mut s_lu = SharedMemory::<F>::new(comptime!(ib * (ib + 1)));
     let mut s_inv_u = SharedMemory::<F>::new(ib);
+    let mut s_ipiv = SharedMemory::<u32>::new(ib);
     let mut s_row = SharedMemory::<F>::new(comptime!(ib * CALU_CHUNK_STRIDE));
 
-    // Load upper-triangular U11 into padded SMEM and pre-invert its diagonal.
-    let total_u = cb * cb;
-    let mut ui = tid;
-    while ui < total_u {
-        let p = ui % cb;
-        let c = ui / cb;
-        let val = if p <= c {
-            a[(col_q + p) + (col_q + c) * lda]
-        } else {
-            F::new(0.0)
-        };
-        s_u[c * ib_stride + p] = val;
-        if p == c {
-            s_inv_u[c] = if val != F::new(0.0) {
-                F::new(1.0) / val
+    if b < trsm_blocks {
+        // Load upper-triangular U11 into padded SMEM and pre-invert its diagonal.
+        let total_u = cb * cb;
+        let mut ui = tid;
+        while ui < total_u {
+            let p = ui % cb;
+            let c = ui / cb;
+            let val = if p <= c {
+                a[(col_q + p) + (col_q + c) * lda]
             } else {
                 F::new(0.0)
             };
-        }
-        ui += CALU_CHUNK_H;
-    }
-    sync_cube();
-
-    let row = col_q + cb + (CUBE_POS_X as usize) * CALU_CHUNK_H + tid;
-    if row < m {
-        let mut c = 0usize;
-        while c < cb {
-            let mut val = a[row + (col_q + c) * lda];
-            let mut p = 0usize;
-            while p < c {
-                val -= s_row[p * CALU_CHUNK_STRIDE + tid] * s_u[c * ib_stride + p];
-                p += 1;
+            s_lu[c * ib_stride + p] = val;
+            if p == c {
+                s_inv_u[c] = if val != F::new(0.0) {
+                    F::new(1.0) / val
+                } else {
+                    F::new(0.0)
+                };
             }
-            let l_val = val * s_inv_u[c];
-            s_row[c * CALU_CHUNK_STRIDE + tid] = l_val;
-            a[row + (col_q + c) * lda] = l_val;
-            c += 1;
+            ui += CALU_CHUNK_H;
         }
-    }
-}
+        sync_cube();
 
-/// Multi-CTA fused intra-panel row-swap + unit-lower triangular solve (`L11 * U12 = P * A12`) for
-/// the remaining columns of a macro-panel after factoring a `cb <= ib` micro-panel.
-/// Distributes `PTRS_COLS_PER_CTA = 2` columns per 32-thread CTA across SMs.
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn panel_laswp_trsm_kernel<F: Float>(
-    a: &mut Array<F>,
-    ipiv: &Array<i32>,
-    lda_u32: u32,
-    col_q_u32: u32,
-    cb_u32: u32,
-    rem_p_u32: u32,
-    #[comptime] ib: usize,
-) {
-    let tid = UNIT_POS_X as usize;
-    let lda = lda_u32 as usize;
-    let col_q = col_q_u32 as usize;
-    let cb = cb_u32 as usize;
-    let rem_p = rem_p_u32 as usize;
-    let ib_stride = comptime!(ib + 1);
-
-    let mut s_ipiv = SharedMemory::<u32>::new(ib);
-    let mut s_l = SharedMemory::<F>::new(comptime!(ib * (ib + 1)));
-    let mut s_x = SharedMemory::<F>::new(comptime!(PTRS_COLS_PER_CTA * (ib + 1)));
-
-    if tid < cb {
-        s_ipiv[tid] = ipiv[col_q + tid] as u32;
-    }
-    // Load strictly-lower triangle of L11 (`cb x cb`) into padded SMEM across 32 threads.
-    let total_l = cb * cb;
-    let mut li = tid;
-    while li < total_l {
-        let r = li % cb;
-        let c = li / cb;
-        s_l[c * ib_stride + r] = if r > c {
-            a[(col_q + r) + (col_q + c) * lda]
-        } else {
-            F::new(0.0)
-        };
-        li += 32;
-    }
-    sync_cube();
-
-    if tid < PTRS_COLS_PER_CTA {
-        let lc = (CUBE_POS_X as usize) * PTRS_COLS_PER_CTA + tid;
-        if lc < rem_p {
-            let col_off = (col_q + cb + lc) * lda;
-
-            // 1. Forward row interchanges for micro-panel `col_q..col_q+cb`.
-            let mut k = 0usize;
-            while k < cb {
-                let row_k = col_q + k;
-                let piv = s_ipiv[k] as usize;
-                if piv != row_k {
-                    let va = a[col_off + row_k];
-                    let vb = a[col_off + piv];
-                    a[col_off + row_k] = vb;
-                    a[col_off + piv] = va;
-                }
-                k += 1;
-            }
-
-            // 2. Unit-lower forward substitution on rows `col_q..col_q+cb` in SMEM.
-            let x_base = tid * ib_stride;
-            let mut r = 0usize;
-            while r < cb {
-                let mut val = a[col_off + col_q + r];
+        let row = col_q + cb + b * CALU_CHUNK_H + tid;
+        if row < m {
+            let mut c = 0usize;
+            while c < cb {
+                let mut val = a[row + (col_q + c) * lda];
                 let mut p = 0usize;
-                while p < r {
-                    val -= s_l[p * ib_stride + r] * s_x[x_base + p];
+                while p < c {
+                    val -= s_row[p * CALU_CHUNK_STRIDE + tid] * s_lu[c * ib_stride + p];
                     p += 1;
                 }
-                s_x[x_base + r] = val;
-                if r > 0 {
-                    a[col_off + col_q + r] = val;
+                let l_val = val * s_inv_u[c];
+                s_row[c * CALU_CHUNK_STRIDE + tid] = l_val;
+                a[row + (col_q + c) * lda] = l_val;
+                c += 1;
+            }
+        }
+    } else {
+        let pb = b - trsm_blocks;
+        if tid < cb {
+            s_ipiv[tid] = ipiv[col_q + tid] as u32;
+        }
+        let total_l = cb * cb;
+        let mut li = tid;
+        while li < total_l {
+            let r = li % cb;
+            let c = li / cb;
+            s_lu[c * ib_stride + r] = if r > c {
+                a[(col_q + r) + (col_q + c) * lda]
+            } else {
+                F::new(0.0)
+            };
+            li += CALU_CHUNK_H;
+        }
+        sync_cube();
+
+        if tid < PTRS_COLS_PER_CTA {
+            let lc = pb * PTRS_COLS_PER_CTA + tid;
+            if lc < rem_p {
+                let col_off = (col_q + cb + lc) * lda;
+
+                // 1. Forward row interchanges for micro-panel `col_q..col_q+cb`.
+                let mut k = 0usize;
+                while k < cb {
+                    let row_k = col_q + k;
+                    let piv = s_ipiv[k] as usize;
+                    if piv != row_k {
+                        let va = a[col_off + row_k];
+                        let vb = a[col_off + piv];
+                        a[col_off + row_k] = vb;
+                        a[col_off + piv] = va;
+                    }
+                    k += 1;
                 }
-                r += 1;
+
+                // 2. Unit-lower forward substitution on rows `col_q..col_q+cb` in registers.
+                let mut x = Array::<F>::new(ib);
+                #[unroll]
+                for r in 0..ib {
+                    if r < cb {
+                        let mut val = a[col_off + col_q + r];
+                        #[unroll]
+                        for p in 0..r {
+                            val -= s_lu[p * ib_stride + r] * x[p];
+                        }
+                        x[r] = val;
+                        if comptime!(r > 0) {
+                            a[col_off + col_q + r] = val;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1238,8 +1231,9 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
     } else {
         (GETRF_NB_F64, GETRF_IB_F64)
     };
-    let calu_max_blocks = if ib <= 16 { 48usize } else { CALU_MAX_BLOCKS };
-    let (use_plane, num_warps) = plane_reduce_params(client);
+    let calu_max_blocks = CALU_MAX_BLOCKS;
+    let (use_plane_raw, num_warps) = plane_reduce_params(client);
+    let use_plane = use_plane_raw && num_warps == 8;
     let a_buf = a.raw_buf();
     let status_buf = RawBuf::new(status.handle(), 1);
 
@@ -1266,18 +1260,24 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
             let col_q = j0 + c0;
             let m_rem = m - col_q;
 
+            let rem_p = jb - (c0 + cb);
+            let mut need_calu_trsm = false;
             if let Some((ref cand_vals, vals_len, ref cand_rows, rows_len)) = calu_scratch
                 && m_rem >= CALU_MIN_M
             {
-                // Multi-CTA Tournament Pivoting (CALU) across up to 32-48 SMs.
-                let num_blocks = (m_rem / 128).clamp(2, calu_max_blocks);
+                // Multi-CTA Tournament Pivoting (CALU) across up to 32 SMs (1 pass for m <= 8192).
+                // Give each CTA up to 256 rows so every thread is active and n_cand <= 256 for m_rem <= 4096.
+                let num_blocks = m_rem
+                    .div_ceil(CALU_LOCAL_THREADS)
+                    .clamp(2, calu_max_blocks);
                 let n_cand = num_blocks * cb;
                 let cand_ld = n_cand | 1; // odd stride prevents power-of-2 L1 set aliasing
+                let two_rows = n_cand > PANEL_THREADS;
                 unsafe {
                     calu_local_lu_kernel::launch_unchecked::<F, R>(
                         client,
                         CubeCount::Static(num_blocks as u32, 1, 1),
-                        CubeDim::new_1d(CALU_CHUNK_H as u32),
+                        CubeDim::new_1d(CALU_LOCAL_THREADS as u32),
                         a_buf.as_arg(),
                         ArrayArg::from_raw_parts(cand_vals.clone(), vals_len),
                         ArrayArg::from_raw_parts(cand_rows.clone(), rows_len),
@@ -1289,7 +1289,10 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
                         cand_ld as u32,
                         ib,
                         use_plane,
+                        num_warps,
                     );
+                }
+                unsafe {
                     calu_reduce_lu_kernel::launch_unchecked::<F, R>(
                         client,
                         CubeCount::Static(1, 1, 1),
@@ -1307,25 +1310,10 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
                         ib,
                         use_plane,
                         num_warps,
+                        two_rows,
                     );
                 }
-                let trsm_rows = m - (col_q + cb);
-                if trsm_rows > 0 {
-                    let trsm_blocks = trsm_rows.div_ceil(CALU_CHUNK_H) as u32;
-                    unsafe {
-                        calu_trsm_panel_kernel::launch_unchecked::<F, R>(
-                            client,
-                            CubeCount::Static(trsm_blocks, 1, 1),
-                            CubeDim::new_1d(CALU_CHUNK_H as u32),
-                            a_buf.as_arg(),
-                            m as u32,
-                            lda as u32,
-                            col_q as u32,
-                            cb as u32,
-                            ib,
-                        );
-                    }
-                }
+                need_calu_trsm = true;
             } else {
                 unsafe {
                     getf2_panel_kernel::launch_unchecked::<F, R>(
@@ -1346,25 +1334,38 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
                 }
             }
 
-            let rem_p = jb - (c0 + cb);
-            if rem_p > 0 {
-                // Multi-CTA fused intra-panel laswp + unit-lower trsm on remaining panel columns.
-                let ptrs_blocks = rem_p.div_ceil(PTRS_COLS_PER_CTA) as u32;
+            let trsm_rows = m - (col_q + cb);
+            let trsm_blocks = if need_calu_trsm && trsm_rows > 0 {
+                trsm_rows.div_ceil(CALU_CHUNK_H) as u32
+            } else {
+                0u32
+            };
+            let ptrs_blocks = if rem_p > 0 {
+                rem_p.div_ceil(PTRS_COLS_PER_CTA) as u32
+            } else {
+                0u32
+            };
+            let total_fused_blocks = trsm_blocks + ptrs_blocks;
+            if total_fused_blocks > 0 {
                 unsafe {
-                    panel_laswp_trsm_kernel::launch_unchecked::<F, R>(
+                    calu_trsm_and_laswp_kernel::launch_unchecked::<F, R>(
                         client,
-                        CubeCount::Static(ptrs_blocks, 1, 1),
-                        CubeDim::new_1d(32),
+                        CubeCount::Static(total_fused_blocks, 1, 1),
+                        CubeDim::new_1d(CALU_CHUNK_H as u32),
                         a_buf.as_arg(),
                         ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        m as u32,
                         lda as u32,
                         col_q as u32,
                         cb as u32,
                         rem_p as u32,
+                        trsm_blocks,
                         ib,
                     );
                 }
+            }
 
+            if rem_p > 0 {
                 let rem_rows_p = m - (col_q + cb);
                 if rem_rows_p > 0 {
                     gemm_submatrix(
