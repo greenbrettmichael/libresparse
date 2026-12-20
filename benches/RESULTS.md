@@ -104,112 +104,112 @@ All GPU backends converge in identical iteration counts (`120 / 170 / 370 / 740`
 
 | Op | Size (`n`) | Native cuBLAS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs cuBLAS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `gemv NoTrans` | 512 | 5.09 µs (413.8 GB/s) | 9.03 µs (233.1 GB/s) | 27.09 µs (77.7 GB/s) | 0.56× |
-| `gemv Trans` | 512 | 4.94 µs (426.4 GB/s) | 10.70 µs (196.7 GB/s) | 25.85 µs (81.5 GB/s) | 0.46× |
-| `gemv NoTrans` | 1,024 | 11.93 µs (704.4 GB/s) | 13.88 µs (605.6 GB/s) | 26.58 µs (316.2 GB/s) | 0.86× |
-| `gemv Trans` | 1,024 | 12.16 µs (691.1 GB/s) | 22.64 µs (371.3 GB/s) | 25.49 µs (329.7 GB/s) | 0.54× |
-| `gemv NoTrans` | 2,048 | 30.62 µs (1096.9 GB/s) | **29.28 µs (1147.0 GB/s)** | 38.37 µs (875.4 GB/s) | **1.05×** |
-| `gemv Trans` | 2,048 | 37.44 µs (897.1 GB/s) | 50.44 µs (665.9 GB/s) | 45.68 µs (735.2 GB/s) | 0.74× |
-| `gemv NoTrans` | 4,096 | 251.68 µs (533.5 GB/s) | **249.26 µs (538.7 GB/s)** | 287.45 µs (467.2 GB/s) | **1.01×** |
-| `gemv Trans` | 4,096 | 259.41 µs (517.6 GB/s) | **251.82 µs (533.3 GB/s)** | 291.19 µs (461.2 GB/s) | **1.03×** |
+| `gemv NoTrans` | 512 | 5.09 µs (413.8 GB/s) | 7.13 µs (295.4 GB/s) | 21.67 µs (97.2 GB/s) | 0.71× |
+| `gemv Trans` | 512 | 4.94 µs (426.4 GB/s) | 6.30 µs (334.1 GB/s) | 17.91 µs (117.6 GB/s) | 0.78× |
+| `gemv NoTrans` | 1,024 | 11.93 µs (704.4 GB/s) | **9.72 µs (865.1 GB/s)** | 31.57 µs (266.3 GB/s) | **1.23×** |
+| `gemv Trans` | 1,024 | 12.16 µs (691.1 GB/s) | **10.12 µs (830.2 GB/s)** | 17.56 µs (478.8 GB/s) | **1.20×** |
+| `gemv NoTrans` | 2,048 | 30.62 µs (1096.9 GB/s) | **29.36 µs (1143.8 GB/s)** | 42.26 µs (794.8 GB/s) | **1.04×** |
+| `gemv Trans` | 2,048 | 37.44 µs (897.1 GB/s) | **30.36 µs (1106.5 GB/s)** | 41.16 µs (816.0 GB/s) | **1.23×** |
+| `gemv NoTrans` | 4,096 | 251.68 µs (533.5 GB/s) | **246.11 µs (545.6 GB/s)** | 288.20 µs (465.9 GB/s) | **1.02×** |
+| `gemv Trans` | 4,096 | 259.41 µs (517.6 GB/s) | **252.96 µs (530.8 GB/s)** | 292.13 µs (459.7 GB/s) | **1.03×** |
 
 ### BLAS Level-3 (`gemm`, `syrk`, `trsm`)
 
 | Kernel | Shape | Native cuBLAS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs cuBLAS |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `gemm` | 256×256×256 | 86.06 µs (389.9 GFLOP/s) | **83.25 µs (403.1 GFLOP/s)** | 105.21 µs (318.9 GFLOP/s) | **1.03×** |
-| `gemm` | 512×512×512 | 665.00 µs (403.7 GFLOP/s) | **609.55 µs (440.4 GFLOP/s)** | **644.82 µs (416.3 GFLOP/s)** | **1.09×** |
-| `gemm` | 1024×1024×1024 | 4,624.08 µs (464.4 GFLOP/s) | 4,680.14 µs (458.9 GFLOP/s) | 4,683.43 µs (458.5 GFLOP/s) | 0.99× |
-| `gemm` | 2048×2048×2048 | 26,933.17 µs (637.9 GFLOP/s) | **24,439.18 µs (703.0 GFLOP/s)** | **24,684.95 µs (696.0 GFLOP/s)** | **1.10×** |
-| `syrk` (Lower) | 256×256 | 65.68 µs (255.4 GFLOP/s) | **63.32 µs (265.0 GFLOP/s)** | 85.59 µs (196.0 GFLOP/s) | **1.04×** |
-| `syrk` (Lower) | 512×512 | 503.76 µs (266.4 GFLOP/s) | **235.99 µs (568.7 GFLOP/s)** | **250.92 µs (534.9 GFLOP/s)** | **2.13×** |
-| `syrk` (Lower) | 1024×1024 | 3,995.46 µs (268.7 GFLOP/s) | **1,803.33 µs (595.4 GFLOP/s)** | **1,872.93 µs (573.3 GFLOP/s)** | **2.22×** |
-| `syrk` (Lower) | 2048×2048 | 15,840.12 µs (542.3 GFLOP/s) | **12,395.73 µs (693.0 GFLOP/s)** | **12,593.42 µs (682.1 GFLOP/s)** | **1.28×** |
-| `trsm` (Left/Lower) | 256, `nrhs=64` | 247.54 µs (16.9 GFLOP/s) | **162.12 µs (25.9 GFLOP/s)** | 372.34 µs (11.3 GFLOP/s) | **1.53×** |
-| `trsm` (Left/Lower) | 512, `nrhs=64` | 620.22 µs (27.1 GFLOP/s) | **314.99 µs (53.3 GFLOP/s)** | **561.05 µs (29.9 GFLOP/s)** | **1.97×** |
-| `trsm` (Left/Lower) | 1024, `nrhs=64` | 1,408.05 µs (47.7 GFLOP/s) | **581.54 µs (115.4 GFLOP/s)** | **869.71 µs (77.2 GFLOP/s)** | **2.42×** |
+| `gemm` | 256×256×256 | 86.06 µs (389.9 GFLOP/s) | **83.80 µs (400.4 GFLOP/s)** | 109.30 µs (307.0 GFLOP/s) | **1.03×** |
+| `gemm` | 512×512×512 | 665.00 µs (403.7 GFLOP/s) | **609.68 µs (440.3 GFLOP/s)** | **643.46 µs (417.2 GFLOP/s)** | **1.09×** |
+| `gemm` | 1024×1024×1024 | 4,624.08 µs (464.4 GFLOP/s) | 4,682.41 µs (458.6 GFLOP/s) | 4,793.12 µs (448.0 GFLOP/s) | 0.99× |
+| `gemm` | 2048×2048×2048 | 26,933.17 µs (637.9 GFLOP/s) | **24,424.22 µs (703.4 GFLOP/s)** | **24,658.30 µs (696.7 GFLOP/s)** | **1.10×** |
+| `syrk` (Lower) | 256×256 | 65.68 µs (255.4 GFLOP/s) | **62.96 µs (266.5 GFLOP/s)** | 85.14 µs (197.1 GFLOP/s) | **1.04×** |
+| `syrk` (Lower) | 512×512 | 503.76 µs (266.4 GFLOP/s) | **236.72 µs (567.0 GFLOP/s)** | **250.34 µs (536.1 GFLOP/s)** | **2.13×** |
+| `syrk` (Lower) | 1024×1024 | 3,995.46 µs (268.7 GFLOP/s) | **1,800.39 µs (596.4 GFLOP/s)** | **1,863.90 µs (576.1 GFLOP/s)** | **2.22×** |
+| `syrk` (Lower) | 2048×2048 | 15,840.12 µs (542.3 GFLOP/s) | **12,399.21 µs (692.8 GFLOP/s)** | **12,612.44 µs (681.1 GFLOP/s)** | **1.28×** |
+| `trsm` (Left/Lower) | 256, `nrhs=64` | 247.54 µs (16.9 GFLOP/s) | **67.80 µs (61.9 GFLOP/s)** | **161.47 µs (26.0 GFLOP/s)** | **3.65×** |
+| `trsm` (Left/Lower) | 512, `nrhs=64` | 620.22 µs (27.1 GFLOP/s) | **145.14 µs (115.6 GFLOP/s)** | **271.61 µs (61.8 GFLOP/s)** | **4.27×** |
+| `trsm` (Left/Lower) | 1024, `nrhs=64` | 1,408.05 µs (47.7 GFLOP/s) | **379.58 µs (176.8 GFLOP/s)** | **559.30 µs (120.0 GFLOP/s)** | **3.71×** |
 
 ### Dense Cholesky (`potrf` Lower, device status & `potrs`)
 
 | Kernel | Shape | Native cuSOLVER | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs cuSOLVER |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `potrf` | 256×256 | 758.09 µs (7.4 GFLOP/s) | **586.41 µs (9.5 GFLOP/s)** | 1,002.09 µs (5.6 GFLOP/s) | **1.29×** |
-| `potrf` | 512×512 | 1,667.60 µs (26.8 GFLOP/s) | **1,184.45 µs (37.8 GFLOP/s)** | **1,652.36 µs (27.1 GFLOP/s)** | **1.41×** |
-| `potrf` | 1024×1024 | 3,490.23 µs (102.5 GFLOP/s) | **2,940.39 µs (121.7 GFLOP/s)** | 3,796.95 µs (94.3 GFLOP/s) | **1.19×** |
-| `potrf` | 2048×2048 | 7,407.56 µs (386.5 GFLOP/s) | 9,377.42 µs (305.3 GFLOP/s) | 11,290.47 µs (253.6 GFLOP/s) | 0.79× |
-| `potrs_vec` | 256 (`nrhs=1`) | 79.32 µs | 117.43 µs | 180.01 µs | 0.68× |
-| `potrs_vec` | 512 (`nrhs=1`) | 140.15 µs | 235.71 µs | 392.53 µs | 0.59× |
-| `potrs_vec` | 1024 (`nrhs=1`) | 262.41 µs | 481.85 µs | 777.36 µs | 0.54× |
-| `potrs` | 256, `nrhs=64` | 492.92 µs | **293.74 µs** | 617.68 µs | **1.68×** |
-| `potrs` | 512, `nrhs=64` | 1,235.90 µs | **566.20 µs** | **849.58 µs** | **2.18×** |
-| `potrs` | 1024, `nrhs=64` | 2,809.78 µs | **1,106.47 µs** | **1,535.55 µs** | **2.54×** |
+| `potrf` | 256×256 | 758.09 µs (7.4 GFLOP/s) | **583.53 µs (9.6 GFLOP/s)** | 857.57 µs (6.5 GFLOP/s) | **1.30×** |
+| `potrf` | 512×512 | 1,667.60 µs (26.8 GFLOP/s) | **1,189.24 µs (37.6 GFLOP/s)** | **1,602.91 µs (27.9 GFLOP/s)** | **1.40×** |
+| `potrf` | 1024×1024 | 3,490.23 µs (102.5 GFLOP/s) | **2,933.94 µs (122.0 GFLOP/s)** | 3,600.61 µs (99.4 GFLOP/s) | **1.19×** |
+| `potrf` | 2048×2048 | 7,407.56 µs (386.5 GFLOP/s) | 9,352.12 µs (306.2 GFLOP/s) | 11,252.31 µs (254.5 GFLOP/s) | 0.79× |
+| `potrs_vec` | 256 (`nrhs=1`) | 79.32 µs | 95.78 µs | 138.48 µs | 0.83× |
+| `potrs_vec` | 512 (`nrhs=1`) | 140.15 µs | 188.07 µs | 244.53 µs | 0.75× |
+| `potrs_vec` | 1024 (`nrhs=1`) | 262.41 µs | 374.48 µs | 491.34 µs | 0.70× |
+| `potrs` | 256, `nrhs=64` | 492.92 µs | **130.64 µs** | **208.70 µs** | **3.77×** |
+| `potrs` | 512, `nrhs=64` | 1,235.90 µs | **288.00 µs** | **424.60 µs** | **4.29×** |
+| `potrs` | 1024, `nrhs=64` | 2,809.78 µs | **730.30 µs** | **1,034.07 µs** | **3.85×** |
 
 ### Blocked Householder QR (`geqrf` & `ormqr`)
 
 | Kernel | Shape | Native cuSOLVER | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs cuSOLVER |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `geqrf` | 256×256 | 1,923.72 µs (11.6 GFLOP/s) | 1,963.03 µs (11.4 GFLOP/s) | 2,388.51 µs (9.4 GFLOP/s) | **0.98×** |
-| `geqrf` | 512×512 | 4,480.42 µs (39.9 GFLOP/s) | 4,723.79 µs (37.9 GFLOP/s) | 5,309.66 µs (33.7 GFLOP/s) | 0.95× |
-| `geqrf` | 1024×512 | 6,101.04 µs (73.3 GFLOP/s) | 8,250.62 µs (54.2 GFLOP/s) | 9,072.33 µs (49.3 GFLOP/s) | 0.74× |
-| `geqrf` | 1024×1024 | 11,897.80 µs (120.3 GFLOP/s) | 14,419.27 µs (99.3 GFLOP/s) | 15,815.75 µs (90.5 GFLOP/s) | 0.83× |
-| `ormqr` | 256×256, `r=64` | 480.25 µs | 603.55 µs | 832.15 µs | 0.80× |
-| `ormqr` | 512×512, `r=64` | 1,202.64 µs | **1,113.99 µs** | 1,444.10 µs | **1.08×** |
-| `ormqr` | 1024×512, `r=64` | 1,324.86 µs | **1,125.53 µs** | 1,515.31 µs | **1.18×** |
-| `ormqr` | 1024×1024, `r=64` | 2,520.16 µs | **2,178.68 µs** | **2,462.07 µs** | **1.16×** |
+| `geqrf` | 256×256 | 1,923.72 µs (11.6 GFLOP/s) | **1,796.85 µs (12.4 GFLOP/s)** | 2,311.42 µs (9.7 GFLOP/s) | **1.07×** |
+| `geqrf` | 512×512 | 4,480.42 µs (39.9 GFLOP/s) | 4,502.42 µs (39.7 GFLOP/s) | 5,047.02 µs (35.5 GFLOP/s) | **1.00×** |
+| `geqrf` | 1024×512 | 6,101.04 µs (73.3 GFLOP/s) | 8,138.71 µs (55.0 GFLOP/s) | 9,156.84 µs (48.9 GFLOP/s) | 0.75× |
+| `geqrf` | 1024×1024 | 11,897.80 µs (120.3 GFLOP/s) | 14,119.33 µs (101.4 GFLOP/s) | 15,578.53 µs (91.9 GFLOP/s) | 0.84× |
+| `ormqr` | 256×256, `r=64` | 480.25 µs | **353.58 µs** | 519.79 µs | **1.36×** |
+| `ormqr` | 512×512, `r=64` | 1,202.64 µs | **724.21 µs** | **1,133.52 µs** | **1.66×** |
+| `ormqr` | 1024×512, `r=64` | 1,324.86 µs | **920.40 µs** | 1,682.93 µs | **1.44×** |
+| `ormqr` | 1024×1024, `r=64` | 2,520.16 µs | **1,600.20 µs** | **2,292.11 µs** | **1.57×** |
 
 ---
 
 ## Tier 2 Single Precision (`f32`)
 
-> Note: On SM 8.9 (Ada Lovelace), `libresparse` compiles strict IEEE `f32` (`rel_err ~ 1e-7–1e-6`, no TF32 downcasting) portable SIMT FMA kernels using 128-bit `Vector<f32, 4>` (`LDG.128`/`LDS.128`/`STS.128`/`STG.128`), 16 KB XOR-swizzled double-buffered shared memory with software-pipelined `LDS.128`, in-register 4×4 warp transposes, compact 1D triangular dispatch, and Split-K — reaching **21.11 TFLOP/s on CUDA**, **18.59 TFLOP/s on Vulkan SPIR-V**, and **15.06 TFLOP/s on WGSL** (beating native cuBLAS on `syrk` for `n ≤ 1024` by **1.48×–2.09×** and matching it at `0.92×` at `n = 2048`). Delegating to `cubek-matmul 0.2` was evaluated and rejected: its strict IEEE `f32` unit strategies (`DoubleUnit`/`SimpleUnit`) were 1.4×–3.4× slower than our custom `vec4` kernels, while its Tensor Core `*Mma` strategies silently truncated inputs to 10-bit-mantissa TF32 (`rel_err ~ 1e-4–1e-3`).
+> Note: On SM 8.9 (Ada Lovelace), `libresparse` compiles strict IEEE `f32` (`rel_err ~ 1e-7–1e-6`, no TF32 downcasting) portable SIMT FMA kernels using 128-bit `Vector<f32, 4>` (`LDG.128`/`LDS.128`/`STS.128`/`STG.128`), 16 KB XOR-swizzled double-buffered shared memory with software-pipelined `LDS.128`, in-register 4×4 warp transposes, compact 1D triangular dispatch, and Split-K — reaching **20.84 TFLOP/s on CUDA**, **18.54 TFLOP/s on Vulkan SPIR-V**, and **14.83 TFLOP/s on WGSL** (beating native cuBLAS on `syrk` for `n ≤ 1024` by **1.50×–2.11×** and matching it at `0.94×` at `n = 2048`). Delegating to `cubek-matmul 0.2` was evaluated and rejected: its strict IEEE `f32` unit strategies (`DoubleUnit`/`SimpleUnit`) were 1.4×–3.4× slower than our custom `vec4` kernels, while its Tensor Core `*Mma` strategies silently truncated inputs to 10-bit-mantissa TF32 (`rel_err ~ 1e-4–1e-3`).
 
 ### BLAS Level-2 (`gemv`, square $n \times n$)
 
 | Op | Size (`n`) | Native cuBLAS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs cuBLAS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gemv NoTrans` | 512 | 3.32 µs | 6.37 µs | 12.29 µs | 30.70 µs | 0.52× |
-| `gemv Trans` | 512 | 3.28 µs | 4.87 µs | 11.72 µs | 11.92 µs | 0.67× |
-| `gemv NoTrans` | 1,024 | 3.99 µs | 8.62 µs | 16.56 µs | 39.60 µs | 0.46× |
-| `gemv Trans` | 1,024 | 3.72 µs | 6.26 µs | 14.28 µs | 14.28 µs | 0.59× |
-| `gemv NoTrans` | 2,048 | 9.57 µs | 14.09 µs | 30.68 µs | 66.35 µs | 0.68× |
-| `gemv Trans` | 2,048 | 7.71 µs | 11.00 µs | 15.83 µs | 25.21 µs | 0.70× |
-| `gemv NoTrans` | 4,096 | 89.16 µs (753 GB/s) | **38.96 µs (1724 GB/s)** | **66.10 µs (1016 GB/s)** | 190.15 µs (353 GB/s) | **2.29×** |
-| `gemv Trans` | 4,096 | 72.42 µs (927 GB/s) | **34.50 µs (1946 GB/s)** | **37.02 µs (1814 GB/s)** | 74.26 µs (904 GB/s) | **2.10×** |
+| `gemv NoTrans` | 512 | 3.32 µs | 5.55 µs | 14.34 µs | 25.41 µs | 0.60× |
+| `gemv Trans` | 512 | 3.28 µs | 5.37 µs | 13.43 µs | 19.71 µs | 0.61× |
+| `gemv NoTrans` | 1,024 | 3.99 µs | 5.84 µs | 14.41 µs | 23.10 µs | 0.68× |
+| `gemv Trans` | 1,024 | 3.72 µs | 4.88 µs | 12.20 µs | 14.31 µs | 0.76× |
+| `gemv NoTrans` | 2,048 | 9.57 µs | 10.10 µs | 24.84 µs | 32.16 µs | **0.95×** |
+| `gemv Trans` | 2,048 | 7.71 µs | 9.55 µs | 15.93 µs | 25.31 µs | 0.81× |
+| `gemv NoTrans` | 4,096 | 89.16 µs (753 GB/s) | **38.81 µs (1730 GB/s)** | **69.63 µs (964 GB/s)** | 209.03 µs (321 GB/s) | **2.30×** |
+| `gemv Trans` | 4,096 | 72.42 µs (927 GB/s) | **35.37 µs (1898 GB/s)** | **36.30 µs (1850 GB/s)** | 91.30 µs (735 GB/s) | **2.05×** |
 
 ### BLAS Level-3 (`gemm`, `syrk`, `trsm`)
 
 | Kernel | Shape | Native cuBLAS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs cuBLAS |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `gemm` | 256×256×256 | 7.43 µs (4.52 TFLOP/s) | 10.67 µs (3.14 TFLOP/s) | 24.14 µs (1.39 TFLOP/s) | 28.75 µs (1.17 TFLOP/s) | 0.70× |
-| `gemm` | 512×512×512 | 20.46 µs (13.1 TFLOP/s) | 24.19 µs (11.10 TFLOP/s) | 42.52 µs (6.31 TFLOP/s) | 51.95 µs (5.17 TFLOP/s) | **0.85×** |
-| `gemm` | 1024×1024×1024 | 94.07 µs (22.8 TFLOP/s) | 125.25 µs (17.14 TFLOP/s) | 173.42 µs (12.38 TFLOP/s) | 214.41 µs (10.02 TFLOP/s) | **0.75×** |
-| `gemm` | 2048×2048×2048 | 590.96 µs (29.1 TFLOP/s) | 813.86 µs (21.11 TFLOP/s) | 923.96 µs (18.59 TFLOP/s) | 1,140.95 µs (15.06 TFLOP/s) | **0.73×** |
-| `syrk` | 256×256 | 18.27 µs (0.92 TFLOP/s) | **10.51 µs (1.60 TFLOP/s)** | 24.19 µs (0.69 TFLOP/s) | 27.40 µs (0.61 TFLOP/s) | **1.74×** |
-| `syrk` | 512×512 | 33.33 µs (4.03 TFLOP/s) | **15.97 µs (8.41 TFLOP/s)** | **31.52 µs (4.26 TFLOP/s)** | 41.41 µs (3.24 TFLOP/s) | **2.09×** |
-| `syrk` | 1024×1024 | 90.20 µs (11.9 TFLOP/s) | **60.81 µs (17.66 TFLOP/s)** | 102.63 µs (10.46 TFLOP/s) | 129.39 µs (8.30 TFLOP/s) | **1.48×** |
-| `syrk` | 2048×2048 | 388.38 µs (22.1 TFLOP/s) | 421.27 µs (20.39 TFLOP/s) | 526.28 µs (16.32 TFLOP/s) | 637.19 µs (13.48 TFLOP/s) | **0.92×** |
-| `trsm` | 256, `nrhs=64` | 43.88 µs | 114.92 µs | 259.95 µs | 210.93 µs | 0.38× |
-| `trsm` | 512, `nrhs=64` | 89.74 µs | 179.19 µs | 335.56 µs | 393.57 µs | 0.50× |
-| `trsm` | 1024, `nrhs=64` | 184.20 µs | 306.74 µs | 522.12 µs | 652.51 µs | 0.60× |
+| `gemm` | 256×256×256 | 7.43 µs (4.52 TFLOP/s) | 10.87 µs (3.09 TFLOP/s) | 22.42 µs (1.50 TFLOP/s) | 31.21 µs (1.08 TFLOP/s) | 0.68× |
+| `gemm` | 512×512×512 | 20.46 µs (13.1 TFLOP/s) | 23.54 µs (11.40 TFLOP/s) | 42.00 µs (6.39 TFLOP/s) | 53.24 µs (5.04 TFLOP/s) | **0.87×** |
+| `gemm` | 1024×1024×1024 | 94.07 µs (22.8 TFLOP/s) | 124.92 µs (17.19 TFLOP/s) | 177.61 µs (12.09 TFLOP/s) | 205.91 µs (10.43 TFLOP/s) | **0.75×** |
+| `gemm` | 2048×2048×2048 | 590.96 µs (29.1 TFLOP/s) | 824.41 µs (20.84 TFLOP/s) | 926.45 µs (18.54 TFLOP/s) | 1,158.29 µs (14.83 TFLOP/s) | **0.72×** |
+| `syrk` | 256×256 | 18.27 µs (0.92 TFLOP/s) | **9.01 µs (1.86 TFLOP/s)** | 23.62 µs (0.71 TFLOP/s) | 25.40 µs (0.66 TFLOP/s) | **2.03×** |
+| `syrk` | 512×512 | 33.33 µs (4.03 TFLOP/s) | **15.77 µs (8.51 TFLOP/s)** | **30.30 µs (4.43 TFLOP/s)** | 42.51 µs (3.16 TFLOP/s) | **2.11×** |
+| `syrk` | 1024×1024 | 90.20 µs (11.9 TFLOP/s) | **59.94 µs (17.91 TFLOP/s)** | 118.15 µs (9.09 TFLOP/s) | 121.23 µs (8.86 TFLOP/s) | **1.50×** |
+| `syrk` | 2048×2048 | 388.38 µs (22.1 TFLOP/s) | 415.12 µs (20.69 TFLOP/s) | 517.61 µs (16.60 TFLOP/s) | 704.33 µs (12.20 TFLOP/s) | **0.94×** |
+| `trsm` | 256, `nrhs=64` | 43.88 µs | 51.14 µs | 95.21 µs | 105.67 µs | **0.86×** |
+| `trsm` | 512, `nrhs=64` | 89.74 µs | 110.75 µs | 147.51 µs | 181.89 µs | **0.81×** |
+| `trsm` | 1024, `nrhs=64` | 184.20 µs | 208.72 µs | 262.57 µs | 336.24 µs | **0.88×** |
 
 ### Dense Cholesky & Householder QR (`f32`)
 
 | Kernel | Shape | Native cuSOLVER | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs cuSOLVER |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `potrf` | 256×256 | 79.99 µs | 340.43 µs | 433.15 µs | 587.84 µs | 0.23× |
-| `potrf` | 512×512 | 159.76 µs | 653.90 µs | 774.56 µs | 946.61 µs | 0.24× |
-| `potrf` | 1024×1024 | 444.26 µs | 1,322.85 µs | 1,362.78 µs | 1,842.68 µs | 0.34× |
-| `potrf` | 2048×2048 | 854.65 µs | 2,769.55 µs | 2,638.25 µs | 3,438.64 µs | 0.31× |
-| `potrs_vec` | 1024 (`nrhs=1`) | — | 320.20 µs | 351.66 µs | 555.79 µs | — |
-| `potrs` | 1024, `nrhs=64` | 366.74 µs | 574.06 µs | 943.57 µs | 1,031.26 µs | **0.64×** |
-| `geqrf` | 256×256 | 548.06 µs | 1,157.82 µs | 1,069.04 µs | 1,658.03 µs | 0.47× |
-| `geqrf` | 512×512 | 1,334.16 µs | 2,572.44 µs | 2,097.59 µs | 3,171.56 µs | 0.52× |
-| `geqrf` | 1024×512 | 1,769.20 µs | 3,897.48 µs | 3,183.51 µs | 5,217.74 µs | 0.45× |
-| `geqrf` | 1024×1024 | 3,640.10 µs | 5,628.06 µs | 4,538.16 µs | 7,291.23 µs | **0.65×** |
-| `ormqr` | 256×256, `r=64` | 108.00 µs | 356.72 µs | 533.39 µs | 710.85 µs | 0.30× |
-| `ormqr` | 512×512, `r=64` | 205.79 µs | 680.78 µs | 907.84 µs | 1,146.56 µs | 0.30× |
-| `ormqr` | 1024×512, `r=64` | 213.95 µs | 730.84 µs | 960.83 µs | 1,269.35 µs | 0.29× |
-| `ormqr` | 1024×1024, `r=64` | 413.71 µs | 1,175.89 µs | 1,681.04 µs | 1,944.05 µs | 0.35× |
+| `potrf` | 256×256 | 79.99 µs | 341.82 µs | 503.67 µs | 554.97 µs | 0.23× |
+| `potrf` | 512×512 | 159.76 µs | 659.89 µs | 880.80 µs | 959.23 µs | 0.24× |
+| `potrf` | 1024×1024 | 444.26 µs | 1,325.36 µs | 1,413.07 µs | 1,937.58 µs | 0.34× |
+| `potrf` | 2048×2048 | 854.65 µs | 2,762.95 µs | 2,668.44 µs | 3,517.95 µs | 0.31× |
+| `potrs_vec` | 1024 (`nrhs=1`) | — | 291.56 µs | 275.18 µs | 408.08 µs | — |
+| `potrs` | 1024, `nrhs=64` | 366.74 µs | 382.20 µs | 492.28 µs | 635.17 µs | **0.96×** |
+| `geqrf` | 256×256 | 548.06 µs | 1,053.57 µs | 1,033.05 µs | 1,344.73 µs | 0.52× |
+| `geqrf` | 512×512 | 1,334.16 µs | 2,263.73 µs | 1,912.61 µs | 2,741.83 µs | 0.59× |
+| `geqrf` | 1024×512 | 1,769.20 µs | 3,384.51 µs | 2,862.47 µs | 4,918.65 µs | 0.52× |
+| `geqrf` | 1024×1024 | 3,640.10 µs | 4,834.05 µs | 4,753.18 µs | 7,795.48 µs | **0.75×** |
+| `ormqr` | 256×256, `r=64` | 108.00 µs | 273.40 µs | 388.88 µs | 531.06 µs | 0.40× |
+| `ormqr` | 512×512, `r=64` | 205.79 µs | 550.05 µs | 686.52 µs | 1,022.19 µs | 0.37× |
+| `ormqr` | 1024×512, `r=64` | 213.95 µs | 699.47 µs | 831.18 µs | 1,963.21 µs | 0.31× |
+| `ormqr` | 1024×1024, `r=64` | 413.71 µs | 1,011.05 µs | 1,375.95 µs | 2,858.92 µs | 0.41× |
 
 ---
 

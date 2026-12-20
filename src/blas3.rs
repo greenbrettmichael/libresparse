@@ -38,6 +38,10 @@ const TRSM_BLOCK_SIZE: usize = 32;
 const TRSM_SMEM_STRIDE: usize = TRSM_BLOCK_SIZE + 1;
 /// Warps per workgroup in warp-accelerated `trsm_left_warp_kernel` / `trsm_right_warp_kernel`.
 const TRSM_WARPS: usize = 8;
+/// Macro-panel height for fused multi-block `trsm_left_fused_panel_kernel` (cuts kernel launch
+/// count by 4x-8x and widens trailing GEMM `k` to feed `vec4` tiled kernels).
+const TRSM_FUSED_BLOCK_F32: usize = 256;
+const TRSM_FUSED_BLOCK_F64: usize = 128;
 
 #[cube]
 fn write_c_elem<F: Float + CubeElement>(
@@ -2892,6 +2896,311 @@ fn trsm_left_warp_kernel<F: Float>(
     }
 }
 
+/// Fused macro-panel left-side triangular solve (`op(A_macro) * X = B`, `jb_macro <= max_block`)
+/// for 32-lane plane backends (CUDA and Vulkan SPIR-V).
+///
+/// Each workgroup holds `warps` columns of `B` across `jb_macro` rows in shared memory `sb`,
+/// sweeps `32x32` diagonal sub-blocks in registers via `plane_shuffle` (with pre-inverted
+/// diagonals hoisted out of the inner loop), and performs intra-panel trailing updates cooperatively
+/// through padded shared tile `sa` so `A` is loaded once per 32x32 tile and reused across all
+/// `warps` columns. Cuts `trsm`/`potrs` kernel launches by 4x-8x while widening the outer trailing
+/// `gemm` `k` to `128`/`256`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if, clippy::manual_div_ceil)]
+fn trsm_left_fused_panel_kernel<F: Float>(
+    a: &Array<F>,
+    b: &mut Array<F>,
+    a_offset: u32,
+    lda_u32: u32,
+    b_offset: u32,
+    ldb_u32: u32,
+    jb_macro_u32: u32,
+    n_u32: u32,
+    #[comptime] max_block: usize,
+    #[comptime] warps: usize,
+    #[comptime] op_is_lower: bool,
+    #[comptime] is_trans: bool,
+    #[comptime] is_unit: bool,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let jb_macro = jb_macro_u32 as usize;
+    let n = n_u32 as usize;
+    let a_off = a_offset as usize;
+    let lda = lda_u32 as usize;
+    let b_off = b_offset as usize;
+    let ldb = ldb_u32 as usize;
+
+    let col = (CUBE_POS_X as usize) * warps + warp;
+    let active = col < n;
+
+    let mut sa = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sb = SharedMemory::<F>::new(warps * max_block);
+
+    let sb_col = warp * max_block;
+    if active {
+        let b_base = b_off + col * ldb;
+        let mut r = lane;
+        while r < jb_macro {
+            sb[sb_col + r] = b[b_base + r];
+            r += TRSM_BLOCK_SIZE;
+        }
+    }
+    sync_cube();
+
+    if comptime!(op_is_lower) {
+        let mut p0 = 0usize;
+        while p0 < jb_macro {
+            let rem_p = jb_macro - p0;
+            let mut pb = rem_p;
+            if pb > TRSM_BLOCK_SIZE {
+                pb = TRSM_BLOCK_SIZE;
+            }
+
+            // 1. Cooperatively load 32x32 diagonal block op(A)[p0..p0+pb, p0..p0+pb] into sa.
+            if comptime!(!is_trans) {
+                if lane < pb {
+                    let mut c = warp;
+                    while c < pb {
+                        sa[c * TRSM_SMEM_STRIDE + lane] = a[a_off + (p0 + lane) + (p0 + c) * lda];
+                        c += warps;
+                    }
+                }
+            } else if lane < pb {
+                let mut r = warp;
+                while r < pb {
+                    sa[lane * TRSM_SMEM_STRIDE + r] = a[a_off + (p0 + lane) + (p0 + r) * lda];
+                    r += warps;
+                }
+            }
+            sync_cube();
+
+            // 2. Each active warp computes all 32 diagonal reciprocals in 1 parallel division
+            //    and solves its column in registers via plane_shuffle.
+            if active {
+                let mut xr = if lane < pb {
+                    sb[sb_col + p0 + lane]
+                } else {
+                    F::new(0.0)
+                };
+                let inv_d = if comptime!(!is_unit) {
+                    if lane < pb {
+                        let d = sa[lane * TRSM_SMEM_STRIDE + lane];
+                        if d != F::new(0.0) {
+                            F::new(1.0) / d
+                        } else {
+                            F::new(0.0)
+                        }
+                    } else {
+                        F::new(1.0)
+                    }
+                } else {
+                    F::new(1.0)
+                };
+
+                let mut k = 0usize;
+                while k < pb {
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            xr *= inv_d;
+                        }
+                    }
+                    let xk = plane_shuffle(xr, k as u32);
+                    if lane > k && lane < pb {
+                        xr -= sa[k * TRSM_SMEM_STRIDE + lane] * xk;
+                    }
+                    k += 1;
+                }
+
+                if lane < pb {
+                    sb[sb_col + p0 + lane] = xr;
+                }
+            }
+            sync_cube();
+
+            // 3. Update remaining rows r0 = p0+pb .. jb_macro in 32-row SMEM tiles of A.
+            let mut r0 = p0 + pb;
+            while r0 < jb_macro {
+                let rem_r = jb_macro - r0;
+                let mut rb = rem_r;
+                if rb > TRSM_BLOCK_SIZE {
+                    rb = TRSM_BLOCK_SIZE;
+                }
+
+                if comptime!(!is_trans) {
+                    if lane < rb {
+                        let mut c = warp;
+                        while c < pb {
+                            sa[c * TRSM_SMEM_STRIDE + lane] =
+                                a[a_off + (r0 + lane) + (p0 + c) * lda];
+                            c += warps;
+                        }
+                    }
+                } else if lane < pb {
+                    let mut r_loc = warp;
+                    while r_loc < rb {
+                        sa[lane * TRSM_SMEM_STRIDE + r_loc] =
+                            a[a_off + (p0 + lane) + (r0 + r_loc) * lda];
+                        r_loc += warps;
+                    }
+                }
+                sync_cube();
+
+                if active && lane < rb {
+                    let mut acc = sb[sb_col + r0 + lane];
+                    let x_base = sb_col + p0;
+                    if pb == TRSM_BLOCK_SIZE {
+                        #[unroll]
+                        for k in 0..TRSM_BLOCK_SIZE {
+                            acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                        }
+                    } else {
+                        let mut k = 0usize;
+                        while k < pb {
+                            acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                            k += 1;
+                        }
+                    }
+                    sb[sb_col + r0 + lane] = acc;
+                }
+                sync_cube();
+
+                r0 += TRSM_BLOCK_SIZE;
+            }
+
+            p0 += pb;
+        }
+    } else {
+        // Upper triangular op(A): backward sweep over 32-row panels.
+        let num_panels = (jb_macro + TRSM_BLOCK_SIZE - 1) / TRSM_BLOCK_SIZE;
+        let mut p_step = 0usize;
+        while p_step < num_panels {
+            let p = num_panels - 1 - p_step;
+            let p0 = p * TRSM_BLOCK_SIZE;
+            let rem_p = jb_macro - p0;
+            let mut pb = rem_p;
+            if pb > TRSM_BLOCK_SIZE {
+                pb = TRSM_BLOCK_SIZE;
+            }
+
+            // 1. Cooperatively load 32x32 diagonal block op(A)[p0..p0+pb, p0..p0+pb] into sa.
+            if comptime!(!is_trans) {
+                if lane < pb {
+                    let mut c = warp;
+                    while c < pb {
+                        sa[c * TRSM_SMEM_STRIDE + lane] = a[a_off + (p0 + lane) + (p0 + c) * lda];
+                        c += warps;
+                    }
+                }
+            } else if lane < pb {
+                let mut r = warp;
+                while r < pb {
+                    sa[lane * TRSM_SMEM_STRIDE + r] = a[a_off + (p0 + lane) + (p0 + r) * lda];
+                    r += warps;
+                }
+            }
+            sync_cube();
+
+            // 2. Each active warp computes all 32 diagonal reciprocals in 1 parallel division
+            //    and solves its column in registers via plane_shuffle.
+            if active {
+                let mut xr = if lane < pb {
+                    sb[sb_col + p0 + lane]
+                } else {
+                    F::new(0.0)
+                };
+                let inv_d = if comptime!(!is_unit) {
+                    if lane < pb {
+                        let d = sa[lane * TRSM_SMEM_STRIDE + lane];
+                        if d != F::new(0.0) {
+                            F::new(1.0) / d
+                        } else {
+                            F::new(0.0)
+                        }
+                    } else {
+                        F::new(1.0)
+                    }
+                } else {
+                    F::new(1.0)
+                };
+
+                let mut step = 0usize;
+                while step < pb {
+                    let k = pb - 1 - step;
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            xr *= inv_d;
+                        }
+                    }
+                    let xk = plane_shuffle(xr, k as u32);
+                    if lane < k {
+                        xr -= sa[k * TRSM_SMEM_STRIDE + lane] * xk;
+                    }
+                    step += 1;
+                }
+
+                if lane < pb {
+                    sb[sb_col + p0 + lane] = xr;
+                }
+            }
+            sync_cube();
+
+            // 3. Update preceding rows r0 = 0, 32, ..., p0 - 32 in 32-row SMEM tiles of A.
+            let mut r0 = 0usize;
+            while r0 < p0 {
+                if comptime!(!is_trans) {
+                    let mut c = warp;
+                    while c < pb {
+                        sa[c * TRSM_SMEM_STRIDE + lane] = a[a_off + (r0 + lane) + (p0 + c) * lda];
+                        c += warps;
+                    }
+                } else if lane < pb {
+                    let mut r_loc = warp;
+                    while r_loc < TRSM_BLOCK_SIZE {
+                        sa[lane * TRSM_SMEM_STRIDE + r_loc] =
+                            a[a_off + (p0 + lane) + (r0 + r_loc) * lda];
+                        r_loc += warps;
+                    }
+                }
+                sync_cube();
+
+                if active {
+                    let mut acc = sb[sb_col + r0 + lane];
+                    let x_base = sb_col + p0;
+                    if pb == TRSM_BLOCK_SIZE {
+                        #[unroll]
+                        for k in 0..TRSM_BLOCK_SIZE {
+                            acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                        }
+                    } else {
+                        let mut k = 0usize;
+                        while k < pb {
+                            acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                            k += 1;
+                        }
+                    }
+                    sb[sb_col + r0 + lane] = acc;
+                }
+                sync_cube();
+
+                r0 += TRSM_BLOCK_SIZE;
+            }
+
+            p_step += 1;
+        }
+    }
+
+    // Coalesced writeback of solved macro-panel B[0..jb_macro, col].
+    if active {
+        let b_base = b_off + col * ldb;
+        let mut r = lane;
+        while r < jb_macro {
+            b[b_base + r] = sb[sb_col + r];
+            r += TRSM_BLOCK_SIZE;
+        }
+    }
+}
+
 /// Warp-accelerated right-side triangular solve (`X * op(A_kk) = B`, `jb <= 32`) for 32-lane plane
 /// backends (CUDA and Vulkan SPIR-V). Launches `32 x 8` threads per `32 x 32` tile of `B`; each
 /// warp solves 4 rows simultaneously in registers via `plane_shuffle` in 32 steps (4x ILP).
@@ -3342,7 +3651,7 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 }
                 return;
             }
-            if (16..128).contains(&blocks64) && k >= 256 {
+            if (4..128).contains(&blocks64) && k >= 256 {
                 let gx64 = m.div_ceil(TILE_M);
                 let gy64 = n.div_ceil(TILE_N);
                 let max_slices = (k / 64).clamp(2, 8);
@@ -3396,7 +3705,7 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 }
                 return;
             }
-            if blocks64 >= 64 {
+            if blocks64 >= 64 || (blocks64 >= 8 && k >= 64) {
                 let gx64 = m.div_ceil(TILE_M) as u32;
                 let gy64 = n.div_ceil(TILE_N) as u32;
                 unsafe {
@@ -4008,14 +4317,45 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
 
     match side {
         Side::Left => {
+            let use_fused = use_warp && m > TRSM_BLOCK_SIZE;
+            let macro_blk = if use_fused {
+                if core::mem::size_of::<F>() == 4 {
+                    TRSM_FUSED_BLOCK_F32
+                } else {
+                    TRSM_FUSED_BLOCK_F64
+                }
+            } else {
+                TRSM_BLOCK_SIZE
+            };
+            let fused_warps = if n <= 128 { 4usize } else { TRSM_WARPS };
+            let col_blocks_fused = n.div_ceil(fused_warps) as u32;
             let col_blocks_warp = n.div_ceil(TRSM_WARPS) as u32;
             let col_blocks_fb = n.div_ceil(TRSM_BLOCK_SIZE) as u32;
             if op_is_lower {
                 let mut k = 0usize;
                 while k < m {
-                    let jb = TRSM_BLOCK_SIZE.min(m - k);
+                    let jb = macro_blk.min(m - k);
                     unsafe {
-                        if use_warp {
+                        if use_fused && jb > TRSM_BLOCK_SIZE {
+                            trsm_left_fused_panel_kernel::launch_unchecked::<F, R>(
+                                client,
+                                CubeCount::Static(col_blocks_fused, 1, 1),
+                                CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, fused_warps as u32),
+                                a.as_arg(),
+                                b.as_arg(),
+                                (a_offset + k + k * lda) as u32,
+                                lda as u32,
+                                (b_offset + k) as u32,
+                                ldb as u32,
+                                jb as u32,
+                                n as u32,
+                                macro_blk,
+                                fused_warps,
+                                true,
+                                is_trans,
+                                is_unit,
+                            );
+                        } else if use_warp {
                             trsm_left_warp_kernel::launch_unchecked::<F, R>(
                                 client,
                                 CubeCount::Static(col_blocks_warp, 1, 1),
@@ -4080,12 +4420,31 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                     k += jb;
                 }
             } else {
-                let num_blocks = m.div_ceil(TRSM_BLOCK_SIZE);
+                let num_blocks = m.div_ceil(macro_blk);
                 for b_idx in (0..num_blocks).rev() {
-                    let k = b_idx * TRSM_BLOCK_SIZE;
-                    let jb = TRSM_BLOCK_SIZE.min(m - k);
+                    let k = b_idx * macro_blk;
+                    let jb = macro_blk.min(m - k);
                     unsafe {
-                        if use_warp {
+                        if use_fused && jb > TRSM_BLOCK_SIZE {
+                            trsm_left_fused_panel_kernel::launch_unchecked::<F, R>(
+                                client,
+                                CubeCount::Static(col_blocks_fused, 1, 1),
+                                CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, fused_warps as u32),
+                                a.as_arg(),
+                                b.as_arg(),
+                                (a_offset + k + k * lda) as u32,
+                                lda as u32,
+                                (b_offset + k) as u32,
+                                ldb as u32,
+                                jb as u32,
+                                n as u32,
+                                macro_blk,
+                                fused_warps,
+                                false,
+                                is_trans,
+                                is_unit,
+                            );
+                        } else if use_warp {
                             trsm_left_warp_kernel::launch_unchecked::<F, R>(
                                 client,
                                 CubeCount::Static(col_blocks_warp, 1, 1),

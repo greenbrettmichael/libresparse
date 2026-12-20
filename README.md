@@ -14,10 +14,10 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 ### Tier 2 — Dense Direct Solvers (`cuSOLVER Dense` + `cuBLAS L2/L3`)
 - **Column-major dense container**: `DenseMatrix<R, F>` with explicit leading dimension `ld`, `LinearOperator` integration, and BLAS enums (`Transpose`, `Uplo`, `Diag`, `Side`).
-- **BLAS Level-2**: `gemv` (2D K-sliced `NoTrans` + tree-reduced `Trans`) and warp-accelerated blocked `trsv` (`256`-wide fused panels with pre-inverted diagonals and `plane_shuffle`, supporting all 8 `Uplo × Transpose × Diag` combinations).
-- **BLAS Level-3**: Multi-tier tiled `gemm` and `syrk` (`128×128` `8×8`/thread `f32` tile reaching ~14 TFLOP/s, `64×64` tile, `32×32` high-occupancy tile, and `16×16` Split-K reduction) with arbitrary submatrix views, plus warp-accelerated blocked `trsm` (all 16 `Side × Uplo × Transpose × Diag` combinations).
+- **BLAS Level-2**: `gemv` (2D K-sliced `NoTrans`, zero-SMEM warp-reduced `Trans`, and high-occupancy small-matrix tiles) and warp-accelerated blocked `trsv` (fused `256`-wide `f64` / `1024`-wide `f32` panels with parallel warp-inverted diagonals and `plane_shuffle`, supporting all 8 `Uplo × Transpose × Diag` combinations).
+- **BLAS Level-3**: Multi-tier tiled `gemm` and `syrk` (strict IEEE `f32` `vec4` double-buffered XOR-swizzled tiles reaching ~21 TFLOP/s, `64×64`/`32×32` `f64` tiles, compact triangular dispatch, and Split-K) with arbitrary submatrix views, plus fused macro-panel warp-accelerated `trsm` (`128`-wide `f64` / `256`-wide `f32` SMEM panels, all 16 `Side × Uplo × Transpose × Diag` combinations).
 - **Blocked Dense Cholesky**: Lower-triangular `potrf`, zero-sync `potrf_device_status` + `CholeskyStatus` (reporting the 1-based non-SPD pivot index without stalling the GPU pipeline), `potrs`, and `potrs_vec`.
-- **Blocked Householder QR**: In-place `geqrf` (compact WY block representation with warp-parallel panel factorization and BLAS-3 Gram $Y^T Y$), orthogonal application (`ormqr`, `ormqr_vec`), and least-squares / square direct solvers (`qr_solve`, `qr_solve_mat`).
+- **Blocked Householder QR**: In-place `geqrf` (compact WY block representation with fused `Y`/Gram extraction, zero-alloc SMEM `op(T) W`, and fused single-launch `apply_larfb`), orthogonal application (`ormqr`, `ormqr_vec`), and least-squares / square direct solvers (`qr_solve`, `qr_solve_mat`).
 
 See [ROADMAP.md](ROADMAP.md) for the full 3-tier roadmap including upcoming Tier 3 sparse direct SPD Cholesky (`cuDSS` replacement).
 
@@ -127,18 +127,22 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 
 | Workload | Native cuBLAS / cuSOLVER | `libresparse` (CUDA) | `libresparse` (WGPU-SPIRV) | CUDA vs Native |
 | --- | ---: | ---: | ---: | ---: |
-| `gemv NoTrans` (`f64`, 4096×4096) | 251.7 µs (534 GB/s) | **251.7 µs (534 GB/s)** | 300.4 µs (447 GB/s) | **1.00×** |
-| `gemm` (`f64`, 2048×2048×2048) | 26.93 ms (638 GFLOP/s) | **24.44 ms (703 GFLOP/s)** | **24.68 ms (696 GFLOP/s)** | **1.10×** |
-| `syrk` (`f64`, 1024×1024, Lower) | 4.00 ms (269 GFLOP/s) | **1.80 ms (595 GFLOP/s)** | **1.87 ms (573 GFLOP/s)** | **2.22×** |
-| `syrk` (`f64`, 2048×2048, Lower) | 15.84 ms (542 GFLOP/s) | **12.40 ms (693 GFLOP/s)** | **12.59 ms (682 GFLOP/s)** | **1.28×** |
-| `gemm` (`f32`, 2048×2048×2048) | 591.0 µs (29.1 TFLOP/s) | 813.9 µs (21.1 TFLOP/s) | 924.0 µs (18.6 TFLOP/s) | **0.73×** |
-| `syrk` (`f32`, 1024×1024, Lower) | 90.2 µs (11.9 TFLOP/s) | **60.8 µs (17.7 TFLOP/s)** | 102.6 µs (10.5 TFLOP/s) | **1.48×** |
-| `syrk` (`f32`, 2048×2048, Lower) | 388.4 µs (22.1 TFLOP/s) | 421.3 µs (20.4 TFLOP/s) | 526.3 µs (16.3 TFLOP/s) | **0.92×** |
-| `trsm` (`f64`, 1024, `nrhs=64`) | 1.41 ms | **0.58 ms** | **0.87 ms** | **2.42×** |
-| `potrf` (`f64`, 1024×1024) | 3.49 ms | **2.94 ms** | 3.80 ms | **1.19×** |
-| `potrs` (`f64`, 1024, `nrhs=64`) | 2.81 ms | **1.11 ms** | **1.54 ms** | **2.54×** |
-| `geqrf` (`f64`, 1024×1024) | 11.90 ms | 14.42 ms | 15.82 ms | 0.83× |
-| `ormqr` (`f64`, 1024×1024, `r=64`) | 2.52 ms | **2.18 ms** | **2.46 ms** | **1.16×** |
+| `gemv NoTrans` (`f64`, 1024×1024) | 11.9 µs (704 GB/s) | **9.7 µs (865 GB/s)** | 31.6 µs (266 GB/s) | **1.23×** |
+| `gemv Trans` (`f64`, 2048×2048) | 37.4 µs (897 GB/s) | **30.4 µs (1107 GB/s)** | 41.2 µs (816 GB/s) | **1.23×** |
+| `gemm` (`f64`, 2048×2048×2048) | 26.93 ms (638 GFLOP/s) | **24.42 ms (703 GFLOP/s)** | **24.66 ms (697 GFLOP/s)** | **1.10×** |
+| `syrk` (`f64`, 1024×1024, Lower) | 4.00 ms (269 GFLOP/s) | **1.80 ms (596 GFLOP/s)** | **1.86 ms (576 GFLOP/s)** | **2.22×** |
+| `syrk` (`f64`, 2048×2048, Lower) | 15.84 ms (542 GFLOP/s) | **12.40 ms (693 GFLOP/s)** | **12.61 ms (681 GFLOP/s)** | **1.28×** |
+| `gemm` (`f32`, 2048×2048×2048) | 591.0 µs (29.1 TFLOP/s) | 824.4 µs (20.8 TFLOP/s) | 926.5 µs (18.5 TFLOP/s) | **0.72×** |
+| `syrk` (`f32`, 1024×1024, Lower) | 90.2 µs (11.9 TFLOP/s) | **59.9 µs (17.9 TFLOP/s)** | 118.2 µs (9.1 TFLOP/s) | **1.50×** |
+| `syrk` (`f32`, 2048×2048, Lower) | 388.4 µs (22.1 TFLOP/s) | 415.1 µs (20.7 TFLOP/s) | 517.6 µs (16.6 TFLOP/s) | **0.94×** |
+| `trsm` (`f64`, 512, `nrhs=64`) | 620.2 µs | **145.1 µs** | **271.6 µs** | **4.27×** |
+| `trsm` (`f64`, 1024, `nrhs=64`) | 1.41 ms | **0.38 ms** | **0.56 ms** | **3.71×** |
+| `potrf` (`f64`, 1024×1024) | 3.49 ms | **2.93 ms** | 3.60 ms | **1.19×** |
+| `potrs` (`f64`, 1024, `nrhs=64`) | 2.81 ms | **0.73 ms** | **1.03 ms** | **3.85×** |
+| `potrs` (`f32`, 1024, `nrhs=64`) | 366.7 µs | 382.2 µs | 492.3 µs | **0.96×** |
+| `geqrf` (`f64`, 512×512) | 4.48 ms | 4.50 ms | 5.05 ms | **1.00×** |
+| `geqrf` (`f64`, 1024×1024) | 11.90 ms | 14.12 ms | 15.58 ms | 0.84× |
+| `ormqr` (`f64`, 1024×1024, `r=64`) | 2.52 ms | **1.60 ms** | **2.29 ms** | **1.57×** |
 
 ## Running Tests & Benchmarks
 
