@@ -1,0 +1,719 @@
+//! Comprehensive Tier 3 integration tests for `libresparse`:
+//! - Portable GPU 4-bit LSD radix sort (`radix_sort_u32_pairs`)
+//! - Deterministic GPU COO-to-CSR assembly (`coo_to_csr`)
+//! - Level-scheduled GPU CSR sparse triangular solve (`CsrTriangularAnalysis`, `csr_sptrsv`)
+//! - CPU symbolic analysis (`SymbolicCholesky`, `Ordering`, `amd_order`)
+//! - GPU supernodal / multifrontal sparse direct SPD Cholesky (`SparseCholesky`)
+//!
+//! Runs across:
+//! - CUDA (`f32` and `f64`) when `--features cuda` is enabled
+//! - WGPU (`f32`) when `--features wgpu` is enabled
+//! - WGPU Vulkan SPIR-V (`f32` and `f64`) when `--features wgpu-spirv` is enabled
+
+#![cfg(any(feature = "cuda", feature = "wgpu"))]
+
+use std::collections::BTreeMap;
+
+use cubecl::prelude::*;
+use libresparse::{
+    CsrMatrix, CsrTriangularAnalysis, DenseMatrix, DeviceVec, Diag, LibreSparseError, Ordering,
+    SparseCholesky, SupernodeConfig, SymbolicCholesky, Uplo, coo_to_csr, csr_spmv, csr_sptrsv,
+    radix_sort_u32_pairs,
+};
+
+trait TestFloat: Float + CubeElement + num_traits::Float {
+    fn from_f64_lossy(v: f64) -> Self;
+    fn to_f64_val(self) -> f64;
+    fn is_f64() -> bool;
+}
+
+impl TestFloat for f32 {
+    fn from_f64_lossy(v: f64) -> Self {
+        v as f32
+    }
+    fn to_f64_val(self) -> f64 {
+        self as f64
+    }
+    fn is_f64() -> bool {
+        false
+    }
+}
+
+impl TestFloat for f64 {
+    fn from_f64_lossy(v: f64) -> Self {
+        v
+    }
+    fn to_f64_val(self) -> f64 {
+        self
+    }
+    fn is_f64() -> bool {
+        true
+    }
+}
+
+fn splitmix64(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn det_val(seed: u64) -> f64 {
+    let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    2.0 * u - 1.0
+}
+
+/// Build a 2D 5-point Poisson SPD CSR matrix (`nx * ny` unknowns), optionally restricted to
+/// lower-only (`mode = -1`), full symmetric (`mode = 0`), or upper-only (`mode = 1`).
+fn build_poisson_2d_csr<F: TestFloat>(
+    nx: usize,
+    ny: usize,
+    diag_shift: f64,
+    mode: i32,
+) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
+    let n = nx * ny;
+    let mut row_ptr = Vec::with_capacity(n + 1);
+    let mut col_ind = Vec::new();
+    let mut values = Vec::new();
+    row_ptr.push(0i32);
+
+    for y in 0..ny {
+        for x in 0..nx {
+            let u = y * nx + x;
+            let mut entries = Vec::<(usize, f64)>::with_capacity(5);
+            if y > 0 {
+                entries.push((u - nx, -1.0));
+            }
+            if x > 0 {
+                entries.push((u - 1, -1.0));
+            }
+            entries.push((u, 4.0 + diag_shift));
+            if x + 1 < nx {
+                entries.push((u + 1, -1.0));
+            }
+            if y + 1 < ny {
+                entries.push((u + nx, -1.0));
+            }
+            for (c, v) in entries {
+                let keep = match mode {
+                    -1 => c <= u,
+                    1 => c >= u,
+                    _ => true,
+                };
+                if keep {
+                    col_ind.push(c as i32);
+                    values.push(F::from_f64_lossy(v));
+                }
+            }
+            row_ptr.push(col_ind.len() as i32);
+        }
+    }
+    (n, row_ptr, col_ind, values)
+}
+
+/// Build a dense `n x n` SPD matrix stored in full CSR format (`A = B^T B / n + boost * I`).
+fn build_dense_spd_csr<F: TestFloat>(
+    n: usize,
+    seed: u64,
+    boost: f64,
+) -> (Vec<i32>, Vec<i32>, Vec<F>) {
+    let mut b = vec![0.0f64; n * n];
+    for (idx, v) in b.iter_mut().enumerate() {
+        *v = det_val(seed.wrapping_mul(1_000_003).wrapping_add(idx as u64));
+    }
+    let inv_n = 1.0 / (n.max(1) as f64);
+    let mut row_ptr = Vec::with_capacity(n + 1);
+    let mut col_ind = Vec::with_capacity(n * n);
+    let mut values = Vec::with_capacity(n * n);
+    row_ptr.push(0i32);
+    for i in 0..n {
+        for j in 0..n {
+            let mut sum = 0.0;
+            for k in 0..n {
+                sum += b[k * n + i] * b[k * n + j];
+            }
+            let val = sum * inv_n + if i == j { boost } else { 0.0 };
+            col_ind.push(j as i32);
+            values.push(F::from_f64_lossy(val));
+        }
+        row_ptr.push(col_ind.len() as i32);
+    }
+    (row_ptr, col_ind, values)
+}
+
+/// Relative 2-norm residual `||A x - b||_2 / ||b||_2` computed directly on host in `f64`.
+fn relative_residual_host<F: TestFloat>(
+    n: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    x: &[F],
+    b: &[F],
+) -> f64 {
+    let mut r_sq = 0.0f64;
+    let mut b_sq = 0.0f64;
+    for i in 0..n {
+        let start = row_ptr[i] as usize;
+        let end = row_ptr[i + 1] as usize;
+        let mut ax = 0.0f64;
+        for k in start..end {
+            ax += values[k].to_f64_val() * x[col_ind[k] as usize].to_f64_val();
+        }
+        let bi = b[i].to_f64_val();
+        let diff = ax - bi;
+        r_sq += diff * diff;
+        b_sq += bi * bi;
+    }
+    r_sq.sqrt() / b_sq.sqrt().max(1e-30)
+}
+
+// ============================================================================
+// 1. Portable GPU Radix Sort Tests
+// ============================================================================
+
+fn test_radix_sort<R: Runtime>(client: &ComputeClient<R>) {
+    // Edge sizes including multi-level scan (> 256 blocks = 65,536 elements).
+    for &n in &[0usize, 1, 7, 255, 256, 257, 4099, 70_000] {
+        let mut keys = Vec::with_capacity(n);
+        let mut vals = Vec::with_capacity(n);
+        for i in 0..n {
+            // Mix full 32-bit range and heavy duplicates to test both stability and all 8 passes.
+            let raw = splitmix64(0xDEAD_BEEF ^ (i as u64));
+            let key = if n == 4099 {
+                (raw % 37) as u32
+            } else {
+                raw as u32
+            };
+            keys.push(key);
+            vals.push(i as u32);
+        }
+
+        let (sk, sv) = radix_sort_u32_pairs(client, &keys, &vals).unwrap();
+        assert_eq!(sk.len(), n);
+        assert_eq!(sv.len(), n);
+
+        // Reference stable sort.
+        let mut expected: Vec<(u32, u32)> = keys.iter().copied().zip(vals.iter().copied()).collect();
+        expected.sort_by_key(|&(k, _)| k);
+
+        for i in 0..n {
+            assert_eq!(
+                (sk[i], sv[i]),
+                expected[i],
+                "radix_sort mismatch at n={n}, idx={i}"
+            );
+        }
+    }
+
+    // Mismatched lengths return error.
+    let err = radix_sort_u32_pairs(client, &[1, 2], &[0]);
+    assert!(matches!(err, Err(LibreSparseError::DimensionMismatch { .. })));
+}
+
+// ============================================================================
+// 2. Deterministic GPU COO-to-CSR Assembly Tests
+// ============================================================================
+
+fn test_coo_to_csr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    // Empty COO.
+    let empty_csr: CsrMatrix<R, F> = coo_to_csr(client, 5, 5, &[], &[], &[]).unwrap();
+    let (rp, ci, vals) = empty_csr.to_host(client).unwrap();
+    assert_eq!(rp, vec![0, 0, 0, 0, 0, 0]);
+    assert!(ci.is_empty());
+    assert!(vals.is_empty());
+
+    // Out-of-order COO with empty rows and heavy duplicates.
+    let nrows = 23;
+    let ncols = 19;
+    let mut rows = Vec::new();
+    let mut cols = Vec::new();
+    let mut cvals = Vec::new();
+    let mut cpu_ref: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+
+    for k in 0..600usize {
+        let h = splitmix64(12345 + k as u64);
+        // Leave rows 0, 7, 22 intentionally empty.
+        let mut r = (h % nrows as u64) as usize;
+        if r == 0 || r == 7 || r == 22 {
+            r = 5;
+        }
+        let c = ((h >> 17) % ncols as u64) as usize;
+        let v = F::from_f64_lossy(((k % 11) as f64 - 5.0) * 0.25);
+        rows.push(r as i32);
+        cols.push(c as i32);
+        cvals.push(v);
+        *cpu_ref.entry((r, c)).or_insert(0.0) += v.to_f64_val();
+    }
+
+    let csr1 = coo_to_csr(client, nrows, ncols, &rows, &cols, &cvals).unwrap();
+    let csr2 = coo_to_csr(client, nrows, ncols, &rows, &cols, &cvals).unwrap();
+    let (rp1, ci1, v1) = csr1.to_host(client).unwrap();
+    let (rp2, ci2, v2) = csr2.to_host(client).unwrap();
+
+    // Bit-for-bit determinism across repeated invocations.
+    assert_eq!(rp1, rp2);
+    assert_eq!(ci1, ci2);
+    assert_eq!(
+        v1.iter().map(|x| x.to_f64_val().to_bits()).collect::<Vec<_>>(),
+        v2.iter().map(|x| x.to_f64_val().to_bits()).collect::<Vec<_>>()
+    );
+
+    assert_eq!(rp1.len(), nrows + 1);
+    assert_eq!(rp1[0], 0);
+    assert_eq!(rp1[1], 0); // row 0 empty
+    assert_eq!(rp1[7], rp1[8]); // row 7 empty
+    assert_eq!(rp1[22], rp1[23]); // row 22 empty
+    assert_eq!(ci1.len(), cpu_ref.len());
+
+    let tol = if F::is_f64() { 1e-13 } else { 1e-5 };
+    let mut flat = 0usize;
+    for r in 0..nrows {
+        let start = rp1[r] as usize;
+        let end = rp1[r + 1] as usize;
+        for k in start..end {
+            let c = ci1[k] as usize;
+            if k > start {
+                assert!(ci1[k - 1] < ci1[k], "CSR columns must be strictly ascending");
+            }
+            let expected = cpu_ref[&(r, c)];
+            let got = v1[k].to_f64_val();
+            assert!(
+                (got - expected).abs() <= tol,
+                "COO->CSR mismatch at ({r},{c}): got {got}, expected {expected}"
+            );
+            flat += 1;
+        }
+    }
+    assert_eq!(flat, cpu_ref.len());
+
+    // Error handling: out-of-bounds row/col.
+    assert!(coo_to_csr::<R, F>(client, 3, 3, &[3], &[0], &[F::from_f64_lossy(1.0)]).is_err());
+    assert!(coo_to_csr::<R, F>(client, 3, 3, &[0], &[-1], &[F::from_f64_lossy(1.0)]).is_err());
+}
+
+// ============================================================================
+// 3. Level-Scheduled GPU CSR SpTRSV Tests
+// ============================================================================
+
+fn test_csr_sptrsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    // Use 2D 5-point Poisson full CSR matrix scaled by 0.25 so both NonUnit and Unit triangular
+    // solves are strictly diagonally dominant and well-conditioned in f32 and f64, while still
+    // exercising inactive-triangle ignoring.
+    let (n, rp, ci, raw_vals) = build_poisson_2d_csr::<F>(12, 10, 1.5, 0);
+    let vals: Vec<F> = raw_vals
+        .iter()
+        .map(|&v| F::from_f64_lossy(v.to_f64_val() * 0.25))
+        .collect();
+    let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+
+    let x_true: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(777 + i as u64))).collect();
+    let tol = if F::is_f64() { 1e-12 } else { 1e-4 };
+
+    for &uplo in &[Uplo::Lower, Uplo::Upper] {
+        let analysis = CsrTriangularAnalysis::analyze(client, n, &rp, &ci, uplo).unwrap();
+        assert!(analysis.num_levels() >= 2);
+        assert!(analysis.num_levels() < n);
+
+        for &diag in &[Diag::NonUnit, Diag::Unit] {
+            // Compute exact b = T * x_true on host.
+            let mut b_host = vec![F::from_f64_lossy(0.0); n];
+            for row in 0..n {
+                let start = rp[row] as usize;
+                let end = rp[row + 1] as usize;
+                let mut sum = 0.0f64;
+                for k in start..end {
+                    let col = ci[k] as usize;
+                    let active = match uplo {
+                        Uplo::Lower => col <= row,
+                        Uplo::Upper => col >= row,
+                    };
+                    if active {
+                        let v = if col == row && diag == Diag::Unit {
+                            1.0
+                        } else {
+                            vals[k].to_f64_val()
+                        };
+                        sum += v * x_true[col].to_f64_val();
+                    }
+                }
+                b_host[row] = F::from_f64_lossy(sum);
+            }
+
+            let b_dev = DeviceVec::from_slice(client, &b_host);
+            let mut x_dev = DeviceVec::zeros(client, n);
+            csr_sptrsv(client, &a, &analysis, diag, &b_dev, &mut x_dev).unwrap();
+            let x_got = x_dev.to_vec(client).unwrap();
+
+            let mut max_err = 0.0f64;
+            let mut max_ref = 1.0f64;
+            for i in 0..n {
+                let g = x_got[i].to_f64_val();
+                let t = x_true[i].to_f64_val();
+                assert!(g.is_finite(), "SpTRSV non-finite at i={i}");
+                max_err = max_err.max((g - t).abs());
+                max_ref = max_ref.max(t.abs());
+            }
+            assert!(
+                max_err / max_ref < tol,
+                "SpTRSV {uplo:?}/{diag:?} rel err = {:e} >= {tol:e}",
+                max_err / max_ref
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 4. Sparse Direct SPD Cholesky Tests
+// ============================================================================
+
+fn test_sparse_cholesky_edge_cases<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
+
+    // n = 0
+    {
+        let a = CsrMatrix::<R, F>::from_host(client, 0, 0, &[0], &[], &[]).unwrap();
+        let mut solver = SparseCholesky::<R, F>::analyze(client, 0, &[0], &[], Ordering::Amd).unwrap();
+        solver.factorize(client, &a).unwrap();
+        let b = DeviceVec::<R, F>::zeros(client, 0);
+        let mut x = DeviceVec::<R, F>::zeros(client, 0);
+        solver.solve(client, &b, &mut x).unwrap();
+    }
+
+    // n = 1
+    {
+        let vals = vec![F::from_f64_lossy(9.0)];
+        let a = CsrMatrix::from_host(client, 1, 1, &[0, 1], &[0], &vals).unwrap();
+        let mut solver = SparseCholesky::analyze(client, 1, &[0, 1], &[0], Ordering::Amd).unwrap();
+        solver.factorize(client, &a).unwrap();
+        let b = DeviceVec::from_slice(client, &[F::from_f64_lossy(18.0)]);
+        let mut x = DeviceVec::zeros(client, 1);
+        solver.solve(client, &b, &mut x).unwrap();
+        let got = x.to_vec(client).unwrap()[0].to_f64_val();
+        assert!((got - 2.0).abs() < tol, "n=1 got {got}");
+    }
+
+    // Disconnected multi-component SPD matrix (3 components: isolated node, 2x2 block, 4x4 chain).
+    {
+        let n = 7;
+        let triplets: Vec<(usize, usize, f64)> = vec![
+            (0, 0, 5.0),
+            (1, 1, 4.0),
+            (1, 2, -1.5),
+            (2, 1, -1.5),
+            (2, 2, 4.0),
+            (3, 3, 6.0),
+            (3, 4, -2.0),
+            (4, 3, -2.0),
+            (4, 4, 6.0),
+            (4, 5, -1.0),
+            (5, 4, -1.0),
+            (5, 5, 5.0),
+            (5, 6, -1.5),
+            (6, 5, -1.5),
+            (6, 6, 4.5),
+        ];
+        let rows: Vec<i32> = triplets.iter().map(|&(r, _, _)| r as i32).collect();
+        let cols: Vec<i32> = triplets.iter().map(|&(_, c, _)| c as i32).collect();
+        let vals: Vec<F> = triplets.iter().map(|&(_, _, v)| F::from_f64_lossy(v)).collect();
+        let a = coo_to_csr(client, n, n, &rows, &cols, &vals).unwrap();
+        let (rp, ci, av) = a.to_host(client).unwrap();
+
+        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy((i + 1) as f64)).collect();
+        let b_dev = DeviceVec::from_slice(client, &b_host);
+        let mut x_dev = DeviceVec::zeros(client, n);
+
+        let mut solver = SparseCholesky::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
+        solver.factorize(client, &a).unwrap();
+        solver.solve(client, &b_dev, &mut x_dev).unwrap();
+        let x_got = x_dev.to_vec(client).unwrap();
+        let res = relative_residual_host(n, &rp, &ci, &av, &x_got, &b_host);
+        assert!(res < tol, "disconnected SPD residual {res:e}");
+    }
+
+    // Dense 48x48 SPD matrix: single large supernode (ncols = 48 > 32) exercising Tier 2 potrf/trsm.
+    {
+        let n = 48;
+        let (rp, ci, av) = build_dense_spd_csr::<F>(n, 42, 4.0);
+        let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &av).unwrap();
+        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(900 + i as u64))).collect();
+        let b_dev = DeviceVec::from_slice(client, &b_host);
+        let mut x_dev = DeviceVec::zeros(client, n);
+
+        let mut solver = SparseCholesky::analyze(client, n, &rp, &ci, Ordering::Natural).unwrap();
+        assert_eq!(solver.symbolic().num_supernodes(), 1);
+        solver.factorize(client, &a).unwrap();
+        solver.solve(client, &b_dev, &mut x_dev).unwrap();
+        let x_got = x_dev.to_vec(client).unwrap();
+        let res = relative_residual_host(n, &rp, &ci, &av, &x_got, &b_host);
+        assert!(res < tol, "dense 48x48 SPD residual {res:e}");
+    }
+
+    // Full symmetric vs lower-only vs upper-only CSR input, plus Natural / AMD / Custom orderings.
+    {
+        let (n, rp_full, ci_full, av_full) = build_poisson_2d_csr::<F>(10, 9, 0.25, 0);
+        let (_, rp_lo, ci_lo, av_lo) = build_poisson_2d_csr::<F>(10, 9, 0.25, -1);
+        let (_, rp_hi, ci_hi, av_hi) = build_poisson_2d_csr::<F>(10, 9, 0.25, 1);
+
+        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(314 + i as u64))).collect();
+        let b_dev = DeviceVec::from_slice(client, &b_host);
+
+        let custom_perm: Vec<usize> = (0..n).rev().collect();
+        for (label, rp, ci, av, ordering) in [
+            ("full-amd", &rp_full, &ci_full, &av_full, Ordering::Amd),
+            ("lower-amd", &rp_lo, &ci_lo, &av_lo, Ordering::Amd),
+            ("upper-amd", &rp_hi, &ci_hi, &av_hi, Ordering::Amd),
+            ("full-natural", &rp_full, &ci_full, &av_full, Ordering::Natural),
+            ("full-custom", &rp_full, &ci_full, &av_full, Ordering::Custom(custom_perm)),
+        ] {
+            let a = CsrMatrix::from_host(client, n, n, rp, ci, av).unwrap();
+            let mut solver = SparseCholesky::analyze(client, n, rp, ci, ordering).unwrap();
+            solver.factorize(client, &a).unwrap();
+            let mut x_dev = DeviceVec::zeros(client, n);
+            solver.solve(client, &b_dev, &mut x_dev).unwrap();
+            let x_got = x_dev.to_vec(client).unwrap();
+            let res = relative_residual_host(n, &rp_full, &ci_full, &av_full, &x_got, &b_host);
+            assert!(res < tol, "Poisson {label} residual {res:e}");
+        }
+    }
+}
+
+fn test_sparse_cholesky_2d_poisson_and_arrow<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
+
+    // 40x40 2D Poisson (n = 1600): exercises both batched small-supernode kernels AND large fronts
+    // (ncols > 32, m_off > 32, m_off > 64) through Tier 2 potrf/trsm/syrk/gemm & large_extend_add.
+    {
+        let (n, rp, ci, av) = build_poisson_2d_csr::<F>(40, 40, 0.05, 0);
+        let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &av).unwrap();
+        let sym = SymbolicCholesky::analyze(n, &rp, &ci, Ordering::Amd).unwrap();
+        assert!(
+            sym.max_front_size() > 32,
+            "40x40 grid should exercise large fronts (>32), got max_front_size={}",
+            sym.max_front_size()
+        );
+        let mut solver = SparseCholesky::from_symbolic(client, sym);
+        solver.factorize(client, &a).unwrap();
+
+        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(2025 + i as u64))).collect();
+        let b_dev = DeviceVec::from_slice(client, &b_host);
+        let mut x_dev = DeviceVec::zeros(client, n);
+        solver.solve(client, &b_dev, &mut x_dev).unwrap();
+
+        // Also check residual via GPU csr_spmv!
+        let mut ax_dev = DeviceVec::zeros(client, n);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &a,
+            &x_dev,
+            F::from_f64_lossy(0.0),
+            &mut ax_dev,
+        )
+        .unwrap();
+        let ax_host = ax_dev.to_vec(client).unwrap();
+        let mut r_sq = 0.0f64;
+        let mut b_sq = 0.0f64;
+        for i in 0..n {
+            let d = ax_host[i].to_f64_val() - b_host[i].to_f64_val();
+            let bi = b_host[i].to_f64_val();
+            r_sq += d * d;
+            b_sq += bi * bi;
+        }
+        let rel = r_sq.sqrt() / b_sq.sqrt();
+        assert!(rel < tol, "40x40 Poisson GPU residual {rel:e} >= {tol:e}");
+    }
+
+    // Arrowhead SPD matrix (n = 200): node 0 coupled to all nodes 1..n-1.
+    // AMD puts node 0 last -> O(n) fill and exact solve.
+    {
+        let n = 200usize;
+        let mut rows = Vec::new();
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        rows.push(0);
+        cols.push(0);
+        vals.push(F::from_f64_lossy((n as f64) + 10.0));
+        for i in 1..n {
+            rows.push(0);
+            cols.push(i as i32);
+            vals.push(F::from_f64_lossy(-0.5));
+            rows.push(i as i32);
+            cols.push(0);
+            vals.push(F::from_f64_lossy(-0.5));
+            rows.push(i as i32);
+            cols.push(i as i32);
+            vals.push(F::from_f64_lossy(3.0 + (i % 5) as f64 * 0.2));
+        }
+        let a = coo_to_csr(client, n, n, &rows, &cols, &vals).unwrap();
+        let (rp, ci, av) = a.to_host(client).unwrap();
+
+        let sym = SymbolicCholesky::analyze(n, &rp, &ci, Ordering::Amd).unwrap();
+        assert_eq!(sym.nnz_l(), 2 * n - 1, "AMD arrow matrix must have zero fill");
+
+        let mut solver = SparseCholesky::from_symbolic(client, sym);
+        solver.factorize(client, &a).unwrap();
+
+        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(555 + i as u64))).collect();
+        let b_dev = DeviceVec::from_slice(client, &b_host);
+        let mut x_dev = DeviceVec::zeros(client, n);
+        solver.solve(client, &b_dev, &mut x_dev).unwrap();
+        let x_got = x_dev.to_vec(client).unwrap();
+        let res = relative_residual_host(n, &rp, &ci, &av, &x_got, &b_host);
+        assert!(res < tol, "Arrowhead SPD residual {res:e}");
+    }
+}
+
+fn test_sparse_cholesky_multi_rhs<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
+
+    // 25x25 Poisson (n = 625) with custom amalgamation so both small and large supernodes appear.
+    let (n, rp, ci, av) = build_poisson_2d_csr::<F>(25, 25, 0.1, 0);
+    let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &av).unwrap();
+    let cfg = SupernodeConfig {
+        max_amalg_zeros: 64,
+        relax_cols: 16,
+        max_snode_cols: 128,
+        max_fill_ratio: 0.3,
+    };
+    let mut solver = SparseCholesky::analyze_with_config(client, n, &rp, &ci, Ordering::Amd, cfg).unwrap();
+    solver.factorize(client, &a).unwrap();
+
+    for &nrhs in &[1usize, 4, 17] {
+        let mut b_col_major = Vec::with_capacity(n * nrhs);
+        for col in 0..nrhs {
+            for row in 0..n {
+                b_col_major.push(F::from_f64_lossy(det_val(
+                    (col as u64) * 100_003 + (row as u64) + 17,
+                )));
+            }
+        }
+        let b_mat = DenseMatrix::from_col_major(client, n, nrhs, &b_col_major).unwrap();
+        let mut x_mat = DenseMatrix::zeros(client, n, nrhs);
+        solver.solve_mat(client, &b_mat, &mut x_mat).unwrap();
+        let x_col_major = x_mat.to_col_major_vec(client).unwrap();
+
+        for col in 0..nrhs {
+            let b_slice = &b_col_major[col * n..(col + 1) * n];
+            let x_slice = &x_col_major[col * n..(col + 1) * n];
+            let res = relative_residual_host(n, &rp, &ci, &av, x_slice, b_slice);
+            assert!(
+                res < tol,
+                "solve_mat nrhs={nrhs} col={col} residual {res:e} >= {tol:e}"
+            );
+        }
+    }
+}
+
+fn test_sparse_cholesky_refactorize_and_non_spd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
+    let (n, rp, ci, mut av) = build_poisson_2d_csr::<F>(14, 14, 0.2, 0);
+    let mut a = CsrMatrix::from_host(client, n, n, &rp, &ci, &av).unwrap();
+
+    let mut solver = SparseCholesky::<R, F>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
+
+    // Solving before factorizing must error cleanly.
+    let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(42 + i as u64))).collect();
+    let b_dev = DeviceVec::from_slice(client, &b_host);
+    let mut x_dev = DeviceVec::zeros(client, n);
+    assert!(solver.solve(client, &b_dev, &mut x_dev).is_err());
+
+    // First numeric factorization via zero-sync factorize_device_status.
+    let info1 = solver.factorize_device_status(client, &a).unwrap().read_info(client).unwrap();
+    assert_eq!(info1, 0);
+    solver.solve(client, &b_dev, &mut x_dev).unwrap();
+    let x1 = x_dev.to_vec(client).unwrap();
+    assert!(relative_residual_host(n, &rp, &ci, &av, &x1, &b_host) < tol);
+
+    // Refactorize on updated numerical values (e.g. Levenberg-Marquardt damping bump) without
+    // re-analyzing sparsity pattern.
+    for row in 0..n {
+        let start = rp[row] as usize;
+        let end = rp[row + 1] as usize;
+        for k in start..end {
+            if ci[k] as usize == row {
+                let bumped = av[k].to_f64_val() + 3.5 + (row % 7) as f64 * 0.1;
+                av[k] = F::from_f64_lossy(bumped);
+            }
+        }
+    }
+    a.update_values(client, &av).unwrap();
+    solver.factorize(client, &a).unwrap();
+    solver.solve(client, &b_dev, &mut x_dev).unwrap();
+    let x2 = x_dev.to_vec(client).unwrap();
+    assert!(relative_residual_host(n, &rp, &ci, &av, &x2, &b_host) < tol);
+
+    // Indefinite matrix: flip a diagonal entry negative -> must report NotPositiveDefinite.
+    for k in (rp[50] as usize)..(rp[51] as usize) {
+        if ci[k] as usize == 50 {
+            av[k] = F::from_f64_lossy(-2.0);
+        }
+    }
+    a.update_values(client, &av).unwrap();
+    let err = solver.factorize(client, &a);
+    match err {
+        Err(LibreSparseError::NotPositiveDefinite { pivot }) => {
+            assert!((1..=n).contains(&pivot), "invalid 1-based pivot {pivot}");
+        }
+        other => panic!("expected NotPositiveDefinite, got {other:?}"),
+    }
+
+    // Zero-diagonal matrix must also report NotPositiveDefinite via factorize_device_status.
+    for k in (rp[50] as usize)..(rp[51] as usize) {
+        if ci[k] as usize == 50 {
+            av[k] = F::from_f64_lossy(0.0);
+        }
+    }
+    a.update_values(client, &av).unwrap();
+    let status_res = solver.factorize_device_status(client, &a).unwrap().check(client);
+    assert!(matches!(
+        status_res,
+        Err(LibreSparseError::NotPositiveDefinite { .. })
+    ));
+}
+
+fn run_tier3_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    test_radix_sort::<R>(client);
+    test_coo_to_csr::<R, F>(client);
+    test_csr_sptrsv::<R, F>(client);
+    test_sparse_cholesky_edge_cases::<R, F>(client);
+    test_sparse_cholesky_2d_poisson_and_arrow::<R, F>(client);
+    test_sparse_cholesky_multi_rhs::<R, F>(client);
+    test_sparse_cholesky_refactorize_and_non_spd::<R, F>(client);
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_tests {
+    use super::*;
+    use cubecl::cuda::{CudaDevice, CudaRuntime};
+
+    #[test]
+    fn tier3_cuda_f32() {
+        let client = CudaRuntime::client(&CudaDevice::new(0));
+        run_tier3_suite::<CudaRuntime, f32>(&client);
+    }
+
+    #[test]
+    fn tier3_cuda_f64() {
+        let client = CudaRuntime::client(&CudaDevice::new(0));
+        run_tier3_suite::<CudaRuntime, f64>(&client);
+    }
+}
+
+#[cfg(feature = "wgpu")]
+mod wgpu_tests {
+    use super::*;
+    use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
+
+    #[test]
+    fn tier3_wgpu_f32() {
+        let client = WgpuRuntime::client(&WgpuDevice::default());
+        run_tier3_suite::<WgpuRuntime, f32>(&client);
+    }
+
+    #[cfg(feature = "wgpu-spirv")]
+    #[test]
+    fn tier3_wgpu_spirv_f64() {
+        let client = WgpuRuntime::client(&WgpuDevice::default());
+        run_tier3_suite::<WgpuRuntime, f64>(&client);
+    }
+}

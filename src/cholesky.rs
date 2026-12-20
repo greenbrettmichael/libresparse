@@ -160,37 +160,23 @@ fn potrf_panel_kernel<F: Float>(
     }
 }
 
-/// Blocked lower-triangular Cholesky factorization ($A = L L^T$) with **zero host synchronization**.
-///
-/// Overwrites the lower triangle of `a` with $L$ (leaving the strictly upper triangle untouched)
-/// and returns a device-resident [`CholeskyStatus`] handle. Call [`CholeskyStatus::check`] (or
-/// [`potrf`]) when you want to read the status back to the host.
-pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+/// Blocked lower-triangular Cholesky factorization ($A = L L^T$) on an arbitrary column-major
+/// submatrix `(a_buf, a_offset, lda)` with global pivot base `global_col_base` and device status
+/// buffer `info_buf` (`1 x i32`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-) -> Result<CholeskyStatus<R>> {
-    if a.nrows() != a.ncols() {
-        return Err(LibreSparseError::DimensionMismatch {
-            context: "potrf (matrix A must be square)",
-            expected: a.nrows(),
-            actual: a.ncols(),
-        });
-    }
-
-    let status = CholeskyStatus::zero(client);
-    let n = a.nrows();
-    if n == 0 {
-        return Ok(status);
-    }
-
-    let lda = a.ld();
-    let a_buf = a.raw_buf();
-    let info_buf = RawBuf::new(status.handle(), 1);
-
+    n: usize,
+    a_buf: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    global_col_base: usize,
+    info_buf: RawBuf<'_>,
+) {
     let mut j0 = 0usize;
     while j0 < n {
         let jb = POTRF_BLOCK_SIZE.min(n - j0);
-        let panel_off = j0 + j0 * lda;
+        let panel_off = a_offset + j0 + j0 * lda;
 
         // 1. Factor diagonal block L11 = chol(A11).
         unsafe {
@@ -201,7 +187,7 @@ pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
                 a_buf.as_arg(),
                 info_buf.as_arg(),
                 panel_off as u32,
-                j0 as u32,
+                (global_col_base + j0) as u32,
                 jb as u32,
                 lda as u32,
             );
@@ -209,8 +195,8 @@ pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
 
         let rem = n - (j0 + jb);
         if rem > 0 {
-            let sub_panel_off = (j0 + jb) + j0 * lda;
-            let trailing_off = (j0 + jb) + (j0 + jb) * lda;
+            let sub_panel_off = a_offset + (j0 + jb) + j0 * lda;
+            let trailing_off = a_offset + (j0 + jb) + (j0 + jb) * lda;
 
             // 2. Solve L21 * L11^T = A21.
             trsm_submatrix(
@@ -250,6 +236,40 @@ pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
 
         j0 += jb;
     }
+}
+
+/// Blocked lower-triangular Cholesky factorization ($A = L L^T$) with **zero host synchronization**.
+///
+/// Overwrites the lower triangle of `a` with $L$ (leaving the strictly upper triangle untouched)
+/// and returns a device-resident [`CholeskyStatus`] handle. Call [`CholeskyStatus::check`] (or
+/// [`potrf`]) when you want to read the status back to the host.
+pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &mut DenseMatrix<R, F>,
+) -> Result<CholeskyStatus<R>> {
+    if a.nrows() != a.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrf (matrix A must be square)",
+            expected: a.nrows(),
+            actual: a.ncols(),
+        });
+    }
+
+    let status = CholeskyStatus::zero(client);
+    let n = a.nrows();
+    if n == 0 {
+        return Ok(status);
+    }
+
+    potrf_submatrix::<R, F>(
+        client,
+        n,
+        a.raw_buf(),
+        0,
+        a.ld(),
+        0,
+        RawBuf::new(status.handle(), 1),
+    );
 
     Ok(status)
 }

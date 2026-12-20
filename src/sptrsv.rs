@@ -1,0 +1,267 @@
+//! Level-scheduled (DAG wavefront) GPU sparse triangular solve (`SpTRSV`) for CSR matrices.
+//!
+//! Solves $L x = b$ (`Uplo::Lower`) or $U x = b$ (`Uplo::Upper`) with either unit or non-unit
+//! diagonal directly on GPU. Rows within each DAG level are mutually independent and solved in
+//! parallel with deterministic row accumulation and zero atomic operations across CUDA, Vulkan
+//! SPIR-V, and WebGPU/WGSL.
+
+use core::marker::PhantomData;
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+
+use crate::dense::{Diag, Uplo};
+use crate::error::{LibreSparseError, Result};
+use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
+
+/// Precomputed DAG wavefront schedule for GPU CSR sparse triangular solve.
+pub struct CsrTriangularAnalysis<R: Runtime> {
+    n: usize,
+    uplo: Uplo,
+    level_offsets: Vec<usize>,
+    level_rows: Handle,
+    _marker: PhantomData<R>,
+}
+
+impl<R: Runtime> CsrTriangularAnalysis<R> {
+    /// Analyze a square 0-based CSR sparsity pattern `(n, row_ptr, col_ind)` for either a lower
+    /// (`Uplo::Lower`) or upper (`Uplo::Upper`) triangular solve and upload the wavefront row
+    /// schedule to device.
+    ///
+    /// Entries outside the active triangle (`col > row` for `Lower`, `col < row` for `Upper`) are
+    /// ignored so full symmetric CSR matrices can be analyzed directly.
+    pub fn analyze(
+        client: &ComputeClient<R>,
+        n: usize,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        uplo: Uplo,
+    ) -> Result<Self> {
+        if row_ptr.len() != n + 1 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "CsrTriangularAnalysis: row_ptr length {} != n + 1 ({})",
+                row_ptr.len(),
+                n + 1
+            )));
+        }
+        let nnz = row_ptr[n] as usize;
+        if col_ind.len() != nnz {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "CsrTriangularAnalysis: col_ind length {} != row_ptr[n] ({})",
+                col_ind.len(),
+                nnz
+            )));
+        }
+
+        let mut row_level = vec![0usize; n];
+        let mut max_level = 0usize;
+
+        match uplo {
+            Uplo::Lower => {
+                for row in 0..n {
+                    let start = row_ptr[row] as usize;
+                    let end = row_ptr[row + 1] as usize;
+                    let mut lvl = 0usize;
+                    for &c in &col_ind[start..end] {
+                        let col = c as usize;
+                        if col < row {
+                            lvl = lvl.max(row_level[col] + 1);
+                        }
+                    }
+                    row_level[row] = lvl;
+                    max_level = max_level.max(lvl);
+                }
+            }
+            Uplo::Upper => {
+                for row in (0..n).rev() {
+                    let start = row_ptr[row] as usize;
+                    let end = row_ptr[row + 1] as usize;
+                    let mut lvl = 0usize;
+                    for &c in &col_ind[start..end] {
+                        let col = c as usize;
+                        if col > row && col < n {
+                            lvl = lvl.max(row_level[col] + 1);
+                        }
+                    }
+                    row_level[row] = lvl;
+                    max_level = max_level.max(lvl);
+                }
+            }
+        }
+
+        let num_levels = if n == 0 { 0 } else { max_level + 1 };
+        let mut counts = vec![0usize; num_levels];
+        for &l in &row_level {
+            counts[l] += 1;
+        }
+        let mut level_offsets = Vec::with_capacity(num_levels + 1);
+        level_offsets.push(0usize);
+        for &c in &counts {
+            level_offsets.push(level_offsets.last().copied().unwrap() + c);
+        }
+
+        let mut cursor = level_offsets[..num_levels].to_vec();
+        let mut rows_packed = vec![0i32; n];
+        for (row, &lvl) in row_level.iter().enumerate() {
+            let pos = cursor[lvl];
+            rows_packed[pos] = row as i32;
+            cursor[lvl] += 1;
+        }
+
+        let level_rows = if n == 0 {
+            client.empty(core::mem::size_of::<i32>())
+        } else {
+            client.create_from_slice(i32::as_bytes(&rows_packed))
+        };
+
+        Ok(Self {
+            n,
+            uplo,
+            level_offsets,
+            level_rows,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Matrix dimension `n`.
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.n
+    }
+
+    /// Active triangle (`Uplo::Lower` or `Uplo::Upper`).
+    #[inline]
+    pub fn uplo(&self) -> Uplo {
+        self.uplo
+    }
+
+    /// Number of sequential wavefront levels in the dependency DAG.
+    #[inline]
+    pub fn num_levels(&self) -> usize {
+        self.level_offsets.len().saturating_sub(1)
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn csr_sptrsv_level_kernel<F: Float>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    level_rows: &Array<i32>,
+    b: &Array<F>,
+    x: &mut Array<F>,
+    level_start_u32: u32,
+    level_count_u32: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let mut tid = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let level_start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+
+    while tid < count {
+        let row = level_rows[level_start + tid] as usize;
+        let row_i32 = row as i32;
+        let start = row_ptr[row] as usize;
+        let end = row_ptr[row + 1] as usize;
+
+        let mut sum = b[row];
+        let mut diag = F::new(1.0);
+        let mut idx = start;
+        while idx < end {
+            let col_i32 = col_ind[idx];
+            let v = values[idx];
+            if comptime!(is_lower) {
+                if col_i32 < row_i32 {
+                    sum -= v * x[col_i32 as usize];
+                } else if col_i32 == row_i32 {
+                    diag = v;
+                }
+            } else if col_i32 > row_i32 {
+                sum -= v * x[col_i32 as usize];
+            } else if col_i32 == row_i32 {
+                diag = v;
+            }
+            idx += 1;
+        }
+
+        if comptime!(is_unit) {
+            x[row] = sum;
+        } else {
+            x[row] = sum / diag;
+        }
+        tid += stride;
+    }
+}
+
+/// Level-scheduled GPU CSR sparse triangular solve: computes `x = T^{-1} b` where `T` is the
+/// lower (`Uplo::Lower`) or upper (`Uplo::Upper`) triangle of `a` matching `analysis`.
+pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &CsrMatrix<R, F>,
+    analysis: &CsrTriangularAnalysis<R>,
+    diag: Diag,
+    b: &DeviceVec<R, F>,
+    x: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    let n = analysis.dim();
+    if a.nrows() != n || a.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "csr_sptrsv (matrix A vs analysis)",
+            expected: n,
+            actual: a.nrows(),
+        });
+    }
+    if b.len() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "csr_sptrsv (b length)",
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    if x.len() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "csr_sptrsv (x length)",
+            expected: n,
+            actual: x.len(),
+        });
+    }
+    if n == 0 {
+        return Ok(());
+    }
+
+    let is_lower = analysis.uplo() == Uplo::Lower;
+    let is_unit = diag == Diag::Unit;
+    let num_levels = analysis.num_levels();
+
+    for lvl in 0..num_levels {
+        let start = analysis.level_offsets[lvl];
+        let end = analysis.level_offsets[lvl + 1];
+        let count = end - start;
+        if count == 0 {
+            continue;
+        }
+        let (cc, cd) = launch_config_1d(count);
+        unsafe {
+            csr_sptrsv_level_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.row_ptr_arg(),
+                a.col_ind_arg(),
+                a.values_arg(),
+                ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
+                b.as_array_arg(),
+                x.as_array_arg(),
+                start as u32,
+                count as u32,
+                is_lower,
+                is_unit,
+            );
+        }
+    }
+
+    Ok(())
+}

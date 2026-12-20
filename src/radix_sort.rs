@@ -1,0 +1,824 @@
+//! Portable CubeCL GPU 4-bit LSD radix sort, exclusive prefix sum, and deterministic
+//! COO-to-CSR sparse matrix assembly.
+//!
+//! All kernels use pure 32-bit unsigned/signed integer arithmetic, strictly workgroup-uniform
+//! barriers, zero atomic operations, and <= 2 KB shared memory per workgroup — running identically
+//! across CUDA, Vulkan SPIR-V, and WebGPU/WGSL backends.
+
+use core::mem::size_of;
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+
+use crate::error::{LibreSparseError, Result};
+use crate::types::{CsrMatrix, MAX_GRID_BLOCKS, launch_config_1d};
+
+const RADIX_BLOCK: usize = 256;
+const RADIX_BUCKETS: usize = 16;
+const SCAN_BLOCK: usize = 256;
+
+/// Compute a 2D CubeCount `(gx, gy, 1)` covering `num_blocks` logical blocks while staying strictly
+/// below WebGPU's 65,535 per-dimension dispatch limit.
+#[inline]
+fn grid_2d_for_blocks(num_blocks: usize) -> (CubeCount, u32) {
+    let nb = num_blocks.max(1);
+    let max_x = MAX_GRID_BLOCKS as usize;
+    if nb <= max_x {
+        (CubeCount::Static(nb as u32, 1, 1), nb as u32)
+    } else {
+        let gx = max_x;
+        let gy = nb.div_ceil(gx);
+        (CubeCount::Static(gx as u32, gy as u32, 1), gx as u32)
+    }
+}
+
+/// Blelloch workgroup-level exclusive prefix sum of `u32` (256 elements per block, 1 KB SMEM).
+#[cube(launch_unchecked)]
+#[allow(clippy::manual_is_multiple_of)]
+fn scan_block_u32_kernel(
+    input: &Array<u32>,
+    output: &mut Array<u32>,
+    block_sums: &mut Array<u32>,
+    n_u32: u32,
+    num_blocks_u32: u32,
+    grid_x_u32: u32,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let num_blocks = num_blocks_u32 as usize;
+    if bid >= num_blocks {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let n = n_u32 as usize;
+    let idx = bid * SCAN_BLOCK + tid;
+
+    let mut s = SharedMemory::<u32>::new(SCAN_BLOCK);
+    let mut v_in = 0u32;
+    if idx < n {
+        v_in = input[idx];
+    }
+    s[tid] = v_in;
+    sync_cube();
+
+    // Up-sweep (reduce) phase over 256 = 2^8 elements.
+    #[unroll]
+    for shift in 0..8usize {
+        let offset = 1usize << shift;
+        let stride = offset * 2;
+        if (tid + 1) % stride == 0 {
+            let a = s[tid];
+            let b = s[tid - offset];
+            s[tid] = a + b;
+        }
+        sync_cube();
+    }
+
+    if tid == 0 {
+        block_sums[bid] = s[SCAN_BLOCK - 1];
+        s[SCAN_BLOCK - 1] = 0u32;
+    }
+    sync_cube();
+
+    // Down-sweep phase.
+    #[unroll]
+    for step in 0..8usize {
+        let d = (SCAN_BLOCK / 2) >> step;
+        let stride = d * 2;
+        if (tid + 1) % stride == 0 {
+            let t = s[tid - d];
+            let cur = s[tid];
+            s[tid - d] = cur;
+            s[tid] = cur + t;
+        }
+        sync_cube();
+    }
+
+    if idx < n {
+        output[idx] = s[tid];
+    }
+}
+
+/// Add scanned per-block prefix offsets back into each 256-element block.
+#[cube(launch_unchecked)]
+fn scan_add_offsets_u32_kernel(
+    data: &mut Array<u32>,
+    block_offsets: &Array<u32>,
+    n_u32: u32,
+    num_blocks_u32: u32,
+    grid_x_u32: u32,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    if bid >= num_blocks_u32 as usize {
+        terminate!();
+    }
+    let idx = bid * SCAN_BLOCK + (UNIT_POS_X as usize);
+    if idx < n_u32 as usize {
+        data[idx] = data[idx] + block_offsets[bid];
+    }
+}
+
+/// Compute an exclusive prefix sum of `n` `u32` elements entirely on device.
+///
+/// `input` and `output` may alias only if not needed simultaneously; for safety pass distinct
+/// handles.
+pub(crate) fn exclusive_scan_u32<R: Runtime>(
+    client: &ComputeClient<R>,
+    input: &Handle,
+    output: &Handle,
+    n: usize,
+) {
+    if n == 0 {
+        return;
+    }
+    let num_blocks = n.div_ceil(SCAN_BLOCK);
+    let block_sums = client.empty(num_blocks.max(1) * size_of::<u32>());
+    let (grid, gx) = grid_2d_for_blocks(num_blocks);
+
+    unsafe {
+        scan_block_u32_kernel::launch_unchecked::<R>(
+            client,
+            grid,
+            CubeDim::new_1d(SCAN_BLOCK as u32),
+            ArrayArg::from_raw_parts(input.clone(), n),
+            ArrayArg::from_raw_parts(output.clone(), n),
+            ArrayArg::from_raw_parts(block_sums.clone(), num_blocks.max(1)),
+            n as u32,
+            num_blocks as u32,
+            gx,
+        );
+    }
+
+    if num_blocks > 1 {
+        let scanned_sums = client.empty(num_blocks * size_of::<u32>());
+        exclusive_scan_u32(client, &block_sums, &scanned_sums, num_blocks);
+        let (grid2, gx2) = grid_2d_for_blocks(num_blocks);
+        unsafe {
+            scan_add_offsets_u32_kernel::launch_unchecked::<R>(
+                client,
+                grid2,
+                CubeDim::new_1d(SCAN_BLOCK as u32),
+                ArrayArg::from_raw_parts(output.clone(), n),
+                ArrayArg::from_raw_parts(scanned_sums, num_blocks),
+                n as u32,
+                num_blocks as u32,
+                gx2,
+            );
+        }
+    }
+}
+
+/// Pass 1 of 4-bit LSD radix sort: compute 16-bucket histograms per 256-element block with
+/// 100% thread utilization, zero atomics, and 2 KB shared memory.
+#[cube(launch_unchecked)]
+fn radix_histogram_kernel(
+    keys: &Array<u32>,
+    block_hist: &mut Array<u32>,
+    n_u32: u32,
+    num_blocks_u32: u32,
+    grid_x_u32: u32,
+    shift_u32: u32,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let num_blocks = num_blocks_u32 as usize;
+    if bid >= num_blocks {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let idx = bid * RADIX_BLOCK + tid;
+
+    let mut s_digits = SharedMemory::<u32>::new(RADIX_BLOCK);
+    let mut s_part = SharedMemory::<u32>::new(RADIX_BLOCK);
+
+    let mut d_in = 16u32;
+    if idx < n_u32 as usize {
+        d_in = (keys[idx] >> shift_u32) & 15u32;
+    }
+    s_digits[tid] = d_in;
+    sync_cube();
+
+    // 16 buckets x 16 chunks = 256 threads active.
+    let bucket = tid / 16;
+    let chunk = tid % 16;
+    let base = chunk * 16;
+    let target = bucket as u32;
+    let mut cnt = 0u32;
+    let mut k = 0usize;
+    while k < 16 {
+        if s_digits[base + k] == target {
+            cnt += 1u32;
+        }
+        k += 1;
+    }
+    s_part[bucket * 16 + chunk] = cnt;
+    sync_cube();
+
+    // First 16 threads sum the 16 chunk counts for their bucket and write bucket-major output.
+    if tid < RADIX_BUCKETS {
+        let mut total = 0u32;
+        let mut c = 0usize;
+        while c < 16 {
+            total += s_part[tid * 16 + c];
+            c += 1;
+        }
+        block_hist[tid * num_blocks + bid] = total;
+    }
+}
+
+/// Pass 3 of 4-bit LSD radix sort: compute stable intra-block ranks in 2 KB SMEM and scatter
+/// `(key, val)` pairs to their exact globally-sorted destinations.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn radix_scatter_kernel(
+    keys_in: &Array<u32>,
+    vals_in: &Array<u32>,
+    global_off: &Array<u32>,
+    keys_out: &mut Array<u32>,
+    vals_out: &mut Array<u32>,
+    n_u32: u32,
+    num_blocks_u32: u32,
+    grid_x_u32: u32,
+    shift_u32: u32,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let num_blocks = num_blocks_u32 as usize;
+    if bid >= num_blocks {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let idx = bid * RADIX_BLOCK + tid;
+    let valid = idx < n_u32 as usize;
+
+    let mut s_digits = SharedMemory::<u32>::new(RADIX_BLOCK);
+    let mut s_chunk_off = SharedMemory::<u32>::new(RADIX_BLOCK);
+
+    let mut key = 0u32;
+    let mut val = 0u32;
+    let mut digit = 16u32;
+    if valid {
+        key = keys_in[idx];
+        val = vals_in[idx];
+        digit = (key >> shift_u32) & 15u32;
+    }
+    s_digits[tid] = digit;
+    sync_cube();
+
+    // Count occurrences of each bucket in each 16-element chunk (256 threads active).
+    let bucket = tid / 16;
+    let chunk = tid % 16;
+    let c_base = chunk * 16;
+    let target = bucket as u32;
+    let mut cnt = 0u32;
+    let mut k = 0usize;
+    while k < 16 {
+        if s_digits[c_base + k] == target {
+            cnt += 1u32;
+        }
+        k += 1;
+    }
+    s_chunk_off[bucket * 16 + chunk] = cnt;
+    sync_cube();
+
+    // Exclusive scan of the 16 chunk counts per bucket (16 threads active).
+    if tid < RADIX_BUCKETS {
+        let row_base = tid * 16;
+        let mut running = 0u32;
+        let mut c = 0usize;
+        while c < 16 {
+            let v = s_chunk_off[row_base + c];
+            s_chunk_off[row_base + c] = running;
+            running += v;
+            c += 1;
+        }
+    }
+    sync_cube();
+
+    // Stable scatter: rank = prior-chunk count + earlier matches in own 16-element chunk.
+    if valid {
+        let my_chunk = tid / 16;
+        let my_pos = tid % 16;
+        let my_base = my_chunk * 16;
+        let d_usize = digit as usize;
+        let mut intra = 0u32;
+        let mut j = 0usize;
+        while j < my_pos {
+            if s_digits[my_base + j] == digit {
+                intra += 1u32;
+            }
+            j += 1;
+        }
+        let local_rank = s_chunk_off[d_usize * 16 + my_chunk] + intra;
+        let dst = (global_off[d_usize * num_blocks + bid] + local_rank) as usize;
+        keys_out[dst] = key;
+        vals_out[dst] = val;
+    }
+}
+
+/// Stable GPU 4-bit LSD radix sort of `n` `(u32 key, u32 value)` pairs over the lowest `num_bits`
+/// bits (rounded up to a multiple of 4, capped at 32).
+///
+/// Returns `(sorted_keys_handle, sorted_vals_handle)` as newly allocated device buffers (leaving
+/// inputs untouched).
+pub fn radix_sort_u32_pairs_device<R: Runtime>(
+    client: &ComputeClient<R>,
+    keys_in: &Handle,
+    vals_in: &Handle,
+    n: usize,
+    num_bits: u32,
+) -> (Handle, Handle) {
+    if n == 0 {
+        return (
+            client.empty(size_of::<u32>()),
+            client.empty(size_of::<u32>()),
+        );
+    }
+
+    let passes = num_bits.clamp(4, 32).div_ceil(4);
+    let num_blocks = n.div_ceil(RADIX_BLOCK);
+    let hist_len = RADIX_BUCKETS * num_blocks;
+
+    let k_a = client.empty(n * size_of::<u32>());
+    let v_a = client.empty(n * size_of::<u32>());
+    let k_b = client.empty(n * size_of::<u32>());
+    let v_b = client.empty(n * size_of::<u32>());
+    let block_hist = client.empty(hist_len * size_of::<u32>());
+    let global_off = client.empty(hist_len * size_of::<u32>());
+
+    let (grid, gx) = grid_2d_for_blocks(num_blocks);
+
+    for pass in 0..passes {
+        let shift = pass * 4;
+        let (src_k, src_v, dst_k, dst_v) = if pass == 0 {
+            (keys_in, vals_in, &k_a, &v_a)
+        } else if pass % 2 == 1 {
+            (&k_a, &v_a, &k_b, &v_b)
+        } else {
+            (&k_b, &v_b, &k_a, &v_a)
+        };
+
+        // 1. Histogram.
+        unsafe {
+            radix_histogram_kernel::launch_unchecked::<R>(
+                client,
+                grid.clone(),
+                CubeDim::new_1d(RADIX_BLOCK as u32),
+                ArrayArg::from_raw_parts(src_k.clone(), n),
+                ArrayArg::from_raw_parts(block_hist.clone(), hist_len),
+                n as u32,
+                num_blocks as u32,
+                gx,
+                shift,
+            );
+        }
+
+        // 2. Global exclusive scan across all 16 * num_blocks buckets.
+        exclusive_scan_u32(client, &block_hist, &global_off, hist_len);
+
+        // 3. Stable scatter.
+        unsafe {
+            radix_scatter_kernel::launch_unchecked::<R>(
+                client,
+                grid.clone(),
+                CubeDim::new_1d(RADIX_BLOCK as u32),
+                ArrayArg::from_raw_parts(src_k.clone(), n),
+                ArrayArg::from_raw_parts(src_v.clone(), n),
+                ArrayArg::from_raw_parts(global_off.clone(), hist_len),
+                ArrayArg::from_raw_parts(dst_k.clone(), n),
+                ArrayArg::from_raw_parts(dst_v.clone(), n),
+                n as u32,
+                num_blocks as u32,
+                gx,
+                shift,
+            );
+        }
+    }
+
+    if passes % 2 == 1 {
+        // Last write went to (k_a, v_a).
+        (k_a, v_a)
+    } else {
+        // Last write went to (k_b, v_b).
+        (k_b, v_b)
+    }
+}
+
+/// Public host-slice convenience wrapper for portable GPU radix sort of `(u32 key, u32 value)`
+/// pairs (stable, ascending by key).
+pub fn radix_sort_u32_pairs<R: Runtime>(
+    client: &ComputeClient<R>,
+    keys: &[u32],
+    values: &[u32],
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    if keys.len() != values.len() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "radix_sort_u32_pairs",
+            expected: keys.len(),
+            actual: values.len(),
+        });
+    }
+    let n = keys.len();
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let k_handle = client.create_from_slice(u32::as_bytes(keys));
+    let v_handle = client.create_from_slice(u32::as_bytes(values));
+    let (sk, sv) = radix_sort_u32_pairs_device(client, &k_handle, &v_handle, n, 32);
+
+    let kb = client
+        .read_one(sk)
+        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+    let vb = client
+        .read_one(sv)
+        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+    Ok((
+        u32::from_bytes(&kb)[..n].to_vec(),
+        u32::from_bytes(&vb)[..n].to_vec(),
+    ))
+}
+
+// ============================================================================
+// Deterministic GPU COO-to-CSR Assembly
+// ============================================================================
+
+#[cube(launch_unchecked)]
+fn iota_u32_kernel(out: &mut Array<u32>, n_u32: u32) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    while i < n {
+        out[i] = i as u32;
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn gather_i32_to_u32_kernel(src: &Array<i32>, perm: &Array<u32>, dst: &mut Array<u32>, n_u32: u32) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    while i < n {
+        let p = perm[i] as usize;
+        dst[i] = src[p] as u32;
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn gather_coo_sorted_kernel<F: Float>(
+    rows_in: &Array<i32>,
+    cols_in: &Array<i32>,
+    vals_in: &Array<F>,
+    perm: &Array<u32>,
+    rows_out: &mut Array<i32>,
+    cols_out: &mut Array<i32>,
+    vals_out: &mut Array<F>,
+    n_u32: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    while i < n {
+        let p = perm[i] as usize;
+        rows_out[i] = rows_in[p];
+        cols_out[i] = cols_in[p];
+        vals_out[i] = vals_in[p];
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::if_same_then_else)]
+fn mark_unique_runs_kernel(
+    rows: &Array<i32>,
+    cols: &Array<i32>,
+    is_head: &mut Array<u32>,
+    n_u32: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    while i < n {
+        if i == 0 {
+            is_head[i] = 1u32;
+        } else if rows[i] != rows[i - 1] || cols[i] != cols[i - 1] {
+            is_head[i] = 1u32;
+        } else {
+            is_head[i] = 0u32;
+        }
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn record_run_bounds_kernel(
+    is_head: &Array<u32>,
+    run_id: &Array<u32>,
+    run_starts: &mut Array<u32>,
+    n_u32: u32,
+    nnz_unique_u32: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    while i < n {
+        if is_head[i] != 0u32 {
+            let uid = run_id[i] as usize;
+            run_starts[uid] = i as u32;
+        }
+        i += stride;
+    }
+    if ABSOLUTE_POS == 0 {
+        run_starts[nnz_unique_u32 as usize] = n_u32;
+    }
+}
+
+/// Deterministically merge duplicate `(row, col)` entries by summing each sorted run in fixed
+/// ascending index order.
+#[cube(launch_unchecked)]
+fn merge_unique_entries_kernel<F: Float>(
+    s_rows: &Array<i32>,
+    s_cols: &Array<i32>,
+    s_vals: &Array<F>,
+    run_starts: &Array<u32>,
+    u_rows: &mut Array<i32>,
+    csr_cols: &mut Array<i32>,
+    csr_vals: &mut Array<F>,
+    nnz_unique_u32: u32,
+) {
+    let mut u = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = nnz_unique_u32 as usize;
+    while u < limit {
+        let start = run_starts[u] as usize;
+        let end = run_starts[u + 1] as usize;
+        let mut acc = F::new(0.0);
+        let mut k = start;
+        while k < end {
+            acc += s_vals[k];
+            k += 1;
+        }
+        u_rows[u] = s_rows[start];
+        csr_cols[u] = s_cols[start];
+        csr_vals[u] = acc;
+        u += stride;
+    }
+}
+
+/// Construct `row_ptr[0..=nrows]` from sorted `u_rows[0..nnz_unique]` via lock-free binary search
+/// (handles empty rows automatically with zero atomics).
+#[cube(launch_unchecked)]
+fn build_row_ptr_kernel(
+    u_rows: &Array<i32>,
+    row_ptr: &mut Array<i32>,
+    nrows_u32: u32,
+    nnz_unique_u32: u32,
+) {
+    let mut r = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nrows = nrows_u32 as usize;
+    let nnz = nnz_unique_u32 as usize;
+    while r <= nrows {
+        let target = r as i32;
+        let mut lo = 0usize;
+        let mut hi = nnz;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if u_rows[mid] < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        row_ptr[r] = lo as i32;
+        r += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn read_total_unique_kernel(
+    is_head: &Array<u32>,
+    run_id: &Array<u32>,
+    out_total: &mut Array<u32>,
+    last_idx: u32,
+) {
+    if ABSOLUTE_POS == 0 {
+        let idx = last_idx as usize;
+        out_total[0] = run_id[idx] + is_head[idx];
+    }
+}
+
+#[inline]
+fn bits_needed(max_exclusive: usize) -> u32 {
+    if max_exclusive <= 1 {
+        4
+    } else {
+        let max_val = (max_exclusive - 1) as u32;
+        (32 - max_val.leading_zeros()).max(4)
+    }
+}
+
+/// Assemble a sorted, duplicate-merged 0-based [`CsrMatrix`] directly on device from device-resident
+/// COO arrays `(rows, cols, values)` of length `nnz_coo`.
+///
+/// Entries are stably sorted lexicographically by `(row, col)` using two passes of our portable
+/// GPU 4-bit LSD radix sort (`col` then `row`), and duplicate `(row, col)` coordinates are summed
+/// in fixed ascending original order for bit-reproducible output across all backends.
+pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    nrows: usize,
+    ncols: usize,
+    nnz_coo: usize,
+    rows: &Handle,
+    cols: &Handle,
+    values: &Handle,
+) -> Result<CsrMatrix<R, F>> {
+    if nnz_coo == 0 {
+        let zeros = vec![0i32; nrows + 1];
+        return CsrMatrix::from_host(client, nrows, ncols, &zeros, &[], &[]);
+    }
+
+    let (cc, cd) = launch_config_1d(nnz_coo);
+
+    // 1. Initialize identity permutation [0, 1, ..., nnz_coo - 1].
+    let perm0 = client.empty(nnz_coo * size_of::<u32>());
+    unsafe {
+        iota_u32_kernel::launch_unchecked::<R>(
+            client,
+            cc.clone(),
+            cd,
+            ArrayArg::from_raw_parts(perm0.clone(), nnz_coo),
+            nnz_coo as u32,
+        );
+    }
+
+    // 2. Stable LSD radix sort by column index.
+    let col_bits = bits_needed(ncols);
+    let (_sorted_cols, perm1) =
+        radix_sort_u32_pairs_device(client, cols, &perm0, nnz_coo, col_bits);
+
+    // 3. Gather row indices in column-sorted order, then stably LSD radix sort by row index.
+    let rows_by_col = client.empty(nnz_coo * size_of::<u32>());
+    unsafe {
+        gather_i32_to_u32_kernel::launch_unchecked::<R>(
+            client,
+            cc.clone(),
+            cd,
+            ArrayArg::from_raw_parts(rows.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(perm1.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(rows_by_col.clone(), nnz_coo),
+            nnz_coo as u32,
+        );
+    }
+    let row_bits = bits_needed(nrows);
+    let (_sorted_rows, perm2) =
+        radix_sort_u32_pairs_device(client, &rows_by_col, &perm1, nnz_coo, row_bits);
+
+    // 4. Gather sorted (row, col, val).
+    let s_rows = client.empty(nnz_coo * size_of::<i32>());
+    let s_cols = client.empty(nnz_coo * size_of::<i32>());
+    let s_vals = client.empty(nnz_coo * size_of::<F>());
+    unsafe {
+        gather_coo_sorted_kernel::launch_unchecked::<F, R>(
+            client,
+            cc.clone(),
+            cd,
+            ArrayArg::from_raw_parts(rows.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(cols.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(values.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(perm2, nnz_coo),
+            ArrayArg::from_raw_parts(s_rows.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(s_cols.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(s_vals.clone(), nnz_coo),
+            nnz_coo as u32,
+        );
+    }
+
+    // 5. Identify unique (row, col) runs and compute their indices via exclusive prefix sum.
+    let is_head = client.empty(nnz_coo * size_of::<u32>());
+    unsafe {
+        mark_unique_runs_kernel::launch_unchecked::<R>(
+            client,
+            cc.clone(),
+            cd,
+            ArrayArg::from_raw_parts(s_rows.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(s_cols.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(is_head.clone(), nnz_coo),
+            nnz_coo as u32,
+        );
+    }
+    let run_id = client.empty(nnz_coo * size_of::<u32>());
+    exclusive_scan_u32(client, &is_head, &run_id, nnz_coo);
+
+    // Read the single u32 unique entry count to size the final CSR buffers tightly.
+    let total_buf = client.empty(size_of::<u32>());
+    unsafe {
+        read_total_unique_kernel::launch_unchecked::<R>(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            ArrayArg::from_raw_parts(is_head.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(run_id.clone(), nnz_coo),
+            ArrayArg::from_raw_parts(total_buf.clone(), 1),
+            (nnz_coo - 1) as u32,
+        );
+    }
+    let total_bytes = client
+        .read_one(total_buf)
+        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+    let nnz_unique = u32::from_bytes(&total_bytes)[0] as usize;
+
+    // 6. Record unique run boundaries and deterministically sum duplicate values.
+    let run_starts = client.empty((nnz_unique + 1) * size_of::<u32>());
+    unsafe {
+        record_run_bounds_kernel::launch_unchecked::<R>(
+            client,
+            cc,
+            cd,
+            ArrayArg::from_raw_parts(is_head, nnz_coo),
+            ArrayArg::from_raw_parts(run_id, nnz_coo),
+            ArrayArg::from_raw_parts(run_starts.clone(), nnz_unique + 1),
+            nnz_coo as u32,
+            nnz_unique as u32,
+        );
+    }
+
+    let u_rows = client.empty(nnz_unique.max(1) * size_of::<i32>());
+    let csr_cols = client.empty(nnz_unique.max(1) * size_of::<i32>());
+    let csr_vals = client.empty(nnz_unique.max(1) * size_of::<F>());
+    let (cc_u, cd_u) = launch_config_1d(nnz_unique);
+    unsafe {
+        merge_unique_entries_kernel::launch_unchecked::<F, R>(
+            client,
+            cc_u,
+            cd_u,
+            ArrayArg::from_raw_parts(s_rows, nnz_coo),
+            ArrayArg::from_raw_parts(s_cols, nnz_coo),
+            ArrayArg::from_raw_parts(s_vals, nnz_coo),
+            ArrayArg::from_raw_parts(run_starts, nnz_unique + 1),
+            ArrayArg::from_raw_parts(u_rows.clone(), nnz_unique.max(1)),
+            ArrayArg::from_raw_parts(csr_cols.clone(), nnz_unique.max(1)),
+            ArrayArg::from_raw_parts(csr_vals.clone(), nnz_unique.max(1)),
+            nnz_unique as u32,
+        );
+    }
+
+    // 7. Build row_ptr[0..=nrows] via lock-free binary search on u_rows.
+    let row_ptr = client.empty((nrows + 1) * size_of::<i32>());
+    let (cc_r, cd_r) = launch_config_1d(nrows + 1);
+    unsafe {
+        build_row_ptr_kernel::launch_unchecked::<R>(
+            client,
+            cc_r,
+            cd_r,
+            ArrayArg::from_raw_parts(u_rows, nnz_unique.max(1)),
+            ArrayArg::from_raw_parts(row_ptr.clone(), nrows + 1),
+            nrows as u32,
+            nnz_unique as u32,
+        );
+    }
+
+    Ok(CsrMatrix::from_raw_parts_unchecked(
+        nrows, ncols, nnz_unique, row_ptr, csr_cols, csr_vals,
+    ))
+}
+
+/// Validate host COO triplets `(rows, cols, values)` and assemble a sorted, duplicate-merged
+/// 0-based [`CsrMatrix`] on GPU via portable radix sort.
+pub fn coo_to_csr<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    nrows: usize,
+    ncols: usize,
+    rows: &[i32],
+    cols: &[i32],
+    values: &[F],
+) -> Result<CsrMatrix<R, F>> {
+    if rows.len() != cols.len() || rows.len() != values.len() {
+        return Err(LibreSparseError::InvalidCsr(format!(
+            "COO array lengths mismatch: rows={}, cols={}, values={}",
+            rows.len(),
+            cols.len(),
+            values.len()
+        )));
+    }
+    for (k, (&r, &c)) in rows.iter().zip(cols.iter()).enumerate() {
+        if r < 0 || (r as usize) >= nrows {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "COO rows[{k}] = {r} is out of bounds for nrows = {nrows}"
+            )));
+        }
+        if c < 0 || (c as usize) >= ncols {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "COO cols[{k}] = {c} is out of bounds for ncols = {ncols}"
+            )));
+        }
+    }
+    let nnz_coo = rows.len();
+    if nnz_coo == 0 {
+        let zeros = vec![0i32; nrows + 1];
+        return CsrMatrix::from_host(client, nrows, ncols, &zeros, &[], &[]);
+    }
+
+    let rows_h = client.create_from_slice(i32::as_bytes(rows));
+    let cols_h = client.create_from_slice(i32::as_bytes(cols));
+    let vals_h = client.create_from_slice(F::as_bytes(values));
+    coo_to_csr_device(client, nrows, ncols, nnz_coo, &rows_h, &cols_h, &vals_h)
+}

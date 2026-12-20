@@ -443,6 +443,27 @@ impl<R: Runtime, F: Float> CsrMatrix<R, F> {
     pub(crate) fn values_arg(&self) -> ArrayArg<R> {
         unsafe { ArrayArg::from_raw_parts(self.values.clone(), self.nnz.max(1)) }
     }
+
+    /// Construct a `CsrMatrix` directly from validated device handles (used by GPU COO-to-CSR assembly).
+    #[inline]
+    pub(crate) fn from_raw_parts_unchecked(
+        nrows: usize,
+        ncols: usize,
+        nnz: usize,
+        row_ptr: Handle,
+        col_ind: Handle,
+        values: Handle,
+    ) -> Self {
+        Self {
+            nrows,
+            ncols,
+            nnz,
+            row_ptr,
+            col_ind,
+            values,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
@@ -557,5 +578,40 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
             }
         }
         Ok(diag)
+    }
+
+    /// Copy `(row_ptr, col_ind, values)` back to host memory.
+    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+        let rp_bytes = client
+            .read_one(self.row_ptr.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let row_ptr = i32::from_bytes(&rp_bytes)[..self.nrows + 1].to_vec();
+        if self.nnz == 0 {
+            return Ok((row_ptr, Vec::new(), Vec::new()));
+        }
+        let ci_bytes = client
+            .read_one(self.col_ind.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let val_bytes = client
+            .read_one(self.values.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let col_ind = i32::from_bytes(&ci_bytes)[..self.nnz].to_vec();
+        let values = F::from_bytes(&val_bytes)[..self.nnz].to_vec();
+        Ok((row_ptr, col_ind, values))
+    }
+
+    /// Replace the non-zero values buffer in-place while preserving the validated CSR structure.
+    pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
+        if values.len() != self.nnz {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "CsrMatrix::update_values",
+                expected: self.nnz,
+                actual: values.len(),
+            });
+        }
+        if self.nnz > 0 {
+            self.values = client.create_from_slice(F::as_bytes(values));
+        }
+        Ok(())
     }
 }

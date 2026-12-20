@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tier 1 & Tier 2 Complete
+## Current Status: Tier 1, Tier 2 & Tier 3 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Device-resident containers**: `DeviceVec<R, F>`, `DeviceScalar<R, F>`, and validated 0-based `CsrMatrix<R, F>`.
@@ -19,7 +19,13 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Blocked Dense Cholesky**: Lower-triangular `potrf`, zero-sync `potrf_device_status` + `CholeskyStatus` (reporting the 1-based non-SPD pivot index without stalling the GPU pipeline), `potrs`, and `potrs_vec`.
 - **Blocked Householder QR**: In-place `geqrf` (compact WY block representation with fused `Y`/Gram extraction, zero-alloc SMEM `op(T) W`, and fused single-launch `apply_larfb`), orthogonal application (`ormqr`, `ormqr_vec`), and least-squares / square direct solvers (`qr_solve`, `qr_solve_mat`).
 
-See [ROADMAP.md](ROADMAP.md) for the full 3-tier roadmap including upcoming Tier 3 sparse direct SPD Cholesky (`cuDSS` replacement).
+### Tier 3 — Sparse Direct SPD Cholesky (`cuDSS` / `cuSOLVER Sparse` + `CUB` Radix Sort)
+- **Portable GPU Radix Sort & Deterministic COO-to-CSR**: Pure-`u32` 4-bit LSD radix sort (`radix_sort_u32_pairs`, `radix_sort_u32_pairs_device`) with recursive Blelloch scan (2 KB SMEM, zero atomics, ~2.0 B keys/s on CUDA and ~1.8 B keys/s on Vulkan/WGSL) powering deterministic duplicate-merging GPU COO-to-CSR assembly (`coo_to_csr`, `coo_to_csr_device`).
+- **Level-Scheduled GPU CSR SpTRSV**: `CsrTriangularAnalysis` + `csr_sptrsv` for `Lower`/`Upper`, `NonUnit`/`Unit` triangular solves with zero atomics.
+- **CPU Symbolic Analysis & AMD Ordering**: Quotient-graph Approximate Minimum Degree (`Ordering::Amd`), `Ordering::Natural`, and `Ordering::Custom`, Liu elimination tree, post-ordering, Gilbert–Ng–Peyton exact column counts, relaxed supernode amalgamation (`SupernodeConfig`), static contribution-block liveness workspace packing, conflict-free child-rank extend-add batches, and deterministic forward-solve gather tables (`SymbolicCholesky`).
+- **GPU Supernodal / Multifrontal Sparse Cholesky**: `SparseCholesky<R, F>` (`analyze`, `factorize`, `factorize_device_status`, `solve`, `solve_mat`) with **zero GPU workspace allocations**, **zero float atomics**, and **zero host sync** during numeric refactorization and solve — combining batched shared-memory small-supernode kernels with Tier 2 BLAS-3 large-front updates.
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all three tiers.
 
 ## Feature Flags
 
@@ -109,13 +115,44 @@ fn main() -> libresparse::Result<()> {
 }
 ```
 
-## Benchmark Highlights (`f64`, RTX 4090 Laptop)
+### Sparse Direct SPD Cholesky & GPU COO-to-CSR (Tier 3)
+
+```rust
+use cubecl::cuda::{CudaDevice, CudaRuntime};
+use cubecl::prelude::*;
+use libresparse::{DeviceVec, Ordering, SparseCholesky, coo_to_csr};
+
+fn main() -> libresparse::Result<()> {
+    let client = CudaRuntime::client(&CudaDevice::default());
+
+    // Assemble a symmetric 3x3 tridiagonal SPD matrix on GPU from unsorted COO triplets.
+    let rows = [0, 0, 1, 1, 1, 2, 2];
+    let cols = [0, 1, 0, 1, 2, 1, 2];
+    let vals = [2.0f64, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0];
+    let a = coo_to_csr(&client, 3, 3, &rows, &cols, &vals)?;
+    let (row_ptr, col_ind, _) = a.to_host(&client)?;
+
+    // Symbolic analysis once per sparsity pattern, numeric factorization repeatable with zero allocs.
+    let mut solver = SparseCholesky::<CudaRuntime, f64>::analyze(
+        &client, 3, &row_ptr, &col_ind, Ordering::Amd,
+    )?;
+    solver.factorize(&client, &a)?;
+
+    let b = DeviceVec::<CudaRuntime, f64>::from_slice(&client, &[1.0, 0.0, 1.0]);
+    let mut x = DeviceVec::<CudaRuntime, f64>::zeros(&client, 3);
+    solver.solve(&client, &b, &mut x)?;
+    println!("x = {:?}", x.to_vec(&client)?); // [1.0, 1.0, 1.0]
+    Ok(())
+}
+```
+
+## Benchmark Highlights (`f64` / `f32`, RTX 4090 Laptop)
 
 Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLVER (CUDA 12.8)** on identical workloads (see [benches/RESULTS.md](benches/RESULTS.md) for complete `f64`/`f32` tables across CPU, CUDA, WGPU-SPIRV, and WGPU):
 
 ### Tier 1 (`cuBLAS L1` + `cuSPARSE`)
 
-| Workload | Native cuBLAS / cuSPARSE | `libresparse` (CUDA) | `libresparse` (WGPU-SPIRV) | CUDA vs Native |
+| Workload | Native cuBLAS / cuSPARSE | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
 | --- | ---: | ---: | ---: | ---: |
 | `axpy` (10M `f64`) | 466.4 µs (514.6 GB/s) | 467.7 µs (513.1 GB/s) | 486.4 µs (493.5 GB/s) | **1.00×** |
 | `dot` (10M `f64`) | 290.1 µs (551.5 GB/s) | 292.6 µs (546.8 GB/s) | 330.2 µs (484.5 GB/s) | **0.99×** |
@@ -125,7 +162,7 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 
 ### Tier 2 (`cuBLAS L2/L3` + `cuSOLVER Dense`)
 
-| Workload | Native cuBLAS / cuSOLVER | `libresparse` (CUDA) | `libresparse` (WGPU-SPIRV) | CUDA vs Native |
+| Workload | Native cuBLAS / cuSOLVER | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
 | --- | ---: | ---: | ---: | ---: |
 | `gemv NoTrans` (`f64`, 1024×1024) | 11.9 µs (704 GB/s) | **9.7 µs (865 GB/s)** | 31.6 µs (266 GB/s) | **1.23×** |
 | `gemv Trans` (`f64`, 2048×2048) | 37.4 µs (897 GB/s) | **30.4 µs (1107 GB/s)** | 41.2 µs (816 GB/s) | **1.23×** |
@@ -143,6 +180,21 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `geqrf` (`f64`, 512×512) | 4.48 ms | 4.50 ms | 5.05 ms | **1.00×** |
 | `geqrf` (`f64`, 1024×1024) | 11.90 ms | 14.12 ms | 15.58 ms | 0.84× |
 | `ormqr` (`f64`, 1024×1024, `r=64`) | 2.52 ms | **1.60 ms** | **2.29 ms** | **1.57×** |
+
+### Tier 3 (`cuSOLVER Sparse` + `cuSPARSE SpSV` + `CUB` Radix Sort)
+
+| Workload | Native cuSOLVER Sp / cuSPARSE | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `radix_sort_u32_pairs` (4M keys) | — | **1.999 ms (2.00 B/s)** | **2.217 ms (1.80 B/s)** | — |
+| `coo_to_csr` (`f32`, 898K COO, 2× dup) | — | **0.549 ms (1.64 B/s)** | **0.896 ms (1.00 B/s)** | — |
+| `csr_sptrsv` (`f64`, 200×200, 399 lvls) | 1.148 ms | 1.419 ms | 2.657 ms | **0.81×** |
+| `SparseCholesky` Symbolic (`150×150`, AMD) | 255.10 ms | **27.31 ms** | **30.14 ms** | **9.34×** |
+| `SparseCholesky` Factor (`f32`, `100×100`) | 2.436 ms | **2.241 ms** | 2.791 ms | **1.09×** |
+| `SparseCholesky` Factor (`f32`, `150×150`) | 5.351 ms | **4.735 ms** | 5.833 ms | **1.13×** |
+| `SparseCholesky` Solve (`f64`, `100×100`, 1 RHS) | 2.744 ms | **1.511 ms** | **1.562 ms** | **1.82×** |
+| `SparseCholesky` Solve (`f64`, `150×150`, 1 RHS) | 4.467 ms | **3.041 ms** | **3.199 ms** | **1.47×** |
+| `SparseCholesky` Solve (`f32`, `100×100`, 1 RHS) | 2.149 ms | **0.660 ms** | **0.748 ms** | **3.26×** |
+| `SparseCholesky` Solve (`f32`, `150×150`, 1 RHS) | 3.644 ms | **1.308 ms** | **1.568 ms** | **2.79×** |
 
 ## Running Tests & Benchmarks
 
@@ -169,6 +221,11 @@ g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -L"$CUDA_PATH/lib64" \
   benches/tier2_cuda_baseline.cpp -lcudart -lcublas -lcusolver \
   -o target/tier2_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier2_cuda_baseline
+
+g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -L"$CUDA_PATH/lib64" \
+  benches/tier3_cuda_baseline.cpp -lcudart -lcusparse -lcusolver \
+  -o target/tier3_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier3_cuda_baseline
 ```
 
 ## License

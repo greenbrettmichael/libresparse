@@ -47,18 +47,18 @@ Portable column-major dense linear algebra and direct factorizations targeting L
 
 ---
 
-## Tier 3 — Sparse Direct SPD Cholesky (`cuDSS` + `CUB` Radix Sort) [Planned]
+## Tier 3 — Sparse Direct SPD Cholesky (`cuDSS` + `CUB` Radix Sort) [Implemented]
 
-High-performance sparse direct solver for large structured SPD systems (bundle adjustment, SLAM, FEM, interior-point KKT systems):
+High-performance sparse direct solver and deterministic sparse assembly targeting structured SPD systems (bundle adjustment, SLAM, FEM, interior-point KKT systems):
 
-- **Symbolic Analysis (CPU)**
-  - Fill-reducing orderings (Approximate Minimum Degree / AMD, nested dissection / METIS bindings).
-  - Elimination tree (`etree`), post-ordering, column counts, and supernode amalgamation.
-- **GPU Supernodal / Multifrontal Numeric Factorization**
-  - Batched small-panel dense `potrf` and `trsm` kernels for leaf and small supernodes.
-  - Large frontal matrix updates (`syrk` / `gemm`) accelerated by the Tier 2 tiled BLAS-3 micro-kernels.
-  - Parallel extend-add / scatter-add assembly into parent frontal matrices.
-- **Sparse Triangular Solve (`SpTRSV`)**
-  - Level-scheduled (DAG wavefront) forward and backward sparse triangular solves on GPU.
-- **Deterministic GPU CSR Assembly**
-  - Portable CubeCL GPU radix sort (replacing `CUB::DeviceRadixSort`) for fast, deterministic COO-to-CSR assembly and duplicate merging directly on device.
+- **Deterministic GPU Radix Sort & COO-to-CSR Assembly (`src/radix_sort.rs`)**
+  - Portable 4-bit LSD radix sort (`radix_sort_u32_pairs`, `radix_sort_u32_pairs_device`) built on a pure-`u32` recursive Blelloch exclusive scan (`<= 2 KB` shared memory, zero atomics, 2D grid dispatch safe under WebGPU's 65,535 limit).
+  - Deterministic GPU COO-to-CSR conversion (`coo_to_csr`, `coo_to_csr_device`): stable `(col, row)` lexicographic radix sort, fixed-order duplicate value summation, and lock-free binary-search `row_ptr` construction.
+- **Level-Scheduled GPU CSR SpTRSV (`src/sptrsv.rs`)**
+  - `CsrTriangularAnalysis::analyze` + `csr_sptrsv` executing DAG wavefront levels on GPU with zero atomics and deterministic per-row accumulation across `Lower`/`Upper` and `NonUnit`/`Unit` modes.
+- **Pure-Rust CPU Symbolic Analysis (`src/symbolic.rs`)**
+  - Fill-reducing orderings: Approximate Minimum Degree (`Ordering::Amd`, quotient-graph Amestoy–Davis–Duff with dense-row deferral, aggressive element absorption, and hash-based supervariable merging), `Ordering::Natural`, and `Ordering::Custom`.
+  - Liu path-compressed elimination tree, iterative DFS post-ordering, Gilbert–Ng–Peyton exact column counts, relaxed supernode amalgamation (`SupernodeConfig`), elimination-tree level schedules, static contribution-block liveness interval workspace packing, conflict-free child-rank extend-add batches, CSR-to-`L` scatter maps, and deterministic forward-solve gather tables (`SymbolicCholesky`).
+- **GPU Supernodal / Multifrontal Numeric Cholesky (`src/sparse_cholesky.rs`)**
+  - `SparseCholesky<R, F>` (`analyze`, `analyze_with_config`, `from_symbolic`, `factorize`, `factorize_device_status`, `solve`, `solve_mat`) with **zero GPU workspace allocations**, **zero float atomics**, and **zero host synchronization** during `factorize_device_status` and `solve`.
+  - Hybrid execution: fused shared-memory batched `potrf + trsm`, batched `32×32` SMEM `syrk`, and batched conflict-free extend-add for small supernodes, seamlessly switching to Tier 2 blocked `potrf_submatrix`, `trsm_submatrix`, `syrk_submatrix`, `gemm_submatrix`, and multi-CTA `large_extend_add_kernel` for large frontal matrices.
