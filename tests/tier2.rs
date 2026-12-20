@@ -1098,12 +1098,191 @@ fn test_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     }
 }
 
+/// Verifies all large-matrix `gemm` and `syrk` fast paths (`tile64_vec4`, `tile128_vec4`,
+/// Split-K, and compact triangular dispatch) across `n ∈ {256, 512, 1024, 1536}` and all
+/// transpose / uplo / beta combinations via exact sampled CPU dot products plus full
+/// inactive-triangle sentinel preservation.
+fn test_gemm_syrk_large_fast_paths<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    let tol = if F::is_f64() { 1e-11 } else { 2e-4 };
+    let sentinel = 4242.5;
+
+    let sample_coords = |n: usize| -> Vec<(usize, usize)> {
+        let mut pts = Vec::with_capacity(200);
+        // Corners, tile boundaries, and diagonal-straddling vec4 quads
+        for &r in &[0, 1, 2, 3, 63, 64, 127, 128, n / 2, n - 4, n - 2, n - 1] {
+            if r < n {
+                pts.push((r, r));
+                if r + 1 < n {
+                    pts.push((r + 1, r));
+                    pts.push((r, r + 1));
+                }
+                if r + 3 < n {
+                    pts.push((r + 3, r));
+                    pts.push((r, r + 3));
+                }
+            }
+        }
+        // Strided interior points across every tile
+        for i in 0..96usize {
+            let r = (i * 97 + 13) % n;
+            let c = (i * 193 + 29) % n;
+            pts.push((r, c));
+        }
+        pts
+    };
+
+    for &n in &[256usize, 512, 1024, 1536] {
+        let k = n;
+        let pts = sample_coords(n);
+        let (a64, af) = gen_col_major::<F>(n, k, 9100 + n as u64);
+        let (b64, bf) = gen_col_major::<F>(k, n, 9200 + n as u64);
+        let (c0_64, c0_f) = gen_col_major::<F>(n, n, 9300 + n as u64);
+
+        let a_dev = DenseMatrix::from_col_major(client, n, k, &af).unwrap();
+        let b_dev = DenseMatrix::from_col_major(client, k, n, &bf).unwrap();
+
+        // GEMM: all 4 transpose combinations, both (alpha=1, beta=0) and (alpha=1.25, beta=-0.5)
+        for &trans_a in &[Transpose::NoTrans, Transpose::Trans] {
+            for &trans_b in &[Transpose::NoTrans, Transpose::Trans] {
+                for &(alpha, beta) in &[(1.0, 0.0), (1.25, -0.5)] {
+                    let mut c_dev = if beta == 0.0 {
+                        let nan_c = vec![F::from_f64_lossy(f64::NAN); n * n];
+                        DenseMatrix::from_col_major(client, n, n, &nan_c).unwrap()
+                    } else {
+                        DenseMatrix::from_col_major(client, n, n, &c0_f).unwrap()
+                    };
+                    gemm(
+                        client,
+                        trans_a,
+                        trans_b,
+                        F::from_f64_lossy(alpha),
+                        &a_dev,
+                        &b_dev,
+                        F::from_f64_lossy(beta),
+                        &mut c_dev,
+                    )
+                    .unwrap();
+                    let got = c_dev.to_col_major_vec(client).unwrap();
+                    let mut max_err = 0.0f64;
+                    let mut max_ref = 1.0f64;
+                    for &(row, col) in &pts {
+                        let mut acc = 0.0f64;
+                        for p in 0..k {
+                            let av = match trans_a {
+                                Transpose::NoTrans => a64[row + p * n],
+                                Transpose::Trans => a64[p + row * n],
+                            };
+                            let bv = match trans_b {
+                                Transpose::NoTrans => b64[p + col * n],
+                                Transpose::Trans => b64[col + p * n],
+                            };
+                            acc += av * bv;
+                        }
+                        let exp = if beta == 0.0 {
+                            alpha * acc
+                        } else {
+                            alpha * acc + beta * c0_64[row + col * n]
+                        };
+                        let gv = got[row + col * n].to_f64_val();
+                        assert!(gv.is_finite(), "large gemm non-finite at ({row},{col})");
+                        max_err = max_err.max((gv - exp).abs());
+                        max_ref = max_ref.max(exp.abs());
+                    }
+                    let err = max_err / max_ref;
+                    assert!(
+                        err < tol,
+                        "large gemm n={n} {trans_a:?}/{trans_b:?} beta={beta} err={err:e}"
+                    );
+                }
+            }
+        }
+
+        // SYRK: all 4 (uplo, trans) combinations, both beta=0 and beta=-0.5
+        for &uplo in &[Uplo::Lower, Uplo::Upper] {
+            for &trans in &[Transpose::NoTrans, Transpose::Trans] {
+                for &(alpha, beta) in &[(1.0, 0.0), (1.25, -0.5)] {
+                    let mut c_init = c0_f.clone();
+                    for col in 0..n {
+                        for row in 0..n {
+                            let inactive = match uplo {
+                                Uplo::Lower => row < col,
+                                Uplo::Upper => row > col,
+                            };
+                            if inactive {
+                                c_init[row + col * n] = F::from_f64_lossy(sentinel);
+                            } else if beta == 0.0 {
+                                c_init[row + col * n] = F::from_f64_lossy(f64::NAN);
+                            }
+                        }
+                    }
+                    let mut c_dev = DenseMatrix::from_col_major(client, n, n, &c_init).unwrap();
+                    syrk(
+                        client,
+                        uplo,
+                        trans,
+                        F::from_f64_lossy(alpha),
+                        &a_dev,
+                        F::from_f64_lossy(beta),
+                        &mut c_dev,
+                    )
+                    .unwrap();
+                    let got = c_dev.to_col_major_vec(client).unwrap();
+
+                    // Check sampled active entries AND verify untouched triangle sentinels.
+                    let mut max_err = 0.0f64;
+                    let mut max_ref = 1.0f64;
+                    for &(row, col) in &pts {
+                        let inactive = match uplo {
+                            Uplo::Lower => row < col,
+                            Uplo::Upper => row > col,
+                        };
+                        let gv = got[row + col * n].to_f64_val();
+                        if inactive {
+                            assert_eq!(
+                                gv, sentinel,
+                                "large syrk n={n} {uplo:?}/{trans:?} corrupted inactive ({row},{col})"
+                            );
+                        } else {
+                            let mut acc = 0.0f64;
+                            for p in 0..k {
+                                let av = match trans {
+                                    Transpose::NoTrans => a64[row + p * n],
+                                    Transpose::Trans => a64[p + row * n],
+                                };
+                                let bv = match trans {
+                                    Transpose::NoTrans => a64[col + p * n],
+                                    Transpose::Trans => a64[p + col * n],
+                                };
+                                acc += av * bv;
+                            }
+                            let exp = if beta == 0.0 {
+                                alpha * acc
+                            } else {
+                                alpha * acc + beta * c0_64[row + col * n]
+                            };
+                            assert!(gv.is_finite(), "large syrk non-finite at ({row},{col})");
+                            max_err = max_err.max((gv - exp).abs());
+                            max_ref = max_ref.max(exp.abs());
+                        }
+                    }
+                    let err = max_err / max_ref;
+                    assert!(
+                        err < tol,
+                        "large syrk n={n} {uplo:?}/{trans:?} beta={beta} err={err:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn run_tier2_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     test_dense_container::<R, F>(client);
     test_gemv::<R, F>(client);
     test_trsv::<R, F>(client);
     test_gemm::<R, F>(client);
     test_syrk::<R, F>(client);
+    test_gemm_syrk_large_fast_paths::<R, F>(client);
     test_trsm::<R, F>(client);
     test_cholesky::<R, F>(client);
     test_qr::<R, F>(client);

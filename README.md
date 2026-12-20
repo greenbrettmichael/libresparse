@@ -127,18 +127,18 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 
 | Workload | Native cuBLAS / cuSOLVER | `libresparse` (CUDA) | `libresparse` (WGPU-SPIRV) | CUDA vs Native |
 | --- | ---: | ---: | ---: | ---: |
-| `gemv NoTrans` (4096×4096) | 251.7 µs (534 GB/s) | **249.3 µs (539 GB/s)** | 287.5 µs (467 GB/s) | **1.01×** |
-| `gemm` (2048×2048×2048) | 26.93 ms (638 GFLOP/s) | **24.55 ms (700 GFLOP/s)** | **24.75 ms (694 GFLOP/s)** | **1.10×** |
-| `syrk` (1024×1024, Lower) | 4.00 ms (269 GFLOP/s) | **2.68 ms (400 GFLOP/s)** | **2.78 ms (386 GFLOP/s)** | **1.49×** |
-| `syrk` (2048×2048, Lower) | 15.84 ms (542 GFLOP/s) | **12.40 ms (693 GFLOP/s)** | **12.62 ms (680 GFLOP/s)** | **1.28×** |
-| `trsm` (1024, `nrhs=64`) | 1.41 ms | **0.58 ms** | **0.91 ms** | **2.44×** |
-| `potrf` (512×512) | 1.67 ms | **1.22 ms** | **1.63 ms** | **1.36×** |
-| `potrf` (1024×1024) | 3.49 ms | **3.37 ms** | 4.10 ms | **1.03×** |
-| `potrs_vec` (1024, `nrhs=1`) | 262.4 µs | 482.3 µs | 661.2 µs | 0.54× |
-| `potrs` (1024, `nrhs=64`) | 2.81 ms | **1.10 ms** | **1.43 ms** | **2.55×** |
-| `geqrf` (512×512) | 4.48 ms | 4.71 ms | 5.17 ms | **0.95×** |
-| `geqrf` (1024×1024) | 11.90 ms | 14.40 ms | 15.72 ms | 0.83× |
-| `ormqr` (1024×1024, `r=64`) | 2.52 ms | **2.17 ms** | **2.47 ms** | **1.16×** |
+| `gemv NoTrans` (`f64`, 4096×4096) | 251.7 µs (534 GB/s) | **251.7 µs (534 GB/s)** | 300.4 µs (447 GB/s) | **1.00×** |
+| `gemm` (`f64`, 2048×2048×2048) | 26.93 ms (638 GFLOP/s) | **24.44 ms (703 GFLOP/s)** | **24.68 ms (696 GFLOP/s)** | **1.10×** |
+| `syrk` (`f64`, 1024×1024, Lower) | 4.00 ms (269 GFLOP/s) | **1.80 ms (595 GFLOP/s)** | **1.87 ms (573 GFLOP/s)** | **2.22×** |
+| `syrk` (`f64`, 2048×2048, Lower) | 15.84 ms (542 GFLOP/s) | **12.40 ms (693 GFLOP/s)** | **12.59 ms (682 GFLOP/s)** | **1.28×** |
+| `gemm` (`f32`, 2048×2048×2048) | 591.0 µs (29.1 TFLOP/s) | 813.9 µs (21.1 TFLOP/s) | 924.0 µs (18.6 TFLOP/s) | **0.73×** |
+| `syrk` (`f32`, 1024×1024, Lower) | 90.2 µs (11.9 TFLOP/s) | **60.8 µs (17.7 TFLOP/s)** | 102.6 µs (10.5 TFLOP/s) | **1.48×** |
+| `syrk` (`f32`, 2048×2048, Lower) | 388.4 µs (22.1 TFLOP/s) | 421.3 µs (20.4 TFLOP/s) | 526.3 µs (16.3 TFLOP/s) | **0.92×** |
+| `trsm` (`f64`, 1024, `nrhs=64`) | 1.41 ms | **0.58 ms** | **0.87 ms** | **2.42×** |
+| `potrf` (`f64`, 1024×1024) | 3.49 ms | **2.94 ms** | 3.80 ms | **1.19×** |
+| `potrs` (`f64`, 1024, `nrhs=64`) | 2.81 ms | **1.11 ms** | **1.54 ms** | **2.54×** |
+| `geqrf` (`f64`, 1024×1024) | 11.90 ms | 14.42 ms | 15.82 ms | 0.83× |
+| `ormqr` (`f64`, 1024×1024, `r=64`) | 2.52 ms | **2.18 ms** | **2.46 ms** | **1.16×** |
 
 ## Running Tests & Benchmarks
 
