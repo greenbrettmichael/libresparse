@@ -23,12 +23,14 @@
 
 use core::marker::PhantomData;
 use core::mem::size_of;
+use std::collections::BTreeMap;
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
+use crate::blas1::plane_reduce_params;
 use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
-use crate::cholesky::{CholeskyStatus, potrf_submatrix};
+use crate::cholesky::{CholeskyStatus, POTRF_BLOCK_SIZE, potrf_cta_impl, potrf_submatrix};
 use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::symbolic::{Ordering, SupernodeConfig, SymbolicCholesky};
@@ -37,15 +39,23 @@ use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 /// Maximum supernode width handled by the fused shared-memory panel kernel (`32 * 33 * 8 = 8.4 KB`).
 const SMALL_SNODE_COLS: usize = 32;
 const SMALL_SMEM_STRIDE: usize = SMALL_SNODE_COLS + 1;
+const SYRK_HALF_SMEM: usize = 16 * SMALL_SMEM_STRIDE; // 528 elements (32 x 16 padded)
 
 /// Maximum `m_off` for keeping `L_21` TRSM fused inside the small-supernode panel kernel.
 const FUSED_TRSM_MAX_MOFF: usize = 256;
 
-/// Maximum `m_off` handled by the batched 32x32 shared-memory SYRK kernel.
-const SMALL_SYRK_MOFF: usize = 32;
+/// Maximum `m_off` handled by the batched tiled `32x32` SYRK kernel before delegating to multi-SM
+/// `syrk_submatrix` (`128x128` vec4 double-buffered).
+const BATCHED_SYRK_MAX_MOFF: usize = 256;
 
-/// Maximum `m_off` handled by single-CTA batched CB zeroing / extend-add kernels.
+/// Maximum `m_off` handled by parent-centric single-CTA small extend-add (`m_off_c <= 64`).
 const SMALL_CB_MOFF: usize = 64;
+
+/// Maximum elements zeroed per CTA in `batched_zero_chunks_kernel` (`256 * 16`).
+const ZERO_CHUNK_ELEMS: usize = 4096;
+
+/// Maximum `ncols` handled by `batched_snode_trsm_right_kernel` before falling back to `trsm_submatrix`.
+const BATCHED_TRSM_MAX_NCOLS: usize = 256;
 
 /// Cap X grid dimension below WebGPU's 65,535 limit; overflow wraps into Y.
 const MAX_GRID_X: usize = 32_768;
@@ -108,53 +118,126 @@ fn scatter_a_to_l_kernel<F: Float>(
     }
 }
 
-/// Zero small contribution blocks (`m_off <= SMALL_CB_MOFF`) in one batched launch.
+/// Zero coalesced contribution-block chunks (`[offset, len]` pairs) in one batched launch per level.
 #[cube(launch_unchecked)]
-fn zero_cb_batch_kernel<F: Float>(
+fn batched_zero_chunks_kernel<F: Float>(
     cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
-    count: u32,
+    chunks: &Array<u32>,
+    num_chunks: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
-    if bidx >= count as usize {
+    if bidx >= num_chunks as usize {
         terminate!();
     }
-    let s = snode_ids[bidx] as usize;
-    let base = s * 8;
-    let ncols = snode_meta[base + 1] as usize;
-    let nrows = snode_meta[base + 2] as usize;
-    let cb_off = snode_meta[base + 4] as usize;
-    let m_off = nrows - ncols;
-    let total = m_off * m_off;
+    let base = chunks[bidx * 2] as usize;
+    let len = chunks[bidx * 2 + 1] as usize;
 
     let mut i = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
-    while i < total {
-        cb[cb_off + i] = F::new(0.0);
+    while i < len {
+        cb[base + i] = F::new(0.0);
         i += stride;
     }
 }
 
-/// Batched conflict-free extend-add for small child contribution blocks (`m_off_c <= SMALL_CB_MOFF`).
+/// Parent-centric batched extend-add for all small child contribution blocks (`m_off_c <= 64`)
+/// at a level in a single launch.
 ///
-/// Every `(child, parent)` pair in `pairs` (`[c0, p0, c1, p1, ...]`) targets a distinct parent,
-/// so all workgroups execute in parallel with zero atomics.
+/// One 256-thread CTA owns one parent `p` and accumulates all of `p`'s small children sequentially
+/// with workgroup-uniform `sync_storage()` barriers between children — zero cross-CTA races and
+/// zero float atomics.
 #[cube(launch_unchecked)]
-fn batched_extend_add_kernel<F: Float>(
+fn batched_parent_extend_add_kernel<F: Float>(
     l_values: &mut Array<F>,
     cb: &mut Array<F>,
     snode_meta: &Array<u32>,
     rel_maps: &Array<u32>,
-    pairs: &Array<u32>,
-    num_pairs: u32,
+    parent_meta: &Array<u32>,
+    child_ids: &Array<u32>,
+    num_parents: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
-    if bidx >= num_pairs as usize {
+    if bidx >= num_parents as usize {
         terminate!();
     }
-    let c = pairs[bidx * 2] as usize;
-    let p = pairs[bidx * 2 + 1] as usize;
+    let p = parent_meta[bidx * 3] as usize;
+    let c_start = parent_meta[bidx * 3 + 1] as usize;
+    let c_end = parent_meta[bidx * 3 + 2] as usize;
+
+    let p_base = p * 8;
+    let p_ncols = snode_meta[p_base + 1] as usize;
+    let p_nrows = snode_meta[p_base + 2] as usize;
+    let p_val_off = snode_meta[p_base + 3] as usize;
+    let p_cb_off = snode_meta[p_base + 4] as usize;
+    let m_off_p = p_nrows - p_ncols;
+
+    let tid = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    let mut s_rel = SharedMemory::<u32>::new(SMALL_CB_MOFF);
+
+    let mut k = c_start;
+    while k < c_end {
+        let c = child_ids[k] as usize;
+        let c_base = c * 8;
+        let c_ncols = snode_meta[c_base + 1] as usize;
+        let c_nrows = snode_meta[c_base + 2] as usize;
+        let c_cb_off = snode_meta[c_base + 4] as usize;
+        let c_rel_off = snode_meta[c_base + 6] as usize;
+        let m_off_c = c_nrows - c_ncols;
+
+        if tid < m_off_c {
+            s_rel[tid] = rel_maps[c_rel_off + tid];
+        }
+        sync_cube();
+
+        let total = m_off_c * m_off_c;
+        let mut idx = tid;
+        while idx < total {
+            let i = idx % m_off_c;
+            let j = idx / m_off_c;
+            if i >= j {
+                let val = cb[c_cb_off + i + j * m_off_c];
+                let pi = s_rel[i] as usize;
+                let pj = s_rel[j] as usize;
+                if pj < p_ncols {
+                    l_values[p_val_off + pi + pj * p_nrows] += val;
+                } else {
+                    let ci = pi - p_ncols;
+                    let cj = pj - p_ncols;
+                    cb[p_cb_off + ci + cj * m_off_p] += val;
+                }
+            }
+            idx += stride;
+        }
+        sync_storage();
+        sync_cube();
+
+        k += 1;
+    }
+}
+
+/// Batched lower-triangular `16x16` tiled extend-add for a conflict-free rank batch of large
+/// child contribution blocks (`m_off_c > SMALL_CB_MOFF`).
+///
+/// Each entry in `tiles` is `[c, p, bi, bj]` with `bj <= bi`, so upper-triangle tiles are never
+/// launched and all large pairs in the batch execute concurrently in one launch.
+#[cube(launch_unchecked)]
+fn batched_large_extend_add_kernel<F: Float>(
+    l_values: &mut Array<F>,
+    cb: &mut Array<F>,
+    snode_meta: &Array<u32>,
+    rel_maps: &Array<u32>,
+    tiles: &Array<u32>,
+    num_tiles: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+    let c = tiles[bidx * 4] as usize;
+    let p = tiles[bidx * 4 + 1] as usize;
+    let bi = tiles[bidx * 4 + 2] as usize;
+    let bj = tiles[bidx * 4 + 3] as usize;
 
     let c_base = c * 8;
     let c_ncols = snode_meta[c_base + 1] as usize;
@@ -170,75 +253,40 @@ fn batched_extend_add_kernel<F: Float>(
     let p_cb_off = snode_meta[p_base + 4] as usize;
     let m_off_p = p_nrows - p_ncols;
 
-    let total = m_off_c * m_off_c;
-    let mut idx = UNIT_POS_X as usize;
-    let stride = CUBE_DIM_X as usize;
-    while idx < total {
-        let i = idx % m_off_c;
-        let j = idx / m_off_c;
-        if i >= j {
-            let val = cb[c_cb_off + i + j * m_off_c];
-            let pi = rel_maps[c_rel_off + i] as usize;
-            let pj = rel_maps[c_rel_off + j] as usize;
-            if pj < p_ncols {
-                l_values[p_val_off + pi + pj * p_nrows] += val;
-            } else {
-                let ci = pi - p_ncols;
-                let cj = pj - p_ncols;
-                cb[p_cb_off + ci + cj * m_off_p] += val;
-            }
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let i = bi * 16 + tx;
+    let j = bj * 16 + ty;
+
+    let mut s_rel_i = SharedMemory::<u32>::new(16usize);
+    let mut s_rel_j = SharedMemory::<u32>::new(16usize);
+    if ty == 0 && i < m_off_c {
+        s_rel_i[tx] = rel_maps[c_rel_off + i];
+    }
+    if ty == 1 && bj * 16 + tx < m_off_c {
+        s_rel_j[tx] = rel_maps[c_rel_off + bj * 16 + tx];
+    }
+    sync_cube();
+
+    if i < m_off_c && j < m_off_c && i >= j {
+        let val = cb[c_cb_off + i + j * m_off_c];
+        let pi = s_rel_i[tx] as usize;
+        let pj = s_rel_j[ty] as usize;
+        if pj < p_ncols {
+            l_values[p_val_off + pi + pj * p_nrows] += val;
+        } else {
+            let ci = pi - p_ncols;
+            let cj = pj - p_ncols;
+            cb[p_cb_off + ci + cj * m_off_p] += val;
         }
-        idx += stride;
-    }
-}
-
-/// Multi-CTA extend-add kernel for a single large child contribution block (`m_off_c > SMALL_CB_MOFF`).
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn large_extend_add_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    cb: &mut Array<F>,
-    rel_maps: &Array<u32>,
-    c_cb_off_u32: u32,
-    c_rel_off_u32: u32,
-    m_off_c_u32: u32,
-    p_ncols_u32: u32,
-    p_nrows_u32: u32,
-    p_val_off_u32: u32,
-    p_cb_off_u32: u32,
-) {
-    let i = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    let j = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
-    let m_off_c = m_off_c_u32 as usize;
-    if i >= m_off_c || j >= m_off_c || i < j {
-        terminate!();
-    }
-
-    let c_cb_off = c_cb_off_u32 as usize;
-    let c_rel_off = c_rel_off_u32 as usize;
-    let p_ncols = p_ncols_u32 as usize;
-    let p_nrows = p_nrows_u32 as usize;
-    let p_val_off = p_val_off_u32 as usize;
-    let p_cb_off = p_cb_off_u32 as usize;
-    let m_off_p = p_nrows - p_ncols;
-
-    let val = cb[c_cb_off + i + j * m_off_c];
-    let pi = rel_maps[c_rel_off + i] as usize;
-    let pj = rel_maps[c_rel_off + j] as usize;
-    if pj < p_ncols {
-        l_values[p_val_off + pi + pj * p_nrows] += val;
-    } else {
-        let ci = pi - p_ncols;
-        let cj = pj - p_ncols;
-        cb[p_cb_off + ci + cj * m_off_p] += val;
     }
 }
 
 /// Fused batched panel factorization (`L_11 = chol(L_11)`) + off-diagonal triangular solve
 /// (`L_21 <- L_21 * L_11^{-T}`) for small supernodes (`ncols <= 32`, `m_off <= 256`).
 ///
-/// One 32-thread workgroup handles one supernode while keeping `L_11` resident in shared memory
-/// (`32 * 33 * sizeof(F) <= 8.4 KB`).
+/// One 32-thread workgroup handles one supernode while keeping `L_11` (with pre-inverted diagonal)
+/// resident in shared memory (`32 * 33 * sizeof(F) <= 8.4 KB`).
 #[cube(launch_unchecked)]
 fn batched_snode_potrf_trsm_kernel<F: Float>(
     l_values: &mut Array<F>,
@@ -328,14 +376,19 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
         terminate!();
     }
 
-    // Write factored L_11 back to global memory.
+    // Write factored L_11 back to global memory and pre-invert diagonal in SMEM for TRSM.
     if tid < ncols {
         let mut c = 0usize;
         while c <= tid {
-            l_values[val_off + tid + c * nrows] = smem[c * SMALL_SMEM_STRIDE + tid];
+            let val = smem[c * SMALL_SMEM_STRIDE + tid];
+            l_values[val_off + tid + c * nrows] = val;
+            if c == tid {
+                smem[c * SMALL_SMEM_STRIDE + c] = F::new(1.0) / val;
+            }
             c += 1;
         }
     }
+    sync_cube();
 
     // Solve L_21 * L_11^T = A_21 in-place while L_11 remains in shared memory.
     // Rows of L_21 are independent and accessed with unit stride across the 32 threads.
@@ -351,32 +404,260 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
                 sum -= l_values[row_pos + j * nrows] * smem[j * SMALL_SMEM_STRIDE + col];
                 j += 1;
             }
-            l_values[row_pos + col * nrows] = sum / smem[col * SMALL_SMEM_STRIDE + col];
+            l_values[row_pos + col * nrows] = sum * smem[col * SMALL_SMEM_STRIDE + col];
             col += 1;
         }
         i += 32;
     }
 }
 
-/// Batched lower-triangular SYRK (`C_s <- C_s - L_21 * L_21^T`) for small contribution blocks
-/// (`0 < m_off <= 32`) with any `ncols`.
-///
-/// Uses a `16x16` (256-thread) workgroup per supernode where each thread computes a `2x2` subset
-/// of the `32x32` tile while staging `32x16` strips of `L_21` through 4.2 KB of padded SMEM.
+/// Batched single-CTA (`32x8 = 256` threads) Cholesky factorization (`L_11 = chol(L_11)`) across
+/// multiple medium/large supernodes at the same tree level in one launch.
 #[cube(launch_unchecked)]
-fn batched_snode_syrk_kernel<F: Float>(
-    l_values: &Array<F>,
-    cb: &mut Array<F>,
+fn batched_snode_potrf_kernel<F: Float>(
+    l_values: &mut Array<F>,
+    status: &mut Array<i32>,
     snode_meta: &Array<u32>,
     snode_ids: &Array<u32>,
     num_snodes: u32,
+    #[comptime] use_plane: bool,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_snodes as usize {
         terminate!();
     }
-
     let s = snode_ids[bidx] as usize;
+    let base = s * 8;
+    let col_start = snode_meta[base] as usize;
+    let ncols = snode_meta[base + 1] as usize;
+    let nrows = snode_meta[base + 2] as usize;
+    let val_off = snode_meta[base + 3] as usize;
+
+    potrf_cta_impl::<F>(l_values, status, val_off, col_start, ncols, nrows, use_plane);
+}
+
+/// Batched 16-row tiled right-looking triangular solve (`L_21 <- L_21 * L_11^{-T}`) across all
+/// medium/large supernodes at a tree level in one launch.
+///
+/// Each CTA (`32x8 = 256` threads, `<= 12.7 KB` SMEM in `f64`) solves one 16-row strip `[r0..r0+nr)`
+/// of `L_21` across all `ncols` columns in 32-column panels, performing register-accumulated
+/// trailing GEMM updates (`16x32x16`) followed by fused plane-shuffle diagonal TRSM.
+#[cube(launch_unchecked)]
+#[allow(clippy::collapsible_if)]
+fn batched_snode_trsm_right_kernel<F: Float>(
+    l_values: &mut Array<F>,
+    snode_meta: &Array<u32>,
+    tiles: &Array<u32>,
+    num_tiles: u32,
+    #[comptime] use_plane: bool,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[bidx * 2] as usize;
+    let r0 = tiles[bidx * 2 + 1] as usize;
+
+    let base = s * 8;
+    let ncols = snode_meta[base + 1] as usize;
+    let nrows = snode_meta[base + 2] as usize;
+    let val_off = snode_meta[base + 3] as usize;
+    let m_off = nrows - ncols;
+    let rem_r = m_off - r0;
+    let mut nr = rem_r;
+    if nr > 16 {
+        nr = 16;
+    }
+    let row_base = val_off + ncols + r0;
+
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * SMALL_SNODE_COLS + lane;
+    let tx = tid & 15;
+    let ty = tid >> 4;
+    let load_r = tid & 31;
+    let load_k0 = tid >> 5; // 0..8
+    let load_k1 = load_k0 + 8; // 8..16
+
+    // s_l: 32x33 (reused as two 32x16 strips during trailing GEMM and 32x32 L_diag during TRSM).
+    // s_x: 16x33 active 16-row strip of L_21[:, j0..j0+jb].
+    let mut s_l = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    let mut s_x = SharedMemory::<F>::new(16 * SMALL_SMEM_STRIDE);
+
+    let mut j0 = 0usize;
+    while j0 < ncols {
+        let rem_c = ncols - j0;
+        let mut jb = rem_c;
+        if jb > SMALL_SNODE_COLS {
+            jb = SMALL_SNODE_COLS;
+        }
+
+        let mut acc0 = if tx < nr && ty < jb {
+            l_values[row_base + tx + (j0 + ty) * nrows]
+        } else {
+            F::new(0.0)
+        };
+        let mut acc1 = if tx < nr && ty + 16 < jb {
+            l_values[row_base + tx + (j0 + ty + 16) * nrows]
+        } else {
+            F::new(0.0)
+        };
+
+        // 1. Trailing update: X[:, j0..j0+jb] -= X[:, 0..j0] * L[j0..j0+jb, 0..j0]^T.
+        let mut k0 = 0usize;
+        while k0 < j0 {
+            let g_j = j0 + load_r;
+            s_l[load_k0 * SMALL_SMEM_STRIDE + load_r] = if load_r < jb {
+                l_values[val_off + g_j + (k0 + load_k0) * nrows]
+            } else {
+                F::new(0.0)
+            };
+            s_l[load_k1 * SMALL_SMEM_STRIDE + load_r] = if load_r < jb {
+                l_values[val_off + g_j + (k0 + load_k1) * nrows]
+            } else {
+                F::new(0.0)
+            };
+            s_l[SYRK_HALF_SMEM + ty * SMALL_SMEM_STRIDE + tx] = if tx < nr {
+                l_values[row_base + tx + (k0 + ty) * nrows]
+            } else {
+                F::new(0.0)
+            };
+            sync_cube();
+
+            #[unroll]
+            for kk in 0..16usize {
+                let x_val = s_l[SYRK_HALF_SMEM + kk * SMALL_SMEM_STRIDE + tx];
+                let l0 = s_l[kk * SMALL_SMEM_STRIDE + ty];
+                let l1 = s_l[kk * SMALL_SMEM_STRIDE + ty + 16];
+                acc0 -= x_val * l0;
+                acc1 -= x_val * l1;
+            }
+            sync_cube();
+
+            k0 += 16;
+        }
+
+        if tx < nr {
+            if ty < jb {
+                s_x[tx * SMALL_SMEM_STRIDE + ty] = acc0;
+            }
+            if ty + 16 < jb {
+                s_x[tx * SMALL_SMEM_STRIDE + ty + 16] = acc1;
+            }
+        }
+
+        // 2. Load diagonal block L[j0..j0+jb, j0..j0+jb] into s_l with pre-inverted diagonal.
+        if lane < jb {
+            let mut c = warp;
+            while c < jb {
+                if lane >= c {
+                    let val = l_values[val_off + (j0 + lane) + (j0 + c) * nrows];
+                    if lane == c {
+                        s_l[c * SMALL_SMEM_STRIDE + c] = F::new(1.0) / val;
+                    } else {
+                        s_l[c * SMALL_SMEM_STRIDE + lane] = val;
+                    }
+                }
+                c += 8;
+            }
+        }
+        sync_cube();
+
+        // 3. Solve s_x <- s_x * L_diag^{-T} in shared memory / warp registers.
+        if comptime!(use_plane) {
+            let ra = warp;
+            let rb = warp + 8;
+            let mut xa = if ra < nr && lane < jb {
+                s_x[ra * SMALL_SMEM_STRIDE + lane]
+            } else {
+                F::new(0.0)
+            };
+            let mut xb = if rb < nr && lane < jb {
+                s_x[rb * SMALL_SMEM_STRIDE + lane]
+            } else {
+                F::new(0.0)
+            };
+
+            let mut kk = 0usize;
+            while kk < jb {
+                if lane == kk {
+                    let inv_d = s_l[kk * SMALL_SMEM_STRIDE + kk];
+                    xa *= inv_d;
+                    xb *= inv_d;
+                }
+                let xka = plane_shuffle(xa, kk as u32);
+                let xkb = plane_shuffle(xb, kk as u32);
+                if lane > kk && lane < jb {
+                    let l_ck = s_l[kk * SMALL_SMEM_STRIDE + lane];
+                    xa -= l_ck * xka;
+                    xb -= l_ck * xkb;
+                }
+                kk += 1;
+            }
+
+            if lane < jb {
+                if ra < nr {
+                    s_x[ra * SMALL_SMEM_STRIDE + lane] = xa;
+                }
+                if rb < nr {
+                    s_x[rb * SMALL_SMEM_STRIDE + lane] = xb;
+                }
+            }
+        } else if tid < nr {
+            let rb_s = tid * SMALL_SMEM_STRIDE;
+            let mut col = 0usize;
+            while col < jb {
+                let mut sum = s_x[rb_s + col];
+                let mut jj = 0usize;
+                while jj < col {
+                    sum -= s_x[rb_s + jj] * s_l[jj * SMALL_SMEM_STRIDE + col];
+                    jj += 1;
+                }
+                s_x[rb_s + col] = sum * s_l[col * SMALL_SMEM_STRIDE + col];
+                col += 1;
+            }
+        }
+        sync_cube();
+
+        // 4. Write solved panel strip back to global memory and publish for subsequent panels.
+        if tx < nr {
+            if ty < jb {
+                l_values[row_base + tx + (j0 + ty) * nrows] = s_x[tx * SMALL_SMEM_STRIDE + ty];
+            }
+            if ty + 16 < jb {
+                l_values[row_base + tx + (j0 + ty + 16) * nrows] =
+                    s_x[tx * SMALL_SMEM_STRIDE + ty + 16];
+            }
+        }
+        sync_storage();
+        sync_cube();
+
+        j0 += SMALL_SNODE_COLS;
+    }
+}
+
+/// Batched lower-triangular `32x32` tiled SYRK (`C_s <- C_s - L_21 * L_21^T`) covering all
+/// supernodes with `0 < m_off <= BATCHED_SYRK_MAX_MOFF` at a tree level in one launch.
+///
+/// Each entry in `tiles` is `[s, bi, bj]` (`bj <= bi`). Diagonal tiles (`bi == bj`) stage only
+/// one `32x16` strip of `L_21`; off-diagonal tiles stage two strips (`<= 8.4 KB` SMEM in `f64`).
+#[cube(launch_unchecked)]
+fn batched_snode_syrk_tiled_kernel<F: Float>(
+    l_values: &Array<F>,
+    cb: &mut Array<F>,
+    snode_meta: &Array<u32>,
+    tiles: &Array<u32>,
+    num_tiles: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+
+    let s = tiles[bidx * 3] as usize;
+    let bi = tiles[bidx * 3 + 1] as usize;
+    let bj = tiles[bidx * 3 + 2] as usize;
+
     let base = s * 8;
     let ncols = snode_meta[base + 1] as usize;
     let nrows = snode_meta[base + 2] as usize;
@@ -388,8 +669,16 @@ fn batched_snode_syrk_kernel<F: Float>(
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
 
-    // 33-strided 32x16 shared memory tile for L_21 (528 elements <= 4.2 KB in f64).
-    let mut s_l = SharedMemory::<F>::new(SMALL_SMEM_STRIDE * 16);
+    let row_base = bi * SMALL_SNODE_COLS;
+    let col_base = bj * SMALL_SNODE_COLS;
+
+    // Two 32x16 padded strips (1056 elements <= 8.4 KB in f64, 4.2 KB in f32).
+    let mut s_l = SharedMemory::<F>::new(2 * SYRK_HALF_SMEM);
+
+    let mut b_smem_off = 0usize;
+    if bi != bj {
+        b_smem_off = SYRK_HALF_SMEM;
+    }
 
     let mut c00 = F::new(0.0);
     let mut c10 = F::new(0.0);
@@ -402,18 +691,35 @@ fn batched_snode_syrk_kernel<F: Float>(
 
     let mut k0 = 0usize;
     while k0 < ncols {
+        let g_r = row_base + load_r;
         let g_k0 = k0 + load_k0;
-        s_l[load_r + load_k0 * SMALL_SMEM_STRIDE] = if load_r < m_off && g_k0 < ncols {
-            l_values[val_off + (ncols + load_r) + g_k0 * nrows]
+        s_l[load_k0 * SMALL_SMEM_STRIDE + load_r] = if g_r < m_off && g_k0 < ncols {
+            l_values[val_off + (ncols + g_r) + g_k0 * nrows]
         } else {
             F::new(0.0)
         };
         let g_k1 = k0 + load_k1;
-        s_l[load_r + load_k1 * SMALL_SMEM_STRIDE] = if load_r < m_off && g_k1 < ncols {
-            l_values[val_off + (ncols + load_r) + g_k1 * nrows]
+        s_l[load_k1 * SMALL_SMEM_STRIDE + load_r] = if g_r < m_off && g_k1 < ncols {
+            l_values[val_off + (ncols + g_r) + g_k1 * nrows]
         } else {
             F::new(0.0)
         };
+
+        if bi != bj {
+            let g_c = col_base + load_r;
+            s_l[SYRK_HALF_SMEM + load_k0 * SMALL_SMEM_STRIDE + load_r] =
+                if g_c < m_off && g_k0 < ncols {
+                    l_values[val_off + (ncols + g_c) + g_k0 * nrows]
+                } else {
+                    F::new(0.0)
+                };
+            s_l[SYRK_HALF_SMEM + load_k1 * SMALL_SMEM_STRIDE + load_r] =
+                if g_c < m_off && g_k1 < ncols {
+                    l_values[val_off + (ncols + g_c) + g_k1 * nrows]
+                } else {
+                    F::new(0.0)
+                };
+        }
         sync_cube();
 
         let rem = ncols - k0;
@@ -423,11 +729,12 @@ fn batched_snode_syrk_kernel<F: Float>(
         }
         let mut kk = 0usize;
         while kk < k_len {
-            let col_base = kk * SMALL_SMEM_STRIDE;
-            let a0 = s_l[col_base + tx];
-            let a1 = s_l[col_base + tx + 16];
-            let b0 = s_l[col_base + ty];
-            let b1 = s_l[col_base + ty + 16];
+            let a_col = kk * SMALL_SMEM_STRIDE;
+            let b_col = b_smem_off + kk * SMALL_SMEM_STRIDE;
+            let a0 = s_l[a_col + tx];
+            let a1 = s_l[a_col + tx + 16];
+            let b0 = s_l[b_col + ty];
+            let b1 = s_l[b_col + ty + 16];
             c00 += a0 * b0;
             c10 += a1 * b0;
             c01 += a0 * b1;
@@ -439,17 +746,21 @@ fn batched_snode_syrk_kernel<F: Float>(
         k0 += 16;
     }
 
-    if tx < m_off && ty <= tx {
-        cb[cb_off + tx + ty * m_off] -= c00;
+    let r_a = row_base + tx;
+    let r_b = r_a + 16;
+    let c_a = col_base + ty;
+    let c_b = c_a + 16;
+    if r_a < m_off && c_a <= r_a {
+        cb[cb_off + r_a + c_a * m_off] -= c00;
     }
-    if tx + 16 < m_off && ty <= tx + 16 {
-        cb[cb_off + (tx + 16) + ty * m_off] -= c10;
+    if r_b < m_off && c_a <= r_b {
+        cb[cb_off + r_b + c_a * m_off] -= c10;
     }
-    if tx < m_off && ty + 16 <= tx {
-        cb[cb_off + tx + (ty + 16) * m_off] -= c01;
+    if r_a < m_off && c_b <= r_a {
+        cb[cb_off + r_a + c_b * m_off] -= c01;
     }
-    if tx + 16 < m_off && ty + 16 <= tx + 16 {
-        cb[cb_off + (tx + 16) + (ty + 16) * m_off] -= c11;
+    if r_b < m_off && c_b <= r_b {
+        cb[cb_off + r_b + c_b * m_off] -= c11;
     }
 }
 
@@ -739,9 +1050,11 @@ fn batched_bwd_snode_kernel<F: Float>(
 // Device-Side Level Execution Schedule
 // ============================================================================
 
-struct DeviceExtendBatch {
-    small_pairs: Option<(Handle, usize)>,
-    large_pairs: Vec<(usize, usize)>,
+struct DeviceSmallExtend {
+    parent_meta: Handle,
+    child_ids: Handle,
+    num_parents: usize,
+    num_children: usize,
 }
 
 struct DeviceFwdGather {
@@ -753,13 +1066,16 @@ struct DeviceFwdGather {
 }
 
 struct DeviceLevelSchedule {
-    zero_cb_small: Option<(Handle, usize)>,
-    zero_cb_large: Vec<(usize, usize)>, // (cb_offset, m_off * m_off)
-    extend_batches: Vec<DeviceExtendBatch>,
+    zero_chunks: Option<(Handle, usize)>,
+    extend_small: Option<DeviceSmallExtend>,
+    extend_large_batches: Vec<(Handle, usize)>,
     panel_small: Option<(Handle, usize)>,
-    panel_large: Vec<usize>,
-    syrk_small: Option<(Handle, usize)>,
-    syrk_large: Vec<usize>,
+    potrf_batched: Option<(Handle, usize)>,
+    potrf_fallback: Vec<usize>,
+    trsm_batched_tiles: Option<(Handle, usize)>,
+    trsm_fallback: Vec<usize>,
+    syrk_batched_tiles: Option<(Handle, usize)>,
+    syrk_fallback: Vec<usize>,
     solve_small: Option<(Handle, usize)>,
     solve_large: Vec<usize>,
     fwd_gather: Option<DeviceFwdGather>,
@@ -848,16 +1164,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         let perm_dev = upload_u32_slice(client, &perm_u32);
         let inv_perm_dev = upload_u32_slice(client, &inv_perm_u32);
 
+        let is_f32 = size_of::<F>() == 4;
         let num_levels = symbolic.level_snodes.len();
         let mut levels = Vec::with_capacity(num_levels);
 
         for lvl in 0..num_levels {
-            let mut zero_small = Vec::<u32>::new();
-            let mut zero_large = Vec::<(usize, usize)>::new();
+            let mut zero_ranges = Vec::<(usize, usize)>::new();
             let mut panel_small = Vec::<u32>::new();
             let mut panel_large = Vec::<usize>::new();
-            let mut syrk_small = Vec::<u32>::new();
-            let mut syrk_large = Vec::<usize>::new();
+            let mut syrk_tiles_flat = Vec::<u32>::new();
+            let mut syrk_fallback = Vec::<usize>::new();
             let mut solve_small = Vec::<u32>::new();
             let mut solve_large = Vec::<usize>::new();
 
@@ -866,16 +1182,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 let m_off = sm.nrows - sm.ncols;
 
                 if m_off > 0 {
-                    if m_off <= SMALL_CB_MOFF {
-                        zero_small.push(s as u32);
-                    } else {
-                        zero_large.push((sm.cb_offset, m_off * m_off));
-                    }
+                    zero_ranges.push((sm.cb_offset, m_off * m_off));
 
-                    if m_off <= SMALL_SYRK_MOFF {
-                        syrk_small.push(s as u32);
+                    if m_off <= BATCHED_SYRK_MAX_MOFF {
+                        let ntiles = m_off.div_ceil(SMALL_SNODE_COLS);
+                        for bi in 0..ntiles {
+                            for bj in 0..=bi {
+                                syrk_tiles_flat.push(s as u32);
+                                syrk_tiles_flat.push(bi as u32);
+                                syrk_tiles_flat.push(bj as u32);
+                            }
+                        }
                     } else {
-                        syrk_large.push(s);
+                        syrk_fallback.push(s);
                     }
                 }
 
@@ -892,31 +1211,149 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 }
             }
 
-            let mut extend_batches = Vec::with_capacity(symbolic.level_extend_batches[lvl].len());
+            // Coalesce adjacent CB zero ranges and split into <= ZERO_CHUNK_ELEMS CTA chunks.
+            zero_ranges.sort_unstable_by_key(|&(off, _)| off);
+            let mut zero_chunks_flat = Vec::<u32>::new();
+            let mut cur_range: Option<(usize, usize)> = None;
+            for (off, len) in zero_ranges {
+                match cur_range {
+                    Some((start, end)) if off <= end => {
+                        cur_range = Some((start, end.max(off + len)));
+                    }
+                    Some((start, end)) => {
+                        let mut pos = start;
+                        while pos < end {
+                            let clen = (end - pos).min(ZERO_CHUNK_ELEMS);
+                            zero_chunks_flat.push(pos as u32);
+                            zero_chunks_flat.push(clen as u32);
+                            pos += clen;
+                        }
+                        cur_range = Some((off, off + len));
+                    }
+                    None => {
+                        cur_range = Some((off, off + len));
+                    }
+                }
+            }
+            if let Some((start, end)) = cur_range {
+                let mut pos = start;
+                while pos < end {
+                    let clen = (end - pos).min(ZERO_CHUNK_ELEMS);
+                    zero_chunks_flat.push(pos as u32);
+                    zero_chunks_flat.push(clen as u32);
+                    pos += clen;
+                }
+            }
+            let zero_chunks = if zero_chunks_flat.is_empty() {
+                None
+            } else {
+                let count = zero_chunks_flat.len() / 2;
+                Some((upload_u32_slice(client, &zero_chunks_flat), count))
+            };
+
+            // Partition panel_large into batched single-CTA potrf vs multi-SM fallback, and
+            // batched 16-row tiled right-TRSM vs fallback.
+            let potrf_batch_cap = if is_f32 {
+                256usize
+            } else if panel_large.len() >= 2 {
+                192usize
+            } else {
+                64usize
+            };
+            let mut potrf_batched_ids = Vec::<u32>::new();
+            let mut potrf_fallback = Vec::<usize>::new();
+            let mut trsm_tiles_flat = Vec::<u32>::new();
+            let mut trsm_fallback = Vec::<usize>::new();
+            for &s in &panel_large {
+                let sm = &symbolic.snodes[s];
+                if sm.ncols <= potrf_batch_cap {
+                    potrf_batched_ids.push(s as u32);
+                } else {
+                    potrf_fallback.push(s);
+                }
+                let m_off = sm.nrows - sm.ncols;
+                if m_off > 0 {
+                    if sm.ncols <= BATCHED_TRSM_MAX_NCOLS {
+                        let mut r0 = 0usize;
+                        while r0 < m_off {
+                            trsm_tiles_flat.push(s as u32);
+                            trsm_tiles_flat.push(r0 as u32);
+                            r0 += 16;
+                        }
+                    } else {
+                        trsm_fallback.push(s);
+                    }
+                }
+            }
+
+            // Re-group extend-add pairs into:
+            // (1) One parent-centric batched launch for all small children (m_off_c <= 64).
+            // (2) Conflict-free rank batches of tiled 16x16 launches for large children (> 64).
+            let mut small_by_parent = BTreeMap::<usize, Vec<u32>>::new();
+            let mut large_by_parent = BTreeMap::<usize, Vec<usize>>::new();
             for batch in &symbolic.level_extend_batches[lvl] {
-                let mut small_pairs_flat = Vec::<u32>::new();
-                let mut large_pairs = Vec::<(usize, usize)>::new();
                 for (&c_u32, &p_u32) in batch.children.iter().zip(batch.parents.iter()) {
                     let c = c_u32 as usize;
                     let p = p_u32 as usize;
                     let m_off_c = symbolic.snodes[c].nrows - symbolic.snodes[c].ncols;
                     if m_off_c <= SMALL_CB_MOFF {
-                        small_pairs_flat.push(c_u32);
-                        small_pairs_flat.push(p_u32);
+                        small_by_parent.entry(p).or_default().push(c_u32);
                     } else {
-                        large_pairs.push((c, p));
+                        large_by_parent.entry(p).or_default().push(c);
                     }
                 }
-                let small_pairs = if small_pairs_flat.is_empty() {
-                    None
-                } else {
-                    let count = small_pairs_flat.len() / 2;
-                    Some((upload_u32_slice(client, &small_pairs_flat), count))
-                };
-                extend_batches.push(DeviceExtendBatch {
-                    small_pairs,
-                    large_pairs,
-                });
+            }
+
+            let extend_small = if small_by_parent.is_empty() {
+                None
+            } else {
+                let mut parent_meta = Vec::<u32>::with_capacity(small_by_parent.len() * 3);
+                let mut child_ids = Vec::<u32>::new();
+                for (p, children) in small_by_parent {
+                    let start = child_ids.len() as u32;
+                    child_ids.extend_from_slice(&children);
+                    let end = child_ids.len() as u32;
+                    parent_meta.push(p as u32);
+                    parent_meta.push(start);
+                    parent_meta.push(end);
+                }
+                let num_parents = parent_meta.len() / 3;
+                let num_children = child_ids.len();
+                Some(DeviceSmallExtend {
+                    parent_meta: upload_u32_slice(client, &parent_meta),
+                    child_ids: upload_u32_slice(client, &child_ids),
+                    num_parents,
+                    num_children,
+                })
+            };
+
+            let max_large_deg = large_by_parent
+                .values()
+                .map(|v| v.len())
+                .max()
+                .unwrap_or(0);
+            let mut extend_large_batches = Vec::with_capacity(max_large_deg);
+            for rank in 0..max_large_deg {
+                let mut tiles_flat = Vec::<u32>::new();
+                for (&p, children) in &large_by_parent {
+                    if rank < children.len() {
+                        let c = children[rank];
+                        let m_off_c = symbolic.snodes[c].nrows - symbolic.snodes[c].ncols;
+                        let blocks = m_off_c.div_ceil(16);
+                        for bi in 0..blocks {
+                            for bj in 0..=bi {
+                                tiles_flat.push(c as u32);
+                                tiles_flat.push(p as u32);
+                                tiles_flat.push(bi as u32);
+                                tiles_flat.push(bj as u32);
+                            }
+                        }
+                    }
+                }
+                if !tiles_flat.is_empty() {
+                    let num_tiles = tiles_flat.len() / 4;
+                    extend_large_batches.push((upload_u32_slice(client, &tiles_flat), num_tiles));
+                }
             }
 
             let fg = &symbolic.level_fwd_gathers[lvl];
@@ -941,14 +1378,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 }
             };
 
+            let trsm_batched_tiles = if trsm_tiles_flat.is_empty() {
+                None
+            } else {
+                let count = trsm_tiles_flat.len() / 2;
+                Some((upload_u32_slice(client, &trsm_tiles_flat), count))
+            };
+            let syrk_batched_tiles = if syrk_tiles_flat.is_empty() {
+                None
+            } else {
+                let count = syrk_tiles_flat.len() / 3;
+                Some((upload_u32_slice(client, &syrk_tiles_flat), count))
+            };
+
             levels.push(DeviceLevelSchedule {
-                zero_cb_small: opt_u32(zero_small),
-                zero_cb_large: zero_large,
-                extend_batches,
+                zero_chunks,
+                extend_small,
+                extend_large_batches,
                 panel_small: opt_u32(panel_small),
-                panel_large,
-                syrk_small: opt_u32(syrk_small),
-                syrk_large,
+                potrf_batched: opt_u32(potrf_batched_ids),
+                potrf_fallback,
+                trsm_batched_tiles,
+                trsm_fallback,
+                syrk_batched_tiles,
+                syrk_fallback,
                 solve_small: opt_u32(solve_small),
                 solve_large,
                 fwd_gather,
@@ -1045,6 +1498,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         let l_buf = RawBuf::new(&self.l_values, l_len);
         let cb_buf = RawBuf::new(&self.cb_workspace, cb_len);
         let status_buf = RawBuf::new(self.status.handle(), 1);
+        let (use_plane_raw, num_warps) = plane_reduce_params(client);
+        let use_plane = use_plane_raw && num_warps == 8;
 
         // 1. Zero L panel storage and scatter A values into supernodal lower triangle.
         let (zero_cnt, zero_dim) = launch_config_1d(self.symbolic.l_total_elems);
@@ -1077,73 +1532,50 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         // 2. Bottom-up level-scheduled multifrontal factorization.
         for lvl in &self.levels {
-            // 2a. Zero contribution blocks C_p for supernodes at this level with m_off > 0.
-            if let Some((ref ids, count)) = lvl.zero_cb_small {
+            // 2a. Zero coalesced contribution blocks C_p for this level in one launch.
+            if let Some((ref chunks, num_chunks)) = lvl.zero_chunks {
                 unsafe {
-                    zero_cb_batch_kernel::launch_unchecked::<F, R>(
+                    batched_zero_chunks_kernel::launch_unchecked::<F, R>(
                         client,
-                        grid_2d_for_blocks(count, 1),
-                        CubeDim::new_1d(128),
+                        grid_2d_for_blocks(num_chunks, 1),
+                        CubeDim::new_1d(WORKGROUP_SIZE),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
-                        count as u32,
-                    );
-                }
-            }
-            for &(cb_off, total_elems) in &lvl.zero_cb_large {
-                let (zc, zd) = launch_config_1d(total_elems);
-                unsafe {
-                    zero_f_range_kernel::launch_unchecked::<F, R>(
-                        client,
-                        zc,
-                        zd,
-                        cb_buf.as_arg(),
-                        cb_off as u32,
-                        total_elems as u32,
+                        ArrayArg::from_raw_parts(chunks.clone(), num_chunks * 2),
+                        num_chunks as u32,
                     );
                 }
             }
 
-            // 2b. Conflict-free child-rank extend-add batches: C_c -> (L_p, C_p).
-            for batch in &lvl.extend_batches {
-                if let Some((ref pairs, num_pairs)) = batch.small_pairs {
-                    unsafe {
-                        batched_extend_add_kernel::launch_unchecked::<F, R>(
-                            client,
-                            grid_2d_for_blocks(num_pairs, 1),
-                            CubeDim::new_1d(WORKGROUP_SIZE),
-                            l_buf.as_arg(),
-                            cb_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                            ArrayArg::from_raw_parts(pairs.clone(), num_pairs * 2),
-                            num_pairs as u32,
-                        );
-                    }
+            // 2b. Zero-atomic extend-add: parent-centric small children + tiled large rank batches.
+            if let Some(ref ext) = lvl.extend_small {
+                unsafe {
+                    batched_parent_extend_add_kernel::launch_unchecked::<F, R>(
+                        client,
+                        grid_2d_for_blocks(ext.num_parents, 1),
+                        CubeDim::new_1d(WORKGROUP_SIZE),
+                        l_buf.as_arg(),
+                        cb_buf.as_arg(),
+                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                        ArrayArg::from_raw_parts(ext.parent_meta.clone(), ext.num_parents * 3),
+                        ArrayArg::from_raw_parts(ext.child_ids.clone(), ext.num_children.max(1)),
+                        ext.num_parents as u32,
+                    );
                 }
-                for &(c, p) in &batch.large_pairs {
-                    let cm = &self.symbolic.snodes[c];
-                    let pm = &self.symbolic.snodes[p];
-                    let m_off_c = cm.nrows - cm.ncols;
-                    let blocks = m_off_c.div_ceil(16) as u32;
-                    unsafe {
-                        large_extend_add_kernel::launch_unchecked::<F, R>(
-                            client,
-                            CubeCount::Static(blocks, blocks, 1),
-                            CubeDim::new_2d(16, 16),
-                            l_buf.as_arg(),
-                            cb_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                            cm.cb_offset as u32,
-                            cm.rel_map_offset as u32,
-                            m_off_c as u32,
-                            pm.ncols as u32,
-                            pm.nrows as u32,
-                            pm.val_offset as u32,
-                            pm.cb_offset as u32,
-                        );
-                    }
+            }
+            for &(ref tiles, num_tiles) in &lvl.extend_large_batches {
+                unsafe {
+                    batched_large_extend_add_kernel::launch_unchecked::<F, R>(
+                        client,
+                        grid_2d_for_blocks(num_tiles, 1),
+                        CubeDim::new_2d(16, 16),
+                        l_buf.as_arg(),
+                        cb_buf.as_arg(),
+                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 4),
+                        num_tiles as u32,
+                    );
                 }
             }
 
@@ -1162,7 +1594,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                     );
                 }
             }
-            for &s in &lvl.panel_large {
+            if let Some((ref ids, count)) = lvl.potrf_batched {
+                unsafe {
+                    batched_snode_potrf_kernel::launch_unchecked::<F, R>(
+                        client,
+                        grid_2d_for_blocks(count, 1),
+                        CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                        l_buf.as_arg(),
+                        status_buf.as_arg(),
+                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        ArrayArg::from_raw_parts(ids.clone(), count),
+                        count as u32,
+                        use_plane,
+                    );
+                }
+            }
+            for &s in &lvl.potrf_fallback {
                 let sm = &self.symbolic.snodes[s];
                 potrf_submatrix::<R, F>(
                     client,
@@ -1173,43 +1620,58 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                     sm.col_start,
                     status_buf,
                 );
-                let m_off = sm.nrows - sm.ncols;
-                if m_off > 0 {
-                    trsm_submatrix(
+            }
+            if let Some((ref tiles, num_tiles)) = lvl.trsm_batched_tiles {
+                unsafe {
+                    batched_snode_trsm_right_kernel::launch_unchecked::<F, R>(
                         client,
-                        Side::Right,
-                        Uplo::Lower,
-                        Transpose::Trans,
-                        Diag::NonUnit,
-                        m_off,
-                        sm.ncols,
-                        F::new(1.0),
-                        l_buf,
-                        sm.val_offset,
-                        sm.nrows,
-                        l_buf,
-                        sm.val_offset + sm.ncols,
-                        sm.nrows,
+                        grid_2d_for_blocks(num_tiles, 1),
+                        CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
+                        l_buf.as_arg(),
+                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                        num_tiles as u32,
+                        use_plane,
                     );
                 }
             }
+            for &s in &lvl.trsm_fallback {
+                let sm = &self.symbolic.snodes[s];
+                let m_off = sm.nrows - sm.ncols;
+                trsm_submatrix(
+                    client,
+                    Side::Right,
+                    Uplo::Lower,
+                    Transpose::Trans,
+                    Diag::NonUnit,
+                    m_off,
+                    sm.ncols,
+                    F::new(1.0),
+                    l_buf,
+                    sm.val_offset,
+                    sm.nrows,
+                    l_buf,
+                    sm.val_offset + sm.ncols,
+                    sm.nrows,
+                );
+            }
 
             // 2d. Schur complement update: C_s <- C_s - L_21 * L_21^T (lower triangle).
-            if let Some((ref ids, count)) = lvl.syrk_small {
+            if let Some((ref tiles, num_tiles)) = lvl.syrk_batched_tiles {
                 unsafe {
-                    batched_snode_syrk_kernel::launch_unchecked::<F, R>(
+                    batched_snode_syrk_tiled_kernel::launch_unchecked::<F, R>(
                         client,
-                        grid_2d_for_blocks(count, 1),
+                        grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_2d(16, 16),
                         l_buf.as_arg(),
                         cb_buf.as_arg(),
                         ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
-                        count as u32,
+                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                        num_tiles as u32,
                     );
                 }
             }
-            for &s in &lvl.syrk_large {
+            for &s in &lvl.syrk_fallback {
                 let sm = &self.symbolic.snodes[s];
                 let m_off = sm.nrows - sm.ncols;
                 syrk_submatrix(
@@ -1582,3 +2044,4 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         Ok(())
     }
 }
+

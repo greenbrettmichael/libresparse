@@ -1,9 +1,10 @@
 //! Level-scheduled (DAG wavefront) GPU sparse triangular solve (`SpTRSV`) for CSR matrices.
 //!
 //! Solves $L x = b$ (`Uplo::Lower`) or $U x = b$ (`Uplo::Upper`) with either unit or non-unit
-//! diagonal directly on GPU. Rows within each DAG level are mutually independent and solved in
-//! parallel with deterministic row accumulation and zero atomic operations across CUDA, Vulkan
-//! SPIR-V, and WebGPU/WGSL.
+//! diagonal directly on GPU. Consecutive narrow/medium wavefront levels are fused into a single
+//! workgroup kernel launch synchronized via `sync_storage()` (eliminating per-level launch
+//! latency), while wide wavefront levels dispatch across all SMs — with zero atomic operations
+//! and deterministic execution across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
 
 use core::marker::PhantomData;
 
@@ -12,14 +13,25 @@ use cubecl::server::Handle;
 
 use crate::dense::{Diag, Uplo};
 use crate::error::{LibreSparseError, Result};
-use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
+use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
+
+/// Maximum wavefront level width fused into a single workgroup `sync_storage()` super-level launch.
+const FUSED_LEVEL_MAX_WIDTH: usize = 1024;
+
+#[derive(Debug, Clone, Copy)]
+enum WavefrontGroup {
+    Fused { lvl_start: usize, lvl_end: usize },
+    Wide { start: usize, count: usize },
+}
 
 /// Precomputed DAG wavefront schedule for GPU CSR sparse triangular solve.
 pub struct CsrTriangularAnalysis<R: Runtime> {
     n: usize,
     uplo: Uplo,
-    level_offsets: Vec<usize>,
+    num_levels: usize,
     level_rows: Handle,
+    level_offsets_dev: Handle,
+    groups: Vec<WavefrontGroup>,
     _marker: PhantomData<R>,
 }
 
@@ -108,17 +120,58 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
             cursor[lvl] += 1;
         }
 
+        // Partition levels into fused single-CTA runs (count <= FUSED_LEVEL_MAX_WIDTH) and
+        // multi-CTA wide levels.
+        let mut groups = Vec::new();
+        let mut lvl = 0usize;
+        while lvl < num_levels {
+            let count = level_offsets[lvl + 1] - level_offsets[lvl];
+            if count == 0 {
+                lvl += 1;
+                continue;
+            }
+            if count <= FUSED_LEVEL_MAX_WIDTH {
+                let run_start = lvl;
+                while lvl < num_levels
+                    && (level_offsets[lvl + 1] - level_offsets[lvl]) <= FUSED_LEVEL_MAX_WIDTH
+                {
+                    lvl += 1;
+                }
+                if lvl - run_start >= 2 {
+                    groups.push(WavefrontGroup::Fused {
+                        lvl_start: run_start,
+                        lvl_end: lvl,
+                    });
+                } else {
+                    groups.push(WavefrontGroup::Wide {
+                        start: level_offsets[run_start],
+                        count: level_offsets[run_start + 1] - level_offsets[run_start],
+                    });
+                }
+            } else {
+                groups.push(WavefrontGroup::Wide {
+                    start: level_offsets[lvl],
+                    count,
+                });
+                lvl += 1;
+            }
+        }
+
+        let level_offsets_u32: Vec<u32> = level_offsets.iter().map(|&v| v as u32).collect();
         let level_rows = if n == 0 {
             client.empty(core::mem::size_of::<i32>())
         } else {
             client.create_from_slice(i32::as_bytes(&rows_packed))
         };
+        let level_offsets_dev = client.create_from_slice(u32::as_bytes(&level_offsets_u32));
 
         Ok(Self {
             n,
             uplo,
-            level_offsets,
+            num_levels,
             level_rows,
+            level_offsets_dev,
+            groups,
             _marker: PhantomData,
         })
     }
@@ -138,7 +191,84 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
     /// Number of sequential wavefront levels in the dependency DAG.
     #[inline]
     pub fn num_levels(&self) -> usize {
-        self.level_offsets.len().saturating_sub(1)
+        self.num_levels
+    }
+}
+
+#[cube]
+fn solve_sptrsv_row<F: Float>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    b: &Array<F>,
+    x: &mut Array<F>,
+    row: usize,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let row_i32 = row as i32;
+    let start = row_ptr[row] as usize;
+    let end = row_ptr[row + 1] as usize;
+
+    let mut sum = b[row];
+    let mut diag = F::new(1.0);
+    let mut idx = start;
+    while idx < end {
+        let col_i32 = col_ind[idx];
+        if comptime!(is_lower) {
+            if col_i32 < row_i32 {
+                sum -= values[idx] * x[col_i32 as usize];
+            } else if col_i32 == row_i32 {
+                diag = values[idx];
+            }
+        } else if col_i32 > row_i32 {
+            sum -= values[idx] * x[col_i32 as usize];
+        } else if col_i32 == row_i32 {
+            diag = values[idx];
+        }
+        idx += 1;
+    }
+
+    if comptime!(is_unit) {
+        x[row] = sum;
+    } else {
+        x[row] = sum / diag;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn csr_sptrsv_fused_levels_kernel<F: Float>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    level_rows: &Array<i32>,
+    level_offsets: &Array<u32>,
+    b: &Array<F>,
+    x: &mut Array<F>,
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let tid0 = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+
+        let mut k = tid0;
+        while k < count {
+            let row = level_rows[start + k] as usize;
+            solve_sptrsv_row(row_ptr, col_ind, values, b, x, row, is_lower, is_unit);
+            k += stride;
+        }
+        sync_storage();
+        lvl += 1;
     }
 }
 
@@ -163,35 +293,7 @@ fn csr_sptrsv_level_kernel<F: Float>(
 
     while tid < count {
         let row = level_rows[level_start + tid] as usize;
-        let row_i32 = row as i32;
-        let start = row_ptr[row] as usize;
-        let end = row_ptr[row + 1] as usize;
-
-        let mut sum = b[row];
-        let mut diag = F::new(1.0);
-        let mut idx = start;
-        while idx < end {
-            let col_i32 = col_ind[idx];
-            let v = values[idx];
-            if comptime!(is_lower) {
-                if col_i32 < row_i32 {
-                    sum -= v * x[col_i32 as usize];
-                } else if col_i32 == row_i32 {
-                    diag = v;
-                }
-            } else if col_i32 > row_i32 {
-                sum -= v * x[col_i32 as usize];
-            } else if col_i32 == row_i32 {
-                diag = v;
-            }
-            idx += 1;
-        }
-
-        if comptime!(is_unit) {
-            x[row] = sum;
-        } else {
-            x[row] = sum / diag;
-        }
+        solve_sptrsv_row(row_ptr, col_ind, values, b, x, row, is_lower, is_unit);
         tid += stride;
     }
 }
@@ -234,32 +336,48 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
 
     let is_lower = analysis.uplo() == Uplo::Lower;
     let is_unit = diag == Diag::Unit;
-    let num_levels = analysis.num_levels();
+    let offsets_len = analysis.num_levels + 1;
 
-    for lvl in 0..num_levels {
-        let start = analysis.level_offsets[lvl];
-        let end = analysis.level_offsets[lvl + 1];
-        let count = end - start;
-        if count == 0 {
-            continue;
-        }
-        let (cc, cd) = launch_config_1d(count);
-        unsafe {
-            csr_sptrsv_level_kernel::launch_unchecked::<F, R>(
-                client,
-                cc,
-                cd,
-                a.row_ptr_arg(),
-                a.col_ind_arg(),
-                a.values_arg(),
-                ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
-                b.as_array_arg(),
-                x.as_array_arg(),
-                start as u32,
-                count as u32,
-                is_lower,
-                is_unit,
-            );
+    for &group in &analysis.groups {
+        match group {
+            WavefrontGroup::Fused { lvl_start, lvl_end } => unsafe {
+                csr_sptrsv_fused_levels_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(WORKGROUP_SIZE),
+                    a.row_ptr_arg(),
+                    a.col_ind_arg(),
+                    a.values_arg(),
+                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
+                    ArrayArg::from_raw_parts(analysis.level_offsets_dev.clone(), offsets_len),
+                    b.as_array_arg(),
+                    x.as_array_arg(),
+                    lvl_start as u32,
+                    lvl_end as u32,
+                    is_lower,
+                    is_unit,
+                );
+            },
+            WavefrontGroup::Wide { start, count } => {
+                let (cc, cd) = launch_config_1d(count);
+                unsafe {
+                    csr_sptrsv_level_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc,
+                        cd,
+                        a.row_ptr_arg(),
+                        a.col_ind_arg(),
+                        a.values_arg(),
+                        ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
+                        b.as_array_arg(),
+                        x.as_array_arg(),
+                        start as u32,
+                        count as u32,
+                        is_lower,
+                        is_unit,
+                    );
+                }
+            }
         }
     }
 
