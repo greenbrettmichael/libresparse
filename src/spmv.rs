@@ -7,9 +7,10 @@ use crate::blas1::{
     plane_reduce_params,
 };
 use crate::error::{LibreSparseError, Result};
+use crate::pcg::LinearOperator;
 use crate::types::{
-    CsrMatrix, DeviceScalar, DeviceVec, MAX_GRID_BLOCKS, WORKGROUP_SIZE, launch_config_1d,
-    plane_reduction_dim,
+    CsrMatrix, CsrMatrix64, DeviceScalar, DeviceVec, MAX_GRID_BLOCKS, WORKGROUP_SIZE,
+    launch_config_1d, plane_reduction_dim,
 };
 
 #[cube(launch_unchecked)]
@@ -356,4 +357,132 @@ pub(crate) fn csr_spmv_and_dot<R: Runtime, F: Float + CubeElement>(
     }
     finish_reduce_sum(client, blocks as usize, dot_out, scratch);
     Ok(())
+}
+
+/// Deterministic SpMV for 64-bit-index [`CsrMatrix64`]. Reads split little-endian `(lo, hi)` `u32`
+/// pairs directly from the raw `i64` device buffers, avoiding WGSL `i64` shader restrictions when
+/// `wide_index == false` (`nnz <= u32::MAX`) while supporting full 64-bit offsets on CUDA/Vulkan
+/// when `wide_index == true`.
+#[cube(launch_unchecked)]
+fn csr_spmv_i64_kernel<F: Float + CubeElement>(
+    row_ptr_u32: &Array<u32>,
+    col_ind_u32: &Array<u32>,
+    values: &Array<F>,
+    x: &Array<F>,
+    y: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    nrows: u32,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] wide_index: bool,
+) {
+    let mut row = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = nrows as usize;
+
+    while row < limit {
+        let start = if comptime!(wide_index) {
+            let lo = row_ptr_u32[row * 2] as u64;
+            let hi = row_ptr_u32[row * 2 + 1] as u64;
+            ((hi << 32u64) | lo) as usize
+        } else {
+            row_ptr_u32[row * 2] as usize
+        };
+        let end = if comptime!(wide_index) {
+            let lo = row_ptr_u32[(row + 1) * 2] as u64;
+            let hi = row_ptr_u32[(row + 1) * 2 + 1] as u64;
+            ((hi << 32u64) | lo) as usize
+        } else {
+            row_ptr_u32[(row + 1) * 2] as usize
+        };
+
+        let mut acc = F::new(0.0);
+        let mut idx = start;
+        while idx < end {
+            let col = if comptime!(wide_index) {
+                let lo = col_ind_u32[idx * 2] as u64;
+                let hi = col_ind_u32[idx * 2 + 1] as u64;
+                ((hi << 32u64) | lo) as usize
+            } else {
+                col_ind_u32[idx * 2] as usize
+            };
+            acc += values[idx] * x[col];
+            idx += 1;
+        }
+
+        if comptime!(beta_is_zero) {
+            y[row] = alpha * acc;
+        } else {
+            y[row] = alpha * acc + beta * y[row];
+        }
+
+        row += stride;
+    }
+}
+
+/// Deterministic SpMV for 64-bit-index CSR matrices: $y \leftarrow \alpha A x + \beta y$.
+pub fn csr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    alpha: F,
+    a: &CsrMatrix64<R, F>,
+    x: &DeviceVec<R, F>,
+    beta: F,
+    y: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    if x.len() != a.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "csr_spmv_i64 (x vs A.ncols)",
+            expected: a.ncols(),
+            actual: x.len(),
+        });
+    }
+    if y.len() != a.nrows() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "csr_spmv_i64 (y vs A.nrows)",
+            expected: a.nrows(),
+            actual: y.len(),
+        });
+    }
+    if a.nrows() == 0 {
+        return Ok(());
+    }
+
+    let beta_is_zero = beta == F::new(0.0);
+    let wide_index = a.nnz() > u32::MAX as usize || a.ncols() > u32::MAX as usize;
+    let (cc, cd) = launch_config_1d(a.nrows());
+    unsafe {
+        csr_spmv_i64_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            a.row_ptr_u32_arg(),
+            a.col_ind_u32_arg(),
+            a.values_arg(),
+            x.as_array_arg(),
+            y.as_array_arg(),
+            alpha,
+            beta,
+            a.nrows() as u32,
+            beta_is_zero,
+            wide_index,
+        );
+    }
+    Ok(())
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
+    for CsrMatrix64<R, F>
+{
+    fn nrows(&self) -> usize {
+        self.nrows()
+    }
+
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DeviceVec<R, F>,
+        y: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        csr_spmv_i64(client, F::new(1.0), self, x, F::new(0.0), y)
+    }
 }

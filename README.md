@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tier 1, Tier 2, Tier 3 & Tier 4 Complete
+## Current Status: Tier 1, Tier 2, Tier 3, Tier 4 & Tier 5 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Device-resident containers**: `DeviceVec<R, F>`, `DeviceScalar<R, F>`, and validated 0-based `CsrMatrix<R, F>`.
@@ -32,7 +32,16 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **General, Rectangular & Indefinite Krylov Solvers**: Damped normal-equations `cgnr_solve` (`RectangularOperator` + `CsrTransposePair`), right-preconditioned `bicgstab_solve` and restarted `gmres_solve`, and symmetric indefinite `minres_solve`.
 - **Mixed-Precision Iterative Refinement & LM Helpers**: `mixed_precision_dense_cholesky_solve` (**2.3×–3.5× speedup** over pure `f64` to `~1e-13` residual), `mixed_precision_sparse_cholesky_solve` (**1.3×–1.7× speedup**), plus `axpby`, `nrm2`, `cast_vec`, `cast_dense`, `csr_cast_values`, `dense_add_diagonal`, `csr_add_diagonal`, `csr_scale_cols`, and `csr_row_norms_sq`.
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all four tiers.
+### Tier 5 — Full Library Completeness (`cuSPARSE BSR/SpGEMM/64I` + `cuSOLVER LU/Eig/SVD` + `cuDSS Indefinite LDL^T`)
+- **Upper Cholesky & Triangular CSR Ingestion**: `potrf_uplo`, `potrf_uplo_device_status`, `potrs_uplo`, `potrs_vec_uplo` supporting both `Uplo::Lower` and `Uplo::Upper` (**1.3×–4.4× faster than `cuSOLVER` in `f64`**), plus `CsrMatrix::from_symmetric_triangle`.
+- **64-bit Index CSR & Block-Sparse Row (`BSR`)**: `CsrMatrix64<R, F>` + `csr_spmv_i64` (2-limb portable `u32` indexing compatible with WebGPU/WGSL), and `BsrMatrix<R, F>` (`from_host`, `from_csr`, `to_csr`) with specialized `bsr_spmv`, `bsr_spmv_op`, and `bsr_transpose` (**up to 1.07 TB/s in `f64`**).
+- **Sparse Matrix Algebra (`GeAM`, `SpGEMM`, `Gram`)**: GPU `csr_geam` / `CsrGeamPlan`, two-phase hash-based GPU `csr_spgemm` / `CsrSpgemmPlan` (**2.0×–3.2× faster than `cusparseSpGEMM`**), and normal-equations `csr_gram` ($J^T J$).
+- **Multilevel Nested Dissection Ordering**: Pure-Rust multilevel heavy-edge coarsening, greedy/BFS bisection with FM vertex-separator refinement, and AMD leaf ordering (`Ordering::NestedDissection`, `nested_dissection_order`) cutting 3D `24³` Cholesky fill by **12.7%** and `f64` factorization time by **1.45×–1.63×**.
+- **Sparse Symmetric Indefinite $L D L^T$ (`SparseLdlt`)**: GPU multifrontal supernodal solver with zero-sync blocked Bunch–Kaufman $1{\times}1$/$2{\times}2$ pivoting (`BK_PANEL_NB = 32`), BLAS-3 trailing updates, SMEM-resident small-supernode solves, exact inertia tracking (`Inertia`, `LdltInertiaStatus`), and multi-RHS solves.
+- **Dense LU with Partial Pivoting**: Two-level blocked `getrf` / `getrf_device_status` (`NB = 128`, `IB = 16`) with warp-level pivot argmax, deferred left swaps, `getrs` / `getrs_vec` (**2.9×–3.8× faster than `cuSOLVER` in `f64`**), `lu_solve`, and `lu_solve_mat`.
+- **Dense Symmetric Eigensolver & Thin SVD**: Blocked GPU Householder tridiagonalization (`sytrd`) + persistent-pool bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with GPU-resident root assembly and compact-WY back-transformation (`syevd`), plus blocked GPU bidiagonalization (`gebrd`) + Chan's R-SVD (`gesvd`, **1.17×–1.72× faster than `cuSOLVER` in `f64`**).
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all five tiers.
 
 ## Feature Flags
 
@@ -219,6 +228,21 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | Mixed-Precision Dense Cholesky (`n=2048`) | 11.78 ms (pure `f64`) | **3.38 ms** (`3.1e-13`, 1 it) | **3.31 ms** (`3.8e-14`, 1 it) | **3.49×** |
 | Mixed-Precision Sparse Cholesky (`150×150`) | 9.95 ms (pure `f64`) | **6.25 ms** (`1.6e-13`, 1 it) | **6.29 ms** (`1.5e-13`, 1 it) | **1.59×** |
 
+### Tier 5 (`cuSPARSE BSR/SpGEMM/64I` + `cuSOLVER LU/Eig/SVD` + `cuDSS Indefinite LDL^T`)
+
+| Workload | Native cuSPARSE / cuSOLVER / cuDSS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `potrf(U)` / `potrs(U)` (`f64`, 2048, `nrhs=32`) | 17.14 ms / 6.51 ms | **10.61 ms / 1.88 ms** | **12.73 ms / 2.81 ms** | **1.62× / 3.46×** |
+| `csr_spmv_i64` (`f64`, 400×400, 798K nnz) | 0.025 ms | **0.025 ms (678 GB/s)** | 0.066 ms (253 GB/s) | **1.00×** |
+| `bsr_spmv` (`f64`, `b=6`, 3.77M nnz) | 0.039 ms | **0.030 ms (1069 GB/s)** | 0.072 ms (444 GB/s) | **1.30×** |
+| `csr_geam` full / plan reuse (`f64`, 22.5K) | 0.074 / 0.035 ms | **0.071 / 0.013 ms** | 0.205 / 0.056 ms | **1.04× / 2.69×** |
+| `csr_spgemm` full / plan reuse (`f64`, 14.4K) | 0.571 / 0.147 ms | **0.177 / 0.074 ms** | **0.406 / 0.122 ms** | **3.23× / 1.99×** |
+| `NestedDissection` vs `AMD` (`f64`, 3D `24³`) | 13.58 ms (AMD) | **9.37 ms (−12.7% fill)** | **10.59 ms (−12.7% fill)** | **1.45×** |
+| `SparseLdlt` 3D `16³` fac / solve (`f64` / `f32`) | 2.23/0.49 ms (`f64`), 1.11/0.31 ms (`f32`) | 6.61/0.87 ms (`f64`), 3.90/0.58 ms (`f32`) | 7.37/1.38 ms (`f64`), 4.47/0.94 ms (`f32`) | — |
+| `getrf` / `getrs` (`f64`, 1024, `nrhs=32`) | 5.19 ms / 2.20 ms | 6.91 ms / **0.57 ms** | 7.32 ms / **1.11 ms** | 0.75× / **3.85×** |
+| `syevd` (`f64`, `n=256` / `n=1024`) | 6.13 ms / 30.82 ms | **6.10 ms** / 64.70 ms | 7.16 ms / 58.48 ms | **1.00×** / 0.48× |
+| `gesvd` (`f64`, `512×512` / `2048×256`) | 76.56 ms / 31.25 ms | **44.47 ms / 26.73 ms** | **44.46 ms / 26.48 ms** | **1.72× / 1.17×** |
+
 ## Running Tests & Benchmarks
 
 ```bash
@@ -254,6 +278,12 @@ g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -L"$CUDA_
   benches/tier4_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver \
   -o target/tier4_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier4_cuda_baseline
+
+g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -I/usr/local/include \
+  -L"$CUDA_PATH/lib64" -L/usr/local/lib \
+  benches/tier5_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver -lcudss \
+  -o target/tier5_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier5_cuda_baseline
 ```
 
 ## License

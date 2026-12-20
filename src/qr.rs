@@ -418,6 +418,7 @@ fn extract_y_and_gram_kernel<F: Float>(
     qr: &Array<F>,
     y_out: &mut Array<F>,
     gram_out: &mut Array<F>,
+    qr_offset_u32: u32,
     pm_u32: u32,
     jb_u32: u32,
     j0_u32: u32,
@@ -428,12 +429,13 @@ fn extract_y_and_gram_kernel<F: Float>(
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
     let tid = warp * 32 + lane;
+    let qr_off = qr_offset_u32 as usize;
     let pm = pm_u32 as usize;
     let jb = jb_u32 as usize;
     let j0 = j0_u32 as usize;
     let lda = lda_u32 as usize;
     let c = CUBE_POS_X as usize;
-    let col_c_base = (j0 + c) * lda;
+    let col_c_base = qr_off + (j0 + c) * lda;
     let yc_out_base = c * pm;
 
     let mut sred = SharedMemory::<F>::new(sred_len);
@@ -461,7 +463,7 @@ fn extract_y_and_gram_kernel<F: Float>(
             let q = warp + step * 8;
             let mut acc = F::new(0.0);
             if q < c {
-                let col_q_base = (j0 + q) * lda;
+                let col_q_base = qr_off + (j0 + q) * lda;
                 let mut r = c + 1 + lane;
                 while r < pm {
                     acc += qr[col_q_base + j0 + r] * qr[col_c_base + j0 + r];
@@ -470,7 +472,7 @@ fn extract_y_and_gram_kernel<F: Float>(
             }
             let sub_dot = reduce_32::<F>(acc, lane, warp, &mut sred, use_plane);
             if q < c && lane == 0 {
-                gram_out[q + c * jb] = qr[(j0 + q) * lda + j0 + c] + sub_dot;
+                gram_out[q + c * jb] = qr[qr_off + (j0 + q) * lda + j0 + c] + sub_dot;
             }
             step += 1;
         }
@@ -1033,6 +1035,49 @@ fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     y_scratch: RawBuf<'_>,
     z_scratch: RawBuf<'_>,
 ) {
+    apply_larfb_offset::<R, F>(
+        client,
+        t_trans,
+        m,
+        lda,
+        0,
+        j0,
+        jb,
+        cn,
+        use_plane,
+        qr_buf,
+        tau_buf,
+        c_buf,
+        c_offset,
+        ldc,
+        t_scratch,
+        g_scratch,
+        y_scratch,
+        z_scratch,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_larfb_offset<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    t_trans: Transpose,
+    m: usize,
+    lda: usize,
+    qr_offset: usize,
+    j0: usize,
+    jb: usize,
+    cn: usize,
+    use_plane: bool,
+    qr_buf: RawBuf<'_>,
+    tau_buf: RawBuf<'_>,
+    c_buf: RawBuf<'_>,
+    c_offset: usize,
+    ldc: usize,
+    t_scratch: RawBuf<'_>,
+    g_scratch: RawBuf<'_>,
+    y_scratch: RawBuf<'_>,
+    z_scratch: RawBuf<'_>,
+) {
     let pm = m - j0;
     if pm == 0 || jb == 0 || cn == 0 {
         return;
@@ -1048,6 +1093,7 @@ fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             qr_buf.as_arg(),
             y_scratch.as_arg(),
             g_scratch.as_arg(),
+            qr_offset as u32,
             pm as u32,
             jb as u32,
             j0 as u32,
@@ -1087,6 +1133,96 @@ fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         ldc,
         z_scratch,
     );
+}
+
+/// Apply `k` Householder reflectors stored in column-major submatrix `qr` starting at linear offset
+/// `qr_offset` (`m_sub x k`, leading dimension `lda`, implicit unit diagonal) with scalars
+/// `tau[0..k]` from the left to the `m_sub x cn` submatrix of `c` starting at `c_base_offset`
+/// (`ldc`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    trans: Transpose,
+    m_sub: usize,
+    k: usize,
+    cn: usize,
+    qr_buf: RawBuf<'_>,
+    qr_offset: usize,
+    lda: usize,
+    tau_buf: RawBuf<'_>,
+    c_buf: RawBuf<'_>,
+    c_base_offset: usize,
+    ldc: usize,
+) {
+    if m_sub == 0 || k == 0 || cn == 0 {
+        return;
+    }
+    let (use_plane, _) = plane_reduce_params(client);
+    let t_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let y_scratch = DeviceVec::<R, F>::uninit(client, m_sub * QR_BLOCK_SIZE);
+    let z_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * cn);
+
+    let t_buf = RawBuf::new(t_scratch.handle(), t_scratch.len());
+    let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
+    let y_buf = RawBuf::new(y_scratch.handle(), y_scratch.len());
+    let z_buf = RawBuf::new(z_scratch.handle(), z_scratch.len());
+
+    let num_panels = k.div_ceil(QR_BLOCK_SIZE);
+    match trans {
+        Transpose::Trans => {
+            for p in 0..num_panels {
+                let j0 = p * QR_BLOCK_SIZE;
+                let jb = QR_BLOCK_SIZE.min(k - j0);
+                apply_larfb_offset::<R, F>(
+                    client,
+                    Transpose::Trans,
+                    m_sub,
+                    lda,
+                    qr_offset,
+                    j0,
+                    jb,
+                    cn,
+                    use_plane,
+                    qr_buf,
+                    tau_buf,
+                    c_buf,
+                    c_base_offset + j0,
+                    ldc,
+                    t_buf,
+                    g_buf,
+                    y_buf,
+                    z_buf,
+                );
+            }
+        }
+        Transpose::NoTrans => {
+            for p in (0..num_panels).rev() {
+                let j0 = p * QR_BLOCK_SIZE;
+                let jb = QR_BLOCK_SIZE.min(k - j0);
+                apply_larfb_offset::<R, F>(
+                    client,
+                    Transpose::NoTrans,
+                    m_sub,
+                    lda,
+                    qr_offset,
+                    j0,
+                    jb,
+                    cn,
+                    use_plane,
+                    qr_buf,
+                    tau_buf,
+                    c_buf,
+                    c_base_offset + j0,
+                    ldc,
+                    t_buf,
+                    g_buf,
+                    y_buf,
+                    z_buf,
+                );
+            }
+        }
+    }
 }
 
 /// Blocked in-place Householder QR factorization ($A = Q R$) with zero host synchronization.

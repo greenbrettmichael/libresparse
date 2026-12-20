@@ -887,6 +887,569 @@ pub fn potrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     status.check(client)
 }
 
+/// Single-CTA (`32 x 8 = 256` threads) blocked right-looking upper-triangular Cholesky
+/// factorization ($A = U^T U$) for an arbitrary column-major submatrix `(a, a_off, lda)` of size
+/// `n x n` (reads/writes strictly the upper triangle `row <= col`).
+#[cube]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+pub(crate) fn potrf_upper_cta_impl<F: Float>(
+    a: &mut Array<F>,
+    info: &mut Array<i32>,
+    info_off: usize,
+    a_off: usize,
+    global_col_base: usize,
+    n: usize,
+    lda: usize,
+    #[comptime] use_plane: bool,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * POTRF_BLOCK_SIZE + lane;
+
+    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    if tid == 0 {
+        s_flag[0] = info[info_off];
+    }
+    sync_cube();
+    if s_flag[0] != 0 {
+        terminate!();
+    }
+
+    let mut s = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+    let mut sb = SharedMemory::<F>::new(16 * POTRF_SMEM_STRIDE);
+    let mut s_inv = SharedMemory::<F>::new(1usize);
+
+    let tx = tid & 15;
+    let ty = tid >> 4; // 0..16
+
+    let mut j0 = 0usize;
+    while j0 < n {
+        let rem_all = n - j0;
+        let mut jb = rem_all;
+        if jb > POTRF_BLOCK_SIZE {
+            jb = POTRF_BLOCK_SIZE;
+        }
+
+        // 1. Load upper triangle of jb x jb diagonal block into s[col * 33 + row] (row <= col).
+        if lane < jb {
+            let mut c = warp;
+            while c < jb {
+                if lane <= c {
+                    s[c * POTRF_SMEM_STRIDE + lane] = a[a_off + (j0 + lane) + (j0 + c) * lda];
+                }
+                c += 8;
+            }
+        }
+        sync_cube();
+
+        // Factor U11: A11 = U11^T * U11.
+        let mut k = 0usize;
+        while k < jb {
+            if tid == 0 {
+                let diag = s[k * POTRF_SMEM_STRIDE + k];
+                if diag > F::new(0.0) {
+                    let r = F::sqrt(diag);
+                    s[k * POTRF_SMEM_STRIDE + k] = r;
+                    s_inv[0] = F::new(1.0) / r;
+                } else {
+                    info[info_off] = (global_col_base + j0 + k + 1) as i32;
+                    s_flag[0] = 1;
+                }
+            }
+            sync_cube();
+
+            if s_flag[0] != 0 {
+                break;
+            }
+
+            let inv = s_inv[0];
+            if warp == 0 && lane > k && lane < jb {
+                s[lane * POTRF_SMEM_STRIDE + k] *= inv;
+            }
+            sync_cube();
+
+            // Rank-1 update for k < r <= c < jb: A[r, c] -= U[k, r] * U[k, c].
+            if lane > k && lane < jb {
+                let u_kc = s[lane * POTRF_SMEM_STRIDE + k];
+                let mut r = k + 1 + warp;
+                while r <= lane {
+                    let u_kr = s[r * POTRF_SMEM_STRIDE + k];
+                    let idx = lane * POTRF_SMEM_STRIDE + r;
+                    let cur = s[idx];
+                    s[idx] = cur - u_kr * u_kc;
+                    r += 8;
+                }
+            }
+            sync_cube();
+
+            k += 1;
+        }
+
+        if s_flag[0] != 0 {
+            terminate!();
+        }
+
+        // Write factored U11 back to global memory and store reciprocal diagonals in SMEM.
+        if lane < jb {
+            let mut c = warp;
+            while c < jb {
+                if lane <= c {
+                    let val = s[c * POTRF_SMEM_STRIDE + lane];
+                    a[a_off + (j0 + lane) + (j0 + c) * lda] = val;
+                    if lane == c {
+                        s[c * POTRF_SMEM_STRIDE + c] = F::new(1.0) / val;
+                    }
+                }
+                c += 8;
+            }
+        }
+        sync_cube();
+
+        let rem = n - (j0 + jb);
+        if rem > 0 {
+            // 2. Solve U11^T * U12 = A12 in 16-column strips while U11 stays hot in SMEM `s`.
+            let mut c0 = j0 + jb;
+            while c0 < n {
+                let rem_c = n - c0;
+                let mut nc = rem_c;
+                if nc > 16 {
+                    nc = 16;
+                }
+
+                // Load jb x nc strip of A12 into sb[col_local * 33 + row].
+                if lane < jb {
+                    let mut cl = warp;
+                    while cl < nc {
+                        sb[cl * POTRF_SMEM_STRIDE + lane] =
+                            a[a_off + (j0 + lane) + (c0 + cl) * lda];
+                        cl += 8;
+                    }
+                }
+                sync_cube();
+
+                if comptime!(use_plane) {
+                    let ca = warp;
+                    let cb = warp + 8;
+                    let mut xa = if ca < nc && lane < jb {
+                        sb[ca * POTRF_SMEM_STRIDE + lane]
+                    } else {
+                        F::new(0.0)
+                    };
+                    let mut xb = if cb < nc && lane < jb {
+                        sb[cb * POTRF_SMEM_STRIDE + lane]
+                    } else {
+                        F::new(0.0)
+                    };
+
+                    let mut kk = 0usize;
+                    while kk < jb {
+                        if lane == kk {
+                            let inv_d = s[kk * POTRF_SMEM_STRIDE + kk];
+                            xa *= inv_d;
+                            xb *= inv_d;
+                        }
+                        let pa = plane_shuffle(xa, kk as u32);
+                        let pb = plane_shuffle(xb, kk as u32);
+                        if lane > kk && lane < jb {
+                            // U11^T[lane, kk] = U11[kk, lane] = s[lane * 33 + kk].
+                            let u_kl = s[lane * POTRF_SMEM_STRIDE + kk];
+                            xa -= u_kl * pa;
+                            xb -= u_kl * pb;
+                        }
+                        kk += 1;
+                    }
+
+                    if ca < nc && lane < jb {
+                        a[a_off + (j0 + lane) + (c0 + ca) * lda] = xa;
+                    }
+                    if cb < nc && lane < jb {
+                        a[a_off + (j0 + lane) + (c0 + cb) * lda] = xb;
+                    }
+                } else {
+                    let mut kk = 0usize;
+                    while kk < jb {
+                        let inv_d = s[kk * POTRF_SMEM_STRIDE + kk];
+                        if warp == 0 && lane < nc {
+                            sb[lane * POTRF_SMEM_STRIDE + kk] *= inv_d;
+                        }
+                        sync_cube();
+
+                        if lane > kk && lane < jb {
+                            let u_kl = s[lane * POTRF_SMEM_STRIDE + kk];
+                            let mut cl = warp;
+                            while cl < nc {
+                                let pk = sb[cl * POTRF_SMEM_STRIDE + kk];
+                                let idx = cl * POTRF_SMEM_STRIDE + lane;
+                                let cur = sb[idx];
+                                sb[idx] = cur - u_kl * pk;
+                                cl += 8;
+                            }
+                        }
+                        sync_cube();
+                        kk += 1;
+                    }
+
+                    if lane < jb {
+                        let mut cl = warp;
+                        while cl < nc {
+                            a[a_off + (j0 + lane) + (c0 + cl) * lda] =
+                                sb[cl * POTRF_SMEM_STRIDE + lane];
+                            cl += 8;
+                        }
+                    }
+                }
+                sync_cube();
+                c0 += 16;
+            }
+
+            sync_storage();
+
+            // 3. Trailing upper-triangle SYRK: A22 <- A22 - U12^T * U12 (16x16 tiles, r_tile <= c_tile).
+            //    Use s[0..16*33] for U12[:, r_tile] and sb[0..16*33] for U12[:, c_tile].
+            let mut r_tile = j0 + jb;
+            while r_tile < n {
+                let mut nr = n - r_tile;
+                if nr > 16 {
+                    nr = 16;
+                }
+                // Load U12[:, r_tile..r_tile+nr] into s[rl * 33 + k].
+                if lane < jb {
+                    let mut rl = warp;
+                    while rl < nr {
+                        s[rl * POTRF_SMEM_STRIDE + lane] =
+                            a[a_off + (j0 + lane) + (r_tile + rl) * lda];
+                        rl += 8;
+                    }
+                }
+                sync_cube();
+
+                let mut c_tile = r_tile;
+                while c_tile < n {
+                    let mut nc = n - c_tile;
+                    if nc > 16 {
+                        nc = 16;
+                    }
+
+                    if c_tile == r_tile {
+                        if tx < nr && ty < nc && tx <= ty {
+                            let mut acc = F::new(0.0);
+                            let mut kk = 0usize;
+                            while kk < jb {
+                                acc += s[tx * POTRF_SMEM_STRIDE + kk]
+                                    * s[ty * POTRF_SMEM_STRIDE + kk];
+                                kk += 1;
+                            }
+                            let idx = a_off + (r_tile + tx) + (c_tile + ty) * lda;
+                            a[idx] -= acc;
+                        }
+                    } else {
+                        if lane < jb {
+                            let mut cl = warp;
+                            while cl < nc {
+                                sb[cl * POTRF_SMEM_STRIDE + lane] =
+                                    a[a_off + (j0 + lane) + (c_tile + cl) * lda];
+                                cl += 8;
+                            }
+                        }
+                        sync_cube();
+
+                        if tx < nr && ty < nc {
+                            let mut acc = F::new(0.0);
+                            let mut kk = 0usize;
+                            while kk < jb {
+                                acc += s[tx * POTRF_SMEM_STRIDE + kk]
+                                    * sb[ty * POTRF_SMEM_STRIDE + kk];
+                                kk += 1;
+                            }
+                            let idx = a_off + (r_tile + tx) + (c_tile + ty) * lda;
+                            a[idx] -= acc;
+                        }
+                    }
+                    sync_cube();
+                    c_tile += 16;
+                }
+                r_tile += 16;
+            }
+            sync_storage();
+        }
+
+        j0 += jb;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn potrf_upper_single_cta_kernel<F: Float>(
+    a: &mut Array<F>,
+    info: &mut Array<i32>,
+    a_offset: u32,
+    global_col_base: u32,
+    n_u32: u32,
+    lda_u32: u32,
+    #[comptime] use_plane: bool,
+) {
+    potrf_upper_cta_impl(
+        a,
+        info,
+        0usize,
+        a_offset as usize,
+        global_col_base as usize,
+        n_u32 as usize,
+        lda_u32 as usize,
+        use_plane,
+    );
+}
+
+/// Blocked upper-triangular Cholesky factorization ($A = U^T U$) on an arbitrary column-major
+/// submatrix `(a_buf, a_offset, lda)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    n: usize,
+    a_buf: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    global_col_base: usize,
+    info_buf: RawBuf<'_>,
+) {
+    let (use_plane_raw, num_warps) = plane_reduce_params(client);
+    let use_plane = use_plane_raw && num_warps == 8;
+    let is_f32 = core::mem::size_of::<F>() == 4;
+    let single_cta_max = if is_f32 {
+        POTRF_SINGLE_CTA_MAX_F32
+    } else {
+        POTRF_SINGLE_CTA_MAX_F64
+    };
+    let macro_blk = if is_f32 {
+        POTRF_MACRO_F32
+    } else {
+        POTRF_MACRO_F64
+    };
+
+    let mut j0 = 0usize;
+    while j0 < n {
+        let rem_all = n - j0;
+        let jb = if rem_all <= single_cta_max {
+            rem_all
+        } else {
+            macro_blk
+        };
+        let panel_off = a_offset + j0 + j0 * lda;
+
+        unsafe {
+            potrf_upper_single_cta_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                a_buf.as_arg(),
+                info_buf.as_arg(),
+                panel_off as u32,
+                (global_col_base + j0) as u32,
+                jb as u32,
+                lda as u32,
+                use_plane,
+            );
+        }
+
+        let rem = n - (j0 + jb);
+        if rem > 0 {
+            let right_panel_off = a_offset + j0 + (j0 + jb) * lda;
+            let trailing_off = a_offset + (j0 + jb) + (j0 + jb) * lda;
+
+            // Solve U11^T * U12 = A12.
+            trsm_submatrix(
+                client,
+                Side::Left,
+                Uplo::Upper,
+                Transpose::Trans,
+                Diag::NonUnit,
+                jb,
+                rem,
+                F::new(1.0),
+                a_buf,
+                panel_off,
+                lda,
+                a_buf,
+                right_panel_off,
+                lda,
+            );
+
+            // Trailing upper-triangle Schur complement: A22 <- A22 - U12^T * U12.
+            syrk_submatrix(
+                client,
+                Uplo::Upper,
+                Transpose::Trans,
+                rem,
+                jb,
+                F::new(-1.0),
+                a_buf,
+                right_panel_off,
+                lda,
+                F::new(1.0),
+                a_buf,
+                trailing_off,
+                lda,
+            );
+        }
+
+        j0 += jb;
+    }
+}
+
+/// Blocked dense Cholesky factorization supporting both [`Uplo::Lower`] ($A = L L^T$) and
+/// [`Uplo::Upper`] ($A = U^T U$) with **zero host synchronization**.
+///
+/// Overwrites the selected triangle of `a` with the Cholesky factor (leaving the opposite strict
+/// triangle untouched) and returns a device-resident [`CholeskyStatus`] handle.
+pub fn potrf_uplo_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    uplo: Uplo,
+    a: &mut DenseMatrix<R, F>,
+) -> Result<CholeskyStatus<R>> {
+    if a.nrows() != a.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrf_uplo (matrix A must be square)",
+            expected: a.nrows(),
+            actual: a.ncols(),
+        });
+    }
+
+    let status = CholeskyStatus::zero(client);
+    let n = a.nrows();
+    if n == 0 {
+        return Ok(status);
+    }
+
+    match uplo {
+        Uplo::Lower => potrf_submatrix::<R, F>(
+            client,
+            n,
+            a.raw_buf(),
+            0,
+            a.ld(),
+            0,
+            RawBuf::new(status.handle(), 1),
+        ),
+        Uplo::Upper => potrf_upper_submatrix::<R, F>(
+            client,
+            n,
+            a.raw_buf(),
+            0,
+            a.ld(),
+            0,
+            RawBuf::new(status.handle(), 1),
+        ),
+    }
+
+    Ok(status)
+}
+
+/// Blocked dense Cholesky factorization supporting both [`Uplo::Lower`] ($A = L L^T$) and
+/// [`Uplo::Upper`] ($A = U^T U$), checking positive definiteness on the host.
+pub fn potrf_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    uplo: Uplo,
+    a: &mut DenseMatrix<R, F>,
+) -> Result<()> {
+    let status = potrf_uplo_device_status(client, uplo, a)?;
+    status.check(client)
+}
+
+/// Solve $A X = B$ for a matrix of right-hand sides `b` given the Cholesky factor `factor`
+/// produced by [`potrf_uplo`] for either [`Uplo::Lower`] ($L L^T$) or [`Uplo::Upper`] ($U^T U$).
+pub fn potrs_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    uplo: Uplo,
+    factor: &DenseMatrix<R, F>,
+    b: &mut DenseMatrix<R, F>,
+) -> Result<()> {
+    if factor.nrows() != factor.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrs_uplo (factor must be square)",
+            expected: factor.nrows(),
+            actual: factor.ncols(),
+        });
+    }
+    if b.nrows() != factor.nrows() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrs_uplo (B nrows)",
+            expected: factor.nrows(),
+            actual: b.nrows(),
+        });
+    }
+
+    let one = F::new(1.0);
+    let (t1, t2) = match uplo {
+        Uplo::Lower => (Transpose::NoTrans, Transpose::Trans),
+        Uplo::Upper => (Transpose::Trans, Transpose::NoTrans),
+    };
+
+    trsm_submatrix(
+        client,
+        Side::Left,
+        uplo,
+        t1,
+        Diag::NonUnit,
+        b.nrows(),
+        b.ncols(),
+        one,
+        factor.raw_buf(),
+        0,
+        factor.ld(),
+        b.raw_buf(),
+        0,
+        b.ld(),
+    );
+    trsm_submatrix(
+        client,
+        Side::Left,
+        uplo,
+        t2,
+        Diag::NonUnit,
+        b.nrows(),
+        b.ncols(),
+        one,
+        factor.raw_buf(),
+        0,
+        factor.ld(),
+        b.raw_buf(),
+        0,
+        b.ld(),
+    );
+    Ok(())
+}
+
+/// Solve $A x = b$ for a single vector right-hand side `x` given the Cholesky factor `factor`
+/// produced by [`potrf_uplo`] for either [`Uplo::Lower`] ($L L^T$) or [`Uplo::Upper`] ($U^T U$).
+pub fn potrs_vec_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    uplo: Uplo,
+    factor: &DenseMatrix<R, F>,
+    x: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    if factor.nrows() != factor.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrs_vec_uplo (factor must be square)",
+            expected: factor.nrows(),
+            actual: factor.ncols(),
+        });
+    }
+    if x.len() != factor.nrows() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrs_vec_uplo (x length)",
+            expected: factor.nrows(),
+            actual: x.len(),
+        });
+    }
+
+    let (t1, t2) = match uplo {
+        Uplo::Lower => (Transpose::NoTrans, Transpose::Trans),
+        Uplo::Upper => (Transpose::Trans, Transpose::NoTrans),
+    };
+    trsv(client, uplo, t1, Diag::NonUnit, factor, x)?;
+    trsv(client, uplo, t2, Diag::NonUnit, factor, x)?;
+    Ok(())
+}
+
 /// Solve $A X = B$ for a matrix of right-hand sides `b` given the lower Cholesky factor `l`
 /// produced by [`potrf`] ($A = L L^T$), overwriting `b` with $X$.
 pub fn potrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
@@ -894,57 +1457,7 @@ pub fn potrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     l: &DenseMatrix<R, F>,
     b: &mut DenseMatrix<R, F>,
 ) -> Result<()> {
-    if l.nrows() != l.ncols() {
-        return Err(LibreSparseError::DimensionMismatch {
-            context: "potrs (L must be square)",
-            expected: l.nrows(),
-            actual: l.ncols(),
-        });
-    }
-    if b.nrows() != l.nrows() {
-        return Err(LibreSparseError::DimensionMismatch {
-            context: "potrs (B nrows)",
-            expected: l.nrows(),
-            actual: b.nrows(),
-        });
-    }
-
-    let one = F::new(1.0);
-    // Forward solve: L Y = B
-    trsm_submatrix(
-        client,
-        Side::Left,
-        Uplo::Lower,
-        Transpose::NoTrans,
-        Diag::NonUnit,
-        b.nrows(),
-        b.ncols(),
-        one,
-        l.raw_buf(),
-        0,
-        l.ld(),
-        b.raw_buf(),
-        0,
-        b.ld(),
-    );
-    // Backward solve: L^T X = Y
-    trsm_submatrix(
-        client,
-        Side::Left,
-        Uplo::Lower,
-        Transpose::Trans,
-        Diag::NonUnit,
-        b.nrows(),
-        b.ncols(),
-        one,
-        l.raw_buf(),
-        0,
-        l.ld(),
-        b.raw_buf(),
-        0,
-        b.ld(),
-    );
-    Ok(())
+    potrs_uplo(client, Uplo::Lower, l, b)
 }
 
 /// Solve $A x = b$ for a single vector right-hand side `x` given the lower Cholesky factor `l`
@@ -954,24 +1467,5 @@ pub fn potrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     l: &DenseMatrix<R, F>,
     x: &mut DeviceVec<R, F>,
 ) -> Result<()> {
-    if l.nrows() != l.ncols() {
-        return Err(LibreSparseError::DimensionMismatch {
-            context: "potrs_vec (L must be square)",
-            expected: l.nrows(),
-            actual: l.ncols(),
-        });
-    }
-    if x.len() != l.nrows() {
-        return Err(LibreSparseError::DimensionMismatch {
-            context: "potrs_vec (x length)",
-            expected: l.nrows(),
-            actual: x.len(),
-        });
-    }
-
-    // Forward solve: L y = b
-    trsv(client, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit, l, x)?;
-    // Backward solve: L^T x = y
-    trsv(client, Uplo::Lower, Transpose::Trans, Diag::NonUnit, l, x)?;
-    Ok(())
+    potrs_vec_uplo(client, Uplo::Lower, l, x)
 }

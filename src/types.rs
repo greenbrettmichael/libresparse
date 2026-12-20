@@ -902,3 +902,259 @@ pub fn csr_cast_values<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeEl
     )
 }
 
+/// 0-based Compressed Sparse Row (CSR) sparse matrix with **64-bit (`i64`) indices** stored on the
+/// GPU (`cuSPARSE` / `cuDSS` `INT64` equivalent).
+///
+/// The device buffers store raw little-endian `i64` index arrays (`row_ptr` of length `nrows + 1`,
+/// `col_ind` of length `nnz`), enabling matrices whose `nnz` or dimensions exceed `i32::MAX` on
+/// 64-bit GPU backends (CUDA / Vulkan) while remaining 100% portable on WebGPU/WGSL via
+/// split-`u32` buffer views.
+#[derive(Debug)]
+pub struct CsrMatrix64<R: Runtime, F: Float + CubeElement> {
+    nrows: usize,
+    ncols: usize,
+    nnz: usize,
+    row_ptr: Handle,
+    col_ind: Handle,
+    values: Handle,
+    _marker: PhantomData<(R, F)>,
+}
+
+impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
+    /// Validate host 64-bit CSR arrays and upload them to the GPU.
+    pub fn from_host(
+        client: &ComputeClient<R>,
+        nrows: usize,
+        ncols: usize,
+        row_ptr: &[i64],
+        col_ind: &[i64],
+        values: &[F],
+    ) -> Result<Self> {
+        if row_ptr.len() != nrows + 1 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "row_ptr length {} does not match nrows + 1 ({})",
+                row_ptr.len(),
+                nrows + 1
+            )));
+        }
+        if col_ind.len() != values.len() {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "col_ind length {} does not match values length {}",
+                col_ind.len(),
+                values.len()
+            )));
+        }
+        if row_ptr[0] != 0 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "0-based CSR requires row_ptr[0] == 0, got {}",
+                row_ptr[0]
+            )));
+        }
+        let nnz = values.len();
+        if row_ptr[nrows] != nnz as i64 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "row_ptr[nrows] ({}) does not match nnz ({nnz})",
+                row_ptr[nrows]
+            )));
+        }
+        for i in 0..nrows {
+            if row_ptr[i + 1] < row_ptr[i] {
+                return Err(LibreSparseError::InvalidCsr(format!(
+                    "row_ptr is not monotonic at row {i}: {} > {}",
+                    row_ptr[i],
+                    row_ptr[i + 1]
+                )));
+            }
+        }
+        let ncols_i64 = ncols as i64;
+        for (idx, &col) in col_ind.iter().enumerate() {
+            if col < 0 || col >= ncols_i64 {
+                return Err(LibreSparseError::InvalidCsr(format!(
+                    "col_ind[{idx}] = {col} out of bounds [0, {ncols})"
+                )));
+            }
+        }
+
+        let row_ptr_handle = client.create_from_slice(i64::as_bytes(row_ptr));
+        let col_ind_handle = if col_ind.is_empty() {
+            client.create_from_slice(i64::as_bytes(&[0i64]))
+        } else {
+            client.create_from_slice(i64::as_bytes(col_ind))
+        };
+        let values_handle = if values.is_empty() {
+            client.create_from_slice(F::as_bytes(&[F::new(0.0)]))
+        } else {
+            client.create_from_slice(F::as_bytes(values))
+        };
+
+        Ok(Self {
+            nrows,
+            ncols,
+            nnz,
+            row_ptr: row_ptr_handle,
+            col_ind: col_ind_handle,
+            values: values_handle,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Promote a 32-bit [`CsrMatrix`] to a 64-bit [`CsrMatrix64`].
+    pub fn from_csr32(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+        let (rp32, ci32, vals) = a.to_host(client)?;
+        let rp64: Vec<i64> = rp32.into_iter().map(i64::from).collect();
+        let ci64: Vec<i64> = ci32.into_iter().map(i64::from).collect();
+        Self::from_host(client, a.nrows(), a.ncols(), &rp64, &ci64, &vals)
+    }
+
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    #[inline]
+    pub fn nnz(&self) -> usize {
+        self.nnz
+    }
+
+    /// Raw device handle for `row_ptr` (`(nrows + 1)` little-endian `i64` values).
+    #[inline]
+    pub fn row_ptr_handle(&self) -> &Handle {
+        &self.row_ptr
+    }
+
+    /// Raw device handle for `col_ind` (`nnz` little-endian `i64` values).
+    #[inline]
+    pub fn col_ind_handle(&self) -> &Handle {
+        &self.col_ind
+    }
+
+    /// Raw device handle for `values` (`nnz` values of type `F`).
+    #[inline]
+    pub fn values_handle(&self) -> &Handle {
+        &self.values
+    }
+
+    #[inline]
+    pub(crate) fn row_ptr_u32_arg(&self) -> ArrayArg<R> {
+        unsafe { ArrayArg::from_raw_parts(self.row_ptr.clone(), (self.nrows + 1) * 2) }
+    }
+
+    #[inline]
+    pub(crate) fn col_ind_u32_arg(&self) -> ArrayArg<R> {
+        unsafe { ArrayArg::from_raw_parts(self.col_ind.clone(), self.nnz.max(1) * 2) }
+    }
+
+    #[inline]
+    pub(crate) fn values_arg(&self) -> ArrayArg<R> {
+        unsafe { ArrayArg::from_raw_parts(self.values.clone(), self.nnz.max(1)) }
+    }
+
+    /// Download `(row_ptr, col_ind, values)` back to the host.
+    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i64>, Vec<i64>, Vec<F>)> {
+        let rp_bytes = client
+            .read_one(self.row_ptr.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let row_ptr = i64::from_bytes(&rp_bytes)[..self.nrows + 1].to_vec();
+
+        if self.nnz == 0 {
+            return Ok((row_ptr, Vec::new(), Vec::new()));
+        }
+
+        let ci_bytes = client
+            .read_one(self.col_ind.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let col_ind = i64::from_bytes(&ci_bytes)[..self.nnz].to_vec();
+
+        let val_bytes = client
+            .read_one(self.values.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let values = F::from_bytes(&val_bytes)[..self.nnz].to_vec();
+
+        Ok((row_ptr, col_ind, values))
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
+    /// Expand a host triangular-only CSR representation (either [`crate::dense::Uplo::Upper`] or
+    /// [`crate::dense::Uplo::Lower`]) into a validated full symmetric [`CsrMatrix`] on device with
+    /// sorted column indices.
+    ///
+    /// Entries outside the specified triangle are ignored; off-diagonal entries inside the
+    /// triangle are mirrored to `(col, row)`.
+    pub fn from_symmetric_triangle(
+        client: &ComputeClient<R>,
+        n: usize,
+        uplo: crate::dense::Uplo,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        values: &[F],
+    ) -> Result<Self> {
+        if row_ptr.len() != n + 1 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "from_symmetric_triangle: row_ptr length {} != n + 1 ({})",
+                row_ptr.len(),
+                n + 1
+            )));
+        }
+        if col_ind.len() != values.len() {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "from_symmetric_triangle: col_ind length {} != values length {}",
+                col_ind.len(),
+                values.len()
+            )));
+        }
+        let mut rows: Vec<Vec<(i32, F)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let s = row_ptr[i] as usize;
+            let e = row_ptr[i + 1] as usize;
+            for idx in s..e {
+                let j = col_ind[idx] as usize;
+                if j >= n {
+                    return Err(LibreSparseError::InvalidCsr(format!(
+                        "from_symmetric_triangle: col_ind[{idx}] = {j} out of bounds [0, {n})"
+                    )));
+                }
+                let keep = match uplo {
+                    crate::dense::Uplo::Lower => j <= i,
+                    crate::dense::Uplo::Upper => j >= i,
+                };
+                if !keep {
+                    continue;
+                }
+                let v = values[idx];
+                rows[i].push((j as i32, v));
+                if i != j {
+                    rows[j].push((i as i32, v));
+                }
+            }
+        }
+        let mut full_rp = Vec::with_capacity(n + 1);
+        let mut full_ci = Vec::new();
+        let mut full_vals = Vec::new();
+        full_rp.push(0i32);
+        for row in &mut rows {
+            row.sort_by_key(|&(c, _)| c);
+            // Merge any duplicate columns deterministically.
+            let mut k = 0;
+            while k < row.len() {
+                let c = row[k].0;
+                let mut sum = row[k].1;
+                k += 1;
+                while k < row.len() && row[k].0 == c {
+                    sum += row[k].1;
+                    k += 1;
+                }
+                full_ci.push(c);
+                full_vals.push(sum);
+            }
+            full_rp.push(full_ci.len() as i32);
+        }
+        Self::from_host(client, n, n, &full_rp, &full_ci, &full_vals)
+    }
+}
+

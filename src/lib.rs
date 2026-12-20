@@ -44,23 +44,48 @@
 //!   [`dense_add_diagonal`], [`csr_add_diagonal`], [`csr_scale_cols`], [`csr_row_norms_sq`],
 //!   [`axpby`], [`nrm2`], [`nrm2_into`]
 
+//! ## Tier 5 — General Direct Solvers, Sparse Algebra & Ecosystem Completeness
+//! - Upper-triangle dense Cholesky & triangular symmetric CSR ingestion: [`potrf_uplo`],
+//!   [`potrf_uplo_device_status`], [`potrs_uplo`], [`potrs_vec_uplo`],
+//!   [`CsrMatrix::from_symmetric_triangle`]
+//! - 64-bit index (`i64`) CSR container & SpMV: [`CsrMatrix64`], [`csr_spmv_i64`]
+//! - Block-Sparse Row (`BSR`) container & kernels: [`BsrMatrix`], [`bsr_spmv`], [`bsr_spmv_op`],
+//!   [`bsr_transpose`]
+//! - Sparse matrix algebra: [`csr_geam`], [`CsrGeamPlan`], [`csr_spgemm`], [`CsrSpgemmPlan`],
+//!   [`csr_gram`]
+//! - Multilevel Nested Dissection fill-reducing ordering: [`Ordering::NestedDissection`],
+//!   [`nested_dissection_order`]
+//! - Sparse symmetric indefinite $L D L^T$ multifrontal GPU solver with Bunch–Kaufman pivoting &
+//!   exact inertia: [`SparseLdlt`], [`LdltConfig`], [`Inertia`], [`LdltInertiaStatus`]
+//! - Dense LU with partial pivoting: [`getrf`], [`getrf_device_status`], [`LuStatus`],
+//!   [`LuPivots`], [`getrs`], [`getrs_vec`], [`lu_solve`], [`lu_solve_mat`]
+//! - Dense Symmetric Eigensolver & Thin SVD: [`syevd`], [`EigJob`], [`EigenResult`], [`gesvd`],
+//!   [`SvdJob`], [`SvdResult`]
+
 pub mod batched;
 pub mod blas1;
 pub mod blas2;
 pub mod blas3;
+pub mod bsr;
 pub mod cholesky;
 pub mod dense;
+pub mod eigen;
 pub mod error;
 pub mod krylov;
+pub mod lu;
+pub mod ordering;
 pub mod pcg;
 pub mod precond;
 pub mod qr;
 pub mod radix_sort;
 pub mod refinement;
 pub mod sparse_cholesky;
+pub mod sparse_ldlt;
+pub mod spgemm;
 pub mod spmm;
 pub mod spmv;
 pub mod sptrsv;
+pub mod svd;
 pub mod symbolic;
 pub mod types;
 
@@ -76,13 +101,20 @@ pub use blas1::{
 };
 pub use blas2::{gemv, trsv};
 pub use blas3::{gemm, syrk, trsm};
-pub use cholesky::{CholeskyStatus, potrf, potrf_device_status, potrs, potrs_vec};
+pub use bsr::{BsrMatrix, bsr_spmv, bsr_spmv_op, bsr_transpose};
+pub use cholesky::{
+    CholeskyStatus, potrf, potrf_device_status, potrf_uplo, potrf_uplo_device_status, potrs,
+    potrs_uplo, potrs_vec, potrs_vec_uplo,
+};
 pub use dense::{DenseMatrix, Diag, Side, Transpose, Uplo, cast_dense, dense_add_diagonal};
+pub use eigen::{EigJob, EigenResult, syevd};
 pub use error::{LibreSparseError, Result};
 pub use krylov::{
     CsrTransposePair, GmresConfig, KrylovConfig, KrylovReport, RectangularOperator, bicgstab_solve,
     cgnr_solve, gmres_solve, minres_solve,
 };
+pub use lu::{LuPivots, LuStatus, getrf, getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat};
+pub use ordering::nested_dissection_order;
 pub use pcg::{
     IdentityPreconditioner, JacobiPreconditioner, LinearOperator, PcgConfig, PcgReport,
     Preconditioner, pcg_solve,
@@ -97,13 +129,16 @@ pub use refinement::{
     mixed_precision_sparse_cholesky_refine, mixed_precision_sparse_cholesky_solve,
 };
 pub use sparse_cholesky::SparseCholesky;
+pub use sparse_ldlt::{Inertia, LdltConfig, LdltInertiaStatus, SparseLdlt};
+pub use spgemm::{CsrGeamPlan, CsrSpgemmPlan, csr_geam, csr_gram, csr_spgemm};
 pub use spmm::{CsrTransposePlan, csr_spmm, csr_spmv_op, csr_transpose};
-pub use spmv::csr_spmv;
+pub use spmv::{csr_spmv, csr_spmv_i64};
 pub use sptrsv::{CsrTriangularAnalysis, csr_sptrsv};
+pub use svd::{SvdJob, SvdResult, gesvd};
 pub use symbolic::{Ordering, SupernodeConfig, SymbolicCholesky, amd_order};
 pub use types::{
-    CsrMatrix, DeviceScalar, DeviceVec, csr_add_diagonal, csr_cast_values, csr_row_norms_sq,
-    csr_scale_cols,
+    CsrMatrix, CsrMatrix64, DeviceScalar, DeviceVec, csr_add_diagonal, csr_cast_values,
+    csr_row_norms_sq, csr_scale_cols,
 };
 
 /// Re-export `cubecl` so downstream users can reference runtimes, clients, and numeric traits.

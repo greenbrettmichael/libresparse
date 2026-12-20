@@ -1,0 +1,1415 @@
+//! Dense Singular Value Decomposition (`gesvd`) via Chan's R-SVD for tall/wide matrices, GPU
+//! blocked Golub–Kahan bidiagonalization (`gebrd` / `labrd`), Jordan–Wielandt symmetric
+//! tridiagonal Divide-and-Conquer with GPU GEMM merging, and GPU blocked compact-WY
+//! back-transformation (`ormbr`).
+//!
+//! Conventions match LAPACK (`dgesvd`/`sgesvd`) and cuSOLVER (`cusolverDn*gesvd`):
+//! - Computes $A = U \operatorname{diag}(\sigma) V^T$ where $A$ is `m x n` and $k = \min(m, n)$.
+//! - Singular values are non-negative and sorted in descending order
+//!   ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$).
+//! - When [`SvdJob::Thin`] is requested, `u` is `m x k` with orthonormal columns ($U^T U = I_k$)
+//!   and `vt` is `k x n` with orthonormal rows ($V^T V = I_k$).
+
+use cubecl::prelude::*;
+
+use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
+use crate::blas2::gemv_submatrix;
+use crate::blas3::gemm_submatrix;
+use crate::dense::{DenseMatrix, RawBuf, Transpose};
+use crate::eigen::{tridiag_ql, tridiag_stedc};
+use crate::error::Result;
+use crate::qr::{geqrf, ormqr, ormqr_submatrix};
+use crate::types::{DeviceVec, launch_config_1d};
+
+/// Panel width for blocked Golub–Kahan bidiagonalization (`gebrd` / `labrd`).
+const GEBRD_BLOCK_SIZE: usize = 32;
+/// Aspect ratio threshold above which Chan's R-SVD (QR pre-reduction) is used.
+const CHAN_RSVD_NUM: usize = 8;
+const CHAN_RSVD_DEN: usize = 5; // 1.6
+
+/// Singular vector computation mode for [`gesvd`] (matching LAPACK `JOBU` / `JOBVT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SvdJob {
+    /// Compute singular values only (`JOBU = 'N'`, `JOBVT = 'N'`).
+    ValuesOnly,
+    /// Compute economy (thin) singular vectors: `U` is `m x k` and `Vt` is `k x n` (`k = min(m, n)`).
+    Thin,
+}
+
+/// Output of [`gesvd`]: descending singular values and optional thin singular vectors
+/// ($A = U \operatorname{diag}(\sigma) V^T$).
+pub struct SvdResult<R: Runtime, F: Float> {
+    /// Singular values in descending non-negative order ($\sigma_0 \ge \dots \ge \sigma_{k-1} \ge 0$).
+    pub singular_values: DeviceVec<R, F>,
+    /// Left singular vectors `U` (`m x k`, orthonormal columns) when [`SvdJob::Thin`] is requested.
+    pub u: Option<DenseMatrix<R, F>>,
+    /// Right singular vectors transposed `Vt` (`k x n`, orthonormal rows) when [`SvdJob::Thin`] is
+    /// requested.
+    pub vt: Option<DenseMatrix<R, F>>,
+}
+
+/// Transpose column-major `src` (`m x n`, `ld_src`) into tightly-packed `dst` (`n x m`, `ld = n`).
+#[cube(launch_unchecked)]
+fn dense_transpose_kernel<F: Float>(
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    m_u32: u32,
+    n_u32: u32,
+    ld_src_u32: u32,
+) {
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let ld_src = ld_src_u32 as usize;
+    let total = m * n;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % m;
+        let c = idx / m;
+        dst[c + r * n] = src[r + c * ld_src];
+        idx += stride;
+    }
+}
+
+/// Extract upper-triangular `R` (`n x n`, tightly packed) from a `geqrf` matrix (`m x n`, `ld_qr`).
+#[cube(launch_unchecked)]
+fn extract_upper_r_kernel<F: Float>(
+    qr: &Array<F>,
+    r_out: &mut Array<F>,
+    n_u32: u32,
+    ld_qr_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let ld_qr = ld_qr_u32 as usize;
+    let total = n * n;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % n;
+        let c = idx / n;
+        r_out[r + c * n] = if r <= c {
+            qr[r + c * ld_qr]
+        } else {
+            F::new(0.0)
+        };
+        idx += stride;
+    }
+}
+
+/// Copy `src` (`n x k`, tightly packed) into the top `n` rows of `dst` (`m x k`, tightly packed),
+/// zeroing rows `n..m`.
+#[cube(launch_unchecked)]
+fn pad_top_rows_kernel<F: Float>(
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+) {
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let total = m * k;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % m;
+        let c = idx / m;
+        dst[r + c * m] = if r < n {
+            src[r + c * n]
+        } else {
+            F::new(0.0)
+        };
+        idx += stride;
+    }
+}
+
+/// Extract right Householder reflectors stored in rows `0..n-1` of `a` (`m x n`, strictly above
+/// the first superdiagonal, `a[j, j+2..n]`) transposed into column-major `p_ref` (`(n-1) x (n-1)`)
+/// so `ormqr_submatrix` can apply `P_B` directly to `V[1..n, 0..n]`.
+#[cube(launch_unchecked)]
+fn extract_right_reflectors_kernel<F: Float>(
+    a: &Array<F>,
+    p_ref: &mut Array<F>,
+    m_u32: u32,
+    nm1_u32: u32,
+) {
+    let m = m_u32 as usize;
+    let nm1 = nm1_u32 as usize;
+    let total = nm1 * nm1;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % nm1;
+        let c = idx / nm1;
+        // Reflector c lives in column c, rows c+1..nm1 of p_ref, reading a[c, r+1].
+        p_ref[r + c * nm1] = if r > c {
+            a[c + (r + 1) * m]
+        } else {
+            F::new(0.0)
+        };
+        idx += stride;
+    }
+}
+
+#[cube]
+fn warp_reduce_sum_svd<F: Float>(
+    val: F,
+    lane: usize,
+    warp: usize,
+    sred: &mut SharedMemory<F>,
+    #[comptime] use_plane: bool,
+) -> F {
+    if comptime!(use_plane) {
+        plane_sum(val)
+    } else {
+        let base = warp * 32;
+        sred[base + lane] = val;
+        sync_cube();
+        if lane < 16 {
+            sred[base + lane] = sred[base + lane] + sred[base + lane + 16];
+        }
+        sync_cube();
+        if lane < 8 {
+            sred[base + lane] = sred[base + lane] + sred[base + lane + 8];
+        }
+        sync_cube();
+        if lane < 4 {
+            sred[base + lane] = sred[base + lane] + sred[base + lane + 4];
+        }
+        sync_cube();
+        if lane < 2 {
+            sred[base + lane] = sred[base + lane] + sred[base + lane + 2];
+        }
+        sync_cube();
+        if lane == 0 {
+            sred[base] = sred[base] + sred[base + 1];
+        }
+        sync_cube();
+        sred[base]
+    }
+}
+
+/// Initial column Householder reflector for column `c = 0` of a `labrd` panel (`j = j0`).
+/// Stores `v_0` into `vx_panel[:, 0]` where `vx_panel = [V, X]` (`pm x 2*nb`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn labrd_col0_householder_kernel<F: Float>(
+    a: &mut Array<F>,
+    vx_panel: &mut Array<F>,
+    d_out: &mut Array<F>,
+    tauq_out: &mut Array<F>,
+    m_u32: u32,
+    j0_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let m = m_u32 as usize;
+    let j0 = j0_u32 as usize;
+    let pm = m - j0;
+    let col_base = j0 * m;
+
+    let mut s_scalar = SharedMemory::<F>::new(4usize);
+
+    let mut local_max = F::new(0.0);
+    let mut r = tid;
+    while r < pm {
+        let v = F::abs(a[(j0 + r) + col_base]);
+        if v > local_max {
+            local_max = v;
+        }
+        r += block_size;
+    }
+    let max_abs = block_reduce_max::<F>(local_max, block_size, use_plane, num_warps);
+    if tid == 0 {
+        s_scalar[0] = max_abs;
+    }
+    sync_cube();
+    let max_val = s_scalar[0];
+
+    if max_val == F::new(0.0) {
+        if tid == 0 {
+            d_out[j0] = F::new(0.0);
+            tauq_out[j0] = F::new(0.0);
+        }
+        let mut rr = tid;
+        while rr < pm {
+            vx_panel[rr] = if rr == 0 { F::new(1.0) } else { F::new(0.0) };
+            rr += block_size;
+        }
+    } else {
+        let inv_max = F::new(1.0) / max_val;
+        let mut local_sq = F::new(0.0);
+        let mut r2 = 1 + tid;
+        while r2 < pm {
+            let s = a[(j0 + r2) + col_base] * inv_max;
+            local_sq += s * s;
+            r2 += block_size;
+        }
+        let tail_sq = block_reduce_sum::<F>(local_sq, block_size, use_plane, num_warps);
+
+        if tid == 0 {
+            let alpha = a[j0 + col_base];
+            if tail_sq == F::new(0.0) {
+                d_out[j0] = alpha;
+                tauq_out[j0] = F::new(0.0);
+                s_scalar[1] = F::new(0.0);
+            } else {
+                let alpha_s = alpha * inv_max;
+                let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
+                let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                let tau = (beta - alpha) / beta;
+                let inv_denom = F::new(1.0) / (alpha - beta);
+                d_out[j0] = beta;
+                tauq_out[j0] = tau;
+                s_scalar[1] = inv_denom;
+            }
+        }
+        sync_cube();
+        let inv_denom = s_scalar[1];
+
+        let mut rr = tid;
+        while rr < pm {
+            if rr == 0 {
+                vx_panel[rr] = F::new(1.0);
+            } else if inv_denom == F::new(0.0) {
+                vx_panel[rr] = F::new(0.0);
+            } else {
+                let vi = a[(j0 + rr) + col_base] * inv_denom;
+                a[(j0 + rr) + col_base] = vi;
+                vx_panel[rr] = vi;
+            }
+            rr += block_size;
+        }
+    }
+}
+
+/// Fused `labrd` step 2+3:
+/// 1. Finish `y_c = tauq[j] * (Y_raw - Y[:,0..c]*(V[:,0..c]^T v_c) - U[:,0..c]*(X[:,0..c]^T v_c))`.
+/// 2. Immediately update row `j = j0 + c` in columns `j+1..n` and generate right Householder
+///    reflector `(u_c, taup[j], e[j])` into `yu_panel[:, nb + c]`.
+///
+/// Panel layout: `vx_panel = [V, X]` (`pm x 2*nb`), `yu_panel = [Y, U]` (`pn x 2*nb`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::manual_div_ceil, clippy::collapsible_if)]
+fn labrd_finish_y_and_row_hh_kernel<F: Float>(
+    a: &mut Array<F>,
+    vx_panel: &Array<F>,
+    yu_panel: &mut Array<F>,
+    tauq: &Array<F>,
+    e_out: &mut Array<F>,
+    taup_out: &mut Array<F>,
+    m_u32: u32,
+    n_u32: u32,
+    j0_u32: u32,
+    nb_u32: u32,
+    c_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+    #[comptime] sred_len: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid & 31usize;
+    let warp = tid >> 5usize;
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let j0 = j0_u32 as usize;
+    let nb = nb_u32 as usize;
+    let c = c_u32 as usize;
+    let j = j0 + c;
+    let pm = m - j0;
+    let pn = n - j0;
+    let tau_c = tauq[j];
+
+    let mut s_t1 = SharedMemory::<F>::new(GEBRD_BLOCK_SIZE);
+    let mut s_t2 = SharedMemory::<F>::new(GEBRD_BLOCK_SIZE);
+    let mut s_scalar = SharedMemory::<F>::new(4usize);
+    let mut sred = SharedMemory::<F>::new(sred_len);
+
+    // Phase 1: finish y_c in yu_panel[:, c].
+    let y_col_base = c * pn;
+    let v_col_base = c * pm;
+
+    if tid <= c {
+        yu_panel[y_col_base + tid] = F::new(0.0);
+    }
+
+    if tau_c == F::new(0.0) {
+        let mut r = c + 1 + tid;
+        while r < pn {
+            yu_panel[y_col_base + r] = F::new(0.0);
+            r += block_size;
+        }
+    } else {
+        if c > 0 {
+            let iters = (c + 7) / 8;
+            let mut step = 0usize;
+            while step < iters {
+                let k = warp + step * 8;
+                let mut acc1 = F::new(0.0);
+                let mut acc2 = F::new(0.0);
+                if k < c {
+                    let vk_base = k * pm;
+                    let xk_base = (nb + k) * pm;
+                    let mut r = c + lane;
+                    while r < pm {
+                        let vc = vx_panel[v_col_base + r];
+                        acc1 += vx_panel[vk_base + r] * vc;
+                        acc2 += vx_panel[xk_base + r] * vc;
+                        r += 32;
+                    }
+                }
+                let d1 = warp_reduce_sum_svd::<F>(acc1, lane, warp, &mut sred, use_plane);
+                let d2 = warp_reduce_sum_svd::<F>(acc2, lane, warp, &mut sred, use_plane);
+                if k < c && lane == 0 {
+                    s_t1[k] = d1;
+                    s_t2[k] = d2;
+                }
+                step += 1;
+            }
+        }
+        sync_cube();
+
+        let mut r = c + 1 + tid;
+        while r < pn {
+            let mut val = yu_panel[y_col_base + r];
+            let mut k = 0usize;
+            while k < c {
+                val -= yu_panel[k * pn + r] * s_t1[k] + yu_panel[(nb + k) * pn + r] * s_t2[k];
+                k += 1;
+            }
+            yu_panel[y_col_base + r] = tau_c * val;
+            r += block_size;
+        }
+    }
+    sync_cube();
+
+    // Phase 2: update row j in columns (j+1)..n and compute right Householder reflector u_c.
+    // Reuse s_t1 / s_t2 to cache row c of V[:, 0..=c] and X[:, 0..c].
+    if tid <= c {
+        s_t1[tid] = vx_panel[c + tid * pm];
+    }
+    if tid < c {
+        s_t2[tid] = vx_panel[c + (nb + tid) * pm];
+    }
+    sync_cube();
+
+    let mut col_off = c + 1 + tid;
+    while col_off < pn {
+        let col = j0 + col_off;
+        let mut val = a[j + col * m];
+        let mut k = 0usize;
+        while k <= c {
+            val -= s_t1[k] * yu_panel[col_off + k * pn];
+            k += 1;
+        }
+        let mut k2 = 0usize;
+        while k2 < c {
+            val -= s_t2[k2] * yu_panel[col_off + (nb + k2) * pn];
+            k2 += 1;
+        }
+        a[j + col * m] = val;
+        col_off += block_size;
+    }
+    sync_cube();
+
+    // Generate Householder reflector for row A[j, j+1..n].
+    let mut local_max = F::new(0.0);
+    let mut co = c + 1 + tid;
+    while co < pn {
+        let v = F::abs(a[j + (j0 + co) * m]);
+        if v > local_max {
+            local_max = v;
+        }
+        co += block_size;
+    }
+    let max_abs = block_reduce_max::<F>(local_max, block_size, use_plane, num_warps);
+    if tid == 0 {
+        s_scalar[0] = max_abs;
+    }
+    sync_cube();
+    let max_val = s_scalar[0];
+
+    let u_col_base = (nb + c) * pn;
+    if max_val == F::new(0.0) {
+        if tid == 0 {
+            e_out[j] = F::new(0.0);
+            taup_out[j] = F::new(0.0);
+        }
+        let mut rr = tid;
+        while rr < pn {
+            yu_panel[u_col_base + rr] = if rr == c + 1 {
+                F::new(1.0)
+            } else {
+                F::new(0.0)
+            };
+            rr += block_size;
+        }
+    } else {
+        let inv_max = F::new(1.0) / max_val;
+        let mut local_sq = F::new(0.0);
+        let mut co2 = c + 2 + tid;
+        while co2 < pn {
+            let s = a[j + (j0 + co2) * m] * inv_max;
+            local_sq += s * s;
+            co2 += block_size;
+        }
+        let tail_sq = block_reduce_sum::<F>(local_sq, block_size, use_plane, num_warps);
+
+        if tid == 0 {
+            let alpha = a[j + (j + 1) * m];
+            if tail_sq == F::new(0.0) {
+                e_out[j] = alpha;
+                taup_out[j] = F::new(0.0);
+                s_scalar[1] = F::new(0.0);
+            } else {
+                let alpha_s = alpha * inv_max;
+                let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
+                let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                let tau = (beta - alpha) / beta;
+                let inv_denom = F::new(1.0) / (alpha - beta);
+                e_out[j] = beta;
+                taup_out[j] = tau;
+                s_scalar[1] = inv_denom;
+            }
+        }
+        sync_cube();
+        let inv_denom = s_scalar[1];
+
+        let mut rr = tid;
+        while rr < pn {
+            if rr <= c {
+                yu_panel[u_col_base + rr] = F::new(0.0);
+            } else if rr == c + 1 {
+                yu_panel[u_col_base + rr] = F::new(1.0);
+            } else if inv_denom == F::new(0.0) {
+                yu_panel[u_col_base + rr] = F::new(0.0);
+            } else {
+                let ui = a[j + (j0 + rr) * m] * inv_denom;
+                a[j + (j0 + rr) * m] = ui;
+                yu_panel[u_col_base + rr] = ui;
+            }
+            rr += block_size;
+        }
+    }
+}
+
+/// Fused `labrd` step 4+1(next):
+/// 1. Finish `x_c = taup[j] * (X_raw - V[:,0..=c]*(Y[:,0..=c]^T u_c) - X[:,0..c]*(U[:,0..c]^T u_c))`
+///    in `vx_panel[:, nb + c]`.
+/// 2. If `do_next` (`c + 1 < nb`), immediately update column `j_next = j0 + c + 1` in rows
+///    `j_next..m` and compute left Householder reflector `(v_{c+1}, tauq[j_next], d[j_next])` into
+///    `vx_panel[:, c + 1]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::manual_div_ceil, clippy::collapsible_if)]
+fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
+    a: &mut Array<F>,
+    vx_panel: &mut Array<F>,
+    yu_panel: &Array<F>,
+    taup: &Array<F>,
+    d_out: &mut Array<F>,
+    tauq_out: &mut Array<F>,
+    m_u32: u32,
+    n_u32: u32,
+    j0_u32: u32,
+    nb_u32: u32,
+    c_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+    #[comptime] sred_len: usize,
+    #[comptime] do_next: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid & 31usize;
+    let warp = tid >> 5usize;
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let j0 = j0_u32 as usize;
+    let nb = nb_u32 as usize;
+    let c = c_u32 as usize;
+    let j = j0 + c;
+    let pm = m - j0;
+    let pn = n - j0;
+    let tau_c = taup[j];
+
+    let mut s_t1 = SharedMemory::<F>::new(GEBRD_BLOCK_SIZE);
+    let mut s_t2 = SharedMemory::<F>::new(GEBRD_BLOCK_SIZE);
+    let mut s_scalar = SharedMemory::<F>::new(4usize);
+    let mut sred = SharedMemory::<F>::new(sred_len);
+
+    // Phase 1: finish x_c in vx_panel[:, nb + c].
+    let x_col_base = (nb + c) * pm;
+    let u_col_base = (nb + c) * pn;
+
+    if tid <= c {
+        vx_panel[x_col_base + tid] = F::new(0.0);
+    }
+
+    if tau_c == F::new(0.0) {
+        let mut r = c + 1 + tid;
+        while r < pm {
+            vx_panel[x_col_base + r] = F::new(0.0);
+            r += block_size;
+        }
+    } else {
+        let count = c + 1;
+        let iters = (count + 7) / 8;
+        let mut step = 0usize;
+        while step < iters {
+            let k = warp + step * 8;
+            let mut acc1 = F::new(0.0);
+            let mut acc2 = F::new(0.0);
+            if k <= c {
+                let yk_base = k * pn;
+                let uk_base = (nb + k) * pn;
+                let mut r = c + 1 + lane;
+                while r < pn {
+                    let uc = yu_panel[u_col_base + r];
+                    acc1 += yu_panel[yk_base + r] * uc;
+                    if k < c {
+                        acc2 += yu_panel[uk_base + r] * uc;
+                    }
+                    r += 32;
+                }
+            }
+            let d1 = warp_reduce_sum_svd::<F>(acc1, lane, warp, &mut sred, use_plane);
+            let d2 = warp_reduce_sum_svd::<F>(acc2, lane, warp, &mut sred, use_plane);
+            if k <= c && lane == 0 {
+                s_t1[k] = d1;
+                if k < c {
+                    s_t2[k] = d2;
+                }
+            }
+            step += 1;
+        }
+        sync_cube();
+
+        let mut r = c + 1 + tid;
+        while r < pm {
+            let mut val = vx_panel[x_col_base + r];
+            let mut k = 0usize;
+            while k <= c {
+                val -= vx_panel[k * pm + r] * s_t1[k];
+                k += 1;
+            }
+            let mut k2 = 0usize;
+            while k2 < c {
+                val -= vx_panel[(nb + k2) * pm + r] * s_t2[k2];
+                k2 += 1;
+            }
+            vx_panel[x_col_base + r] = tau_c * val;
+            r += block_size;
+        }
+    }
+
+    // Phase 2: fused update + left Householder reflector for next panel column `cn = c + 1`.
+    if comptime!(do_next) {
+        sync_cube();
+        let cn = c + 1;
+        let jn = j0 + cn;
+
+        if tid < cn {
+            s_t1[tid] = yu_panel[cn + tid * pn];
+            s_t2[tid] = yu_panel[cn + (nb + tid) * pn];
+        }
+        sync_cube();
+
+        let col_base = jn * m;
+        let mut r = cn + tid;
+        while r < pm {
+            let mut val = a[(j0 + r) + col_base];
+            let mut k = 0usize;
+            while k < cn {
+                val -= vx_panel[k * pm + r] * s_t1[k] + vx_panel[(nb + k) * pm + r] * s_t2[k];
+                k += 1;
+            }
+            a[(j0 + r) + col_base] = val;
+            r += block_size;
+        }
+        sync_cube();
+
+        let mut local_max = F::new(0.0);
+        let mut rm = cn + tid;
+        while rm < pm {
+            let v = F::abs(a[(j0 + rm) + col_base]);
+            if v > local_max {
+                local_max = v;
+            }
+            rm += block_size;
+        }
+        let max_abs = block_reduce_max::<F>(local_max, block_size, use_plane, num_warps);
+        if tid == 0 {
+            s_scalar[0] = max_abs;
+        }
+        sync_cube();
+        let max_val = s_scalar[0];
+
+        let vn_col_base = cn * pm;
+        if max_val == F::new(0.0) {
+            if tid == 0 {
+                d_out[jn] = F::new(0.0);
+                tauq_out[jn] = F::new(0.0);
+            }
+            let mut rr = tid;
+            while rr < pm {
+                vx_panel[vn_col_base + rr] = if rr == cn { F::new(1.0) } else { F::new(0.0) };
+                rr += block_size;
+            }
+        } else {
+            let inv_max = F::new(1.0) / max_val;
+            let mut local_sq = F::new(0.0);
+            let mut r2 = cn + 1 + tid;
+            while r2 < pm {
+                let s = a[(j0 + r2) + col_base] * inv_max;
+                local_sq += s * s;
+                r2 += block_size;
+            }
+            let tail_sq = block_reduce_sum::<F>(local_sq, block_size, use_plane, num_warps);
+
+            if tid == 0 {
+                let alpha = a[jn + col_base];
+                if tail_sq == F::new(0.0) {
+                    d_out[jn] = alpha;
+                    tauq_out[jn] = F::new(0.0);
+                    s_scalar[1] = F::new(0.0);
+                } else {
+                    let alpha_s = alpha * inv_max;
+                    let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
+                    let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                    let tau = (beta - alpha) / beta;
+                    let inv_denom = F::new(1.0) / (alpha - beta);
+                    d_out[jn] = beta;
+                    tauq_out[jn] = tau;
+                    s_scalar[1] = inv_denom;
+                }
+            }
+            sync_cube();
+            let inv_denom = s_scalar[1];
+
+            let mut rr = tid;
+            while rr < pm {
+                if rr < cn {
+                    vx_panel[vn_col_base + rr] = F::new(0.0);
+                } else if rr == cn {
+                    vx_panel[vn_col_base + rr] = F::new(1.0);
+                } else if inv_denom == F::new(0.0) {
+                    vx_panel[vn_col_base + rr] = F::new(0.0);
+                } else {
+                    let vi = a[(j0 + rr) + col_base] * inv_denom;
+                    a[(j0 + rr) + col_base] = vi;
+                    vx_panel[vn_col_base + rr] = vi;
+                }
+                rr += block_size;
+            }
+        }
+    }
+}
+
+/// GPU blocked Golub–Kahan upper bidiagonalization (`gebrd`) for `m >= n`.
+///
+/// Overwrites `work` (`m x n`, tightly packed) with left Householder reflectors below the diagonal
+/// and right Householder reflectors strictly above the first superdiagonal, returning
+/// `(d_dev, e_dev, tauq_dev, taup_dev)`.
+#[allow(clippy::type_complexity)]
+fn gebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    work: &mut DenseMatrix<R, F>,
+) -> (
+    DeviceVec<R, F>,
+    DeviceVec<R, F>,
+    DeviceVec<R, F>,
+    DeviceVec<R, F>,
+) {
+    let m = work.nrows();
+    let n = work.ncols();
+    debug_assert!(m >= n);
+    debug_assert_eq!(work.ld(), m);
+
+    let d_dev = DeviceVec::<R, F>::uninit(client, n);
+    let e_dev = DeviceVec::<R, F>::uninit(client, n.saturating_sub(1).max(1));
+    let tauq_dev = DeviceVec::<R, F>::uninit(client, n.max(1));
+    let taup_dev = DeviceVec::<R, F>::uninit(client, n.saturating_sub(1).max(1));
+
+    if n == 0 {
+        return (d_dev, e_dev, tauq_dev, taup_dev);
+    }
+
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let sred_len = if use_plane { 1usize } else { 256usize };
+
+    // Packed double-width panels: vx_panel = [V, X] (pm x 2*nb), yu_panel = [Y, U] (pn x 2*nb).
+    // Enables a single K = 2*nb trailing GEMM: A_trail -= vx_trail * yu_trail^T.
+    let vx_panel = DeviceVec::<R, F>::uninit(client, m * 2 * GEBRD_BLOCK_SIZE);
+    let yu_panel = DeviceVec::<R, F>::uninit(client, n * 2 * GEBRD_BLOCK_SIZE);
+
+    let a_buf = work.raw_buf();
+    let vx_buf = RawBuf::new(vx_panel.handle(), vx_panel.len());
+    let yu_buf = RawBuf::new(yu_panel.handle(), yu_panel.len());
+    let d_buf = RawBuf::new(d_dev.handle(), d_dev.len());
+    let e_buf = RawBuf::new(e_dev.handle(), e_dev.len());
+    let tauq_buf = RawBuf::new(tauq_dev.handle(), tauq_dev.len());
+    let taup_buf = RawBuf::new(taup_dev.handle(), taup_dev.len());
+
+    let one = F::new(1.0);
+    let zero = F::new(0.0);
+    let neg_one = F::new(-1.0);
+
+    let mut j0 = 0usize;
+    while j0 < n {
+        let pm = m - j0;
+        let pn = n - j0;
+        let nb = GEBRD_BLOCK_SIZE.min(pn);
+
+        // Initial left Householder reflector for column c = 0.
+        unsafe {
+            labrd_col0_householder_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                a_buf.as_arg(),
+                vx_buf.as_arg(),
+                d_buf.as_arg(),
+                tauq_buf.as_arg(),
+                m as u32,
+                j0 as u32,
+                REDUCE_BLOCK_SIZE as usize,
+                use_plane,
+                num_warps,
+            );
+        }
+
+        for c in 0..nb {
+            let j = j0 + c;
+            let cols_rem = n - (j + 1);
+            if cols_rem > 0 {
+                // Step 2: Y_raw = A_orig[j..m, j+1..n]^T * v_c.
+                gemv_submatrix(
+                    client,
+                    Transpose::Trans,
+                    m - j,
+                    cols_rem,
+                    one,
+                    a_buf,
+                    j + (j + 1) * m,
+                    m,
+                    vx_buf,
+                    c + c * pm,
+                    zero,
+                    yu_buf,
+                    (c + 1) + c * pn,
+                );
+
+                // Fused step 2b+3: finish y_c + update row j + right Householder reflector u_c.
+                unsafe {
+                    labrd_finish_y_and_row_hh_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        a_buf.as_arg(),
+                        vx_buf.as_arg(),
+                        yu_buf.as_arg(),
+                        tauq_buf.as_arg(),
+                        e_buf.as_arg(),
+                        taup_buf.as_arg(),
+                        m as u32,
+                        n as u32,
+                        j0 as u32,
+                        nb as u32,
+                        c as u32,
+                        REDUCE_BLOCK_SIZE as usize,
+                        use_plane,
+                        num_warps,
+                        sred_len,
+                    );
+                }
+
+                let rows_rem = m - (j + 1);
+                if rows_rem > 0 {
+                    // Step 4: X_raw = A_orig[j+1..m, j+1..n] * u_c.
+                    gemv_submatrix(
+                        client,
+                        Transpose::NoTrans,
+                        rows_rem,
+                        cols_rem,
+                        one,
+                        a_buf,
+                        (j + 1) + (j + 1) * m,
+                        m,
+                        yu_buf,
+                        (c + 1) + (nb + c) * pn,
+                        zero,
+                        vx_buf,
+                        (c + 1) + (nb + c) * pm,
+                    );
+
+                    // Fused step 4b+1(next): finish x_c + update & Householder next col (c + 1 < nb).
+                    let do_next = c + 1 < nb;
+                    unsafe {
+                        labrd_finish_x_and_next_col_hh_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                            a_buf.as_arg(),
+                            vx_buf.as_arg(),
+                            yu_buf.as_arg(),
+                            taup_buf.as_arg(),
+                            d_buf.as_arg(),
+                            tauq_buf.as_arg(),
+                            m as u32,
+                            n as u32,
+                            j0 as u32,
+                            nb as u32,
+                            c as u32,
+                            REDUCE_BLOCK_SIZE as usize,
+                            use_plane,
+                            num_warps,
+                            sred_len,
+                            do_next,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Single fused trailing block update (K = 2 * nb):
+        // A_trail -= [V_trail, X_trail] * [Y_trail, U_trail]^T.
+        let m_rem = m - (j0 + nb);
+        let n_rem = n - (j0 + nb);
+        if m_rem > 0 && n_rem > 0 {
+            let trail_off = (j0 + nb) + (j0 + nb) * m;
+            gemm_submatrix(
+                client,
+                Transpose::NoTrans,
+                Transpose::Trans,
+                m_rem,
+                n_rem,
+                2 * nb,
+                neg_one,
+                vx_buf,
+                nb,
+                pm,
+                yu_buf,
+                nb,
+                pn,
+                one,
+                a_buf,
+                trail_off,
+                m,
+            );
+        }
+
+        j0 += nb;
+    }
+
+    (d_dev, e_dev, tauq_dev, taup_dev)
+}
+
+/// Complete columns `start_col..n` of an `n x n` column-major matrix `basis` to an orthonormal
+/// basis of $\mathbb{R}^n$ using 2-pass Modified Gram-Schmidt seeded from candidate columns
+/// followed by standard basis vectors.
+fn complete_orthonormal_basis(basis: &mut [f64], n: usize, start_col: usize, candidates: &[Vec<f64>]) {
+    let mut cur = start_col;
+    let mut cand_idx = 0usize;
+    let mut std_idx = 0usize;
+
+    while cur < n {
+        let mut vec_work = if cand_idx < candidates.len() {
+            let v = candidates[cand_idx].clone();
+            cand_idx += 1;
+            v
+        } else {
+            let mut v = vec![0.0f64; n];
+            if std_idx < n {
+                v[std_idx] = 1.0;
+                std_idx += 1;
+            }
+            v
+        };
+
+        // Two-pass Modified Gram-Schmidt against columns 0..cur.
+        for _ in 0..2 {
+            for j in 0..cur {
+                let col_j = &basis[j * n..(j + 1) * n];
+                let mut dot = 0.0f64;
+                for i in 0..n {
+                    dot += col_j[i] * vec_work[i];
+                }
+                for i in 0..n {
+                    vec_work[i] -= dot * col_j[i];
+                }
+            }
+        }
+
+        let norm = vec_work.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        if norm > 1e-8 {
+            let inv = 1.0 / norm;
+            let dst = &mut basis[cur * n..(cur + 1) * n];
+            for i in 0..n {
+                dst[i] = vec_work[i] * inv;
+            }
+            cur += 1;
+        }
+    }
+}
+
+/// Solve the upper bidiagonal SVD $B = U_B \operatorname{diag}(\sigma) V_B^T$ (`n x n`) in `f64`
+/// via the Jordan–Wielandt symmetric tridiagonal matrix $T_{2n}$.
+///
+/// Returns `(sigma_desc, U_B_col_major, V_B_col_major)` (empty vecs if `!compute_vecs`).
+fn bidiag_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    d: &[f64],
+    e: &[f64],
+    compute_vecs: bool,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = d.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    if n == 1 {
+        let s = d[0].abs();
+        if !compute_vecs {
+            return (vec![s], Vec::new(), Vec::new());
+        }
+        let u0 = if d[0] >= 0.0 { 1.0 } else { -1.0 };
+        return (vec![s], vec![u0], vec![1.0]);
+    }
+
+    // Build 2n x 2n zero-diagonal Jordan-Wielandt tridiagonal matrix T_{2n}.
+    let n2 = 2 * n;
+    let td = vec![0.0f64; n2];
+    let mut te = vec![0.0f64; n2 - 1];
+    for i in 0..n {
+        te[2 * i] = d[i];
+        if i + 1 < n {
+            te[2 * i + 1] = e[i];
+        }
+    }
+
+    if !compute_vecs {
+        let (vals, _) = tridiag_ql(&td, &te, false);
+        let sigma: Vec<f64> = (0..n).map(|k| vals[n2 - 1 - k].max(0.0)).collect();
+        return (sigma, Vec::new(), Vec::new());
+    }
+
+    let (vals, q) = if n <= 24 {
+        tridiag_ql(&td, &te, true)
+    } else {
+        tridiag_stedc::<R, F>(client, &td, &te)
+    };
+
+    let sigma_max = vals[n2 - 1].abs();
+    let null_thresh = 1e-11 * sigma_max;
+
+    let mut sigma = vec![0.0f64; n];
+    let mut u_mat = vec![0.0f64; n * n];
+    let mut v_mat = vec![0.0f64; n * n];
+    let mut num_good = 0usize;
+
+    // Extract clearly positive singular modes (where +sigma and -sigma are well-separated).
+    for k in 0..n {
+        let col = n2 - 1 - k;
+        let s = vals[col].max(0.0);
+        if s > null_thresh && sigma_max > 0.0 {
+            let base = col * n2;
+            let mut u_norm_sq = 0.0f64;
+            let mut v_norm_sq = 0.0f64;
+            for i in 0..n {
+                let vi = q[base + 2 * i];
+                let ui = q[base + 2 * i + 1];
+                v_mat[k * n + i] = vi;
+                u_mat[k * n + i] = ui;
+                v_norm_sq += vi * vi;
+                u_norm_sq += ui * ui;
+            }
+            if u_norm_sq > 1e-6 && v_norm_sq > 1e-6 {
+                let inv_u = 1.0 / u_norm_sq.sqrt();
+                let inv_v = 1.0 / v_norm_sq.sqrt();
+                for i in 0..n {
+                    u_mat[k * n + i] *= inv_u;
+                    v_mat[k * n + i] *= inv_v;
+                }
+                // Verify sign u^T (B v) >= 0.
+                let mut u_bv = 0.0f64;
+                for i in 0..n {
+                    let bvi = d[i] * v_mat[k * n + i]
+                        + if i + 1 < n {
+                            e[i] * v_mat[k * n + i + 1]
+                        } else {
+                            0.0
+                        };
+                    u_bv += u_mat[k * n + i] * bvi;
+                }
+                if u_bv < 0.0 {
+                    for i in 0..n {
+                        u_mat[k * n + i] = -u_mat[k * n + i];
+                    }
+                }
+                sigma[k] = s;
+                num_good = k + 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Complete any near-zero / nullspace modes with exact MGS orthonormality.
+    if num_good < n {
+        let rem = n - num_good;
+        let mut u_cands: Vec<Vec<f64>> = Vec::with_capacity(2 * rem);
+        let mut v_cands: Vec<Vec<f64>> = Vec::with_capacity(2 * rem);
+        for col in num_good..(n2 - num_good) {
+            let base = col * n2;
+            let mut uc = Vec::with_capacity(n);
+            let mut vc = Vec::with_capacity(n);
+            for i in 0..n {
+                vc.push(q[base + 2 * i]);
+                uc.push(q[base + 2 * i + 1]);
+            }
+            u_cands.push(uc);
+            v_cands.push(vc);
+        }
+        complete_orthonormal_basis(&mut u_mat, n, num_good, &u_cands);
+        complete_orthonormal_basis(&mut v_mat, n, num_good, &v_cands);
+
+        for k in num_good..n {
+            let col = n2 - 1 - k;
+            let s = vals[col].max(0.0);
+            let mut u_bv = 0.0f64;
+            for i in 0..n {
+                let bvi = d[i] * v_mat[k * n + i]
+                    + if i + 1 < n {
+                        e[i] * v_mat[k * n + i + 1]
+                    } else {
+                        0.0
+                    };
+                u_bv += u_mat[k * n + i] * bvi;
+            }
+            if u_bv < 0.0 {
+                for i in 0..n {
+                    u_mat[k * n + i] = -u_mat[k * n + i];
+                }
+            }
+            sigma[k] = if s > 1e-15 * sigma_max {
+                s
+            } else {
+                u_bv.abs()
+            };
+        }
+    }
+
+    (sigma, u_mat, v_mat)
+}
+
+/// Core SVD for `m >= n` (no transposition needed).
+fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    job: SvdJob,
+    a: &DenseMatrix<R, F>,
+) -> Result<SvdResult<R, F>> {
+    let m = a.nrows();
+    let n = a.ncols();
+    debug_assert!(m >= n);
+
+    if n == 0 {
+        return Ok(SvdResult {
+            singular_values: DeviceVec::zeros(client, 0),
+            u: match job {
+                SvdJob::ValuesOnly => None,
+                SvdJob::Thin => Some(DenseMatrix::zeros(client, m, 0)),
+            },
+            vt: match job {
+                SvdJob::ValuesOnly => None,
+                SvdJob::Thin => Some(DenseMatrix::zeros(client, 0, n)),
+            },
+        });
+    }
+
+    // Chan's R-SVD: for tall matrices (m > 1.6 * n), reduce via QR first.
+    if m * CHAN_RSVD_DEN > n * CHAN_RSVD_NUM {
+        let mut qr = a.clone_device(client);
+        let tau = geqrf(client, &mut qr)?;
+
+        let r_mat = DenseMatrix::<R, F>::uninit(client, n, n);
+        let (grid, dim) = launch_config_1d(n * n);
+        unsafe {
+            extract_upper_r_kernel::launch_unchecked::<F, R>(
+                client,
+                grid,
+                dim,
+                qr.as_array_arg(),
+                r_mat.as_array_arg(),
+                n as u32,
+                qr.ld() as u32,
+            );
+        }
+
+        let r_svd = gesvd_tall_or_square(client, job, &r_mat)?;
+        let u = match (job, r_svd.u) {
+            (SvdJob::Thin, Some(u_r)) => {
+                let mut u_full = DenseMatrix::<R, F>::uninit(client, m, n);
+                let (g2, d2) = launch_config_1d(m * n);
+                unsafe {
+                    pad_top_rows_kernel::launch_unchecked::<F, R>(
+                        client,
+                        g2,
+                        d2,
+                        u_r.as_array_arg(),
+                        u_full.as_array_arg(),
+                        m as u32,
+                        n as u32,
+                        n as u32,
+                    );
+                }
+                ormqr(client, Transpose::NoTrans, &qr, &tau, &mut u_full)?;
+                Some(u_full)
+            }
+            _ => None,
+        };
+
+        return Ok(SvdResult {
+            singular_values: r_svd.singular_values,
+            u,
+            vt: r_svd.vt,
+        });
+    }
+
+    // 1. Copy A into tightly-packed working matrix (ld = m) and run GPU blocked gebrd.
+    let mut work = a.clone_device(client);
+    let (d_dev, e_dev, tauq_dev, taup_dev) = gebrd_gpu(client, &mut work);
+
+    // 2. Solve upper bidiagonal SVD in f64.
+    let d_host = d_dev.to_vec(client)?;
+    let e_host = e_dev.to_vec(client)?;
+    let d_f64: Vec<f64> = d_host
+        .iter()
+        .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap())
+        .collect();
+    let e_f64: Vec<f64> = if n > 1 {
+        e_host[..n - 1]
+            .iter()
+            .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let compute_vecs = job == SvdJob::Thin;
+    let (sigma_f64, u_b_f64, v_b_f64) = bidiag_svd::<R, F>(client, &d_f64, &e_f64, compute_vecs);
+
+    let sigma_f: Vec<F> = sigma_f64
+        .iter()
+        .map(|&v| num_traits::NumCast::from(v).unwrap())
+        .collect();
+    let singular_values = DeviceVec::from_slice(client, &sigma_f);
+
+    if !compute_vecs {
+        return Ok(SvdResult {
+            singular_values,
+            u: None,
+            vt: None,
+        });
+    }
+
+    // 3. Back-transform left singular vectors: U = Q_B * [U_B; 0] (m x n).
+    let u_b_f: Vec<F> = u_b_f64
+        .iter()
+        .map(|&v| num_traits::NumCast::from(v).unwrap())
+        .collect();
+    let u_dev = if m == n {
+        DenseMatrix::from_col_major(client, n, n, &u_b_f)?
+    } else {
+        let u_b_dev = DenseMatrix::from_col_major(client, n, n, &u_b_f)?;
+        let u_padded = DenseMatrix::<R, F>::uninit(client, m, n);
+        let (g, d) = launch_config_1d(m * n);
+        unsafe {
+            pad_top_rows_kernel::launch_unchecked::<F, R>(
+                client,
+                g,
+                d,
+                u_b_dev.as_array_arg(),
+                u_padded.as_array_arg(),
+                m as u32,
+                n as u32,
+                n as u32,
+            );
+        }
+        u_padded
+    };
+
+    let tauq_buf = RawBuf::new(tauq_dev.handle(), n);
+    ormqr_submatrix::<R, F>(
+        client,
+        Transpose::NoTrans,
+        m,
+        n,
+        n,
+        work.raw_buf(),
+        0,
+        m,
+        tauq_buf,
+        u_dev.raw_buf(),
+        0,
+        m,
+    );
+
+    // 4. Back-transform right singular vectors: V = P_B * V_B, then Vt = V^T (n x n).
+    let v_b_f: Vec<F> = v_b_f64
+        .iter()
+        .map(|&v| num_traits::NumCast::from(v).unwrap())
+        .collect();
+    let v_dev = DenseMatrix::from_col_major(client, n, n, &v_b_f)?;
+
+    if n > 1 {
+        let nm1 = n - 1;
+        let p_ref = DenseMatrix::<R, F>::uninit(client, nm1, nm1);
+        let (g, d) = launch_config_1d(nm1 * nm1);
+        unsafe {
+            extract_right_reflectors_kernel::launch_unchecked::<F, R>(
+                client,
+                g,
+                d,
+                work.as_array_arg(),
+                p_ref.as_array_arg(),
+                m as u32,
+                nm1 as u32,
+            );
+        }
+        let taup_buf = RawBuf::new(taup_dev.handle(), nm1);
+        ormqr_submatrix::<R, F>(
+            client,
+            Transpose::NoTrans,
+            nm1,
+            nm1,
+            n,
+            p_ref.raw_buf(),
+            0,
+            nm1,
+            taup_buf,
+            v_dev.raw_buf(),
+            1,
+            n,
+        );
+    }
+
+    let vt_dev = DenseMatrix::<R, F>::uninit(client, n, n);
+    let (gt, dt) = launch_config_1d(n * n);
+    unsafe {
+        dense_transpose_kernel::launch_unchecked::<F, R>(
+            client,
+            gt,
+            dt,
+            v_dev.as_array_arg(),
+            vt_dev.as_array_arg(),
+            n as u32,
+            n as u32,
+            n as u32,
+        );
+    }
+
+    Ok(SvdResult {
+        singular_values,
+        u: Some(u_dev),
+        vt: Some(vt_dev),
+    })
+}
+
+/// Compute the Singular Value Decomposition $A = U \operatorname{diag}(\sigma) V^T$ of a real
+/// `m x n` dense matrix `a` (`gesvd`).
+///
+/// # Algorithm
+/// - For wide matrices (`m < n`), transposes `A` on GPU, solves `A^T = U_t diag(S) Vt_t`, and
+///   returns `U = Vt_t^T`, `Vt = U_t^T`.
+/// - For tall matrices (`m > 1.6 * n`), applies Chan's R-SVD (`geqrf` -> SVD of `R` -> `ormqr`).
+/// - For square / near-square matrices, runs GPU blocked Golub–Kahan bidiagonalization (`gebrd`),
+///   Jordan–Wielandt Divide-and-Conquer with GPU GEMM merging, and GPU blocked compact-WY
+///   back-transformation (`ormbr`).
+pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    job: SvdJob,
+    a: &DenseMatrix<R, F>,
+) -> Result<SvdResult<R, F>> {
+    let m = a.nrows();
+    let n = a.ncols();
+
+    if m >= n {
+        return gesvd_tall_or_square(client, job, a);
+    }
+
+    // Wide matrix (m < n): transpose A -> At (n x m, tall), compute SVD(At), transpose factors.
+    let at = DenseMatrix::<R, F>::uninit(client, n, m);
+    if m * n > 0 {
+        let (g, d) = launch_config_1d(m * n);
+        unsafe {
+            dense_transpose_kernel::launch_unchecked::<F, R>(
+                client,
+                g,
+                d,
+                a.as_array_arg(),
+                at.as_array_arg(),
+                m as u32,
+                n as u32,
+                a.ld() as u32,
+            );
+        }
+    }
+
+    let at_svd = gesvd_tall_or_square(client, job, &at)?;
+    if job == SvdJob::ValuesOnly {
+        return Ok(SvdResult {
+            singular_values: at_svd.singular_values,
+            u: None,
+            vt: None,
+        });
+    }
+
+    let u_t = at_svd.u.unwrap(); // n x m
+    let vt_t = at_svd.vt.unwrap(); // m x m
+
+    // U = vt_t^T (m x m), Vt = u_t^T (m x n).
+    let u = DenseMatrix::<R, F>::uninit(client, m, m);
+    if m * m > 0 {
+        let (g, d) = launch_config_1d(m * m);
+        unsafe {
+            dense_transpose_kernel::launch_unchecked::<F, R>(
+                client,
+                g,
+                d,
+                vt_t.as_array_arg(),
+                u.as_array_arg(),
+                m as u32,
+                m as u32,
+                vt_t.ld() as u32,
+            );
+        }
+    }
+
+    let vt = DenseMatrix::<R, F>::uninit(client, m, n);
+    if m * n > 0 {
+        let (g, d) = launch_config_1d(n * m);
+        unsafe {
+            dense_transpose_kernel::launch_unchecked::<F, R>(
+                client,
+                g,
+                d,
+                u_t.as_array_arg(),
+                vt.as_array_arg(),
+                n as u32,
+                m as u32,
+                u_t.ld() as u32,
+            );
+        }
+    }
+
+    Ok(SvdResult {
+        singular_values: at_svd.singular_values,
+        u: Some(u),
+        vt: Some(vt),
+    })
+}

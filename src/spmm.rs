@@ -461,6 +461,21 @@ impl<R: Runtime> CsrTransposePlan<R> {
         self.src_ncols
     }
 
+    #[inline]
+    pub(crate) fn row_ptr_handle(&self) -> &Handle {
+        &self.t_row_ptr
+    }
+
+    #[inline]
+    pub(crate) fn col_ind_handle(&self) -> &Handle {
+        &self.t_col_ind
+    }
+
+    #[inline]
+    pub(crate) fn perm_arg(&self) -> ArrayArg<R> {
+        unsafe { ArrayArg::from_raw_parts(self.perm.clone(), self.nnz.max(1)) }
+    }
+
     /// Number of columns in the transposed matrix (`src_nrows`).
     #[inline]
     pub fn transposed_ncols(&self) -> usize {

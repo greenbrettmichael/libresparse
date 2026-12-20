@@ -384,6 +384,18 @@ impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
         }
     }
 
+    /// Wrap an existing tightly packed (`ld = nrows`) device handle as a [`DenseMatrix`].
+    #[inline]
+    pub(crate) fn from_raw_handle(handle: Handle, nrows: usize, ncols: usize) -> Self {
+        Self {
+            handle,
+            nrows,
+            ncols,
+            ld: nrows,
+            _marker: PhantomData,
+        }
+    }
+
     /// Allocate a tightly packed matrix filled with `value` directly on device.
     pub fn fill(client: &ComputeClient<R>, nrows: usize, ncols: usize, value: F) -> Self {
         let mat = Self::uninit(client, nrows, ncols);

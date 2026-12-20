@@ -24,6 +24,9 @@ pub enum Ordering {
     Natural,
     /// Approximate Minimum Degree (AMD) fill-reducing ordering (Amestoy, Davis, Duff).
     Amd,
+    /// Pure-Rust Multilevel Nested Dissection ordering (Heavy-Edge coarsening + FM refinement +
+    /// exact König vertex separator + AMD leaves), minimizing fill on 3D meshes and large graphs.
+    NestedDissection,
     /// User-supplied permutation `perm` of `0..n` where ordered index `i` maps to original index
     /// `perm[i]` (e.g., from external METIS / nested dissection / RCM).
     Custom(Vec<usize>),
@@ -182,6 +185,7 @@ impl SymbolicCholesky {
         let perm_initial = match ordering {
             Ordering::Natural => (0..n).collect(),
             Ordering::Amd => amd_order(n, &adj),
+            Ordering::NestedDissection => crate::ordering::nested_dissection_order(n, &adj),
             Ordering::Custom(p) => {
                 validate_permutation(n, &p)?;
                 p
@@ -646,16 +650,37 @@ fn build_ordered_lower_adjacency(
 /// Compute an Approximate Minimum Degree (AMD) fill-reducing ordering for an undirected graph
 /// `adj` on `n` vertices.
 pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
-    if n <= 2 {
-        return (0..n).collect();
-    }
+    amd_order_halo(n, n, adj)
+}
 
-    // Dense row threshold: defer very dense nodes to the end (standard SuiteSparse AMD heuristic).
-    let dense_thresh = ((10.0 * (n as f64).sqrt()) as usize).max(16).min(n);
+/// Halo-aware Approximate Minimum Degree (HAMD / CAMD) ordering.
+///
+/// Orders vertices `0..n_active` while treating vertices `n_active..total_n` as fixed, uneliminated
+/// external halo vertices (e.g., ancestor separator nodes in Nested Dissection). Halo vertices
+/// contribute exact external degree and fill-in tracking without ever being eliminated themselves.
+pub(crate) fn amd_order_halo(n_active: usize, total_n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
+    if n_active <= 1 {
+        return (0..n_active).collect();
+    }
+    if n_active == 2 && total_n == 2 {
+        return vec![0, 1];
+    }
+    let n = total_n;
+    let num_halo = total_n - n_active;
+
+    // Dense row threshold: defer very dense internal nodes to the end (standard SuiteSparse AMD
+    // heuristic). Disable deferral for small subgraphs (e.g. ND leaves) where exact AMD is fast.
+    let dense_thresh = if n_active <= 256 {
+        usize::MAX
+    } else {
+        ((10.0 * (n_active as f64).sqrt()) as usize)
+            .max(16)
+            .min(n_active)
+    };
 
     // Quotient graph state.
     // Variable i is active iff nv[i] > 0.
-    // Element e is active iff elen_alive[e] == true (formed when principal variable e is eliminated).
+    // Element e is active iff elem_alive[e] == true (formed when principal variable e is eliminated).
     let mut nv = vec![1usize; n]; // supervariable size (0 if absorbed into another supervariable)
     let mut deg = vec![0usize; n]; // approximate external degree
     let mut var_vars: Vec<Vec<usize>> = Vec::with_capacity(n); // adjacent active variables
@@ -665,12 +690,10 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     let mut is_eliminated = vec![false; n];
 
     // Assembly tree for unpacking supervariables into final ordering.
-    // For absorbed variable i: parent_sv[i] = principal supervariable it was merged into.
-    // For eliminated principal variable p: elim_order records elimination step.
     let mut absorbed_into = vec![NONE; n];
     let mut absorbed_members: Vec<Vec<usize>> = vec![Vec::new(); n];
 
-    // Degree doubly-linked bucket lists (`0..n`).
+    // Degree doubly-linked bucket lists (`0..=n`).
     let mut head = vec![NONE; n + 1];
     let mut next = vec![NONE; n];
     let mut prev = vec![NONE; n];
@@ -702,10 +725,10 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
         prev[v] = NONE;
     };
 
-    // Identify dense nodes vs normal nodes.
+    // Identify dense nodes among active vertices `0..n_active`.
     let mut dense_nodes = Vec::new();
     let mut is_dense = vec![false; n];
-    for i in 0..n {
+    for i in 0..n_active {
         if adj[i].len() >= dense_thresh {
             is_dense[i] = true;
             dense_nodes.push(i);
@@ -714,7 +737,7 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
 
     let mut remaining = 0usize;
     let mut min_deg = n;
-    for i in 0..n {
+    for i in 0..n_active {
         if is_dense[i] {
             var_vars.push(Vec::new());
             is_eliminated[i] = true;
@@ -729,8 +752,12 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
             remaining += 1;
         }
     }
+    // Halo vertices `n_active..total_n` are never placed in buckets and never eliminated.
+    for _ in n_active..n {
+        var_vars.push(Vec::new());
+    }
 
-    let mut perm = Vec::with_capacity(n);
+    let mut perm = Vec::with_capacity(n_active);
     let mut w = vec![0usize; n]; // element external-degree workspace (Amestoy-Davis-Duff w[e])
     let mut w_mark = vec![0usize; n];
     let mut mark_stamp = 1usize;
@@ -738,7 +765,7 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     let mut pivot_stamp = 1usize;
     let mut elem_size = vec![0usize; n]; // sum of nv[v] for v in elem_vars[e]
 
-    let mut nel = 0usize; // total scalar columns eliminated (excluding dense nodes)
+    let mut nel = 0usize; // total active scalar columns eliminated (excluding dense nodes)
     let total_non_dense = remaining;
 
     while nel < total_non_dense {
@@ -769,12 +796,16 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
 
         let mut lp = Vec::<usize>::new();
         let mut lp_size = 0usize;
+        let mut lp_has_active = false;
 
         for &v in &var_vars[p] {
             if !is_eliminated[v] && nv[v] > 0 && in_pivot_elem[v] != pstamp {
                 in_pivot_elem[v] = pstamp;
                 lp.push(v);
                 lp_size += nv[v];
+                if v < n_active {
+                    lp_has_active = true;
+                }
             }
         }
         let p_elems = core::mem::take(&mut var_elems[p]);
@@ -788,13 +819,16 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
                     in_pivot_elem[v] = pstamp;
                     lp.push(v);
                     lp_size += nv[v];
+                    if v < n_active {
+                        lp_has_active = true;
+                    }
                 }
             }
             elem_vars[e].clear();
         }
         var_vars[p].clear();
 
-        if lp.is_empty() {
+        if lp.is_empty() || !lp_has_active {
             continue;
         }
 
@@ -803,12 +837,11 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
         elem_size[p] = lp_size;
 
         // Pass 1 (Amestoy-Davis-Duff): compute w[e] = |L_e \ L_p| for all active elements e
-        // adjacent to variables in L_p.
+        // adjacent to variables (both active and halo) in L_p.
         mark_stamp += 1;
         let mstamp = mark_stamp;
         for &i in &lp {
             let nvi = nv[i];
-            // Prune dead elements from var_elems[i] while computing w[e].
             var_elems[i].retain(|&e| elem_alive[e]);
             for &e in &var_elems[i] {
                 if w_mark[e] != mstamp {
@@ -819,17 +852,34 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
             }
         }
 
-        // Pass 2: update approximate external degree for each i ∈ L_p, aggressively absorb
-        // elements with w[e] == 0, prune var_vars[i] of members already in L_p, and hash for
-        // supervariable detection.
+        // Pass 2: update approximate external degree for active i ∈ L_p, aggressively absorb
+        // elements with w[e] == 0, prune var_vars[i], and hash active nodes for supervariables.
         let mut hash_buckets: HashMap<usize, Vec<usize>> = HashMap::with_capacity(lp.len());
-        let rem_total = total_non_dense - nel;
+        let rem_total = (total_non_dense - nel) + num_halo;
 
         for &i in &lp {
-            // Remove i from its old degree bucket before updating deg[i].
+            if i >= n_active {
+                // Halo vertex: prune dead/absorbed elements and attach element p so future
+                // w[e] calculations avoid double-counting shared halo nodes.
+                var_elems[i].retain(|&e| {
+                    if !elem_alive[e] {
+                        return false;
+                    }
+                    if w_mark[e] == mstamp && w[e] == 0 {
+                        elem_alive[e] = false;
+                        elem_vars[e].clear();
+                        return false;
+                    }
+                    true
+                });
+                var_elems[i].push(p);
+                continue;
+            }
+
+            // Remove active i from its old degree bucket before updating deg[i].
             bucket_remove(i, deg[i], &mut head, &mut next, &mut prev);
 
-            // Prune var_vars[i]: keep only active variables NOT in L_p.
+            // Prune var_vars[i]: keep only active/halo variables NOT in L_p.
             let mut ext_var_deg = 0usize;
             var_vars[i].retain(|&v| {
                 if !is_eliminated[v] && nv[v] > 0 && in_pivot_elem[v] != pstamp {
@@ -847,7 +897,6 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
                     return false;
                 }
                 if w_mark[e] == mstamp && w[e] == 0 {
-                    // Aggressive absorption: L_e ⊆ L_p.
                     elem_alive[e] = false;
                     elem_vars[e].clear();
                     return false;
@@ -883,7 +932,7 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
             hash_buckets.entry(h).or_default().push(i);
         }
 
-        // Supervariable detection: merge pairs in same hash bucket with identical adjacency.
+        // Supervariable detection (active vertices only).
         for group in hash_buckets.values() {
             if group.len() < 2 {
                 continue;
@@ -907,35 +956,34 @@ pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
                     var_vars[j].sort_unstable();
                     var_elems[j].sort_unstable();
                     if var_vars[i] == var_vars[j] && var_elems[i] == var_elems[j] {
-                        // Absorb j into supervariable i.
                         nv[i] += nv[j];
                         nv[j] = 0;
                         absorbed_into[j] = i;
                         absorbed_members[i].push(j);
                         var_vars[j].clear();
                         var_elems[j].clear();
-                        // Adjust i's external degree since j is now internal to supervariable i.
                         deg[i] = deg[i].saturating_sub(1);
                     }
                 }
             }
         }
 
-        // Finalize element p's variable list (only surviving principal supervariables) and
-        // re-insert them into degree buckets.
+        // Finalize element p's variable list and re-insert surviving active supervariables.
         lp.retain(|&i| nv[i] > 0);
         for &i in &lp {
-            let d = deg[i].min(rem_total.saturating_sub(nv[i]));
-            deg[i] = d;
-            bucket_insert(i, d, &mut head, &mut next, &mut prev);
-            min_deg = min_deg.min(d);
+            if i < n_active {
+                let d = deg[i].min(rem_total.saturating_sub(nv[i]));
+                deg[i] = d;
+                bucket_insert(i, d, &mut head, &mut next, &mut prev);
+                min_deg = min_deg.min(d);
+            }
         }
         elem_vars[p] = lp;
     }
 
     // Append deferred dense nodes at the end (minimizes fill-in).
     perm.extend(dense_nodes);
-    debug_assert_eq!(perm.len(), n);
+    debug_assert_eq!(perm.len(), n_active);
     let _ = absorbed_into;
     perm
 }

@@ -1,6 +1,6 @@
 # libresparse Roadmap
 
-`libresparse` is structured into four progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing, bundle adjustment, and nonlinear least-squares solvers.
+`libresparse` is structured into five progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing, bundle adjustment, and nonlinear least-squares solvers.
 
 ---
 
@@ -87,3 +87,30 @@ Completes the full GPU sparse/dense solver stack required by nonlinear least-squ
 - **Mixed-Precision Iterative Refinement & LM Helpers (`src/refinement.rs`, `src/blas1.rs`, `src/dense.rs`, `src/types.rs`)**
   - `mixed_precision_dense_cholesky_solve`, `mixed_precision_sparse_cholesky_solve`, and `mixed_precision_sparse_cholesky_refine`: `f32` Cholesky factorization paired with `f64` residual evaluation and iterative refinement achieving full `f64` accuracy (`~1e-13`) at `f32` factorization speed (**1.4×–3.5×** speedup over pure `f64`).
   - Device-resident LM / scaling utilities: `axpby`, `nrm2`, `nrm2_into`, `cast_vec`, `cast_vec_into`, `cast_dense`, `csr_cast_values`, `dense_add_diagonal`, `csr_add_diagonal`, `csr_scale_cols`, and `csr_row_norms_sq`.
+
+---
+
+## Tier 5 — Full Library Completeness (`cuSPARSE BSR/SpGEMM/64I` + `cuSOLVER LU/Eig/SVD` + `cuDSS Indefinite LDL^T`) [Implemented]
+
+Completes full drop-in coverage across dense/sparse direct linear algebra, block-sparse storage, large-scale 64-bit indexing, sparse matrix algebra, multilevel graph ordering, and eigendecomposition/SVD:
+
+- **Upper Cholesky & Triangular CSR Ingestion (`src/cholesky.rs`, `src/types.rs`)**
+  - `potrf_uplo`, `potrf_uplo_device_status`, `potrs_uplo`, and `potrs_vec_uplo` supporting both `Uplo::Lower` and `Uplo::Upper` right-looking blocked Cholesky and triangular solves.
+  - `CsrMatrix::from_symmetric_triangle` expanding upper- or lower-triangle symmetric CSR input into full symmetric CSR storage.
+- **64-bit Index CSR (`src/types.rs`, `src/spmv.rs`)**
+  - `CsrMatrix64<R, F>` storing `i64` row pointers / column indices as portable `(lo, hi)` `u32` limb pairs safe on WebGPU/WGSL, paired with deterministic `csr_spmv_i64`.
+- **Block-Sparse Row Container & Kernels (`src/bsr.rs`)**
+  - `BsrMatrix<R, F>` (`from_host`, `from_csr`, `to_csr`, `to_host`) with specialized warp-accelerated `bsr_spmv`, `bsr_spmv_op` (`NoTrans` / `Trans`), and `bsr_transpose` (reaching >1.0 TB/s on `b = 6` `f64`).
+- **GPU Sparse Matrix Algebra (`src/spgemm.rs`)**
+  - `csr_geam` & reusable `CsrGeamPlan` ($C = \alpha A + \beta B$) with deterministic merged-row symbolic/numeric kernels.
+  - Two-phase hash-based GPU `csr_spgemm` & reusable `CsrSpgemmPlan` ($C = A B$, shared-memory hash accumulator with global-hash overflow fallback) and `csr_gram` ($G = J^T J$).
+- **Multilevel Nested Dissection Ordering (`src/ordering.rs`, `src/symbolic.rs`)**
+  - `Ordering::NestedDissection` and `nested_dissection_order`: heavy-edge multilevel graph coarsening, multi-seed greedy/BFS bisection with FM vertex-separator refinement, and AMD ordering on small leaf subgraphs.
+- **GPU Sparse Symmetric Indefinite $L D L^T$ (`src/sparse_ldlt.rs`)**
+  - `SparseLdlt<R, F>` (`analyze`, `analyze_with_config`, `from_symbolic`, `factorize`, `factorize_device_status`, `solve`, `solve_mat`) with `LdltConfig`, `Inertia`, and `LdltInertiaStatus`.
+  - Zero-sync blocked Bunch–Kaufman $1{\times}1$/$2{\times}2$ pivoting (`BK_PANEL_NB = 32`) with BLAS-3 `gemm_submatrix` trailing updates, SMEM-resident small-supernode factor/solve kernels, and zero float atomics.
+- **Blocked Dense LU with Partial Pivoting (`src/lu.rs`)**
+  - Two-level right-looking blocked `getrf` / `getrf_device_status` (`NB = 128`, `IB = 16`, `LuStatus`, `LuPivots`) with warp-level pivot argmax, fused panel swaps + `TRSM`, and single-pass deferred left swaps, plus `getrs`, `getrs_vec`, `lu_solve`, and `lu_solve_mat`.
+- **Dense Symmetric Eigensolver & Dense Thin SVD (`src/eigen.rs`, `src/svd.rs`)**
+  - `syevd` (`EigJob`, `EigenResult`): GPU blocked Householder tridiagonalization (`sytrd`) with fused panel updates and rank-2k GEMM, persistent-pool bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with Gu–Eisenstat secular solver and GPU-resident root assembly, and GPU compact-WY back-transformation (`ormtr`).
+  - `gesvd` (`SvdJob`, `SvdResult`): GPU blocked Householder bidiagonalization (`gebrd`) with Chan's R-SVD for tall/wide matrices, Jordan–Wielandt `stedc` bidiagonal SVD, and GPU compact-WY orthogonal back-transformation (`ormbr`).
