@@ -494,10 +494,115 @@ All GPU backends converge in identical iteration counts (`120 / 170 / 370 / 740`
 
 ---
 
+# Scaled-Up Benchmarks (Out-of-L2 & Large Compute-Bound Workloads)
+
+Head-to-head large-scale comparison of `libresparse` ([scale.rs](scale.rs)) vs native NVIDIA **CUDA 12.8 (`cuBLAS`, `cuSPARSE`, `cuSOLVER`) + `cuDSS 0.7.0`** ([scale_cuda_baseline.cpp](scale_cuda_baseline.cpp)) on matrices exceeding the 64 MB L2 cache (up to 512 MB dense `8192×8192 f64`, 37.8M-nnz BSR, 4M-row CSR SpMV, 65,536-batch dense systems, and `n = 250,000` / `3D 40³` sparse direct Cholesky).
+
+> **Note on Vulkan (`wgpu-spirv` / `wgpu`) memory pooling**: Calling `client.memory_cleanup()` between large benchmark phases releases pooled storage buffers so the Vulkan driver keeps subsequent 100–300 MB matrices in device-local VRAM (~200–375 GB/s). Occasional >150 MB single allocations on NVIDIA Vulkan (`csr_spmv_i64 3D 150³ f64`, `bsr_spmv b=6 f32`) can still be placed by the driver in host-visible memory (~32–38 GB/s PCIe Gen4), whereas CUDA `cuMemAlloc` guarantees device-local VRAM.
+
+## Large Dense BLAS-3, Cholesky, LU & Householder QR (`n = 4096, 8192`)
+
+| Precision | Workload | Native `cuBLAS`/`cuSOLVER` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `gemm` `4096×4096` | 213.51 ms (643.7 GF/s) | **189.07 ms (726.9 GF/s)** | **188.56 ms (728.9 GF/s)** | — | **1.13×** |
+| `f64` | `gemm` `8192×8192` | 1716.82 ms (640.4 GF/s) | **1511.43 ms (727.5 GF/s)** | **1509.82 ms (728.2 GF/s)** | — | **1.14×** |
+| `f64` | `syrk(L)` `4096×4096` | 111.77 ms (614.9 GF/s) | **97.99 ms (701.3 GF/s)** | **98.16 ms (700.1 GF/s)** | — | **1.14×** |
+| `f64` | `syrk(L)` `8192×8192` | 889.41 ms (618.1 GF/s) | **762.64 ms (720.9 GF/s)** | **762.40 ms (721.1 GF/s)** | — | **1.17×** |
+| `f64` | `potrf(L)` `n=4096` | 39.85 ms (574.8 GF/s) | 42.49 ms (539.1 GF/s) | 46.02 ms (497.8 GF/s) | — | **0.94×** |
+| `f64` | `potrf(L)` `n=8192` | 298.82 ms (613.3 GF/s) | **286.71 ms (639.2 GF/s)** | **293.78 ms (623.8 GF/s)** | — | **1.04×** |
+| `f64` | `potrs` `n=4096, nrhs=64` | 11.48 ms (187.0 GF/s) | **5.44 ms (394.6 GF/s)** | **6.50 ms (330.2 GF/s)** | — | **2.11×** |
+| `f64` | `potrs` `n=8192, nrhs=64` | 29.14 ms (294.8 GF/s) | **20.27 ms (423.7 GF/s)** | **21.94 ms (391.5 GF/s)** | — | **1.44×** |
+| `f64` | `getrf` `n=4096` | 94.18 ms (486.4 GF/s) | 128.78 ms (355.8 GF/s) | 131.20 ms (349.2 GF/s) | — | 0.73× |
+| `f64` | `getrf` `n=8192` | 634.95 ms (577.2 GF/s) | 746.67 ms (490.9 GF/s) | 752.02 ms (487.4 GF/s) | — | **0.85×** |
+| `f64` | `getrs` `n=4096, nrhs=64` | 10.06 ms (213.4 GF/s) | **5.50 ms (390.4 GF/s)** | **6.55 ms (327.7 GF/s)** | — | **1.83×** |
+| `f64` | `getrs` `n=8192, nrhs=64` | 26.23 ms (327.4 GF/s) | **20.20 ms (425.2 GF/s)** | **21.93 ms (391.8 GF/s)** | — | **1.30×** |
+| `f64` | `geqrf` `4096×4096` | 226.64 ms (404.3 GF/s) | 334.78 ms (273.7 GF/s) | 327.97 ms (279.4 GF/s) | — | 0.68× |
+| `f64` | `geqrf` `8192×2048` | 175.14 ms (359.7 GF/s) | 406.20 ms (155.1 GF/s) | 389.31 ms (161.8 GF/s) | — | 0.43× |
+| `f32` | `gemm` `4096×4096` | 4.61 ms (29.8 TF/s) | 6.14 ms (22.4 TF/s) | 6.21 ms (22.1 TF/s) | 6.89 ms (20.0 TF/s) | 0.75× |
+| `f32` | `gemm` `8192×8192` | 50.77 ms (21.7 TF/s) | 68.05 ms (16.2 TF/s) | 68.23 ms (16.1 TF/s) | 70.23 ms (15.7 TF/s) | 0.75× |
+| `f32` | `syrk(L)` `4096×4096` | 2.83 ms (24.3 TF/s) | **2.87 ms (23.9 TF/s)** | 3.09 ms (22.3 TF/s) | 3.41 ms (20.1 TF/s) | **0.99×** |
+| `f32` | `syrk(L)` `8192×8192` | 31.17 ms (17.6 TF/s) | **31.60 ms (17.4 TF/s)** | 32.67 ms (16.8 TF/s) | 32.27 ms (17.0 TF/s) | **0.99×** |
+| `f32` | `potrf(L)` `n=4096` | 2.65 ms (8.65 TF/s) | 3.56 ms (6.44 TF/s) | 3.88 ms (5.91 TF/s) | 4.07 ms (5.62 TF/s) | 0.75× |
+| `f32` | `potrf(L)` `n=8192` | 18.40 ms (9.96 TF/s) | 25.26 ms (7.26 TF/s) | 27.16 ms (6.75 TF/s) | 28.08 ms (6.53 TF/s) | 0.73× |
+| `f32` | `potrs` `n=8192, nrhs=64` | 4.57 ms (1.88 TF/s) | **4.07 ms (2.11 TF/s)** | 5.18 ms (1.66 TF/s) | 5.87 ms (1.46 TF/s) | **1.12×** |
+| `f32` | `getrf` `n=8192` | 40.93 ms (8.96 TF/s) | 181.20 ms (2.02 TF/s) | 183.04 ms (2.00 TF/s) | 205.74 ms (1.78 TF/s) | 0.23× |
+| `f32` | `getrs` `n=8192, nrhs=64` | 4.70 ms (1.83 TF/s) | **3.28 ms (2.62 TF/s)** | **4.59 ms (1.87 TF/s)** | 5.06 ms (1.70 TF/s) | **1.43×** |
+| `f32` | `geqrf` `4096×4096` | 23.17 ms (3.95 TF/s) | 69.50 ms (1.32 TF/s) | 75.92 ms (1.21 TF/s) | 109.18 ms (0.84 TF/s) | 0.33× |
+
+## Large Dense Spectral Decompositions (`syevd` & `gesvd`)
+
+| Precision | Workload | Native `cuSOLVER` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `syevd` `n=2048` (`ValuesAndVectors`) | 123.42 ms | 250.71 ms | 274.56 ms | — | 0.49× |
+| `f64` | `gesvd` `1024×1024` (`SvdJob::Thin`) | 278.93 ms | **181.65 ms** | **217.60 ms** | — | **1.54×** |
+| `f64` | `gesvd` `8192×512` (`SvdJob::Thin`) | 121.83 ms | 146.30 ms | 157.86 ms | — | **0.83×** |
+| `f32` | `syevd` `n=2048` (`ValuesAndVectors`) | 31.29 ms | 106.04 ms | 120.22 ms | 151.97 ms | 0.30× |
+| `f32` | `gesvd` `1024×1024` (`SvdJob::Thin`) | 99.36 ms | **100.33 ms** | 104.11 ms | 177.00 ms | **0.99×** |
+| `f32` | `gesvd` `8192×512` (`SvdJob::Thin`) | 40.61 ms | 64.91 ms | 70.41 ms | 104.63 ms | 0.63× |
+
+## Out-of-L2 Sparse SpMV, SpMM, GeAM & SpGEMM (20M–38M `nnz`)
+
+| Precision | Workload | Native `cuSPARSE` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `csr_spmv` `2D 2000²` (`n=4M, nnz=20M`) | 0.592 ms (541 GB/s) | **0.611 ms (524 GB/s)** | 0.931 ms (344 GB/s) | — | **0.97×** |
+| `f64` | `csr_spmv_i64` `2D 2000²` (`nnz=20M`) | 0.777 ms (535 GB/s) | 0.854 ms (487 GB/s) | 1.140 ms (365 GB/s) | — | **0.91×** |
+| `f64` | `csr_spmv` `3D 150³` (`n=3.38M, nnz=23.5M`) | 0.613 ms (570 GB/s) | 0.819 ms (427 GB/s) | 0.963 ms (363 GB/s) | — | 0.75× |
+| `f64` | `bsr_spmv` `b=3` (`mb=300K, nnz=18.9M`) | 0.326 ms (538 GB/s) | **0.337 ms (520 GB/s)** | 0.874 ms (200 GB/s) | — | **0.97×** |
+| `f64` | `bsr_spmv` `b=6` (`mb=150K, nnz=37.8M`) | 0.590 ms (545 GB/s) | 0.816 ms (394 GB/s) | 1.100 ms (292 GB/s) | — | 0.72× |
+| `f64` | `csr_spmm` `500² × 64` (`n=250K`) | 2.282 ms (70 GF/s) | **0.607 ms (263 GF/s)** | **0.973 ms (164 GF/s)** | — | **3.76×** |
+| `f64` | `csr_geam` `500²` (`nnz_c=1.75M`) full / plan | 0.593 / 0.342 ms | **0.237 / 0.027 ms** | **0.428 / 0.074 ms** | — | **2.50× / 12.7×** |
+| `f64` | `csr_spgemm` `2D 400²` (`nnz_c=2.07M`) full / plan | 3.397 / 0.352 ms | **1.206** / 0.651 ms | **1.620** / 0.873 ms | — | **2.82×** / 0.54× |
+| `f64` | `csr_spgemm` `3D 50³` (`nnz_c=3.02M`) full / plan | 4.728 / 0.528 ms | **2.299** / 1.459 ms | **2.917** / 1.869 ms | — | **2.06×** / 0.36× |
+| `f32` | `csr_spmv` `2D 2000²` (`n=4M, nnz=20M`) | 0.305 ms (683 GB/s) | 0.391 ms (531 GB/s) | 0.709 ms (293 GB/s) | 0.645 ms (323 GB/s) | 0.78× |
+| `f32` | `bsr_spmv` `b=3` (`mb=300K, nnz=18.9M`) | 0.206 ms (449 GB/s) | **0.184 ms (503 GB/s)** | 0.409 ms (226 GB/s) | 2.713 ms (spilled) | **1.12×** |
+| `f32` | `bsr_spmv` `b=6` (`mb=150K, nnz=37.8M`) | 0.325 ms (502 GB/s) | **0.313 ms (521 GB/s)** | 5.144 ms (spilled) | 0.812 ms (201 GB/s) | **1.04×** |
+| `f32` | `csr_spmm` `500² × 64` (`n=250K`) | 0.562 ms (284 GF/s) | **0.252 ms (635 GF/s)** | 3.515 ms (spilled) | 0.629 ms (254 GF/s) | **2.23×** |
+| `f32` | `csr_geam` `500²` full / plan | 0.592 / 0.340 ms | **0.220 / 0.022 ms** | 0.676 / **0.085 ms** | 0.632 / **0.089 ms** | **2.69× / 15.5×** |
+| `f32` | `csr_spgemm` `2D 400²` full / plan | 2.669 / 0.314 ms | **0.992** / 0.640 ms | **2.275** / 1.179 ms | **2.430** / 1.290 ms | **2.69×** / 0.49× |
+| `f32` | `csr_spgemm` `3D 50³` full / plan | 3.713 / 0.417 ms | **1.961** / 1.263 ms | 3.740 / 2.193 ms | 4.773 / 2.418 ms | **1.89×** / 0.33× |
+
+## Large Strided-Batched Dense (Bundle Adjustment Scale)
+
+| Precision | Workload | Native `cuBLAS`/`cuSOLVER` | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `65,536 × 6×6` (`gemm` / `potrf` / `potrs`) | 0.680 / 0.902 / 0.476 ms | **0.091 / 0.120 / 0.121 ms** | **0.168 / 0.213 / 0.236 ms** | — | **7.47× / 7.52× / 3.93×** |
+| `f64` | `32,768 × 9×9` (`gemm` / `potrf` / `potrs`) | 0.624 / 0.681 / 0.812 ms | **0.123 / 0.179 / 0.229 ms** | **0.242 / 0.291 / 0.429 ms** | — | **5.07× / 3.80× / 3.55×** |
+| `f64` | `4,096 × 32×32` (`gemm` / `potrf` / `potrs`) | 0.476 / 0.493 / 2.196 ms | 0.609 / 0.574 / **1.142 ms** | 1.039 / 1.259 / **1.884 ms** | — | 0.78× / **0.86×** / **1.92×** |
+| `f32` | `65,536 × 6×6` (`gemm` / `potrf` / `potrs`) | 0.288 / 0.280 / 0.052 ms | **0.044 / 0.087 / 0.048 ms** | **0.179 / 0.179** / 0.128 ms | **0.147 / 0.197** / 0.148 ms | **6.55× / 3.22× / 1.08×** |
+| `f32` | `32,768 × 9×9` (`gemm` / `potrf` / `potrs`) | 0.195 / 0.196 / 0.236 ms | **0.047 / 0.091 / 0.088 ms** | 0.221 / **0.174 / 0.201 ms** | **0.177** / 0.219 / **0.208 ms** | **4.15× / 2.15× / 2.68×** |
+| `f32` | `4,096 × 32×32` (`gemm` / `potrf` / `potrs`) | 0.221 / 0.134 / 0.319 ms | **0.164** / 0.158 / **0.176 ms** | 0.406 / 0.299 / 0.363 ms | 0.649 / 0.329 / 0.416 ms | **1.35×** / **0.85×** / **1.81×** |
+
+## Large Sparse Direct Solvers (`SparseCholesky` & `SparseLdlt` vs `cuDSS 0.7.0`)
+
+| Precision | Workload (`n`) | Native `cuDSS 0.7.0` (`fac` / `solve`) | `libresparse` CUDA (`AMD` `fac`) | `libresparse` CUDA (`ND` `fac` / `solve`) | `libresparse` WGPU-SPIRV (`ND` `fac`) | CUDA `ND` `fac` vs `cuDSS` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | SPD `2D 500×500` (`n=250,000`) | 12.49 / 2.11 ms | 46.79 ms (`9.77M nnz`) | 25.24 / 39.18 ms (`8.76M nnz`) | 40.12 ms | 0.49× |
+| `f64` | SPD `3D 32³` (`n=32,768`) | 18.76 / 1.73 ms | 35.61 ms (`8.30M nnz`) | 25.80 / 9.39 ms (`6.89M nnz`) | 30.59 ms | 0.73× |
+| `f64` | SPD `3D 40³` (`n=64,000`) | 51.57 / 2.70 ms | 126.50 ms (`25.2M nnz`) | 64.55 / 17.94 ms (`17.1M nnz`) | 71.66 ms | **0.80×** |
+| `f32` | SPD `2D 500×500` (`n=250,000`) | 6.46 / 1.09 ms | 11.91 ms | 8.00 / 19.71 ms | 10.04 ms (`WGSL: 10.57 ms`) | **0.81×** |
+| `f32` | SPD `3D 32³` (`n=32,768`) | 7.05 / 0.80 ms | **6.81 ms** | **5.74** / 4.24 ms | **6.82 ms** (`WGSL: 7.50 ms`) | **1.23×** |
+| `f32` | SPD `3D 40³` (`n=64,000`) | 14.70 / 1.21 ms | 18.35 ms | **11.62** / 8.00 ms | **13.12 ms** (`WGSL: 15.81 ms`) | **1.27×** |
+| `f64` | Indef `2D Helmholtz 200²` (`n=40K`) | 3.18 / 0.62 ms | 23.26 / 2.68 ms (`AMD`) | — | 28.93 ms (`AMD`) | 0.14× |
+| `f64` | Indef `3D 24³` (`n=13,824`) | 9.74 / 0.81 ms | — | 19.85 / 1.95 ms (`ND`) | 24.29 ms (`ND`) | 0.49× |
+| `f32` | Indef `2D Helmholtz 200²` (`n=40K`) | 1.63 / 0.40 ms | 12.42 / 2.03 ms (`AMD`) | — | 13.53 ms (`WGSL: 14.54 ms`) | 0.13× |
+| `f32` | Indef `3D 24³` (`n=13,824`) | 3.41 / 0.49 ms | — | 9.03 / 1.36 ms (`ND`) | 10.01 ms (`WGSL: 11.09 ms`) | 0.38× |
+
+## Large Iterative Solvers & Mixed-Precision Iterative Refinement (`f32` factor + `f64` refine)
+
+| Workload | Native Reference | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `IC(0)` fac `400²` (`n=160K`, `f64` / `f32`) | 2.53 / 1.68 ms (`csric02`) | **2.05 / 1.64 ms** | 3.19 / 2.08 ms | — / 2.01 ms | **1.23× / 1.02×** vs `csric02` |
+| `Jacobi-PCG` `1000²` (`n=1M`, `f64` 500 it / `f32` 440 it) | — | 132.98 ms (266 µs/it) / **43.44 ms (98.7 µs/it)** | 177.81 / 53.06 ms | — / **43.75 ms (99.4 µs/it)** | Full VRAM streaming |
+| Mixed-Prec Dense Cholesky `n=4096` (`rel_res ≤ 3.5e-13`, 1 it) | 39.85 ms (`Dpotrf` only) | **6.96 ms** (vs 43.99 ms `f64`) | **7.41 ms** (vs 47.26 ms `f64`) | — | **6.33×** vs `f64` (**5.73×** vs `cuSOLVER`) |
+| Mixed-Prec Dense Cholesky `n=8192` (`rel_res ≤ 3.4e-13`, 1 it) | 298.82 ms (`Dpotrf` only) | **33.88 ms** (vs 290.91 ms `f64`) | **38.23 ms** (vs 297.26 ms `f64`) | — | **8.59×** vs `f64` (**8.82×** vs `cuSOLVER`) |
+| Mixed-Prec Sparse `3D 32³` (`rel_res ≤ 4.4e-13`, 1 it) | 20.49 ms (`cuDSS f64` fac+slv) | **15.23 ms** (vs 35.39 ms `f64`) | **20.02 ms** (vs 39.35 ms `f64`) | — | **2.32×** vs `f64` (**1.35×** vs `cuDSS f64`) |
+
+---
+
 ## Reproducing
 
 ```bash
-# libresparse Tier 1, Tier 2, Tier 3, Tier 4 & Tier 5 benchmarks
+# libresparse Tier 1–5 & Scaled-Up benchmarks
 cargo bench --bench tier1 --features cuda
 cargo bench --bench tier1 --features wgpu-spirv
 cargo bench --bench tier1 --features wgpu
@@ -517,6 +622,10 @@ cargo bench --bench tier4 --features wgpu
 cargo bench --bench tier5 --features cuda
 cargo bench --bench tier5 --features wgpu-spirv
 cargo bench --bench tier5 --features wgpu
+
+cargo bench --bench scale --features cuda
+cargo bench --bench scale --features wgpu-spirv
+cargo bench --bench scale --features wgpu
 
 # Native NVIDIA cuBLAS + cuSPARSE Tier 1 baseline
 g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -L"$CUDA_PATH/lib64" \
@@ -548,4 +657,11 @@ g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -I/usr/local/include \
   benches/tier5_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver -lcudss \
   -o target/tier5_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier5_cuda_baseline
+
+# Native NVIDIA CUDA 12.8 + cuDSS 0.7.0 Scaled-Up baseline
+g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/local/include \
+  -L"$CUDA_PATH/lib64" -L/usr/local/lib \
+  benches/scale_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver -lcudss \
+  -o target/scale_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/scale_cuda_baseline
 ```
