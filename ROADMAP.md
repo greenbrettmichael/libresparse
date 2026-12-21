@@ -1,6 +1,6 @@
 # libresparse Roadmap
 
-`libresparse` is structured into six progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing, bundle adjustment, and nonlinear least-squares solvers.
+`libresparse` is structured into progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing, bundle adjustment, optimization, PDE/FEM simulation, and spectral analysis.
 
 ---
 
@@ -131,4 +131,112 @@ Completes full direct-solver coverage across generalized symmetric-definite eige
   - `SymbolicLu` & `SparseLu<R, F>` (`SparseLuConfig`, `analyze`, `analyze_csr`, `analyze_with_config`, `analyze_csr_with_config`, `from_symbolic`, `factorize`, `factorize_device_status`, `solve`, `solve_op`, `solve_mat`, `solve_mat_op`, implementing `DirectSolver`) with static-envelope multifrontal supernodal LU ($P Q_r A P^T = \tilde{L}\tilde{U}$), partial pivoting inside every supernode diagonal block, optional diagonal pivot perturbation, zero float atomics, zero workspace allocations on refactorization/solve, and hybrid batched SMEM + Tier-2 BLAS-3/TRSV execution across `StreamPool`.
 - **Sparse Direct Multifrontal Householder QR (`src/sparse_qr.rs`, `src/symbolic.rs`)**
   - `SymbolicQr` & `SparseQr<R, F>` (`analyze`, `analyze_csr`, `from_symbolic`, `factorize`, `solve_least_squares`, `solve_least_squares_mat`, `solve`, `solve_mat`, implementing `DirectSolver` for square systems) computing $Q R = A P$ via column elimination trees ($A^T A$ symbolic structure with `Ordering::Colamd` / `Ordering::NestedDissection` / `Ordering::Amd`), conflict-free frontal extend-add assembly, hybrid batched SMEM + Tier-2 blocked Householder `geqrf`/`ormqr` frontal factorization, and GPU triangular back-substitution.
+
+---
+
+## C / C++ ABI Bindings (`libresparse-capi`) [Implemented]
+
+Portable C99 / C++11 shared & static library interface (`capi/`) enabling native C/C++ solvers such as **Ceres Solver** to consume `libresparse` across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`):
+
+- **Self-contained C99/C++11 header & ABI (`capi/include/libresparse.h`, `capi/src/`)**
+  - 203 `extern "C"` symbols (`ls_*`) covering context lifecycle, containers, BLAS L1–L3, sparse algebra, dense & strided-batched solvers, sparse direct solvers (`SparseCholesky`, `SparseLdlt`, `SparseLu`, `SparseQr`), mixed-precision refinement, preconditioners, and Krylov solvers with zero-copy stack-borrowed `LsVec` callback operators (`LsApplyFn`).
+  - Panic-safe FFI boundary (`catch_unwind`), fixed-width enums, POD `_default()` config structs, thread-local error messages (`ls_last_error_message`), CMake imported target (`libresparse::libresparse`), strict C99 test suite (`capi/tests/test_c_api.c`), and a Ceres-style Levenberg-Marquardt C++17 reference example (`capi/examples/ceres_style_lm.cpp`).
+
+---
+
+## Tier 7 — Optimization, Bundle Adjustment (Ceres) & Flexible/Refined Solvers [Planned]
+
+Targets end-to-end GPU acceleration for nonlinear least-squares, bundle adjustment (`SPARSE_SCHUR` / `DENSE_SCHUR` / `ITERATIVE_SCHUR`), interior-point optimization (Ipopt / Clarabel / HiGHS), and ill-conditioned rectangular systems:
+
+- **Variable-Block Sparse (`VBSR`) & GPU Schur Complement Elimination**
+  - Heterogeneous block-sparse storage supporting mixed parameter block sizes (e.g., $6{\times}6$ / $9{\times}9$ camera blocks paired with $3{\times}3$ landmark blocks).
+  - Fused GPU point-block elimination forming the reduced camera matrix $S = B - E C^{-1} E^T$ and reduced right-hand side $g_S = g_B - E C^{-1} g_C$ directly on device (both explicit sparse/dense $S$ and implicit matrix-free Schur operator application).
+- **Least-Squares & Flexible Krylov Solvers**
+  - `LSMR` and `LSQR` (Golub–Kahan bidiagonalization) for damped rectangular least-squares $\min \|Ax - b\|_2^2 + \lambda^2 \|Dx\|_2^2$ without squaring the condition number as in `CGNR`.
+  - Flexible Krylov (`FGMRES`, `FCG`) supporting variable or nonlinear inner preconditioners (e.g., inexact Schur complements, inner Krylov solves, or adaptive smoothers), plus `IDR(s)` for low-memory strongly non-symmetric systems.
+- **Mixed-Precision Iterative Refinement for Indefinite & Unsymmetric Solvers**
+  - Extend `src/refinement.rs` beyond SPD Cholesky to `SparseLdlt`, `SparseLu`, and `DenseLu` (`f32` factorization paired with `f64` residual evaluation and iterative refinement / GMRES-IR).
+- **Rank-Revealing Dense Least Squares**
+  - Column-pivoted Householder QR (`geqp3`) and divide-and-conquer SVD least squares (`gelsd`) for rank-deficient Jacobians and minimum-norm solutions.
+
+---
+
+## Tier 8 — Algebraic Multigrid (AMG) & Block-Sparse (`BSR`) Preconditioners [Planned]
+
+Delivers mesh-independent $O(N)$ iterative convergence for large 2D/3D elliptic PDEs, structural mechanics, elasticity, and multi-DOF FEM discretizations:
+
+- **Smoothed-Aggregation & Classical AMG Preconditioner**
+  - GPU parallel strength-of-connection filtering, parallel aggregation / coarsening (MIS-2 / Luby / PMIS), tentative & smoothed prolongators $P$, Galerkin triple-product coarse operators $A_c = P^T A P$ reusing `csr_spgemm` and `csr_transpose`, V-cycle / W-cycle / K-cycle traversal, and exact coarse-level solves via `DenseCholesky` / `SparseCholesky`.
+- **GPU-Native Smoothers**
+  - Polynomial Chebyshev smoother (fully matrix-free SpMV-only, zero triangular solve bottlenecks, ideal for CUDA and WebGPU), $\ell_1$-Jacobi, and parallel multicolored Gauss-Seidel / SOR.
+- **BSR Algebra & Preconditioner Completeness (`src/bsr.rs`)**
+  - Extend `BsrMatrix` with `bsr_spmm`, level-scheduled `bsr_sptrsv`, block `bsr_ic0` / `bsr_ilu0` preconditioners, and `bsr_spgemm` for coupled multi-DOF vector PDEs and block-structured normal equations.
+
+---
+
+## Tier 9 — Sparse Iterative Eigensolvers & Truncated / Randomized SVD [Planned]
+
+Extends spectral and low-rank decompositions from dense matrices to large-scale sparse and matrix-free operators:
+
+- **Preconditioned Block Eigensolver (`LOBPCG`)**
+  - Standard ($Ax = \lambda x$) and generalized ($Ax = \lambda Bx$) symmetric sparse eigensolver working directly with arbitrary `LinearOperator` and `Preconditioner` implementations (including AMG and `IC(0)`).
+- **Krylov Spectral Solvers (ARPACK / SLEPc Parity)**
+  - Thick-Restart Lanczos for large symmetric sparse operators and Implicitly Restarted Arnoldi / Krylov-Schur for non-symmetric sparse operators.
+- **Shift-and-Invert Spectral Transformation**
+  - Interior eigenpair computation around a target shift $\sigma$ by reusing `SparseLdlt` (symmetric indefinite) and `SparseLu` (non-symmetric) on $(A - \sigma B)^{-1}$.
+- **Randomized & Truncated SVD (Halko–Martinsson–Tropp)**
+  - Fast rank-$k$ SVD of large sparse or dense matrices via subspace iteration (`csr_spmm` + `geqrf` + small `gesvd`) for PCA, model order reduction, and low-rank approximation.
+
+---
+
+## Tier 10 — Sparse Robustness, Equilibration & Asynchronous GPU Preconditioners [Planned]
+
+Hardens sparse direct and preconditioned iterative solvers on ill-conditioned, poorly scaled, and high-frequency refactorization workloads (circuit simulation, CFD, interior-point KKT systems):
+
+- **MC64 Weighted Bipartite Matching & Static Equilibration**
+  - Maximum-product diagonal matching with row/column Ruiz / Sinkhorn / MC64 scaling to drastically improve pivot quality and reduce dynamic pivoting overhead in `SparseLu` and `SparseLdlt`.
+- **ParILU / ParIC (Chow–Patel Iterative Incomplete Factorization)**
+  - Asynchronous fixed-point GPU `ILU(0)` / `IC(0)` setup eliminating serial wavefront bottlenecks when preconditioners must be rebuilt every nonlinear iteration.
+- **Fill-Level / Threshold Incomplete Factorizations & Approximate Inverses**
+  - `ILU(k)` / `IC(k)` and dual-threshold `ILUT` for harder indefinite / convection-dominated matrices.
+  - Sparse Approximate Inverse (`SPAI` / `AINV`) replacing triangular `SpTRSV` applies with pure `SpMV` kernels for high GPU scalability.
+- **Bandwidth & Parallel Coloring Orderings**
+  - Reverse Cuthill–McKee (`RCM`) bandwidth reduction and GPU parallel graph multi-coloring (Luby / Jones–Plassmann) supporting colored smoothers and parallel triangular approximations.
+
+---
+
+## Tier 11 — Dense LAPACK, Rank Updates & Variable-Batched Completeness [Planned]
+
+Closes the remaining dense LAPACK and batched linear algebra gaps for control theory, robotics, physics simulation, and general `cuSOLVER` parity:
+
+- **Non-Symmetric Dense Eigensolver (`geev`) & Real Schur Decomposition (`gees`)**
+  - Blocked Householder Hessenberg reduction (`gehrd`) paired with multi-shift Francis QR iteration for general non-symmetric eigenvalue, stability, and Lyapunov/Riccati problems.
+- **Dense Symmetric Indefinite Factorization (`sytrf` / `sytrs`)**
+  - Blocked dense Bunch–Kaufman $L D L^T$ counterpart to `SparseLdlt` with $1{\times}1$/$2{\times}2$ pivoting and inertia reporting.
+- **Low-Rank Factorization Updates & Downdates**
+  - Cholesky rank-1 / rank-$k$ update and downdate (`cholupdate`) and QR column/row updates (`qrupdate`) for active-set QP, square-root Kalman filtering, and sequential least squares.
+- **Variable-Size Batched BLAS/LAPACK (`*_vbatched`) & Batched Spectral Solvers**
+  - Variable-dimension batched `gemm`/`trsm`/`potrf`/`getrf`/`geqrf` for heterogeneous block sizes, plus strided-batched small `syevd` and `gesvd` (polar decomposition in FEM/physics, robotics, computer vision).
+
+---
+
+## Tier 12 — Complex Arithmetic (`Complex<f32>` / `Complex<f64>`) [Planned]
+
+Adds first-class complex and Hermitian support for electromagnetics/RF, acoustics, frequency-domain FEM/BEM, signal processing, and quantum chemistry/DFT:
+
+- **Complex BLAS & Dense Direct**: Hermitian/complex kernels across BLAS L1–L3 (`zgemm`, `zherk`, `ztrsm`, `zdotc`/`zdotu`) and dense solvers (`zpotrf`, `zgetrf`, `zgeqrf`, `zheevd`, `zhegvd`, `zgesvd`).
+- **Complex Sparse Direct & Iterative**: Complex/Hermitian `SparseCholesky`, `SparseLdlt`, `SparseLu`, and `SparseQr`, plus complex Krylov solvers (`PCG`, `GMRES`, `BiCGSTAB`, `MINRES`, and complex-symmetric `COCG` / `CSYM`).
+
+---
+
+## Tier 13 — Matrix Functions, 64-bit Scale & Zero-Copy Systems Interop [Planned]
+
+Expands `libresparse` into exponential integrators, billion-nonzero graphs, and zero-copy GPU library integration:
+
+- **Matrix Functions & Krylov Actions**
+  - Dense matrix exponential (`expm` via scaling-and-squaring Padé approximants), matrix square root (`sqrtm`) and polar decomposition, plus sparse Krylov action `expmv` ($e^{tA} v$ via Arnoldi/Lanczos) for stiff ODEs, exponential integrators, and Markov chains.
+- **Zero-Copy External GPU Buffer Interop & Full C ABI Parity (`capi/`)**
+  - Wrap caller-owned external GPU memory handles (`CUdeviceptr`, `VkBuffer`, `wgpu::Buffer`) without host round-trips for zero-copy integration with Ceres GPU, PyTorch/JAX, and native simulation engines, while keeping `libresparse.h` at 100% parity with Tiers 7–12.
+- **Full 64-bit Index (`i64`) Pipeline**
+  - Extend `CsrMatrix64` beyond `csr_spmv_i64` to `SpMM`, `SpGEMM`, `SpTRSV`, and sparse direct solvers for meshes and graphs exceeding $2^{31}$ nonzeros.
 
