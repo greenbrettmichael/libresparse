@@ -49,10 +49,10 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Sparse Direct Multifrontal Householder QR (`SparseQr`)**: Column-elimination-tree multifrontal QR (`SymbolicQr`, `analyze_csr`, `factorize`, `solve_least_squares`, `solve_least_squares_mat`, `solve`, `solve_mat`, implementing `DirectSolver`) for overdetermined least-squares and rank-deficient sparse systems on CUDA, Vulkan/SPIR-V, and WebGPU/WGSL.
 
 ### Tier 7 — Optimization, Bundle Adjustment (Ceres) & Flexible/Refined Solvers
-- **Variable-Block Sparse (`VBSR`) & GPU Schur Complement Elimination**: `VbsrMatrix<R, F>` (`vbsr_spmv`, `vbsr_spmv_op`, `update_values`) for heterogeneous parameter blocks (`6×6`/`9×9` cameras × `3×3` landmarks), plus `BlockSchurEliminator<R, F>` (`factorize_c`, `eliminate_rhs`, `eliminate_dense` for `DENSE_SCHUR`, `build_csr_plan` / `eliminate_csr` for `SPARSE_SCHUR`, `apply_schur` / `as_linear_operator` for `ITERATIVE_SCHUR`, and `back_substitute`) forming $S = B - E C^{-1} E^T$ in **0.20–0.40 ms** on GPU.
-- **Least-Squares & Flexible Krylov Solvers**: Golub–Kahan `LsqrSolver` / `lsqr_solve` and `LsmrSolver` / `lsmr_solve` for preconditioned damped rectangular least squares without squaring $\kappa(A)$, variable-preconditioner `FgmresSolver` / `fgmres_solve` and truncated `FcgSolver` / `fcg_solve`, plus low-memory right-preconditioned `IdrsSolver` / `idrs_solve` (`IDR(s)`).
-- **Mixed-Precision Iterative Refinement (Indefinite, Unsymmetric & GMRES-IR)**: `mixed_precision_dense_lu_solve` (**1.99× CUDA / 2.71× WGPU-SPIRV** speedup over `f64` at `n = 2048`), `mixed_precision_sparse_ldlt_{refine,solve}`, `mixed_precision_sparse_lu_{refine,solve}`, and generic Carson–Higham `mixed_precision_gmres_ir_refine` wrapping any `DirectSolver<R, f32>` inside `f64` `FGMRES`.
-- **Rank-Revealing Dense Least Squares**: Blocked BLAS-3 column-pivoted Householder QR (`geqp3`, `qr_pivoted_solve`, `qr_pivoted_solve_mat`) with Drmac–Bujanovic safe norm downdates, plus divide-and-conquer SVD minimum-2-norm least squares (`gelsd`, `gelsd_mat`).
+- **Variable-Block Sparse (`VBSR`) & GPU Schur Complement Elimination**: `VbsrMatrix<R, F>` (`vbsr_spmv`, `vbsr_spmv_op`, `update_values`) for heterogeneous parameter blocks (`6×6`/`9×9` cameras × `3×3` landmarks) with warp-parallel row reduction (**1.73×–3.52× faster than NVIDIA `cuSPARSE` CSR across all 8 scaled BA workloads**, reaching **1.00 TB/s** in `f32` and **901 GB/s** in `f64`), plus `BlockSchurEliminator<R, F>` (`factorize_c`, `eliminate_rhs`, `eliminate_dense` for `DENSE_SCHUR`, `build_csr_plan` / `eliminate_csr` for `SPARSE_SCHUR`, `apply_schur` / `as_linear_operator` for `ITERATIVE_SCHUR`, and `back_substitute`) forming $S = B - E C^{-1} E^T$ directly on GPU (`BA-800x40K` `ITERATIVE_SCHUR` in **0.84 ms `f32` / 4.21 ms `f64`**).
+- **Least-Squares & Flexible Krylov Solvers**: Golub–Kahan `LsqrSolver` / `lsqr_solve` and `LsmrSolver` / `lsmr_solve` for preconditioned damped rectangular least squares without squaring $\kappa(A)$ (**0.96×** of `cuSPARSE+cuBLAS` on `200K×80K` `f64`), variable-preconditioner `FgmresSolver` / `fgmres_solve` (**1.54× faster than `cuSPARSE+cuBLAS`** on `400²` `f64` `FGMRES(30)+ILU0`) and truncated `FcgSolver` / `fcg_solve`, plus low-memory right-preconditioned `IdrsSolver` / `idrs_solve` (`IDR(s)`).
+- **Mixed-Precision Iterative Refinement (Indefinite, Unsymmetric & GMRES-IR)**: `mixed_precision_dense_lu_solve` (**6.58× CUDA / 6.17× WGPU-SPIRV** speedup over `f64` at `n = 8192`), `mixed_precision_sparse_ldlt_{refine,solve}` (**2.06×** over `f64` and **1.61× faster than `cuDSS f64`** on 3D `24³`), `mixed_precision_sparse_lu_{refine,solve}`, and generic Carson–Higham `mixed_precision_gmres_ir_refine` wrapping any `DirectSolver<R, f32>` inside `f64` `FGMRES`.
+- **Rank-Revealing Dense Least Squares**: Zero-sync fused blocked BLAS-3 column-pivoted Householder QR (`geqp3`, `qr_pivoted_solve`, `qr_pivoted_solve_mat`) with Drmac–Bujanovic safe norm downdates (**415 GFLOP/s `f32` / 201 GFLOP/s `f64`** at `4096×2048`, within **1.47×** of unpivoted `cuSOLVER dgeqrf`), plus divide-and-conquer SVD minimum-2-norm least squares (`gelsd`, `gelsd_mat`, **1.71×–1.96× faster than `cuSOLVER gesvd+gemv`** in `f64`).
 
 See [ROADMAP.md](ROADMAP.md) for full architectural details across all seven implemented tiers and planned future tiers.
 
@@ -258,19 +258,19 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `SparseLu` 3D `24³` fac / sol1 (`f64` / `f32`) | 10.81/0.87 ms (`f64`), 4.04/0.50 ms (`f32`) | 23.46/2.36 ms (`f64`), 18.14/2.01 ms (`f32`) | 32.44/4.90 ms (`f64`), 19.86/3.33 ms (`f32`) | — |
 | `SparseQr` 2D LS `80²` (`25K×6.4K`, ND) fac / ls1 | — *(no GPU cuDSS QR)* | **66.62 / 13.83 ms** (`f64`), **31.26 / 7.80 ms** (`f32`) | 71.36 / 18.93 ms (`f64`), 31.85 / 9.65 ms (`f32`) | — |
 
-### Tier 7 (VBSR Schur Complement, Flexible/LS Krylov, Mixed-Precision IR, `geqp3` & `gelsd`)
+### Tier 7 Scaled (VBSR / Block Schur, Scaled Krylov, `geqp3` / `gelsd`, Mixed-Precision IR vs CUDA 12.8)
 
-| Workload | `libresparse` CUDA (`f64` / `f32`) | `libresparse` WGPU-SPIRV (`f64` / `f32`) | Notes |
-| --- | ---: | ---: | --- |
-| `vbsr_spmv` Trans (`1.2K×12K`, `900K` nnz) | **0.023 ms (321 GB/s)** / **0.021 ms (171 GB/s)** | 0.073 ms (100 GB/s) / 0.068 ms (54 GB/s) | Mixed `{6,9}×3` BA blocks |
-| `BlockSchurEliminator` `factorize_c` + `elim_dense` / `elim_csr` | **0.26 + 0.40 ms** / **0.23 + 0.20 ms** | 0.62 + 0.63 ms / 0.31 + 0.26 ms | 160 cams, 4,000 landmarks |
-| BA `DENSE` / `SPARSE` / `ITERATIVE` Schur solve | **4.81 / 4.51 / 2.77 ms** (`f64`), **1.33 / 2.93 / 1.55 ms** (`f32`) | 6.08 / 6.40 / 3.67 ms (`f64`), 2.06 / 4.11 / 1.84 ms (`f32`) | All 3 Ceres Schur modes |
-| `LSQR` / `LSMR` (`40K×16K`, damped) | **2.73 / 2.83 ms** (`f64`), **1.23 / 1.24 ms** (`f32`) | 7.74 / 8.18 ms (`f64`), 3.85 / 3.60 ms (`f32`) | `0.15–0.18 ms/iter` CUDA |
-| `FGMRES(30)` / `IDR(4)` + `ILU0` (2D CD `160²`) | **19.76 / 22.79 ms** (`f64`), **9.82 / 11.25 ms** (`f32`) | 24.43 / 30.95 ms (`f64`), 11.92 / 14.72 ms (`f32`) | 25,600 unknowns |
-| `FCG(10)` + Jacobi (2D Poisson `160²`) | **77.39 ms** (`f64`, 552 it) / **41.17 ms** (`f32`, 345 it) | 250.79 ms (`f64`) / 150.83 ms (`f32`) | `0.12–0.14 ms/iter` CUDA |
-| Mixed-Prec `DenseLu` IR (`n=2048`, `f32→f64`) | **14.57 ms** vs 29.06 ms `f64` (**1.99×**) | **32.32 ms** vs 87.61 ms `f64` (**2.71×**) | 4 IR iters, `rel=3.1e-13` |
-| Mixed-Prec `SparseLdlt` / `SparseLu` / `GMRES-IR` (`100²`) | **2.42 / 6.59 / 2.18 ms** | 7.33 / 9.85 / 3.51 ms | 1 iter, `rel ~ 2e-14` |
-| `geqp3` (`1024×1024`) / `gelsd` (`512×512`) | **91.85 / 45.30 ms** (`f64`), **81.83 / 31.92 ms** (`f32`) | 322.65 / 47.03 ms (`f64`), 342.86 / 29.66 ms (`f32`) | Rank-revealing LS |
+| Workload | Native cuBLAS / cuSPARSE / cuSOLVER / cuDSS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `vbsr_spmv` `BA-320x16K` (`f64`, `4.32M` nnz, N / T) | 0.108 / 0.111 ms (`cuSPARSE`) | **0.047 / 0.039 ms (739 / 901 GB/s)** | **0.100 / 0.095 ms** | **2.30× / 2.85×** |
+| `vbsr_spmv` `BA-800x40K` (`f32`, `10.8M` nnz, N / T) | 0.155 / 0.165 ms (`cuSPARSE`) | **0.044 / 0.052 ms (1.00 / 0.84 TB/s)** | **0.081 / 0.084 ms** | **3.52× / 3.17×** |
+| `BlockSchur` `BA-800x40K` `ITERATIVE_SCHUR` (`f64` / `f32`) | — *(no native VBSR Schur)* | **4.21 ms** (`f64`) / **0.84 ms** (`f32`) | 6.26 ms (`f64`) / 2.07 ms (`f32`) | — |
+| `LSQR` `200K×80K` damped (`f64`, 16 it) | 4.12 ms (0.257 ms/it) | 4.31 ms (0.269 ms/it) | 8.42 ms (0.526 ms/it) | **0.96×** |
+| `FGMRES(30)+ILU0` 2D CD `400²` (`f64`, 16 it) | 64.98 ms (4.061 ms/it) | **42.33 ms (2.646 ms/it)** | **60.49 ms (3.780 ms/it)** | **1.54×** |
+| `geqp3` `4096×2048` (`f64` / `f32`) | 96.48 / 13.29 ms *(unpivoted `geqrf`)* | **142.27 ms (201 GF/s)** / **69.08 ms (415 GF/s)** | 152.03 / 92.45 ms | **0.68×** of unpivoted |
+| `gelsd` `1024×1024` / `2048×1024` (`f64`) | 215.15 / 298.02 ms (`gesvd+gemv`) | **109.79 / 158.59 ms** | **117.32 / 172.17 ms** | **1.96× / 1.88×** |
+| `DenseLu` `n=8192` (`f64` / `f32→f64` IR) | 646.13 / 61.45 ms (`DSgesv`) | **602.34 ms** (`1.07×`) / **91.58 ms (6.58× IR)** | **613.13** / **99.44 ms (6.17× IR)** | **1.07×** (`f64`) |
+| `SparseLdlt` 3D `24³` (`f64` / `f32→f64` IR) | 10.58 ms (`cuDSS f64`) | 13.54 / **6.56 ms (2.06× IR)** | 20.39 / **10.49 ms** | **1.61×** vs `cuDSS f64` |
 
 ## C / C++ Bindings (`libresparse-capi`)
 

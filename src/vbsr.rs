@@ -24,7 +24,6 @@
 
 use core::marker::PhantomData;
 use core::mem::size_of;
-use std::collections::BTreeMap;
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -33,7 +32,7 @@ use crate::dense::DenseMatrix;
 use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
 use crate::traits::LinearOperator;
-use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
+use crate::types::{CsrMatrix, DeviceVec, MAX_GRID_BLOCKS, launch_config_1d};
 
 // ============================================================================
 // GPU Kernels — VBSR SpMV (NoTrans & Trans)
@@ -141,20 +140,191 @@ fn vbsr_spmv_trans_kernel<F: Float + CubeElement>(
     }
 }
 
+/// Group-parallel deterministic VBSR SpMV (`NoTrans`): `y = alpha * A * x + beta * y`.
+///
+/// Uses `group_size` (32 or 64) threads per scalar row inside a 256-thread workgroup (`256 / group_size`
+/// consecutive scalar rows per workgroup), saturating GPU SMs on wide block matrices while sharing
+/// `block_meta`, `x`, and `values` cache lines across the scalar rows of each block row in L1.
+/// Uses 5 storage buffers, 2 KB SMEM, and zero float atomics.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn vbsr_spmv_notrans_warp_kernel<F: Float + CubeElement>(
+    row_meta: &Array<u32>,
+    block_meta: &Array<u32>,
+    values: &Array<F>,
+    x: &Array<F>,
+    y: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    nrows_u32: u32,
+    #[comptime] group_size: usize,
+) {
+    let nrows = nrows_u32 as usize;
+    let tid = UNIT_POS_X as usize;
+    let rows_per_cube = comptime!(256usize / group_size);
+    let local_row = tid / group_size;
+    let lane = tid % group_size;
+
+    let mut s_acc = SharedMemory::<F>::new(256usize);
+    let mut block_row_base = (CUBE_POS_X as usize) * rows_per_cube;
+    let grid_stride = (CUBE_COUNT_X as usize) * rows_per_cube;
+
+    while block_row_base < nrows {
+        let r = block_row_base + local_row;
+        let mut acc = F::new(0.0);
+        if r < nrows {
+            let rm = r * 3usize;
+            let ptr_start = row_meta[rm] as usize;
+            let ptr_end = row_meta[rm + 1usize] as usize;
+            let local_r = row_meta[rm + 2usize] as usize;
+
+            let mut b = ptr_start + lane;
+            while b < ptr_end {
+                let bm = b * 3usize;
+                let col_start = block_meta[bm] as usize;
+                let col_len = block_meta[bm + 1usize] as usize;
+                let val_off = block_meta[bm + 2usize] as usize + local_r * col_len;
+
+                if col_len == 3usize {
+                    acc += values[val_off] * x[col_start]
+                        + values[val_off + 1usize] * x[col_start + 1usize]
+                        + values[val_off + 2usize] * x[col_start + 2usize];
+                } else {
+                    let mut lc = 0usize;
+                    while lc < col_len {
+                        acc += values[val_off + lc] * x[col_start + lc];
+                        lc += 1usize;
+                    }
+                }
+                b += group_size;
+            }
+        }
+
+        s_acc[tid] = acc;
+        sync_cube();
+
+        #[unroll]
+        for step in 0..6usize {
+            let half = comptime!(group_size >> (step + 1));
+            if comptime!(half > 0) {
+                if lane < half {
+                    s_acc[tid] = s_acc[tid] + s_acc[tid + half];
+                }
+                sync_cube();
+            }
+        }
+
+        if lane == 0usize && r < nrows {
+            let total = s_acc[tid];
+            if beta == F::new(0.0) {
+                y[r] = alpha * total;
+            } else {
+                y[r] = alpha * total + beta * y[r];
+            }
+        }
+        sync_cube();
+
+        block_row_base += grid_stride;
+    }
+}
+
+/// Group-parallel deterministic VBSR SpMV (`Trans`): `y = alpha * A^T * x + beta * y`.
+///
+/// Mirrors [`vbsr_spmv_notrans_warp_kernel`] for tall block matrices where each column block touches
+/// many row blocks. Uses 5 storage buffers, 2 KB SMEM, and zero float atomics.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn vbsr_spmv_trans_warp_kernel<F: Float + CubeElement>(
+    col_meta: &Array<u32>,
+    t_block_meta: &Array<u32>,
+    values: &Array<F>,
+    x: &Array<F>,
+    y: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    ncols_u32: u32,
+    #[comptime] group_size: usize,
+) {
+    let ncols = ncols_u32 as usize;
+    let tid = UNIT_POS_X as usize;
+    let cols_per_cube = comptime!(256usize / group_size);
+    let local_col = tid / group_size;
+    let lane = tid % group_size;
+
+    let mut s_acc = SharedMemory::<F>::new(256usize);
+    let mut block_col_base = (CUBE_POS_X as usize) * cols_per_cube;
+    let grid_stride = (CUBE_COUNT_X as usize) * cols_per_cube;
+
+    while block_col_base < ncols {
+        let c = block_col_base + local_col;
+        let mut acc = F::new(0.0);
+        if c < ncols {
+            let cm = c * 3usize;
+            let ptr_start = col_meta[cm] as usize;
+            let ptr_end = col_meta[cm + 1usize] as usize;
+            let local_c = col_meta[cm + 2usize] as usize;
+
+            let mut tb = ptr_start + lane;
+            while tb < ptr_end {
+                let tm = tb * 4usize;
+                let row_start = t_block_meta[tm] as usize;
+                let row_len = t_block_meta[tm + 1usize] as usize;
+                let col_len = t_block_meta[tm + 2usize] as usize;
+                let val_off = t_block_meta[tm + 3usize] as usize + local_c;
+
+                let mut lr = 0usize;
+                while lr < row_len {
+                    acc += values[val_off + lr * col_len] * x[row_start + lr];
+                    lr += 1usize;
+                }
+                tb += group_size;
+            }
+        }
+
+        s_acc[tid] = acc;
+        sync_cube();
+
+        #[unroll]
+        for step in 0..6usize {
+            let half = comptime!(group_size >> (step + 1));
+            if comptime!(half > 0) {
+                if lane < half {
+                    s_acc[tid] = s_acc[tid] + s_acc[tid + half];
+                }
+                sync_cube();
+            }
+        }
+
+        if lane == 0usize && c < ncols {
+            let total = s_acc[tid];
+            if beta == F::new(0.0) {
+                y[c] = alpha * total;
+            } else {
+                y[c] = alpha * total + beta * y[c];
+            }
+        }
+        sync_cube();
+
+        block_col_base += grid_stride;
+    }
+}
+
 // ============================================================================
 // GPU Kernels — Schur Complement Elimination
 // ============================================================================
 
 /// Parallel variable-size diagonal block Cholesky: `C_k = L_k L_k^T` (lower triangular, row-major).
 ///
-/// 1 thread per diagonal block `k`. Writes `status[k] = 0` on success, `1` if non-SPD.
-/// Uses 4 storage buffers (`c_meta`, `c_in`, `l_c`, `status`).
+/// 1 thread per diagonal block `k`. Writes `status[k] = 0` on success, `1` if non-SPD (and sets
+/// `any_fail[0] = 1` so the host only reads a 4-byte flag on the happy path).
+/// Uses 5 storage buffers (`c_meta`, `c_in`, `l_c`, `status`, `any_fail`).
 #[cube(launch_unchecked)]
 fn schur_potrf_c_kernel<F: Float + CubeElement>(
     c_meta: &Array<u32>,
     c_in: &Array<F>,
     l_c: &mut Array<F>,
     status: &mut Array<u32>,
+    any_fail: &mut Array<u32>,
     num_blocks_u32: u32,
 ) {
     let num_blocks = num_blocks_u32 as usize;
@@ -197,6 +367,9 @@ fn schur_potrf_c_kernel<F: Float + CubeElement>(
             i += 1usize;
         }
         status[k] = fail;
+        if fail != 0u32 {
+            any_fail[0usize] = 1u32;
+        }
         k += stride;
     }
 }
@@ -354,10 +527,16 @@ fn schur_assemble_dense_kernel<F: Float + CubeElement>(
             let ri = y_i_off + lr * c_dim;
             let rj = y_j_off + lc * c_dim;
 
-            let mut p = 0usize;
-            while p < c_dim {
-                acc += y_vals[ri + p] * y_vals[rj + p];
-                p += 1usize;
+            if c_dim == 3usize {
+                acc += y_vals[ri] * y_vals[rj]
+                    + y_vals[ri + 1usize] * y_vals[rj + 1usize]
+                    + y_vals[ri + 2usize] * y_vals[rj + 2usize];
+            } else {
+                let mut p = 0usize;
+                while p < c_dim {
+                    acc += y_vals[ri + p] * y_vals[rj + p];
+                    p += 1usize;
+                }
             }
             t += 1usize;
         }
@@ -431,10 +610,16 @@ fn schur_assemble_csr_kernel<F: Float + CubeElement>(
             let ri = y_i_off + lr * c_dim;
             let rj = y_j_off + lc * c_dim;
 
-            let mut p = 0usize;
-            while p < c_dim {
-                acc += y_vals[ri + p] * y_vals[rj + p];
-                p += 1usize;
+            if c_dim == 3usize {
+                acc += y_vals[ri] * y_vals[rj]
+                    + y_vals[ri + 1usize] * y_vals[rj + 1usize]
+                    + y_vals[ri + 2usize] * y_vals[rj + 2usize];
+            } else {
+                let mut p = 0usize;
+                while p < c_dim {
+                    acc += y_vals[ri + p] * y_vals[rj + p];
+                    p += 1usize;
+                }
             }
             t += 1usize;
         }
@@ -887,7 +1072,6 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
         let val_arg = unsafe {
             ArrayArg::from_raw_parts(vals_handle.clone(), self.nnz_values.max(1))
         };
-        let (cc, cd) = launch_config_1d(expected_y);
         match trans {
             Transpose::NoTrans => {
                 let row_meta_arg =
@@ -895,20 +1079,48 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
                 let blk_meta_arg = unsafe {
                     ArrayArg::from_raw_parts(self.block_meta.clone(), (self.nnzb * 3).max(1))
                 };
-                unsafe {
-                    vbsr_spmv_notrans_kernel::launch_unchecked::<F, R>(
-                        client,
-                        cc,
-                        cd,
-                        row_meta_arg,
-                        blk_meta_arg,
-                        val_arg,
-                        x.as_array_arg(),
-                        y.as_array_arg(),
-                        alpha,
-                        beta,
-                        self.nrows as u32,
-                    );
+                let avg_bpr = self.nnzb / self.row_block_sizes.len().max(1);
+                if (self.nrows < 16384 && avg_bpr >= 8) || avg_bpr >= 64 {
+                    let group_size: usize = if avg_bpr >= 64 && self.nrows <= 4096 {
+                        64
+                    } else {
+                        32
+                    };
+                    let rows_per_cube = 256 / group_size;
+                    let blocks = self.nrows.div_ceil(rows_per_cube).min(MAX_GRID_BLOCKS as usize) as u32;
+                    unsafe {
+                        vbsr_spmv_notrans_warp_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(blocks.max(1), 1, 1),
+                            CubeDim::new_1d(256),
+                            row_meta_arg,
+                            blk_meta_arg,
+                            val_arg,
+                            x.as_array_arg(),
+                            y.as_array_arg(),
+                            alpha,
+                            beta,
+                            self.nrows as u32,
+                            group_size,
+                        );
+                    }
+                } else {
+                    let (cc, cd) = launch_config_1d(expected_y);
+                    unsafe {
+                        vbsr_spmv_notrans_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc,
+                            cd,
+                            row_meta_arg,
+                            blk_meta_arg,
+                            val_arg,
+                            x.as_array_arg(),
+                            y.as_array_arg(),
+                            alpha,
+                            beta,
+                            self.nrows as u32,
+                        );
+                    }
                 }
             }
             Transpose::Trans => {
@@ -917,20 +1129,48 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
                 let t_blk_arg = unsafe {
                     ArrayArg::from_raw_parts(self.t_block_meta.clone(), (self.nnzb * 4).max(1))
                 };
-                unsafe {
-                    vbsr_spmv_trans_kernel::launch_unchecked::<F, R>(
-                        client,
-                        cc,
-                        cd,
-                        col_meta_arg,
-                        t_blk_arg,
-                        val_arg,
-                        x.as_array_arg(),
-                        y.as_array_arg(),
-                        alpha,
-                        beta,
-                        self.ncols as u32,
-                    );
+                let avg_bpc = self.nnzb / self.col_block_sizes.len().max(1);
+                if (self.ncols < 16384 && avg_bpc >= 8) || avg_bpc >= 64 {
+                    let group_size: usize = if avg_bpc >= 64 && self.ncols <= 4096 {
+                        64
+                    } else {
+                        32
+                    };
+                    let cols_per_cube = 256 / group_size;
+                    let blocks = self.ncols.div_ceil(cols_per_cube).min(MAX_GRID_BLOCKS as usize) as u32;
+                    unsafe {
+                        vbsr_spmv_trans_warp_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(blocks.max(1), 1, 1),
+                            CubeDim::new_1d(256),
+                            col_meta_arg,
+                            t_blk_arg,
+                            val_arg,
+                            x.as_array_arg(),
+                            y.as_array_arg(),
+                            alpha,
+                            beta,
+                            self.ncols as u32,
+                            group_size,
+                        );
+                    }
+                } else {
+                    let (cc, cd) = launch_config_1d(expected_y);
+                    unsafe {
+                        vbsr_spmv_trans_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc,
+                            cd,
+                            col_meta_arg,
+                            t_blk_arg,
+                            val_arg,
+                            x.as_array_arg(),
+                            y.as_array_arg(),
+                            alpha,
+                            beta,
+                            self.ncols as u32,
+                        );
+                    }
                 }
             }
         }
@@ -1126,33 +1366,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         }
         let y_num_rows = y_row_meta_host.len() / 3;
 
-        // Build symbolic Schur block pattern: every co-observing pair (bi, bj) gets its exact list
-        // of landmark triples (y_ik_off, y_jk_off, c_dim).
-        type LandmarkTriple = (u32, u32, u32);
-        let mut pair_map: BTreeMap<(usize, usize), Vec<LandmarkTriple>> = BTreeMap::new();
+        // Build symbolic Schur block pattern via a single flat sorted buffer (preserving landmark
+        // order `k` via stable sort for bit-identical accumulation).
+        let total_pairs: usize = c_to_b.iter().map(|obs| obs.len() * obs.len()).sum();
+        let mut flat_contribs: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(total_pairs);
         for (k, obs) in c_to_b.iter().enumerate() {
             let c_dim = e.col_block_sizes[k] as u32;
             for &(bi, y_i_off) in obs {
+                let bi_u = bi as u32;
+                let yi_u = y_i_off as u32;
                 for &(bj, y_j_off) in obs {
-                    pair_map
-                        .entry((bi, bj))
-                        .or_default()
-                        .push((y_i_off as u32, y_j_off as u32, c_dim));
+                    flat_contribs.push((bi_u, bj as u32, yi_u, y_j_off as u32, c_dim));
                 }
             }
         }
+        flat_contribs.sort_by_key(|&(bi, bj, _, _, _)| (bi, bj));
 
-        let mut schur_blocks = Vec::with_capacity(pair_map.len());
-        let mut contrib_meta_host = Vec::new();
-        let mut dense_blk_meta_host = Vec::with_capacity(pair_map.len() * 4);
+        let mut schur_blocks = Vec::new();
+        let mut contrib_meta_host = Vec::with_capacity(flat_contribs.len() * 3);
+        let mut dense_blk_meta_host = Vec::new();
         let mut dense_entry_meta_host = Vec::new();
 
-        for (blk_idx, ((bi, bj), triples)) in pair_map.into_iter().enumerate() {
+        let mut idx = 0usize;
+        while idx < flat_contribs.len() {
+            let bi = flat_contribs[idx].0 as usize;
+            let bj = flat_contribs[idx].1 as usize;
+            let blk_idx = schur_blocks.len();
             let c_start = contrib_meta_host.len() / 3;
-            for (yi, yj, cd) in triples {
-                contrib_meta_host.push(yi);
-                contrib_meta_host.push(yj);
-                contrib_meta_host.push(cd);
+            while idx < flat_contribs.len()
+                && flat_contribs[idx].0 as usize == bi
+                && flat_contribs[idx].1 as usize == bj
+            {
+                contrib_meta_host.push(flat_contribs[idx].2);
+                contrib_meta_host.push(flat_contribs[idx].3);
+                contrib_meta_host.push(flat_contribs[idx].4);
+                idx += 1;
             }
             let c_end = contrib_meta_host.len() / 3;
             schur_blocks.push((bi, bj, c_start, c_end));
@@ -1258,7 +1506,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
             });
         }
 
-        // 1. Parallel variable-size Cholesky on all C_k blocks.
+        // 1. Parallel variable-size Cholesky on all C_k blocks (4-byte any_fail flag avoids
+        //    reading back num_c_blocks * 4 bytes on the happy path).
+        let any_fail = client.create_from_slice(u32::as_bytes(&[0u32]));
         let (cc_c, cd_c) = launch_config_1d(self.num_c_blocks);
         let c_meta_arg =
             unsafe { ArrayArg::from_raw_parts(self.c_meta.clone(), self.num_c_blocks * 3) };
@@ -1266,6 +1516,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
             unsafe { ArrayArg::from_raw_parts(self.l_c.clone(), self.c_total_vals.max(1)) };
         let status_arg =
             unsafe { ArrayArg::from_raw_parts(self.c_status.clone(), self.num_c_blocks.max(1)) };
+        let any_fail_arg = unsafe { ArrayArg::from_raw_parts(any_fail.clone(), 1) };
         unsafe {
             schur_potrf_c_kernel::launch_unchecked::<F, R>(
                 client,
@@ -1275,22 +1526,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                 c_diag_blocks.as_array_arg(),
                 l_c_arg,
                 status_arg,
+                any_fail_arg,
                 self.num_c_blocks as u32,
             );
         }
 
-        // Verify SPD status of all C_k blocks.
-        let status_bytes = client
-            .read_one(self.c_status.clone())
-            .map_err(|err| LibreSparseError::DeviceError(format!("{err:?}")))?;
-        let status_slice = u32::from_bytes(&status_bytes);
-        for (k, &flag) in status_slice[..self.num_c_blocks].iter().enumerate() {
-            if flag != 0 {
-                return Err(LibreSparseError::NotPositiveDefinite { pivot: k + 1 });
-            }
-        }
-
-        // 2. Parallel row-wise triangular solve Y_{ik} = E_{ik} L_k^{-T}.
+        // 2. Pipeline parallel row-wise triangular solve Y_{ik} = E_{ik} L_k^{-T} immediately
+        //    behind Cholesky (safe even on non-SPD blocks because failed diagonals are set to 1.0).
         if self.y_num_rows > 0 {
             let (cc_y, cd_y) = launch_config_1d(self.y_num_rows);
             let y_meta_arg =
@@ -1314,6 +1556,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                     y_arg,
                     self.y_num_rows as u32,
                 );
+            }
+        }
+
+        // 3. Check 4-byte SPD status flag; only read back full c_status on error.
+        let any_bytes = client
+            .read_one(any_fail)
+            .map_err(|err| LibreSparseError::DeviceError(format!("{err:?}")))?;
+        if u32::from_bytes(&any_bytes)[0] != 0 {
+            let status_bytes = client
+                .read_one(self.c_status.clone())
+                .map_err(|err| LibreSparseError::DeviceError(format!("{err:?}")))?;
+            let status_slice = u32::from_bytes(&status_bytes);
+            for (k, &flag) in status_slice[..self.num_c_blocks].iter().enumerate() {
+                if flag != 0 {
+                    return Err(LibreSparseError::NotPositiveDefinite { pivot: k + 1 });
+                }
             }
         }
         Ok(())
