@@ -1126,6 +1126,7 @@ fn potrf_batched_cta_kernel<F: Float>(
     batch_u32: u32,
     grid_x_u32: u32,
     #[comptime] use_plane: bool,
+    #[comptime] is_f32: bool,
 ) {
     let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
     if bid >= batch_u32 as usize {
@@ -1141,6 +1142,7 @@ fn potrf_batched_cta_kernel<F: Float>(
         n_u32 as usize,
         ld_u32 as usize,
         use_plane,
+        is_f32,
     );
 }
 
@@ -1235,6 +1237,7 @@ pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
             );
         }
         let use_plane = plane_reduction_dim(client) == Some(POTRF_BLOCK_SIZE as u32);
+        let is_f32 = core::mem::size_of::<F>() == 4;
         let (cc, gx) = grid_2d_blocks(batch);
         unsafe {
             potrf_batched_cta_kernel::launch_unchecked::<F, R>(
@@ -1249,6 +1252,7 @@ pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
                 batch as u32,
                 gx,
                 use_plane,
+                is_f32,
             );
         }
     }

@@ -806,6 +806,15 @@ fn amalgamate_supernodes(
     let mut ncols = raw_ncols;
     let mut parent = raw_parent;
     let mut rows = raw_rows;
+    // Exact lower-triangular nonzeros per supernode (used to bound cumulative explicit-zero
+    // bloat across chained merges instead of only checking the last incremental step).
+    let mut true_nz: Vec<usize> = (0..num_raw)
+        .map(|s| {
+            let nc = ncols[s];
+            let nr = rows[s].len();
+            nc * nr - nc * (nc - 1) / 2
+        })
+        .collect();
 
     // Union-find / redirect so children of a merged supernode point to its new host.
     let mut host: Vec<usize> = (0..num_raw).collect();
@@ -842,11 +851,13 @@ fn amalgamate_supernodes(
         // pivots(s) ++ rows[p], with size ncols[s] + rows[p].len().
         let merged_rows_len = ncols[s] + rows[p].len();
         let extra_zeros = ncols[s] * (rows[p].len() - (rows[s].len() - ncols[s]));
-        let merged_entries = merged_cols * merged_rows_len;
+        let merged_lower = merged_cols * merged_rows_len - merged_cols * (merged_cols - 1) / 2;
+        let merged_true_nz = true_nz[s] + true_nz[p];
+        let cum_zeros = merged_lower.saturating_sub(merged_true_nz);
 
         let should_merge = extra_zeros <= config.max_amalg_zeros
             || merged_cols <= config.relax_cols
-            || (extra_zeros as f64) <= config.max_fill_ratio * (merged_entries as f64);
+            || (cum_zeros as f64) <= config.max_fill_ratio * (merged_lower as f64);
 
         if should_merge {
             // Merge s into p.
@@ -856,6 +867,7 @@ fn amalgamate_supernodes(
             rows[p] = new_rows;
             starts[p] = starts[s];
             ncols[p] = merged_cols;
+            true_nz[p] = merged_true_nz;
 
             alive[s] = false;
             rows[s].clear();

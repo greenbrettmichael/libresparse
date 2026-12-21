@@ -313,9 +313,18 @@ fn vbsr_spmv_trans_warp_kernel<F: Float + CubeElement>(
 // GPU Kernels — Schur Complement Elimination
 // ============================================================================
 
+/// Zero a 1-element `u32` device flag without allocating a host-uploaded buffer.
+#[cube(launch_unchecked)]
+fn zero_u32_scalar_kernel(flag: &mut Array<u32>) {
+    if ABSOLUTE_POS == 0 {
+        flag[0usize] = 0u32;
+    }
+}
+
 /// Parallel variable-size diagonal block Cholesky: `C_k = L_k L_k^T` (lower triangular, row-major).
 ///
-/// 1 thread per diagonal block `k`. Writes `status[k] = 0` on success, `1` if non-SPD (and sets
+/// 1 thread per diagonal block `k`. Includes a fully register-unrolled `dim == 3` fast path for
+/// 3D Bundle Adjustment landmarks. Writes `status[k] = 0` on success, `1` if non-SPD (and sets
 /// `any_fail[0] = 1` so the host only reads a 4-byte flag on the happy path).
 /// Uses 5 storage buffers (`c_meta`, `c_in`, `l_c`, `status`, `any_fail`).
 #[cube(launch_unchecked)]
@@ -338,33 +347,79 @@ fn schur_potrf_c_kernel<F: Float + CubeElement>(
         let dim = c_meta[cm + 2usize] as usize;
 
         let mut fail = 0u32;
-        let mut i = 0usize;
-        while i < dim {
-            let mut j = 0usize;
-            while j < dim {
-                if j > i {
-                    l_c[val_off + i * dim + j] = zero;
-                } else {
-                    let mut s = c_in[val_off + i * dim + j];
-                    let mut p = 0usize;
-                    while p < j {
-                        s -= l_c[val_off + i * dim + p] * l_c[val_off + j * dim + p];
-                        p += 1usize;
-                    }
-                    if i == j {
-                        if s <= zero {
-                            fail = 1u32;
-                            l_c[val_off + i * dim + i] = one;
-                        } else {
-                            l_c[val_off + i * dim + i] = F::sqrt(s);
-                        }
-                    } else {
-                        l_c[val_off + i * dim + j] = s / l_c[val_off + j * dim + j];
-                    }
-                }
-                j += 1usize;
+        if dim == 3usize {
+            let a00 = c_in[val_off];
+            let a10 = c_in[val_off + 3usize];
+            let a11 = c_in[val_off + 4usize];
+            let a20 = c_in[val_off + 6usize];
+            let a21 = c_in[val_off + 7usize];
+            let a22 = c_in[val_off + 8usize];
+
+            let mut l00 = one;
+            if a00 <= zero {
+                fail = 1u32;
+            } else {
+                l00 = F::sqrt(a00);
             }
-            i += 1usize;
+            let inv00 = one / l00;
+            let l10 = a10 * inv00;
+            let l20 = a20 * inv00;
+
+            let s11 = a11 - l10 * l10;
+            let mut l11 = one;
+            if s11 <= zero {
+                fail = 1u32;
+            } else {
+                l11 = F::sqrt(s11);
+            }
+            let l21 = (a21 - l20 * l10) / l11;
+
+            let s22 = a22 - l20 * l20 - l21 * l21;
+            let mut l22 = one;
+            if s22 <= zero {
+                fail = 1u32;
+            } else {
+                l22 = F::sqrt(s22);
+            }
+
+            l_c[val_off] = l00;
+            l_c[val_off + 1usize] = zero;
+            l_c[val_off + 2usize] = zero;
+            l_c[val_off + 3usize] = l10;
+            l_c[val_off + 4usize] = l11;
+            l_c[val_off + 5usize] = zero;
+            l_c[val_off + 6usize] = l20;
+            l_c[val_off + 7usize] = l21;
+            l_c[val_off + 8usize] = l22;
+        } else {
+            let mut i = 0usize;
+            while i < dim {
+                let mut j = 0usize;
+                while j < dim {
+                    if j > i {
+                        l_c[val_off + i * dim + j] = zero;
+                    } else {
+                        let mut s = c_in[val_off + i * dim + j];
+                        let mut p = 0usize;
+                        while p < j {
+                            s -= l_c[val_off + i * dim + p] * l_c[val_off + j * dim + p];
+                            p += 1usize;
+                        }
+                        if i == j {
+                            if s <= zero {
+                                fail = 1u32;
+                                l_c[val_off + i * dim + i] = one;
+                            } else {
+                                l_c[val_off + i * dim + i] = F::sqrt(s);
+                            }
+                        } else {
+                            l_c[val_off + i * dim + j] = s / l_c[val_off + j * dim + j];
+                        }
+                    }
+                    j += 1usize;
+                }
+                i += 1usize;
+            }
         }
         status[k] = fail;
         if fail != 0u32 {
@@ -376,11 +431,13 @@ fn schur_potrf_c_kernel<F: Float + CubeElement>(
 
 /// Parallel row-wise forward solve `Y_{ik} L_k^T = E_{ik}` (`L_k * Y_{ik}[r, :]^T = E_{ik}[r, :]^T`).
 ///
-/// 1 thread per row of every nonzero block in `E`. Uses 4 storage buffers (`y_row_meta`, `e_vals`,
-/// `l_c`, `y_vals`):
-/// - `y_row_meta[3 * idx + 0]` = `e_row_offset` (offset into `e_vals` / `y_vals`)
-/// - `y_row_meta[3 * idx + 1]` = `l_c_offset`
-/// - `y_row_meta[3 * idx + 2]` = `c_dim`
+/// 1 thread per scalar row of every nonzero block in `E` so adjacent lanes read/write consecutive
+/// `c_dim`-element rows with 100% cache-line utilization, with a fully register-unrolled
+/// `c_dim == 3` fast path for 3D Bundle Adjustment landmarks. Uses 4 storage buffers (`y_row_meta`,
+/// `e_vals`, `l_c`, `y_vals`):
+/// - `y_row_meta[3 * r + 0]` = `e_row_offset`
+/// - `y_row_meta[3 * r + 1]` = `l_c_offset`
+/// - `y_row_meta[3 * r + 2]` = `c_dim`
 #[cube(launch_unchecked)]
 fn schur_trsm_y_kernel<F: Float + CubeElement>(
     y_row_meta: &Array<u32>,
@@ -390,26 +447,38 @@ fn schur_trsm_y_kernel<F: Float + CubeElement>(
     num_rows_u32: u32,
 ) {
     let num_rows = num_rows_u32 as usize;
-    let mut idx = ABSOLUTE_POS;
+    let mut r = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    while idx < num_rows {
-        let rm = idx * 3usize;
+    while r < num_rows {
+        let rm = r * 3usize;
         let row_off = y_row_meta[rm] as usize;
         let lc_off = y_row_meta[rm + 1usize] as usize;
-        let dim = y_row_meta[rm + 2usize] as usize;
+        let c_dim = y_row_meta[rm + 2usize] as usize;
 
-        let mut i = 0usize;
-        while i < dim {
-            let mut s = e_vals[row_off + i];
-            let mut p = 0usize;
-            while p < i {
-                s -= l_c[lc_off + i * dim + p] * y_vals[row_off + p];
-                p += 1usize;
+        if c_dim == 3usize {
+            let y0 = e_vals[row_off] / l_c[lc_off];
+            let y1 = (e_vals[row_off + 1usize] - l_c[lc_off + 3usize] * y0) / l_c[lc_off + 4usize];
+            let y2 = (e_vals[row_off + 2usize]
+                - l_c[lc_off + 6usize] * y0
+                - l_c[lc_off + 7usize] * y1)
+                / l_c[lc_off + 8usize];
+            y_vals[row_off] = y0;
+            y_vals[row_off + 1usize] = y1;
+            y_vals[row_off + 2usize] = y2;
+        } else {
+            let mut i = 0usize;
+            while i < c_dim {
+                let mut s = e_vals[row_off + i];
+                let mut p = 0usize;
+                while p < i {
+                    s -= l_c[lc_off + i * c_dim + p] * y_vals[row_off + p];
+                    p += 1usize;
+                }
+                y_vals[row_off + i] = s / l_c[lc_off + i * c_dim + i];
+                i += 1usize;
             }
-            y_vals[row_off + i] = s / l_c[lc_off + i * dim + i];
-            i += 1usize;
         }
-        idx += stride;
+        r += stride;
     }
 }
 
@@ -432,16 +501,28 @@ fn schur_solve_z_kernel<F: Float + CubeElement>(
         let vec_off = c_meta[cm + 1usize] as usize;
         let dim = c_meta[cm + 2usize] as usize;
 
-        let mut i = 0usize;
-        while i < dim {
-            let mut s = g_c[vec_off + i];
-            let mut p = 0usize;
-            while p < i {
-                s -= l_c[val_off + i * dim + p] * z_c[vec_off + p];
-                p += 1usize;
+        if dim == 3usize {
+            let z0 = g_c[vec_off] / l_c[val_off];
+            let z1 = (g_c[vec_off + 1usize] - l_c[val_off + 3usize] * z0) / l_c[val_off + 4usize];
+            let z2 = (g_c[vec_off + 2usize]
+                - l_c[val_off + 6usize] * z0
+                - l_c[val_off + 7usize] * z1)
+                / l_c[val_off + 8usize];
+            z_c[vec_off] = z0;
+            z_c[vec_off + 1usize] = z1;
+            z_c[vec_off + 2usize] = z2;
+        } else {
+            let mut i = 0usize;
+            while i < dim {
+                let mut s = g_c[vec_off + i];
+                let mut p = 0usize;
+                while p < i {
+                    s -= l_c[val_off + i * dim + p] * z_c[vec_off + p];
+                    p += 1usize;
+                }
+                z_c[vec_off + i] = s / l_c[val_off + i * dim + i];
+                i += 1usize;
             }
-            z_c[vec_off + i] = s / l_c[val_off + i * dim + i];
-            i += 1usize;
         }
         k += stride;
     }
@@ -467,46 +548,66 @@ fn schur_backsub_kernel<F: Float + CubeElement>(
         let vec_off = c_meta[cm + 1usize] as usize;
         let dim = c_meta[cm + 2usize] as usize;
 
-        let mut step = 0usize;
-        while step < dim {
-            let i = dim - 1usize - step;
-            let mut s = z_c[vec_off + i] - u_c[vec_off + i];
-            let mut p = i + 1usize;
-            while p < dim {
-                // L_k^T[i, p] = L_k[p, i]
-                s -= l_c[val_off + p * dim + i] * dx_c[vec_off + p];
-                p += 1usize;
+        if dim == 3usize {
+            let x2 = (z_c[vec_off + 2usize] - u_c[vec_off + 2usize]) / l_c[val_off + 8usize];
+            let x1 = (z_c[vec_off + 1usize]
+                - u_c[vec_off + 1usize]
+                - l_c[val_off + 7usize] * x2)
+                / l_c[val_off + 4usize];
+            let x0 = (z_c[vec_off]
+                - u_c[vec_off]
+                - l_c[val_off + 3usize] * x1
+                - l_c[val_off + 6usize] * x2)
+                / l_c[val_off];
+            dx_c[vec_off] = x0;
+            dx_c[vec_off + 1usize] = x1;
+            dx_c[vec_off + 2usize] = x2;
+        } else {
+            let mut step = 0usize;
+            while step < dim {
+                let i = dim - 1usize - step;
+                let mut s = z_c[vec_off + i] - u_c[vec_off + i];
+                let mut p = i + 1usize;
+                while p < dim {
+                    // L_k^T[i, p] = L_k[p, i]
+                    s -= l_c[val_off + p * dim + i] * dx_c[vec_off + p];
+                    p += 1usize;
+                }
+                dx_c[vec_off + i] = s / l_c[val_off + i * dim + i];
+                step += 1usize;
             }
-            dx_c[vec_off + i] = s / l_c[val_off + i * dim + i];
-            step += 1usize;
         }
         k += stride;
     }
 }
 
-/// Threads per CTA in the cooperative SMEM-tiled block Schur assembly kernels (2 warps = 64).
-/// Covers blocks with `rb * cb <= 128` (up to `11x11`, including all 6/9-DOF BA camera blocks)
-/// using at most 2 register accumulators per thread (`acc0`, `acc1`) for high SM occupancy.
-const SCHUR_TILE_THREADS: u32 = 64;
-/// Maximum scalar elements (`rb * cb`) in a block eligible for the cooperative SMEM-tiled path.
-const SCHUR_TILE_MAX_ELEMS: usize = 128;
-/// Maximum uniform landmark block dimension (`c_dim`) eligible for the cooperative SMEM-tiled path.
+/// Threads per CTA in the Split-K `3x3` register-tiled block Schur assembly kernels (`4` warps).
+/// Partitions the `128` threads dynamically into `k_slices = 128 / (ceil(rb/3) * ceil(cb/3))`
+/// parallel contribution slices (`32` for `6x6`, `21` for `6x9`, `14` for `9x9`, `8` for `12x12`),
+/// achieving `98.4%-100%` thread utilization and `3x` SMEM register reuse (`6` loads -> `9` FMAs).
+const SCHUR_TILE_THREADS: u32 = 128;
+/// Maximum scalar block row/col dimension eligible for the Split-K `3x3` register-tiled path.
+const SCHUR_TILE_MAX_DIM: usize = 12;
+/// Maximum uniform landmark block dimension (`c_dim`) eligible for the Split-K tiled path.
 const SCHUR_TILE_MAX_CDIM: usize = 4;
-/// Elements in each SMEM tile buffer (`512` elements = `4 KB` f32 / `8 KB` f64 for `s_yi` + `s_yj`).
-/// Dynamically holds `512 / max(rb, cb) / c_dim` contributions per tile (`18` for `9x3`, `28` for `6x3`).
-const SCHUR_TILE_SMEM: usize = 512;
+/// Elements in each half of the unified SMEM staging/reduction buffer (`2 * 768 = 1536` elements =
+/// `6.14 KB` f32 / `12.29 KB` f64, safely `< 16 KB` on WebGPU/WGSL and guaranteed to hold all
+/// `k_slices * rb * cb <= 1152` partial accumulators in a single reduction pass).
+const SCHUR_TILE_SMEM: usize = 768;
 
-/// Cooperative 1-CTA-per-Schur-block SMEM-tiled symmetric assembly of `-Y Y^T` into a column-major
-/// dense matrix `S` for all lower-triangular blocks `(bi >= bj)` with `rb * cb <= 128` and uniform
-/// `c_dim <= 4`. Off-diagonal blocks (`bi > bj`) compute the dot products once and mirror writes
-/// to both `(r, c)` and `(c, r)`; diagonal blocks (`bi == bj`) skip loading `s_yj`.
+/// Cooperative 1-CTA-per-Schur-block Split-K `3x3` register-tiled symmetric assembly of `-Y Y^T`
+/// into a column-major dense matrix `S` for all lower-triangular blocks `(bi >= bj)` with
+/// `rb, cb <= 12` and uniform `c_dim <= 4`.
 ///
-/// Uses 4 storage buffers (`tiled_blk_meta`, `contrib_meta`, `y_vals`, `s_dense`) and <= 8.2 KB SMEM:
-/// - `tiled_blk_meta[7 * b + 0..7]` = `[c_start, c_end, row_start, col_start, rb, cb, c_dim]`
+/// Uses 4 storage buffers (`tiled_blk_meta`, `tiled_contrib_meta`, `y_vals`, `s_dense`) and
+/// `<= 12.3 KB` SMEM:
+/// - `tiled_blk_meta[7 * b + 0..7]` = `[tc_start, tc_end, row_start, col_start, rb, cb, c_dim]`
+/// - `tiled_contrib_meta[2 * t + 0..2]` = `[y_ik_off, y_jk_off]`
 #[cube(launch_unchecked)]
+#[allow(clippy::manual_div_ceil)]
 fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
     tiled_blk_meta: &Array<u32>,
-    contrib_meta: &Array<u32>,
+    tiled_contrib_meta: &Array<u32>,
     y_vals: &Array<F>,
     s_dense: &mut Array<F>,
     ld_u32: u32,
@@ -517,8 +618,9 @@ fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
     let num_blocks = num_blocks_u32 as usize;
     let grid_stride = CUBE_COUNT_X as usize;
 
-    let mut s_yi = SharedMemory::<F>::new(SCHUR_TILE_SMEM);
-    let mut s_yj = SharedMemory::<F>::new(SCHUR_TILE_SMEM);
+    // Unified SMEM buffer: [0..768) = s_yi, [768..1536) = s_yj during K-loop; reused as
+    // [ks * (rb*cb) + r*cb + c] during final deterministic K-slice reduction.
+    let mut s_buf = SharedMemory::<F>::new(2usize * SCHUR_TILE_SMEM);
 
     let mut b = CUBE_POS_X as usize;
     while b < num_blocks {
@@ -532,43 +634,59 @@ fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
         let c_dim = tiled_blk_meta[bm + 6usize] as usize;
         let is_diag = row_start == col_start;
 
-        let num_e = rb * cb;
-        let active0 = tid < num_e;
-        let mut lr0 = 0usize;
-        let mut lc0 = 0usize;
-        if active0 {
-            lr0 = tid / cb;
-            lc0 = tid - lr0 * cb;
-        }
-        let tid1 = tid + 64usize;
-        let active1 = tid1 < num_e;
-        let mut lr1 = 0usize;
-        let mut lc1 = 0usize;
-        if active1 {
-            lr1 = tid1 / cb;
-            lc1 = tid1 - lr1 * cb;
-        }
+        let tr = (rb + 2usize) / 3usize;
+        let tc = (cb + 2usize) / 3usize;
+        let n_sub = tr * tc;
+        let k_slices = 128usize / n_sub;
+        let ks = tid / n_sub;
+        let sub = tid - ks * n_sub;
+        let active_ks = ks < k_slices;
 
-        let mut acc0 = F::new(0.0);
-        let mut acc1 = F::new(0.0);
+        let sr = sub / tc;
+        let sc = sub - sr * tc;
+        let r0 = sr * 3usize;
+        let c0 = sc * 3usize;
+        let r1_ok = r0 + 1usize < rb;
+        let r2_ok = r0 + 2usize < rb;
+        let c1_ok = c0 + 1usize < cb;
+        let c2_ok = c0 + 2usize < cb;
+        let r1 = if r1_ok { r0 + 1usize } else { r0 };
+        let r2 = if r2_ok { r0 + 2usize } else { r0 };
+        let c1 = if c1_ok { c0 + 1usize } else { c0 };
+        let c2 = if c2_ok { c0 + 2usize } else { c0 };
+
+        let mut a00 = F::new(0.0);
+        let mut a01 = F::new(0.0);
+        let mut a02 = F::new(0.0);
+        let mut a10 = F::new(0.0);
+        let mut a11 = F::new(0.0);
+        let mut a12 = F::new(0.0);
+        let mut a20 = F::new(0.0);
+        let mut a21 = F::new(0.0);
+        let mut a22 = F::new(0.0);
+
         let stride_i = rb * c_dim;
         let stride_j = cb * c_dim;
         let mut max_stride = stride_i;
         if stride_j > max_stride {
             max_stride = stride_j;
         }
-        let tile_t = SCHUR_TILE_SMEM / max_stride;
+        let max_tile_t = SCHUR_TILE_SMEM / max_stride;
+        let tile_t = if max_tile_t >= k_slices {
+            (max_tile_t / k_slices) * k_slices
+        } else {
+            max_tile_t
+        };
 
-        // Precompute division-free incremental stepping for the 64-thread cooperative SMEM loads.
         let init_ti = tid / stride_i;
         let init_ei = tid - init_ti * stride_i;
-        let step_ti = 64usize / stride_i;
-        let step_ei = 64usize - step_ti * stride_i;
+        let step_ti = 128usize / stride_i;
+        let step_ei = 128usize - step_ti * stride_i;
 
         let init_tj = tid / stride_j;
         let init_ej = tid - init_tj * stride_j;
-        let step_tj = 64usize / stride_j;
-        let step_ej = 64usize - step_tj * stride_j;
+        let step_tj = 128usize / stride_j;
+        let step_ej = 128usize - step_tj * stride_j;
 
         let mut t_base = c_start;
         while t_base < c_end {
@@ -583,9 +701,9 @@ fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
             let mut t_loc_i = init_ti;
             let mut elem_i = init_ei;
             while idx_i < total_i {
-                let off_i = contrib_meta[(t_base + t_loc_i) * 3usize] as usize;
-                s_yi[idx_i] = y_vals[off_i + elem_i];
-                idx_i += 64usize;
+                let off_i = tiled_contrib_meta[(t_base + t_loc_i) * 2usize] as usize;
+                s_buf[idx_i] = y_vals[off_i + elem_i];
+                idx_i += 128usize;
                 t_loc_i += step_ti;
                 elem_i += step_ei;
                 if elem_i >= stride_i {
@@ -599,9 +717,9 @@ fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
                 let mut t_loc_j = init_tj;
                 let mut elem_j = init_ej;
                 while idx_j < total_j {
-                    let off_j = contrib_meta[(t_base + t_loc_j) * 3usize + 1usize] as usize;
-                    s_yj[idx_j] = y_vals[off_j + elem_j];
-                    idx_j += 64usize;
+                    let off_j = tiled_contrib_meta[(t_base + t_loc_j) * 2usize + 1usize] as usize;
+                    s_buf[SCHUR_TILE_SMEM + idx_j] = y_vals[off_j + elem_j];
+                    idx_j += 128usize;
                     t_loc_j += step_tj;
                     elem_j += step_ej;
                     if elem_j >= stride_j {
@@ -612,110 +730,74 @@ fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
             }
             sync_cube();
 
-            if c_dim == 3usize {
-                if active0 {
-                    let mut ri = lr0 * 3usize;
-                    let mut rj = lc0 * 3usize;
-                    let mut t_loc = 0usize;
-                    if is_diag {
-                        while t_loc < count {
-                            acc0 += s_yi[ri] * s_yi[rj]
-                                + s_yi[ri + 1usize] * s_yi[rj + 1usize]
-                                + s_yi[ri + 2usize] * s_yi[rj + 2usize];
-                            ri += stride_i;
-                            rj += stride_i;
-                            t_loc += 1usize;
-                        }
-                    } else {
-                        while t_loc < count {
-                            acc0 += s_yi[ri] * s_yj[rj]
-                                + s_yi[ri + 1usize] * s_yj[rj + 1usize]
-                                + s_yi[ri + 2usize] * s_yj[rj + 2usize];
-                            ri += stride_i;
-                            rj += stride_j;
-                            t_loc += 1usize;
-                        }
-                    }
+            if active_ks {
+                let mut j_smem_off = 0usize;
+                let mut j_stride = stride_i;
+                if !is_diag {
+                    j_smem_off = SCHUR_TILE_SMEM;
+                    j_stride = stride_j;
                 }
-                if active1 {
-                    let mut ri = lr1 * 3usize;
-                    let mut rj = lc1 * 3usize;
-                    let mut t_loc = 0usize;
-                    if is_diag {
-                        while t_loc < count {
-                            acc1 += s_yi[ri] * s_yi[rj]
-                                + s_yi[ri + 1usize] * s_yi[rj + 1usize]
-                                + s_yi[ri + 2usize] * s_yi[rj + 2usize];
-                            ri += stride_i;
-                            rj += stride_i;
-                            t_loc += 1usize;
+                let mut t_loc = ks;
+                if c_dim == 3usize {
+                    let ri0_off = r0 * 3usize;
+                    let ri1_off = r1 * 3usize;
+                    let ri2_off = r2 * 3usize;
+                    let cj0_off = c0 * 3usize;
+                    let cj1_off = c1 * 3usize;
+                    let cj2_off = c2 * 3usize;
+                    while t_loc < count {
+                        let bi = t_loc * stride_i;
+                        let bj = j_smem_off + t_loc * j_stride;
+                        #[unroll]
+                        for p in 0..3usize {
+                            let yi0 = s_buf[bi + ri0_off + p];
+                            let yi1 = s_buf[bi + ri1_off + p];
+                            let yi2 = s_buf[bi + ri2_off + p];
+                            let yj0 = s_buf[bj + cj0_off + p];
+                            let yj1 = s_buf[bj + cj1_off + p];
+                            let yj2 = s_buf[bj + cj2_off + p];
+                            a00 += yi0 * yj0;
+                            a01 += yi0 * yj1;
+                            a02 += yi0 * yj2;
+                            a10 += yi1 * yj0;
+                            a11 += yi1 * yj1;
+                            a12 += yi1 * yj2;
+                            a20 += yi2 * yj0;
+                            a21 += yi2 * yj1;
+                            a22 += yi2 * yj2;
                         }
-                    } else {
-                        while t_loc < count {
-                            acc1 += s_yi[ri] * s_yj[rj]
-                                + s_yi[ri + 1usize] * s_yj[rj + 1usize]
-                                + s_yi[ri + 2usize] * s_yj[rj + 2usize];
-                            ri += stride_i;
-                            rj += stride_j;
-                            t_loc += 1usize;
-                        }
+                        t_loc += k_slices;
                     }
-                }
-            } else {
-                if active0 {
-                    let mut ri = lr0 * c_dim;
-                    let mut rj = lc0 * c_dim;
-                    let mut t_loc = 0usize;
-                    if is_diag {
-                        while t_loc < count {
-                            let mut p = 0usize;
-                            while p < c_dim {
-                                acc0 += s_yi[ri + p] * s_yi[rj + p];
-                                p += 1usize;
-                            }
-                            ri += stride_i;
-                            rj += stride_i;
-                            t_loc += 1usize;
+                } else {
+                    let ri0_off = r0 * c_dim;
+                    let ri1_off = r1 * c_dim;
+                    let ri2_off = r2 * c_dim;
+                    let cj0_off = c0 * c_dim;
+                    let cj1_off = c1 * c_dim;
+                    let cj2_off = c2 * c_dim;
+                    while t_loc < count {
+                        let bi = t_loc * stride_i;
+                        let bj = j_smem_off + t_loc * j_stride;
+                        let mut p = 0usize;
+                        while p < c_dim {
+                            let yi0 = s_buf[bi + ri0_off + p];
+                            let yi1 = s_buf[bi + ri1_off + p];
+                            let yi2 = s_buf[bi + ri2_off + p];
+                            let yj0 = s_buf[bj + cj0_off + p];
+                            let yj1 = s_buf[bj + cj1_off + p];
+                            let yj2 = s_buf[bj + cj2_off + p];
+                            a00 += yi0 * yj0;
+                            a01 += yi0 * yj1;
+                            a02 += yi0 * yj2;
+                            a10 += yi1 * yj0;
+                            a11 += yi1 * yj1;
+                            a12 += yi1 * yj2;
+                            a20 += yi2 * yj0;
+                            a21 += yi2 * yj1;
+                            a22 += yi2 * yj2;
+                            p += 1usize;
                         }
-                    } else {
-                        while t_loc < count {
-                            let mut p = 0usize;
-                            while p < c_dim {
-                                acc0 += s_yi[ri + p] * s_yj[rj + p];
-                                p += 1usize;
-                            }
-                            ri += stride_i;
-                            rj += stride_j;
-                            t_loc += 1usize;
-                        }
-                    }
-                }
-                if active1 {
-                    let mut ri = lr1 * c_dim;
-                    let mut rj = lc1 * c_dim;
-                    let mut t_loc = 0usize;
-                    if is_diag {
-                        while t_loc < count {
-                            let mut p = 0usize;
-                            while p < c_dim {
-                                acc1 += s_yi[ri + p] * s_yi[rj + p];
-                                p += 1usize;
-                            }
-                            ri += stride_i;
-                            rj += stride_i;
-                            t_loc += 1usize;
-                        }
-                    } else {
-                        while t_loc < count {
-                            let mut p = 0usize;
-                            while p < c_dim {
-                                acc1 += s_yi[ri + p] * s_yj[rj + p];
-                                p += 1usize;
-                            }
-                            ri += stride_i;
-                            rj += stride_j;
-                            t_loc += 1usize;
-                        }
+                        t_loc += k_slices;
                     }
                 }
             }
@@ -724,22 +806,58 @@ fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
             t_base += count;
         }
 
-        if active0 {
-            let r = row_start + lr0;
-            let c = col_start + lc0;
-            s_dense[r + c * ld] -= acc0;
-            if !is_diag {
-                s_dense[c + r * ld] -= acc0;
+        // Deterministic single-pass K-slice reduction inside s_buf.
+        let num_e = rb * cb;
+        if active_ks {
+            let slice_base = ks * num_e;
+            s_buf[slice_base + r0 * cb + c0] = a00;
+            if c1_ok {
+                s_buf[slice_base + r0 * cb + c1] = a01;
+            }
+            if c2_ok {
+                s_buf[slice_base + r0 * cb + c2] = a02;
+            }
+            if r1_ok {
+                s_buf[slice_base + r1 * cb + c0] = a10;
+                if c1_ok {
+                    s_buf[slice_base + r1 * cb + c1] = a11;
+                }
+                if c2_ok {
+                    s_buf[slice_base + r1 * cb + c2] = a12;
+                }
+            }
+            if r2_ok {
+                s_buf[slice_base + r2 * cb + c0] = a20;
+                if c1_ok {
+                    s_buf[slice_base + r2 * cb + c1] = a21;
+                }
+                if c2_ok {
+                    s_buf[slice_base + r2 * cb + c2] = a22;
+                }
             }
         }
-        if active1 {
-            let r = row_start + lr1;
-            let c = col_start + lc1;
-            s_dense[r + c * ld] -= acc1;
-            if !is_diag {
-                s_dense[c + r * ld] -= acc1;
+        sync_cube();
+
+        let mut e = tid;
+        while e < num_e {
+            let mut total = F::new(0.0);
+            let mut ks_i = 0usize;
+            while ks_i < k_slices {
+                total += s_buf[ks_i * num_e + e];
+                ks_i += 1usize;
             }
+            let lr = e / cb;
+            let lc = e - lr * cb;
+            let r = row_start + lr;
+            let c = col_start + lc;
+            s_dense[r + c * ld] -= total;
+            if !is_diag {
+                s_dense[c + r * ld] -= total;
+            }
+            e += 128usize;
         }
+        sync_cube();
+
         b += grid_stride;
     }
 }
@@ -838,21 +956,23 @@ fn schur_init_csr_from_b_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Cooperative 1-CTA-per-Schur-block SMEM-tiled symmetric CSR assembly for all lower-triangular
-/// blocks `(bi >= bj)` with `rb, cb <= 16` and uniform `c_dim <= 4`.
+/// Cooperative 1-CTA-per-Schur-block Split-K `3x3` register-tiled symmetric CSR assembly for all
+/// lower-triangular blocks `(bi >= bj)` with `rb, cb <= 12` and uniform `c_dim <= 4`.
 ///
-/// Uses 5 storage buffers (`tiled_blk_meta`, `csr_row_bases`, `contrib_meta`, `y_vals`, `s_vals`)
-/// and <= 8.3 KB SMEM:
-/// - `tiled_blk_meta[7 * b + 0..7]` = `[c_start, c_end, rb, cb, c_dim, lo_base_off, up_base_off]`
+/// Uses 5 storage buffers (`tiled_blk_meta`, `csr_row_bases`, `tiled_contrib_meta`, `y_vals`,
+/// `s_vals`) and `<= 12.3 KB` SMEM:
+/// - `tiled_blk_meta[7 * b + 0..7]` = `[tc_start, tc_end, rb, cb, c_dim, lo_base_off, up_base_off]`
 ///   (`up_base_off == 0xFFFF_FFFF` iff `bi == bj`)
+/// - `tiled_contrib_meta[2 * t + 0..2]` = `[y_ik_off, y_jk_off]`
 /// - Since columns `c0..c0+cb` are strictly contiguous in each sorted CSR row `r0 + lr`,
 ///   `csr_row_bases[lo_base_off + lr] + lc` gives the exact CSR index of `(r0 + lr, c0 + lc)`,
 ///   and `csr_row_bases[up_base_off + lc] + lr` gives the exact mirror index `(c0 + lc, r0 + lr)`.
 #[cube(launch_unchecked)]
+#[allow(clippy::manual_div_ceil)]
 fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
     tiled_blk_meta: &Array<u32>,
     csr_row_bases: &Array<u32>,
-    contrib_meta: &Array<u32>,
+    tiled_contrib_meta: &Array<u32>,
     y_vals: &Array<F>,
     s_vals: &mut Array<F>,
     num_blocks_u32: u32,
@@ -862,8 +982,9 @@ fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
     let grid_stride = CUBE_COUNT_X as usize;
     let sentinel = 0xFFFF_FFFFu32;
 
-    let mut s_yi = SharedMemory::<F>::new(SCHUR_TILE_SMEM);
-    let mut s_yj = SharedMemory::<F>::new(SCHUR_TILE_SMEM);
+    // Unified SMEM buffer: [0..768) = s_yi, [768..1536) = s_yj during K-loop; reused as
+    // [ks * (rb*cb) + r*cb + c] during final deterministic K-slice reduction.
+    let mut s_buf = SharedMemory::<F>::new(2usize * SCHUR_TILE_SMEM);
 
     let mut b = CUBE_POS_X as usize;
     while b < num_blocks {
@@ -878,43 +999,60 @@ fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
         let is_diag = up_base_raw == sentinel;
         let up_base_off = up_base_raw as usize;
 
-        let num_e = rb * cb;
-        let active0 = tid < num_e;
-        let mut lr0 = 0usize;
-        let mut lc0 = 0usize;
-        if active0 {
-            lr0 = tid / cb;
-            lc0 = tid - lr0 * cb;
-        }
-        let tid1 = tid + 64usize;
-        let active1 = tid1 < num_e;
-        let mut lr1 = 0usize;
-        let mut lc1 = 0usize;
-        if active1 {
-            lr1 = tid1 / cb;
-            lc1 = tid1 - lr1 * cb;
-        }
+        let tr = (rb + 2usize) / 3usize;
+        let tc = (cb + 2usize) / 3usize;
+        let n_sub = tr * tc;
+        let k_slices = 128usize / n_sub;
+        let ks = tid / n_sub;
+        let sub = tid - ks * n_sub;
+        let active_ks = ks < k_slices;
 
-        let mut acc0 = F::new(0.0);
-        let mut acc1 = F::new(0.0);
+        let sr = sub / tc;
+        let sc = sub - sr * tc;
+        let r0 = sr * 3usize;
+        let c0 = sc * 3usize;
+        let r1_ok = r0 + 1usize < rb;
+        let r2_ok = r0 + 2usize < rb;
+        let c1_ok = c0 + 1usize < cb;
+        let c2_ok = c0 + 2usize < cb;
+        let r1 = if r1_ok { r0 + 1usize } else { r0 };
+        let r2 = if r2_ok { r0 + 2usize } else { r0 };
+        let c1 = if c1_ok { c0 + 1usize } else { c0 };
+        let c2 = if c2_ok { c0 + 2usize } else { c0 };
+
+        let mut a00 = F::new(0.0);
+        let mut a01 = F::new(0.0);
+        let mut a02 = F::new(0.0);
+        let mut a10 = F::new(0.0);
+        let mut a11 = F::new(0.0);
+        let mut a12 = F::new(0.0);
+        let mut a20 = F::new(0.0);
+        let mut a21 = F::new(0.0);
+        let mut a22 = F::new(0.0);
+
         let stride_i = rb * c_dim;
         let stride_j = cb * c_dim;
         let mut max_stride = stride_i;
         if stride_j > max_stride {
             max_stride = stride_j;
         }
-        let tile_t = SCHUR_TILE_SMEM / max_stride;
+        let max_tile_t = SCHUR_TILE_SMEM / max_stride;
+        let tile_t = if max_tile_t >= k_slices {
+            (max_tile_t / k_slices) * k_slices
+        } else {
+            max_tile_t
+        };
 
-        // Precompute division-free incremental stepping for the 64-thread cooperative SMEM loads.
+        // Precompute division-free incremental stepping for the 128-thread cooperative SMEM loads.
         let init_ti = tid / stride_i;
         let init_ei = tid - init_ti * stride_i;
-        let step_ti = 64usize / stride_i;
-        let step_ei = 64usize - step_ti * stride_i;
+        let step_ti = 128usize / stride_i;
+        let step_ei = 128usize - step_ti * stride_i;
 
         let init_tj = tid / stride_j;
         let init_ej = tid - init_tj * stride_j;
-        let step_tj = 64usize / stride_j;
-        let step_ej = 64usize - step_tj * stride_j;
+        let step_tj = 128usize / stride_j;
+        let step_ej = 128usize - step_tj * stride_j;
 
         let mut t_base = c_start;
         while t_base < c_end {
@@ -929,9 +1067,9 @@ fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
             let mut t_loc_i = init_ti;
             let mut elem_i = init_ei;
             while idx_i < total_i {
-                let off_i = contrib_meta[(t_base + t_loc_i) * 3usize] as usize;
-                s_yi[idx_i] = y_vals[off_i + elem_i];
-                idx_i += 64usize;
+                let off_i = tiled_contrib_meta[(t_base + t_loc_i) * 2usize] as usize;
+                s_buf[idx_i] = y_vals[off_i + elem_i];
+                idx_i += 128usize;
                 t_loc_i += step_ti;
                 elem_i += step_ei;
                 if elem_i >= stride_i {
@@ -945,9 +1083,9 @@ fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
                 let mut t_loc_j = init_tj;
                 let mut elem_j = init_ej;
                 while idx_j < total_j {
-                    let off_j = contrib_meta[(t_base + t_loc_j) * 3usize + 1usize] as usize;
-                    s_yj[idx_j] = y_vals[off_j + elem_j];
-                    idx_j += 64usize;
+                    let off_j = tiled_contrib_meta[(t_base + t_loc_j) * 2usize + 1usize] as usize;
+                    s_buf[SCHUR_TILE_SMEM + idx_j] = y_vals[off_j + elem_j];
+                    idx_j += 128usize;
                     t_loc_j += step_tj;
                     elem_j += step_ej;
                     if elem_j >= stride_j {
@@ -958,110 +1096,74 @@ fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
             }
             sync_cube();
 
-            if c_dim == 3usize {
-                if active0 {
-                    let mut ri = lr0 * 3usize;
-                    let mut rj = lc0 * 3usize;
-                    let mut t_loc = 0usize;
-                    if is_diag {
-                        while t_loc < count {
-                            acc0 += s_yi[ri] * s_yi[rj]
-                                + s_yi[ri + 1usize] * s_yi[rj + 1usize]
-                                + s_yi[ri + 2usize] * s_yi[rj + 2usize];
-                            ri += stride_i;
-                            rj += stride_i;
-                            t_loc += 1usize;
-                        }
-                    } else {
-                        while t_loc < count {
-                            acc0 += s_yi[ri] * s_yj[rj]
-                                + s_yi[ri + 1usize] * s_yj[rj + 1usize]
-                                + s_yi[ri + 2usize] * s_yj[rj + 2usize];
-                            ri += stride_i;
-                            rj += stride_j;
-                            t_loc += 1usize;
-                        }
-                    }
+            if active_ks {
+                let mut j_smem_off = 0usize;
+                let mut j_stride = stride_i;
+                if !is_diag {
+                    j_smem_off = SCHUR_TILE_SMEM;
+                    j_stride = stride_j;
                 }
-                if active1 {
-                    let mut ri = lr1 * 3usize;
-                    let mut rj = lc1 * 3usize;
-                    let mut t_loc = 0usize;
-                    if is_diag {
-                        while t_loc < count {
-                            acc1 += s_yi[ri] * s_yi[rj]
-                                + s_yi[ri + 1usize] * s_yi[rj + 1usize]
-                                + s_yi[ri + 2usize] * s_yi[rj + 2usize];
-                            ri += stride_i;
-                            rj += stride_i;
-                            t_loc += 1usize;
+                let mut t_loc = ks;
+                if c_dim == 3usize {
+                    let ri0_off = r0 * 3usize;
+                    let ri1_off = r1 * 3usize;
+                    let ri2_off = r2 * 3usize;
+                    let cj0_off = c0 * 3usize;
+                    let cj1_off = c1 * 3usize;
+                    let cj2_off = c2 * 3usize;
+                    while t_loc < count {
+                        let bi = t_loc * stride_i;
+                        let bj = j_smem_off + t_loc * j_stride;
+                        #[unroll]
+                        for p in 0..3usize {
+                            let yi0 = s_buf[bi + ri0_off + p];
+                            let yi1 = s_buf[bi + ri1_off + p];
+                            let yi2 = s_buf[bi + ri2_off + p];
+                            let yj0 = s_buf[bj + cj0_off + p];
+                            let yj1 = s_buf[bj + cj1_off + p];
+                            let yj2 = s_buf[bj + cj2_off + p];
+                            a00 += yi0 * yj0;
+                            a01 += yi0 * yj1;
+                            a02 += yi0 * yj2;
+                            a10 += yi1 * yj0;
+                            a11 += yi1 * yj1;
+                            a12 += yi1 * yj2;
+                            a20 += yi2 * yj0;
+                            a21 += yi2 * yj1;
+                            a22 += yi2 * yj2;
                         }
-                    } else {
-                        while t_loc < count {
-                            acc1 += s_yi[ri] * s_yj[rj]
-                                + s_yi[ri + 1usize] * s_yj[rj + 1usize]
-                                + s_yi[ri + 2usize] * s_yj[rj + 2usize];
-                            ri += stride_i;
-                            rj += stride_j;
-                            t_loc += 1usize;
-                        }
+                        t_loc += k_slices;
                     }
-                }
-            } else {
-                if active0 {
-                    let mut ri = lr0 * c_dim;
-                    let mut rj = lc0 * c_dim;
-                    let mut t_loc = 0usize;
-                    if is_diag {
-                        while t_loc < count {
-                            let mut p = 0usize;
-                            while p < c_dim {
-                                acc0 += s_yi[ri + p] * s_yi[rj + p];
-                                p += 1usize;
-                            }
-                            ri += stride_i;
-                            rj += stride_i;
-                            t_loc += 1usize;
+                } else {
+                    let ri0_off = r0 * c_dim;
+                    let ri1_off = r1 * c_dim;
+                    let ri2_off = r2 * c_dim;
+                    let cj0_off = c0 * c_dim;
+                    let cj1_off = c1 * c_dim;
+                    let cj2_off = c2 * c_dim;
+                    while t_loc < count {
+                        let bi = t_loc * stride_i;
+                        let bj = j_smem_off + t_loc * j_stride;
+                        let mut p = 0usize;
+                        while p < c_dim {
+                            let yi0 = s_buf[bi + ri0_off + p];
+                            let yi1 = s_buf[bi + ri1_off + p];
+                            let yi2 = s_buf[bi + ri2_off + p];
+                            let yj0 = s_buf[bj + cj0_off + p];
+                            let yj1 = s_buf[bj + cj1_off + p];
+                            let yj2 = s_buf[bj + cj2_off + p];
+                            a00 += yi0 * yj0;
+                            a01 += yi0 * yj1;
+                            a02 += yi0 * yj2;
+                            a10 += yi1 * yj0;
+                            a11 += yi1 * yj1;
+                            a12 += yi1 * yj2;
+                            a20 += yi2 * yj0;
+                            a21 += yi2 * yj1;
+                            a22 += yi2 * yj2;
+                            p += 1usize;
                         }
-                    } else {
-                        while t_loc < count {
-                            let mut p = 0usize;
-                            while p < c_dim {
-                                acc0 += s_yi[ri + p] * s_yj[rj + p];
-                                p += 1usize;
-                            }
-                            ri += stride_i;
-                            rj += stride_j;
-                            t_loc += 1usize;
-                        }
-                    }
-                }
-                if active1 {
-                    let mut ri = lr1 * c_dim;
-                    let mut rj = lc1 * c_dim;
-                    let mut t_loc = 0usize;
-                    if is_diag {
-                        while t_loc < count {
-                            let mut p = 0usize;
-                            while p < c_dim {
-                                acc1 += s_yi[ri + p] * s_yi[rj + p];
-                                p += 1usize;
-                            }
-                            ri += stride_i;
-                            rj += stride_i;
-                            t_loc += 1usize;
-                        }
-                    } else {
-                        while t_loc < count {
-                            let mut p = 0usize;
-                            while p < c_dim {
-                                acc1 += s_yi[ri + p] * s_yj[rj + p];
-                                p += 1usize;
-                            }
-                            ri += stride_i;
-                            rj += stride_j;
-                            t_loc += 1usize;
-                        }
+                        t_loc += k_slices;
                     }
                 }
             }
@@ -1070,22 +1172,58 @@ fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
             t_base += count;
         }
 
-        if active0 {
-            let dst_lo = csr_row_bases[lo_base_off + lr0] as usize + lc0;
-            s_vals[dst_lo] -= acc0;
-            if !is_diag {
-                let dst_up = csr_row_bases[up_base_off + lc0] as usize + lr0;
-                s_vals[dst_up] -= acc0;
+        // Deterministic single-pass K-slice reduction inside s_buf.
+        let num_e = rb * cb;
+        if active_ks {
+            let slice_base = ks * num_e;
+            s_buf[slice_base + r0 * cb + c0] = a00;
+            if c1_ok {
+                s_buf[slice_base + r0 * cb + c1] = a01;
+            }
+            if c2_ok {
+                s_buf[slice_base + r0 * cb + c2] = a02;
+            }
+            if r1_ok {
+                s_buf[slice_base + r1 * cb + c0] = a10;
+                if c1_ok {
+                    s_buf[slice_base + r1 * cb + c1] = a11;
+                }
+                if c2_ok {
+                    s_buf[slice_base + r1 * cb + c2] = a12;
+                }
+            }
+            if r2_ok {
+                s_buf[slice_base + r2 * cb + c0] = a20;
+                if c1_ok {
+                    s_buf[slice_base + r2 * cb + c1] = a21;
+                }
+                if c2_ok {
+                    s_buf[slice_base + r2 * cb + c2] = a22;
+                }
             }
         }
-        if active1 {
-            let dst_lo = csr_row_bases[lo_base_off + lr1] as usize + lc1;
-            s_vals[dst_lo] -= acc1;
-            if !is_diag {
-                let dst_up = csr_row_bases[up_base_off + lc1] as usize + lr1;
-                s_vals[dst_up] -= acc1;
+        sync_cube();
+
+        let mut e = tid;
+        while e < num_e {
+            let mut total = F::new(0.0);
+            let mut ks_i = 0usize;
+            while ks_i < k_slices {
+                total += s_buf[ks_i * num_e + e];
+                ks_i += 1usize;
             }
+            let lr = e / cb;
+            let lc = e - lr * cb;
+            let dst_lo = csr_row_bases[lo_base_off + lr] as usize + lc;
+            s_vals[dst_lo] -= total;
+            if !is_diag {
+                let dst_up = csr_row_bases[up_base_off + lc] as usize + lr;
+                s_vals[dst_up] -= total;
+            }
+            e += 128usize;
         }
+        sync_cube();
+
         b += grid_stride;
     }
 }
@@ -1832,16 +1970,23 @@ pub struct BlockSchurEliminator<R: Runtime, F: Float + CubeElement> {
     // Persistent GPU scratch buffers (reused across all factorize/eliminate/solve calls):
     l_c: Handle,           // [c_total_vals]
     c_status: Handle,      // [num_c_blocks] u32
+    any_fail: Handle,      // [1] u32 (zeroed on device via zero_u32_scalar_kernel)
+    dummy_zero: Handle,    // [1] F (zero-alloc placeholder when b_csr is None)
     y_values: Handle,      // [e_nnz_values]
     z_c: DeviceVec<R, F>,  // [n_c] = L_C^{-1} g_C
     u_c: DeviceVec<R, F>,  // [n_c] scratch for Y^T * v
 
     // Precomputed lower-triangular symbolic Schur pattern (bi >= bj) for S = B - Y Y^T:
-    // Each entry: (bi, bj, contrib_start, contrib_end, uniform_c_dim_or_0)
+    // Each entry: (bi, bj, c_start, c_end, tile_cdim).
+    // When tile_cdim > 0, c_start..c_end indexes `tiled_contrib_meta` (2 u32s/entry);
+    // otherwise it indexes `contrib_meta` (3 u32s/entry).
     schur_blocks: Vec<(usize, usize, usize, usize, usize)>,
-    contrib_meta: Handle, // [y_ik_off, y_jk_off, c_dim] * num_contribs
+    tiled_contrib_meta: Handle, // [y_ik_off, y_jk_off] * num_tiled_contribs
+    num_tiled_contribs: usize,
+    contrib_meta: Handle, // [y_ik_off, y_jk_off, c_dim] * num_fallback_contribs
+    num_fallback_contribs: usize,
     // Cooperative SMEM-tiled dense schedule:
-    dense_tiled_blk_meta: Handle, // [c_start, c_end, row_start, col_start, rb, cb, c_dim] * N
+    dense_tiled_blk_meta: Handle, // [tc_start, tc_end, row_start, col_start, rb, cb, c_dim] * N
     num_dense_tiled_blocks: usize,
     // General symmetric fallback dense schedule:
     dense_entry_meta: Handle, // [blk_idx, lr, lc] * num_dense_fallback_entries
@@ -1923,7 +2068,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         flat_contribs.sort_by_key(|&(bi, bj, _, _, _)| (bi, bj));
 
         let mut schur_blocks = Vec::new();
-        let mut contrib_meta_host = Vec::with_capacity(flat_contribs.len() * 3);
+        let mut tiled_contrib_meta_host = Vec::with_capacity(flat_contribs.len() * 2);
+        let mut contrib_meta_host = Vec::new();
         let mut dense_tiled_blk_meta_host = Vec::new();
         let mut dense_blk_meta_host = Vec::new();
         let mut dense_entry_meta_host = Vec::new();
@@ -1932,7 +2078,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         while idx < flat_contribs.len() {
             let bi = flat_contribs[idx].0 as usize;
             let bj = flat_contribs[idx].1 as usize;
-            let c_start = contrib_meta_host.len() / 3;
+            let run_start = idx;
             let first_cdim = flat_contribs[idx].4 as usize;
             let mut uniform_cdim = if first_cdim <= SCHUR_TILE_MAX_CDIM {
                 first_cdim
@@ -1947,25 +2093,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                 if cd != uniform_cdim {
                     uniform_cdim = 0usize;
                 }
-                contrib_meta_host.push(flat_contribs[idx].2);
-                contrib_meta_host.push(flat_contribs[idx].3);
-                contrib_meta_host.push(flat_contribs[idx].4);
                 idx += 1;
             }
-            let c_end = contrib_meta_host.len() / 3;
+            let run_end = idx;
 
             let rb = e.row_block_sizes[bi];
             let cb = e.row_block_sizes[bj];
-            let can_tile = rb * cb <= SCHUR_TILE_MAX_ELEMS
+            let can_tile = rb <= SCHUR_TILE_MAX_DIM
+                && cb <= SCHUR_TILE_MAX_DIM
                 && uniform_cdim > 0
                 && rb * uniform_cdim <= SCHUR_TILE_SMEM
                 && cb * uniform_cdim <= SCHUR_TILE_SMEM;
-            let tile_cdim = if can_tile { uniform_cdim } else { 0usize };
-            schur_blocks.push((bi, bj, c_start, c_end, tile_cdim));
 
             let row_start = e.row_block_offsets[bi] as u32;
             let col_start = e.row_block_offsets[bj] as u32;
             if can_tile {
+                let c_start = tiled_contrib_meta_host.len() / 2;
+                for &(_, _, yi_off, yj_off, _) in &flat_contribs[run_start..run_end] {
+                    tiled_contrib_meta_host.push(yi_off);
+                    tiled_contrib_meta_host.push(yj_off);
+                }
+                let c_end = tiled_contrib_meta_host.len() / 2;
+                schur_blocks.push((bi, bj, c_start, c_end, uniform_cdim));
+
                 dense_tiled_blk_meta_host.push(c_start as u32);
                 dense_tiled_blk_meta_host.push(c_end as u32);
                 dense_tiled_blk_meta_host.push(row_start);
@@ -1974,6 +2124,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                 dense_tiled_blk_meta_host.push(cb as u32);
                 dense_tiled_blk_meta_host.push(uniform_cdim as u32);
             } else {
+                let c_start = contrib_meta_host.len() / 3;
+                for &(_, _, yi_off, yj_off, c_dim) in &flat_contribs[run_start..run_end] {
+                    contrib_meta_host.push(yi_off);
+                    contrib_meta_host.push(yj_off);
+                    contrib_meta_host.push(c_dim);
+                }
+                let c_end = contrib_meta_host.len() / 3;
+                schur_blocks.push((bi, bj, c_start, c_end, 0usize));
+
                 let fb_blk_idx = dense_blk_meta_host.len() / 4;
                 dense_blk_meta_host.push(c_start as u32);
                 dense_blk_meta_host.push(c_end as u32);
@@ -1988,12 +2147,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                 }
             }
         }
+        let num_tiled_contribs = tiled_contrib_meta_host.len() / 2;
+        let num_fallback_contribs = contrib_meta_host.len() / 3;
         let num_dense_tiled_blocks = dense_tiled_blk_meta_host.len() / 7;
         let num_dense_fallback_blocks = dense_blk_meta_host.len() / 4;
         let num_dense_fallback_entries = dense_entry_meta_host.len() / 3;
 
         let l_c = client.empty(c_total_vals.max(1) * size_of::<F>());
         let c_status = client.create_from_slice(u32::as_bytes(&vec![0u32; num_c_blocks.max(1)]));
+        let any_fail = client.create_from_slice(u32::as_bytes(&[0u32]));
+        let dummy_zero = client.create_from_slice(F::as_bytes(&[F::new(0.0)]));
         let y_values = client.empty(e.nnz_values.max(1) * size_of::<F>());
 
         Ok(Self {
@@ -2010,11 +2173,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
             y_row_meta: upload_u32(client, &y_row_meta_host),
             l_c,
             c_status,
+            any_fail,
+            dummy_zero,
             y_values,
             z_c: DeviceVec::zeros(client, n_c),
             u_c: DeviceVec::zeros(client, n_c),
             schur_blocks,
+            tiled_contrib_meta: upload_u32(client, &tiled_contrib_meta_host),
+            num_tiled_contribs,
             contrib_meta: upload_u32(client, &contrib_meta_host),
+            num_fallback_contribs,
             dense_tiled_blk_meta: upload_u32(client, &dense_tiled_blk_meta_host),
             num_dense_tiled_blocks,
             dense_entry_meta: upload_u32(client, &dense_entry_meta_host),
@@ -2077,9 +2245,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
             });
         }
 
-        // 1. Parallel variable-size Cholesky on all C_k blocks (4-byte any_fail flag avoids
-        //    reading back num_c_blocks * 4 bytes on the happy path).
-        let any_fail = client.create_from_slice(u32::as_bytes(&[0u32]));
+        // 1. Reset persistent 4-byte any_fail flag on device (zero GPU allocation) and run
+        //    parallel variable-size Cholesky on all C_k blocks.
+        let any_fail_arg = unsafe { ArrayArg::from_raw_parts(self.any_fail.clone(), 1) };
+        unsafe {
+            zero_u32_scalar_kernel::launch_unchecked::<R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(1),
+                any_fail_arg,
+            );
+        }
         let (cc_c, cd_c) = launch_config_1d(self.num_c_blocks);
         let c_meta_arg =
             unsafe { ArrayArg::from_raw_parts(self.c_meta.clone(), self.num_c_blocks * 3) };
@@ -2087,7 +2263,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
             unsafe { ArrayArg::from_raw_parts(self.l_c.clone(), self.c_total_vals.max(1)) };
         let status_arg =
             unsafe { ArrayArg::from_raw_parts(self.c_status.clone(), self.num_c_blocks.max(1)) };
-        let any_fail_arg = unsafe { ArrayArg::from_raw_parts(any_fail.clone(), 1) };
+        let any_fail_arg = unsafe { ArrayArg::from_raw_parts(self.any_fail.clone(), 1) };
         unsafe {
             schur_potrf_c_kernel::launch_unchecked::<F, R>(
                 client,
@@ -2132,7 +2308,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
 
         // 3. Check 4-byte SPD status flag; only read back full c_status on error.
         let any_bytes = client
-            .read_one(any_fail)
+            .read_one(self.any_fail.clone())
             .map_err(|err| LibreSparseError::DeviceError(format!("{err:?}")))?;
         if u32::from_bytes(&any_bytes)[0] != 0 {
             let status_bytes = client
@@ -2257,7 +2433,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                 )
             };
             let contrib_arg = unsafe {
-                ArrayArg::from_raw_parts(self.contrib_meta.clone(), self.num_contrib_u32())
+                ArrayArg::from_raw_parts(
+                    self.tiled_contrib_meta.clone(),
+                    self.num_tiled_contrib_u32(),
+                )
             };
             let y_arg =
                 unsafe { ArrayArg::from_raw_parts(self.y_values.clone(), self.e_nnz_values.max(1)) };
@@ -2290,7 +2469,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                 )
             };
             let contrib_arg = unsafe {
-                ArrayArg::from_raw_parts(self.contrib_meta.clone(), self.num_contrib_u32())
+                ArrayArg::from_raw_parts(
+                    self.contrib_meta.clone(),
+                    self.num_fallback_contrib_u32(),
+                )
             };
             let y_arg =
                 unsafe { ArrayArg::from_raw_parts(self.y_values.clone(), self.e_nnz_values.max(1)) };
@@ -2313,12 +2495,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
     }
 
     #[inline]
-    fn num_contrib_u32(&self) -> usize {
-        self.schur_blocks
-            .last()
-            .map(|&(_, _, _, end, _)| end * 3)
-            .unwrap_or(1)
-            .max(1)
+    fn num_tiled_contrib_u32(&self) -> usize {
+        (self.num_tiled_contribs * 2).max(1)
+    }
+
+    #[inline]
+    fn num_fallback_contrib_u32(&self) -> usize {
+        (self.num_fallback_contribs * 3).max(1)
     }
 
     /// Precompute the exact CSR sparsity pattern and conflict-free GPU scatter maps for
@@ -2538,12 +2721,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         if plan.nnz_s > 0 {
             let (cc, cd) = launch_config_1d(plan.nnz_s);
             let map_arg = unsafe { ArrayArg::from_raw_parts(plan.s_from_b_map.clone(), plan.nnz_s) };
-            let dummy_b: Handle;
             let b_arg = if let Some(b) = b_csr {
                 b.values_arg()
             } else {
-                dummy_b = client.create_from_slice(F::as_bytes(&[F::new(0.0)]));
-                unsafe { ArrayArg::from_raw_parts(dummy_b, 1) }
+                unsafe { ArrayArg::from_raw_parts(self.dummy_zero.clone(), 1) }
             };
             unsafe {
                 schur_init_csr_from_b_kernel::launch_unchecked::<F, R>(
@@ -2558,7 +2739,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
             }
         }
 
-        // 2a. Cooperative SMEM-tiled symmetric assembly for all eligible Schur blocks.
+        // 2a. Cooperative Split-K 3x3 register-tiled symmetric assembly for eligible Schur blocks.
         if plan.num_tiled_blocks > 0 {
             let blocks = (plan.num_tiled_blocks as u32).min(65_535);
             let tiled_arg = unsafe {
@@ -2571,7 +2752,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                 )
             };
             let contrib_arg = unsafe {
-                ArrayArg::from_raw_parts(self.contrib_meta.clone(), self.num_contrib_u32())
+                ArrayArg::from_raw_parts(
+                    self.tiled_contrib_meta.clone(),
+                    self.num_tiled_contrib_u32(),
+                )
             };
             let y_arg = unsafe {
                 ArrayArg::from_raw_parts(self.y_values.clone(), self.e_nnz_values.max(1))
@@ -2601,7 +2785,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
                 ArrayArg::from_raw_parts(plan.blk_meta.clone(), plan.num_fallback_blocks * 2)
             };
             let contrib_arg = unsafe {
-                ArrayArg::from_raw_parts(self.contrib_meta.clone(), self.num_contrib_u32())
+                ArrayArg::from_raw_parts(
+                    self.contrib_meta.clone(),
+                    self.num_fallback_contrib_u32(),
+                )
             };
             let y_arg = unsafe {
                 ArrayArg::from_raw_parts(self.y_values.clone(), self.e_nnz_values.max(1))

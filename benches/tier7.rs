@@ -1192,7 +1192,9 @@ fn main() {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
         let client = CudaRuntime::client(&CudaDevice::new(0));
         run_tier7_benchmarks::<CudaRuntime, f64>(&client, "CUDA");
+        client.memory_cleanup();
         run_tier7_benchmarks::<CudaRuntime, f32>(&client, "CUDA");
+        client.memory_cleanup();
         run_mixed_precision_benchmarks::<CudaRuntime>(&client, "CUDA");
     }
 
@@ -1201,7 +1203,9 @@ fn main() {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
         let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
         run_tier7_benchmarks::<WgpuRuntime, f64>(&client, "WGPU-SPIRV");
+        client.memory_cleanup();
         run_tier7_benchmarks::<WgpuRuntime, f32>(&client, "WGPU-SPIRV");
+        client.memory_cleanup();
         run_mixed_precision_benchmarks::<WgpuRuntime>(&client, "WGPU-SPIRV");
     }
 

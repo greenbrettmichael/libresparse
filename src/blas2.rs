@@ -896,6 +896,541 @@ fn trsv_fused_panel_kernel<F: Float>(
     }
 }
 
+/// 128-bit vectorized (`Vector<F, N>`, `4x f32` or `2x f64`) warp-accelerated fused triangular
+/// block solve for aligned panels (`a_offset`, `lda`, `n` multiples of `N`).
+///
+/// Compared to scalar `trsv_fused_panel_kernel`:
+/// - `NoTrans` intra-panel updates load `Vector<F, N>` rows per column (`N`x fewer LDG and SMEM
+///   `sx` reads).
+/// - `Trans` intra-panel updates process 4 columns simultaneously per warp with `Vector<F, N>`
+///   loads, reusing `sx[r..r+N]` in registers across 4 columns (`4x` lower SMEM pressure and
+///   `4x` higher memory-level parallelism).
+#[cube(launch_unchecked)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::collapsible_if,
+    clippy::manual_div_ceil
+)]
+fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
+    a: &Array<Vector<F, N>>,
+    x: &mut Array<F>,
+    a_offset_v: u32,
+    x_offset: u32,
+    n_u32: u32,
+    lda_v: u32,
+    #[comptime] max_block: usize,
+    #[comptime] block_size: usize,
+    #[comptime] num_warps: usize,
+    #[comptime] is_lower: bool,
+    #[comptime] is_trans: bool,
+    #[comptime] is_unit: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
+    let n = n_u32 as usize;
+    let n_v = n / N::value();
+    let ldv = lda_v as usize;
+    let a_off_v = a_offset_v as usize;
+    let x_off = x_offset as usize;
+    let zero_v = Vector::<F, N>::new(F::new(0.0));
+
+    let mut sx = SharedMemory::<F>::new(max_block);
+    let mut sa = SharedMemory::<F>::new(TRSV_PANEL * TRSV_SMEM_STRIDE);
+
+    let mut idx = tid;
+    while idx < n {
+        sx[idx] = x[x_off + idx];
+        idx += block_size;
+    }
+    sync_cube();
+
+    if comptime!(is_lower) {
+        let mut c0 = 0usize;
+        while c0 < n {
+            let rem = n - c0;
+            let mut jb = rem;
+            if jb > TRSV_PANEL {
+                jb = TRSV_PANEL;
+            }
+            let c0_v = c0 / N::value();
+            let jb_v = jb / N::value();
+
+            // U^T * x = b: 2- or 4-column vectorized warp updates against sx[0..c0] using all warps.
+            if comptime!(is_trans) {
+                if c0_v > 0 {
+                    let jb_rem_start = if comptime!(num_warps >= 16) {
+                        let jb2 = jb - (jb & 1usize);
+                        let mut k = warp_id * 2;
+                        while k < jb2 {
+                            let col0 = c0 + k;
+                            let b0 = a_off_v + col0 * ldv;
+                            let b1 = b0 + ldv;
+                            let mut acc0 = zero_v;
+                            let mut acc1 = zero_v;
+                            let mut rv = lane;
+                            while rv < c0_v {
+                                let r0 = rv * N::value();
+                                let mut xv = Vector::<F, N>::empty();
+                                #[unroll]
+                                for i in 0..N::value() {
+                                    xv[i] = sx[r0 + i];
+                                }
+                                acc0 += a[b0 + rv] * xv;
+                                acc1 += a[b1 + rv] * xv;
+                                rv += 32;
+                            }
+                            let mut s0 = F::new(0.0);
+                            let mut s1 = F::new(0.0);
+                            #[unroll]
+                            for i in 0..N::value() {
+                                s0 += acc0[i];
+                                s1 += acc1[i];
+                            }
+                            let d0 = plane_sum(s0);
+                            let d1 = plane_sum(s1);
+                            if lane == 0 {
+                                sx[col0] -= d0;
+                                sx[col0 + 1] -= d1;
+                            }
+                            k += num_warps * 2;
+                        }
+                        jb2
+                    } else {
+                        let jb4 = jb - (jb & 3usize);
+                        let mut k = warp_id * 4;
+                        while k < jb4 {
+                            let col0 = c0 + k;
+                            let b0 = a_off_v + col0 * ldv;
+                            let b1 = b0 + ldv;
+                            let b2 = b1 + ldv;
+                            let b3 = b2 + ldv;
+                            let mut acc0 = zero_v;
+                            let mut acc1 = zero_v;
+                            let mut acc2 = zero_v;
+                            let mut acc3 = zero_v;
+                            let mut rv = lane;
+                            while rv < c0_v {
+                                let r0 = rv * N::value();
+                                let mut xv = Vector::<F, N>::empty();
+                                #[unroll]
+                                for i in 0..N::value() {
+                                    xv[i] = sx[r0 + i];
+                                }
+                                acc0 += a[b0 + rv] * xv;
+                                acc1 += a[b1 + rv] * xv;
+                                acc2 += a[b2 + rv] * xv;
+                                acc3 += a[b3 + rv] * xv;
+                                rv += 32;
+                            }
+                            let mut s0 = F::new(0.0);
+                            let mut s1 = F::new(0.0);
+                            let mut s2 = F::new(0.0);
+                            let mut s3 = F::new(0.0);
+                            #[unroll]
+                            for i in 0..N::value() {
+                                s0 += acc0[i];
+                                s1 += acc1[i];
+                                s2 += acc2[i];
+                                s3 += acc3[i];
+                            }
+                            let d0 = plane_sum(s0);
+                            let d1 = plane_sum(s1);
+                            let d2 = plane_sum(s2);
+                            let d3 = plane_sum(s3);
+                            if lane == 0 {
+                                sx[col0] -= d0;
+                                sx[col0 + 1] -= d1;
+                                sx[col0 + 2] -= d2;
+                                sx[col0 + 3] -= d3;
+                            }
+                            k += num_warps * 4;
+                        }
+                        jb4
+                    };
+                    let mut kr = jb_rem_start + warp_id;
+                    while kr < jb {
+                        let col = c0 + kr;
+                        let col_base = a_off_v + col * ldv;
+                        let mut acc = zero_v;
+                        let mut rv = lane;
+                        while rv < c0_v {
+                            let r0 = rv * N::value();
+                            let mut xv = Vector::<F, N>::empty();
+                            #[unroll]
+                            for i in 0..N::value() {
+                                xv[i] = sx[r0 + i];
+                            }
+                            acc += a[col_base + rv] * xv;
+                            rv += 32;
+                        }
+                        let mut s = F::new(0.0);
+                        #[unroll]
+                        for i in 0..N::value() {
+                            s += acc[i];
+                        }
+                        let dot = plane_sum(s);
+                        if lane == 0 {
+                            sx[col] -= dot;
+                        }
+                        kr += num_warps;
+                    }
+                    sync_cube();
+                }
+            }
+
+            // Cooperatively load jb x jb diagonal block via Vector<F, N>.
+            if lane < jb_v {
+                let r_off = lane * N::value();
+                if comptime!(!is_trans) {
+                    let mut c = warp_id;
+                    while c < jb {
+                        let v = a[a_off_v + (c0_v + lane) + (c0 + c) * ldv];
+                        let dst = c * TRSV_SMEM_STRIDE + r_off;
+                        #[unroll]
+                        for i in 0..N::value() {
+                            sa[dst + i] = v[i];
+                        }
+                        c += num_warps;
+                    }
+                } else {
+                    let mut r = warp_id;
+                    while r < jb {
+                        let v = a[a_off_v + (c0_v + lane) + (c0 + r) * ldv];
+                        #[unroll]
+                        for i in 0..N::value() {
+                            sa[(r_off + i) * TRSV_SMEM_STRIDE + r] = v[i];
+                        }
+                        r += num_warps;
+                    }
+                }
+            }
+            sync_cube();
+
+            // Warp 0 register-resident diagonal solve.
+            if warp_id == 0 {
+                let mut xi = if lane < jb {
+                    sx[c0 + lane]
+                } else {
+                    F::new(0.0)
+                };
+                let inv_d = if comptime!(!is_unit) {
+                    if lane < jb {
+                        let d = sa[lane * TRSV_SMEM_STRIDE + lane];
+                        if d != F::new(0.0) {
+                            F::new(1.0) / d
+                        } else {
+                            F::new(0.0)
+                        }
+                    } else {
+                        F::new(1.0)
+                    }
+                } else {
+                    F::new(1.0)
+                };
+                let mut k = 0usize;
+                while k < jb {
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            xi *= inv_d;
+                        }
+                    }
+                    let xk = plane_shuffle(xi, k as u32);
+                    if lane > k && lane < jb {
+                        xi -= sa[k * TRSV_SMEM_STRIDE + lane] * xk;
+                    }
+                    k += 1;
+                }
+                if lane < jb {
+                    sx[c0 + lane] = xi;
+                }
+            }
+            sync_cube();
+
+            // L * x = b: 128-bit vectorized trailing row update (N rows/thread).
+            if comptime!(!is_trans) {
+                let mut rv = c0_v + jb_v + tid;
+                while rv < n_v {
+                    let r0 = rv * N::value();
+                    let mut acc = Vector::<F, N>::empty();
+                    #[unroll]
+                    for i in 0..N::value() {
+                        acc[i] = sx[r0 + i];
+                    }
+                    let base_v = a_off_v + rv + c0 * ldv;
+                    if jb == TRSV_PANEL {
+                        #[unroll]
+                        for k in 0..TRSV_PANEL {
+                            acc -= a[base_v + k * ldv] * Vector::<F, N>::new(sx[c0 + k]);
+                        }
+                    } else {
+                        let mut k = 0usize;
+                        while k < jb {
+                            acc -= a[base_v + k * ldv] * Vector::<F, N>::new(sx[c0 + k]);
+                            k += 1;
+                        }
+                    }
+                    #[unroll]
+                    for i in 0..N::value() {
+                        sx[r0 + i] = acc[i];
+                    }
+                    rv += block_size;
+                }
+                sync_cube();
+            }
+
+            c0 += jb;
+        }
+    } else {
+        let num_panels = (n + TRSV_PANEL - 1) / TRSV_PANEL;
+        let mut p_step = 0usize;
+        while p_step < num_panels {
+            let p = num_panels - 1 - p_step;
+            let c0 = p * TRSV_PANEL;
+            let rem = n - c0;
+            let mut jb = rem;
+            if jb > TRSV_PANEL {
+                jb = TRSV_PANEL;
+            }
+            let c0_v = c0 / N::value();
+            let jb_v = jb / N::value();
+
+            // L^T * x = b: 2- or 4-column vectorized warp updates against sx[c0+jb..n] using all warps.
+            if comptime!(is_trans) {
+                if c0_v + jb_v < n_v {
+                    let rv_start = c0_v + jb_v;
+                    let jb_rem_start = if comptime!(num_warps >= 16) {
+                        let jb2 = jb - (jb & 1usize);
+                        let mut k = warp_id * 2;
+                        while k < jb2 {
+                            let col0 = c0 + k;
+                            let b0 = a_off_v + col0 * ldv;
+                            let b1 = b0 + ldv;
+                            let mut acc0 = zero_v;
+                            let mut acc1 = zero_v;
+                            let mut rv = rv_start + lane;
+                            while rv < n_v {
+                                let r0 = rv * N::value();
+                                let mut xv = Vector::<F, N>::empty();
+                                #[unroll]
+                                for i in 0..N::value() {
+                                    xv[i] = sx[r0 + i];
+                                }
+                                acc0 += a[b0 + rv] * xv;
+                                acc1 += a[b1 + rv] * xv;
+                                rv += 32;
+                            }
+                            let mut s0 = F::new(0.0);
+                            let mut s1 = F::new(0.0);
+                            #[unroll]
+                            for i in 0..N::value() {
+                                s0 += acc0[i];
+                                s1 += acc1[i];
+                            }
+                            let d0 = plane_sum(s0);
+                            let d1 = plane_sum(s1);
+                            if lane == 0 {
+                                sx[col0] -= d0;
+                                sx[col0 + 1] -= d1;
+                            }
+                            k += num_warps * 2;
+                        }
+                        jb2
+                    } else {
+                        let jb4 = jb - (jb & 3usize);
+                        let mut k = warp_id * 4;
+                        while k < jb4 {
+                            let col0 = c0 + k;
+                            let b0 = a_off_v + col0 * ldv;
+                            let b1 = b0 + ldv;
+                            let b2 = b1 + ldv;
+                            let b3 = b2 + ldv;
+                            let mut acc0 = zero_v;
+                            let mut acc1 = zero_v;
+                            let mut acc2 = zero_v;
+                            let mut acc3 = zero_v;
+                            let mut rv = rv_start + lane;
+                            while rv < n_v {
+                                let r0 = rv * N::value();
+                                let mut xv = Vector::<F, N>::empty();
+                                #[unroll]
+                                for i in 0..N::value() {
+                                    xv[i] = sx[r0 + i];
+                                }
+                                acc0 += a[b0 + rv] * xv;
+                                acc1 += a[b1 + rv] * xv;
+                                acc2 += a[b2 + rv] * xv;
+                                acc3 += a[b3 + rv] * xv;
+                                rv += 32;
+                            }
+                            let mut s0 = F::new(0.0);
+                            let mut s1 = F::new(0.0);
+                            let mut s2 = F::new(0.0);
+                            let mut s3 = F::new(0.0);
+                            #[unroll]
+                            for i in 0..N::value() {
+                                s0 += acc0[i];
+                                s1 += acc1[i];
+                                s2 += acc2[i];
+                                s3 += acc3[i];
+                            }
+                            let d0 = plane_sum(s0);
+                            let d1 = plane_sum(s1);
+                            let d2 = plane_sum(s2);
+                            let d3 = plane_sum(s3);
+                            if lane == 0 {
+                                sx[col0] -= d0;
+                                sx[col0 + 1] -= d1;
+                                sx[col0 + 2] -= d2;
+                                sx[col0 + 3] -= d3;
+                            }
+                            k += num_warps * 4;
+                        }
+                        jb4
+                    };
+                    let mut kr = jb_rem_start + warp_id;
+                    while kr < jb {
+                        let col = c0 + kr;
+                        let col_base = a_off_v + col * ldv;
+                        let mut acc = zero_v;
+                        let mut rv = rv_start + lane;
+                        while rv < n_v {
+                            let r0 = rv * N::value();
+                            let mut xv = Vector::<F, N>::empty();
+                            #[unroll]
+                            for i in 0..N::value() {
+                                xv[i] = sx[r0 + i];
+                            }
+                            acc += a[col_base + rv] * xv;
+                            rv += 32;
+                        }
+                        let mut s = F::new(0.0);
+                        #[unroll]
+                        for i in 0..N::value() {
+                            s += acc[i];
+                        }
+                        let dot = plane_sum(s);
+                        if lane == 0 {
+                            sx[col] -= dot;
+                        }
+                        kr += num_warps;
+                    }
+                    sync_cube();
+                }
+            }
+
+            // Cooperatively load jb x jb diagonal block via Vector<F, N>.
+            if lane < jb_v {
+                let r_off = lane * N::value();
+                if comptime!(!is_trans) {
+                    let mut c = warp_id;
+                    while c < jb {
+                        let v = a[a_off_v + (c0_v + lane) + (c0 + c) * ldv];
+                        let dst = c * TRSV_SMEM_STRIDE + r_off;
+                        #[unroll]
+                        for i in 0..N::value() {
+                            sa[dst + i] = v[i];
+                        }
+                        c += num_warps;
+                    }
+                } else {
+                    let mut r = warp_id;
+                    while r < jb {
+                        let v = a[a_off_v + (c0_v + lane) + (c0 + r) * ldv];
+                        #[unroll]
+                        for i in 0..N::value() {
+                            sa[(r_off + i) * TRSV_SMEM_STRIDE + r] = v[i];
+                        }
+                        r += num_warps;
+                    }
+                }
+            }
+            sync_cube();
+
+            // Warp 0 register-resident backward diagonal solve.
+            if warp_id == 0 {
+                let mut xi = if lane < jb {
+                    sx[c0 + lane]
+                } else {
+                    F::new(0.0)
+                };
+                let inv_d = if comptime!(!is_unit) {
+                    if lane < jb {
+                        let d = sa[lane * TRSV_SMEM_STRIDE + lane];
+                        if d != F::new(0.0) {
+                            F::new(1.0) / d
+                        } else {
+                            F::new(0.0)
+                        }
+                    } else {
+                        F::new(1.0)
+                    }
+                } else {
+                    F::new(1.0)
+                };
+                let mut step = 0usize;
+                while step < jb {
+                    let k = jb - 1 - step;
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            xi *= inv_d;
+                        }
+                    }
+                    let xk = plane_shuffle(xi, k as u32);
+                    if lane < k {
+                        xi -= sa[k * TRSV_SMEM_STRIDE + lane] * xk;
+                    }
+                    step += 1;
+                }
+                if lane < jb {
+                    sx[c0 + lane] = xi;
+                }
+            }
+            sync_cube();
+
+            // U * x = b: 128-bit vectorized trailing row update (N rows/thread).
+            if comptime!(!is_trans) {
+                let mut rv = tid;
+                while rv < c0_v {
+                    let r0 = rv * N::value();
+                    let mut acc = Vector::<F, N>::empty();
+                    #[unroll]
+                    for i in 0..N::value() {
+                        acc[i] = sx[r0 + i];
+                    }
+                    let base_v = a_off_v + rv + c0 * ldv;
+                    if jb == TRSV_PANEL {
+                        #[unroll]
+                        for k in 0..TRSV_PANEL {
+                            acc -= a[base_v + k * ldv] * Vector::<F, N>::new(sx[c0 + k]);
+                        }
+                    } else {
+                        let mut k = 0usize;
+                        while k < jb {
+                            acc -= a[base_v + k * ldv] * Vector::<F, N>::new(sx[c0 + k]);
+                            k += 1;
+                        }
+                    }
+                    #[unroll]
+                    for i in 0..N::value() {
+                        sx[r0 + i] = acc[i];
+                    }
+                    rv += block_size;
+                }
+                sync_cube();
+            }
+
+            p_step += 1;
+        }
+    }
+
+    let mut out_i = tid;
+    while out_i < n {
+        x[x_off + out_i] = sx[out_i];
+        out_i += block_size;
+    }
+}
+
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn trsv_block_kernel<F: Float>(
@@ -1308,8 +1843,12 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let is_unit = diag == Diag::Unit;
     let (use_plane, num_warps) = plane_reduce_params(client);
     let use_fused = use_plane && num_warps == 8;
+    let is_f32 = core::mem::size_of::<F>() == 4;
+    let vec_size: usize = if is_f32 { 4 } else { 2 };
+    let base_vec_ok =
+        is_f32 && use_fused && lda.is_multiple_of(vec_size) && a.len.is_multiple_of(vec_size);
     let blk = if use_fused {
-        if core::mem::size_of::<F>() == 4 {
+        if is_f32 {
             if n <= TRSV_FUSED_BLOCK_F32 {
                 TRSV_FUSED_BLOCK_F32
             } else {
@@ -1331,15 +1870,39 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             } else {
                 (REDUCE_BLOCK_SIZE, 8usize)
             };
+            let panel_a_off = a_offset + k + k * lda;
+            let use_vec_panel = base_vec_ok
+                && panel_a_off.is_multiple_of(vec_size)
+                && jb.is_multiple_of(vec_size)
+                && (is_trans || jb >= (t_threads as usize) * vec_size / 2);
             unsafe {
-                if use_fused {
+                if use_vec_panel {
+                    trsv_fused_panel_vec_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(t_threads),
+                        vec_size,
+                        a.as_vec_arg(vec_size),
+                        x.as_arg(),
+                        (panel_a_off / vec_size) as u32,
+                        (x_offset + k) as u32,
+                        jb as u32,
+                        (lda / vec_size) as u32,
+                        blk,
+                        t_threads as usize,
+                        t_warps,
+                        true,
+                        is_trans,
+                        is_unit,
+                    );
+                } else if use_fused {
                     trsv_fused_panel_kernel::launch_unchecked::<F, R>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(t_threads),
                         a.as_arg(),
                         x.as_arg(),
-                        (a_offset + k + k * lda) as u32,
+                        panel_a_off as u32,
                         (x_offset + k) as u32,
                         jb as u32,
                         lda as u32,
@@ -1357,7 +1920,7 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         CubeDim::new_1d(TRSV_BLOCK_SIZE as u32),
                         a.as_arg(),
                         x.as_arg(),
-                        (a_offset + k + k * lda) as u32,
+                        panel_a_off as u32,
                         (x_offset + k) as u32,
                         jb as u32,
                         lda as u32,
@@ -1418,15 +1981,39 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             } else {
                 (REDUCE_BLOCK_SIZE, 8usize)
             };
+            let panel_a_off = a_offset + k + k * lda;
+            let use_vec_panel = base_vec_ok
+                && panel_a_off.is_multiple_of(vec_size)
+                && jb.is_multiple_of(vec_size)
+                && (is_trans || jb >= (t_threads as usize) * vec_size / 2);
             unsafe {
-                if use_fused {
+                if use_vec_panel {
+                    trsv_fused_panel_vec_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(t_threads),
+                        vec_size,
+                        a.as_vec_arg(vec_size),
+                        x.as_arg(),
+                        (panel_a_off / vec_size) as u32,
+                        (x_offset + k) as u32,
+                        jb as u32,
+                        (lda / vec_size) as u32,
+                        blk,
+                        t_threads as usize,
+                        t_warps,
+                        false,
+                        is_trans,
+                        is_unit,
+                    );
+                } else if use_fused {
                     trsv_fused_panel_kernel::launch_unchecked::<F, R>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(t_threads),
                         a.as_arg(),
                         x.as_arg(),
-                        (a_offset + k + k * lda) as u32,
+                        panel_a_off as u32,
                         (x_offset + k) as u32,
                         jb as u32,
                         lda as u32,
@@ -1444,7 +2031,7 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         CubeDim::new_1d(TRSV_BLOCK_SIZE as u32),
                         a.as_arg(),
                         x.as_arg(),
-                        (a_offset + k + k * lda) as u32,
+                        panel_a_off as u32,
                         (x_offset + k) as u32,
                         jb as u32,
                         lda as u32,
