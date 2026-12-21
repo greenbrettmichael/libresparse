@@ -11,7 +11,7 @@ use cubecl::prelude::*;
 use libresparse::{
     DenseMatrix, DeviceVec, Diag, IdentityPreconditioner, IterativeConfig, LibreSparseError, Side,
     Transpose, Uplo, gemm, gemv, geqrf, ormqr, ormqr_vec, pcg_solve, potrf, potrf_device_status,
-    potrs, potrs_vec, qr_solve, qr_solve_mat, syrk, trsm, trsv,
+    potrf_uplo_device_status, potrs, potrs_vec, qr_solve, qr_solve_mat, syrk, trsm, trsv,
 };
 
 trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -1377,6 +1377,78 @@ fn test_gemm_syrk_large_fast_paths<R: Runtime, F: TestFloat>(client: &ComputeCli
                     );
                 }
             }
+        }
+    }
+
+    // Exercise `f32` `jb = 128` Cholesky fast path (`potrf_128 + trtri_128 + trmm_*_128_vec4`)
+    // across all backends (CUDA, WGPU-SPIRV, WGPU/WGSL) for both Lower and Upper triangles.
+    if !F::is_f64() {
+        let n = 1152usize;
+        let sentinel = 777.5;
+        let mut a_orig = vec![F::from_f64_lossy(0.0); n * n];
+        for col in 0..n {
+            for row in 0..n {
+                let v = if row == col {
+                    (n as f64) * 2.0 + 10.0
+                } else {
+                    let lo = row.min(col);
+                    let hi = row.max(col);
+                    (((lo * 131 + hi * 17 + 7) % 97) as f64 - 48.0) * 1e-3
+                };
+                a_orig[row + col * n] = F::from_f64_lossy(v);
+            }
+        }
+        for &uplo in &[Uplo::Lower, Uplo::Upper] {
+            let mut af = a_orig.clone();
+            for col in 0..n {
+                for row in 0..n {
+                    let inactive = match uplo {
+                        Uplo::Lower => row < col,
+                        Uplo::Upper => row > col,
+                    };
+                    if inactive {
+                        af[row + col * n] = F::from_f64_lossy(sentinel);
+                    }
+                }
+            }
+            let mut a_dev = DenseMatrix::from_col_major(client, n, n, &af).unwrap();
+            let status = potrf_uplo_device_status(client, uplo, &mut a_dev).unwrap();
+            assert_eq!(status.read_info(client).unwrap(), 0);
+            let got = a_dev.to_col_major_vec(client).unwrap();
+            let mut max_err = 0.0f64;
+            let mut max_ref = 0.0f64;
+            for col in (0..n).step_by(24) {
+                for row in (0..n).step_by(24) {
+                    let inactive = match uplo {
+                        Uplo::Lower => row < col,
+                        Uplo::Upper => row > col,
+                    };
+                    if inactive {
+                        assert_eq!(
+                            got[row + col * n].to_f64_val(),
+                            sentinel,
+                            "large potrf n={n} {uplo:?} modified opposite triangle at ({row},{col})"
+                        );
+                    }
+                    let mut acc = 0.0f64;
+                    let kmax = row.min(col);
+                    for k in 0..=kmax {
+                        acc += match uplo {
+                            Uplo::Lower => {
+                                got[row + k * n].to_f64_val() * got[col + k * n].to_f64_val()
+                            }
+                            Uplo::Upper => {
+                                got[k + row * n].to_f64_val() * got[k + col * n].to_f64_val()
+                            }
+                        };
+                    }
+                    let av = a_orig[row + col * n].to_f64_val();
+                    max_err = max_err.max((acc - av).abs());
+                    max_ref = max_ref.max(av.abs());
+                }
+            }
+            let rel = max_err / max_ref;
+            assert!(rel < 1e-4, "large potrf n={n} {uplo:?} rel err={rel:e}");
         }
     }
 }
