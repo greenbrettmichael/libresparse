@@ -164,16 +164,27 @@ Delivers end-to-end GPU acceleration for nonlinear least-squares, bundle adjustm
 
 ---
 
-## Tier 8 — Algebraic Multigrid (AMG) & Block-Sparse (`BSR`) Preconditioners [Planned]
+## Tier 8 — Algebraic Multigrid (AMG) & Block-Sparse (`BSR`) Preconditioners [Implemented]
 
-Delivers mesh-independent $O(N)$ iterative convergence for large 2D/3D elliptic PDEs, structural mechanics, elasticity, and multi-DOF FEM discretizations:
+Delivers mesh-independent $O(N)$ iterative convergence for large 2D/3D elliptic PDEs, structural mechanics, elasticity, and multi-DOF FEM discretizations across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`):
 
-- **Smoothed-Aggregation & Classical AMG Preconditioner**
-  - GPU parallel strength-of-connection filtering, parallel aggregation / coarsening (MIS-2 / Luby / PMIS), tentative & smoothed prolongators $P$, Galerkin triple-product coarse operators $A_c = P^T A P$ reusing `csr_spgemm` and `csr_transpose`, V-cycle / W-cycle / K-cycle traversal, and exact coarse-level solves via `DenseCholesky` / `SparseCholesky`.
-- **GPU-Native Smoothers**
-  - Polynomial Chebyshev smoother (fully matrix-free SpMV-only, zero triangular solve bottlenecks, ideal for CUDA and WebGPU), $\ell_1$-Jacobi, and parallel multicolored Gauss-Seidel / SOR.
+- **GPU-Native Smoothers & Parallel Graph Coloring (`src/smoothers.rs`)**
+  - `gpu_graph_coloring` (`GraphColoring`): deterministic GPU Jones–Plassmann–Luby parallel multi-coloring using a portable pure-`u32` hash priority and zero float atomics (colors `512²` 2D Poisson in `2.03 ms` CUDA / `2.67 ms` SPIR-V / `3.16 ms` WGSL).
+  - `L1JacobiSmoother`: unconditionally convergent $\ell_1$-Jacobi smoother (`D_{\ell_1,i} = |a_{ii}| + \sum_{j \ne i} |a_{ij}|`) with `refactorize` and zero-sync `Smoother` / `Preconditioner` application (`15 µs` `f64` / `11 µs` `f32` on `512²`).
+  - `ChebyshevSmoother` & `estimate_spectral_radius`: 100% SpMV-based degree-$k$ Chebyshev polynomial smoother with GPU power-iteration spectral-radius estimation on $D^{-1} A$ (zero triangular solve bottlenecks, `65 µs` `f64` / `41 µs` `f32` on `512²`).
+  - `MulticolorGsSmoother`: parallel multicolored forward/backward/symmetric Gauss–Seidel and SOR sweeps (`SweepDirection::{Forward, Backward, Symmetric}`) executing one independent GPU launch per color class (`97 µs` `f64` symmetric sweep on `512²`).
+- **Smoothed-Aggregation & Classical PMIS Algebraic Multigrid (`src/amg.rs`)**
+  - `AmgPreconditioner<R, F>` (`AmgConfig`, `Coarsening::{SmoothedAggregation, ClassicalPmis}`, `CycleType::{V, W, K}`, `SmootherKind::{Chebyshev, L1Jacobi, MulticolorGs}`, `CoarseSolverKind::{DenseCholesky, SparseCholesky, DenseLu}`, `AmgHierarchyStats`):
+    - GPU strength-of-connection filtering, parallel MIS-2 greedy aggregation (`SmoothedAggregation`) and Luby/PMIS C/F splitting (`ClassicalPmis`), tentative & Jacobi-smoothed prolongators $P = (I - \omega D^{-1} A) T$, Galerkin triple-product coarse operators $A_c = P^T A P$ reusing `csr_spgemm` + `csr_transpose`, V/W/K-cycle traversal, and exact coarse-level solves via `DenseCholesky`, `SparseCholesky`, or `DenseLu`.
+    - Pattern-reusing `refactorize` rebuilding coarse operators, smoothers, and coarse factorizations for nonlinear/time-stepping loops (`11.66 ms` on `768²` `f64`, `8.99 ms` `f32`).
+    - Achieves mesh-independent $O(N)$ PCG convergence (`12 → 12 → 14` iters `f64`, `6 → 6 → 6` `f32` across `256² → 512² → 768²`, `oc = 1.34`), beating `cuSPARSE IC(0)-PCG` solve by **264×–304×** on 2D `512²`/`768²` `f64` (`10.62 ms` vs `3,230 ms`) and beating `cuDSS 0.7.0` factor+solve by **20.4×** on 3D `64³` `f64` (`33.1 ms` setup+solve vs `675 ms` factor+solve; **75.7×** end-to-end).
 - **BSR Algebra & Preconditioner Completeness (`src/bsr.rs`)**
-  - Extend `BsrMatrix` with `bsr_spmm`, level-scheduled `bsr_sptrsv`, block `bsr_ic0` / `bsr_ilu0` preconditioners, and `bsr_spgemm` for coupled multi-DOF vector PDEs and block-structured normal equations.
+  - `bsr_spmm` ($C \leftarrow \alpha \operatorname{op}(A) B + \beta C$): block-tiled GPU BSR SpMM beating `cuSPARSE bsrmm` by **1.05×–1.44× in `f64`** (up to `557 GFLOP/s`) and **1.70×–2.47× in `f32`** (up to **`2.46 TFLOP/s`** CUDA, **`1.78 TFLOP/s`** SPIR-V, and **`1.37 TFLOP/s`** WGSL).
+  - `BsrTriangularAnalysis` + `bsr_sptrsv`: level-scheduled GPU BSR triangular solve with register-resident `b = 3, 4` fast paths and arbitrary block size fallback (`Lower`/`Upper`, `NonUnit`/`Unit`, zero atomics).
+  - `BsrIc0Preconditioner` & `BsrIlu0Preconditioner`: level-scheduled GPU block incomplete Cholesky (`BSR-IC(0)`) and block incomplete LU (`BSR-ILU(0)`) preconditioners with cached diagonal-block factorizations/inverses, `refactorize`, and zero-sync `Preconditioner` application.
+  - `BsrSpgemmPlan` + `bsr_spgemm` + `bsr_gram`: two-phase hash-based GPU BSR×BSR sparse matrix multiplication ($C = A B$) and normal equations ($A^T A$) with reusable symbolic plans (`0.093 ms` numeric `b=3` `128²` `f64` / `0.075 ms` `f32`).
+- **Verification & Scaled Benchmarks (`tests/tier8.rs`, `benches/tier8.rs`, `benches/tier8_cuda_baseline.cpp`)**
+  - Full integration test coverage across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU-WGSL (`f32`), plus head-to-head benchmarks against native CUDA 12.8 (`cuSPARSE` `bsrmm`/`bsrsv2`/`bsric02`/`bsrilu02`/`csric02` + `cuDSS 0.7.0`).
 
 ---
 

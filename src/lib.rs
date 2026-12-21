@@ -59,6 +59,7 @@
 //! - **Advanced / Low-Level Escape Hatches**: [`low_level`] (custom kernel scratch buffers,
 //!   symbolic ordering internals, multi-stream pool, and the raw `cubecl` crate).
 
+mod amg;
 mod batched;
 mod blas1;
 mod blas2;
@@ -81,6 +82,7 @@ mod precond;
 mod qr;
 mod radix_sort;
 mod refinement;
+mod smoothers;
 mod sparse_cholesky;
 mod sparse_ldlt;
 mod sparse_lu;
@@ -118,7 +120,11 @@ pub use types::{
     csr_row_norms_sq, csr_scale_cols,
 };
 pub use dense::{DenseMatrix, DenseView, DenseViewMut, cast_dense, dense_add_diagonal};
-pub use bsr::{BsrMatrix, bsr_spmv, bsr_spmv_op, bsr_transpose};
+pub use bsr::{
+    BsrIc0Preconditioner, BsrIlu0Preconditioner, BsrMatrix, BsrSpgemmPlan,
+    BsrTriangularAnalysis, bsr_gram, bsr_spgemm, bsr_spmm, bsr_spmv, bsr_spmv_op, bsr_sptrsv,
+    bsr_transpose,
+};
 pub use vbsr::{
     BlockSchurEliminator, SchurCsrPlan, SchurLinearOperator, VbsrMatrix, vbsr_spmv, vbsr_spmv_op,
 };
@@ -168,8 +174,12 @@ pub use qr::{geqrf, ormqr, ormqr_vec, qr_solve, qr_solve_mat};
 pub use svd::{GelsdMatResult, GelsdResult, SvdJob, SvdResult, gelsd, gelsd_mat, gesvd};
 
 // ----------------------------------------------------------------------------
-// Iterative Solvers & Preconditioners
+// Iterative Solvers, Smoothers & Preconditioners
 // ----------------------------------------------------------------------------
+pub use amg::{
+    AmgConfig, AmgCycle, AmgHierarchyStats, AmgMethod, AmgPreconditioner, AmgSmootherKind,
+    CoarseSolverKind,
+};
 pub use krylov::{
     BiCgStabSolver, CgnrSolver, CsrTransposePair, GmresConfig, GmresSolver, MinresSolver,
     bicgstab_solve, cgnr_solve, gmres_solve, minres_solve,
@@ -183,6 +193,10 @@ pub use pcg::{
     pcg_solve,
 };
 pub use precond::{BlockJacobiPreconditioner, Ic0Preconditioner, Ilu0Preconditioner};
+pub use smoothers::{
+    ChebyshevConfig, ChebyshevSmoother, GraphColoring, L1JacobiSmoother, MulticolorGsConfig,
+    MulticolorGsSmoother, Smoother, SweepDirection, estimate_spectral_radius, gpu_graph_coloring,
+};
 
 // ----------------------------------------------------------------------------
 // Sparse Direct Solvers & Mixed-Precision Refinement
@@ -214,19 +228,24 @@ pub mod prelude {
     pub use crate::{WgpuDevice, WgpuRuntime};
 
     pub use crate::{
-        BiCgStabSolver, BlockJacobiPreconditioner, BlockSchurEliminator, BsrMatrix, CgnrSolver,
-        CsrMatrix, CsrTransposePair, DenseCholesky, DenseLu, DenseMatrix, DenseView, DenseViewMut,
-        DeviceScalar, DeviceVec, Diag, DirectSolver, FcgConfig, FcgSolver, FgmresSolver,
-        GelsdMatResult, GelsdResult, GenEigType, Geqp3Result, GmresConfig, GmresSolver,
-        Ic0Preconditioner, IdentityPreconditioner, IdrsConfig, IdrsSolver, Ilu0Preconditioner,
-        Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig, LibreSparseError,
-        LinearOperator, LsmrSolver, LsqrSolver, MatrixMarketSymmetry, MinresSolver, Ordering,
-        PcgSolver, Preconditioner, QrPivotedSolveMatResult, QrPivotedSolveResult,
-        RectangularOperator, RefinementConfig, RefinementReport, Result, SchurCsrPlan,
-        SchurLinearOperator, Side, SolveReport, SparseCholesky, SparseLdlt, SparseLu,
-        SparseLuConfig, SparseQr, SymbolicLu, SymbolicQr, Transpose, Uplo, VbsrMatrix,
-        bicgstab_solve, cgnr_solve, fcg_solve, fgmres_solve, gelsd, gelsd_mat, gemm_view, geqp3,
-        gmres_solve, idrs_solve, lsmr_solve, lsqr_solve, minres_solve,
+        AmgConfig, AmgCycle, AmgHierarchyStats, AmgMethod, AmgPreconditioner, AmgSmootherKind,
+        BiCgStabSolver, BlockJacobiPreconditioner, BlockSchurEliminator, BsrIc0Preconditioner,
+        BsrIlu0Preconditioner, BsrMatrix, BsrSpgemmPlan, BsrTriangularAnalysis, CgnrSolver,
+        ChebyshevConfig, ChebyshevSmoother, CoarseSolverKind, CsrMatrix, CsrTransposePair,
+        DenseCholesky, DenseLu, DenseMatrix, DenseView, DenseViewMut, DeviceScalar, DeviceVec,
+        Diag, DirectSolver, FcgConfig, FcgSolver, FgmresSolver, GelsdMatResult, GelsdResult,
+        GenEigType, Geqp3Result, GmresConfig, GmresSolver, GraphColoring, Ic0Preconditioner,
+        IdentityPreconditioner, IdrsConfig, IdrsSolver, Ilu0Preconditioner, Inertia,
+        IterativeConfig, JacobiPreconditioner, L1JacobiSmoother, LdltConfig, LibreSparseError,
+        LinearOperator, LsmrSolver, LsqrSolver, MatrixMarketSymmetry, MinresSolver,
+        MulticolorGsConfig, MulticolorGsSmoother, Ordering, PcgSolver, Preconditioner,
+        QrPivotedSolveMatResult, QrPivotedSolveResult, RectangularOperator, RefinementConfig,
+        RefinementReport, Result, SchurCsrPlan, SchurLinearOperator, Side, Smoother, SolveReport,
+        SparseCholesky, SparseLdlt, SparseLu, SparseLuConfig, SparseQr, SweepDirection,
+        SymbolicLu, SymbolicQr, Transpose, Uplo, VbsrMatrix, bicgstab_solve, bsr_gram, bsr_spgemm,
+        bsr_spmm, bsr_spmv, bsr_spmv_op, bsr_sptrsv, bsr_transpose, cgnr_solve,
+        estimate_spectral_radius, fcg_solve, fgmres_solve, gelsd, gelsd_mat, gemm_view, geqp3,
+        gmres_solve, gpu_graph_coloring, idrs_solve, lsmr_solve, lsqr_solve, minres_solve,
         mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
         mixed_precision_sparse_ldlt_refine, mixed_precision_sparse_ldlt_solve,
         mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, pcg_solve,
@@ -243,6 +262,7 @@ pub mod low_level {
         hadamard_mul, pcg_update_p, pcg_update_x_r,
     };
     pub use crate::ordering::{amd_order, colamd_order, nested_dissection_order};
+    pub use crate::smoothers::{estimate_spectral_radius, gpu_graph_coloring};
     pub use crate::stream::{StreamPool, multi_stream_supported};
     pub use crate::symbolic::{
         SupernodeConfig, SymbolicCholesky, column_counts, elimination_tree, postorder_etree,

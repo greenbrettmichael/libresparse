@@ -1,11 +1,14 @@
-//! Block-Sparse Row (`BSR`) matrix container and GPU kernels (`bsr_spmv`, `bsr_spmv_op`,
-//! `bsr_transpose`, `CsrMatrix <-> BsrMatrix` conversions).
+//! Block-Sparse Row (`BSR`) matrix container and GPU kernels:
+//! - SpMV & transpose (`bsr_spmv`, `bsr_spmv_op`, `bsr_transpose`, `CsrMatrix <-> BsrMatrix`)
+//! - BSR × Dense SpMM (`bsr_spmm`)
+//! - Level-scheduled GPU BSR triangular solve (`BsrTriangularAnalysis`, `bsr_sptrsv`)
+//! - Wavefront GPU block preconditioners (`BsrIc0Preconditioner`, `BsrIlu0Preconditioner`)
+//! - Deterministic GPU BSR × BSR SpGEMM & Gram product (`BsrSpgemmPlan`, `bsr_spgemm`, `bsr_gram`)
 //!
 //! Each nonzero block has fixed size `block_size x block_size` stored in **row-major** order
 //! (`values[(blk * b + r) * b + c]`), matching `CUSPARSE_DIRECTION_ROW`. This eliminates
 //! `b^2 - 1` index loads per block relative to scalar CSR and integrates directly with
-//! [`LinearOperator`](crate::pcg::LinearOperator) for Krylov solvers (`pcg_solve`, `gmres_solve`,
-//! `bicgstab_solve`, `minres_solve`).
+//! [`LinearOperator`](crate::LinearOperator) and [`Preconditioner`](crate::Preconditioner).
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -15,11 +18,16 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::blas1::plane_reduce_params;
-use crate::descriptors::Transpose;
+use crate::dense::DenseMatrix;
+use crate::descriptors::{Diag, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
+use crate::spgemm::csr_spgemm;
 use crate::spmm::CsrTransposePlan;
-use crate::traits::LinearOperator;
-use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
+use crate::traits::{LinearOperator, Preconditioner};
+use crate::types::{
+    CsrMatrix, DeviceVec, MAX_GRID_BLOCKS, WORKGROUP_SIZE, launch_config_1d,
+    max_fused_workgroup_size,
+};
 
 /// GPU-resident Block-Sparse Row (BSR) matrix with fixed `block_size x block_size` row-major
 /// dense micro-blocks.
@@ -231,6 +239,37 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
         let values = F::from_bytes(&val_bytes)[..self.nnz_stored()].to_vec();
 
         Ok((row_ptr, col_ind, values))
+    }
+
+    /// Download only the block sparsity pattern `(row_ptr, col_ind)` to the host.
+    pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>)> {
+        let rp_bytes = client
+            .read_one(self.row_ptr.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let row_ptr = i32::from_bytes(&rp_bytes)[..self.num_block_rows + 1].to_vec();
+        if self.nnzb == 0 {
+            return Ok((row_ptr, Vec::new()));
+        }
+        let ci_bytes = client
+            .read_one(self.col_ind.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let col_ind = i32::from_bytes(&ci_bytes)[..self.nnzb].to_vec();
+        Ok((row_ptr, col_ind))
+    }
+
+    /// Replace the numeric block values from a host slice without modifying the sparsity pattern.
+    pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
+        let expected = self.nnz_stored();
+        if values.len() != expected {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "BsrMatrix::update_values length {} != nnzb * b^2 ({expected})",
+                values.len()
+            )));
+        }
+        if expected > 0 {
+            self.values = client.create_from_slice(F::as_bytes(values));
+        }
+        Ok(())
     }
 }
 
@@ -638,4 +677,2418 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
     ) -> Result<()> {
         bsr_spmv(client, F::new(1.0), self, x, F::new(0.0), y)
     }
+}
+
+// ============================================================================
+// BSR x Dense SpMM: C <- alpha * op(A) * B + beta * C
+// ============================================================================
+
+/// Register-tiled 4-column BSR SpMM kernel (column-major dense `B` and `C`).
+///
+/// Each thread computes 4 consecutive output columns of one scalar row `row = brow * b + lr`,
+/// amortizing BSR index and block-value loads 4x with zero float atomics.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_spmm_col4_kernel<F: Float + CubeElement>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    b_mat: &Array<F>,
+    c_mat: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    m_u32: u32,
+    n_u32: u32,
+    ldb_u32: u32,
+    ldc_u32: u32,
+    b_dyn: u32,
+    #[comptime] b_const: u32,
+    #[comptime] beta_is_zero: bool,
+) {
+    let row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let col0 = (CUBE_POS_Y * 4u32) as usize;
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    if row >= m || col0 >= n {
+        terminate!();
+    }
+
+    let bs = b_dyn as usize;
+    let b2 = bs * bs;
+    let ldb = ldb_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let brow = row / bs;
+    let lr = row - brow * bs;
+    let start = row_ptr[brow] as usize;
+    let end = row_ptr[brow + 1] as usize;
+
+    let c1_valid = col0 + 1 < n;
+    let c2_valid = col0 + 2 < n;
+    let c3_valid = col0 + 3 < n;
+
+    let b_col0 = col0 * ldb;
+    let b_col1 = if c1_valid { (col0 + 1) * ldb } else { b_col0 };
+    let b_col2 = if c2_valid { (col0 + 2) * ldb } else { b_col0 };
+    let b_col3 = if c3_valid { (col0 + 3) * ldb } else { b_col0 };
+
+    let mut acc0 = F::new(0.0);
+    let mut acc1 = F::new(0.0);
+    let mut acc2 = F::new(0.0);
+    let mut acc3 = F::new(0.0);
+
+    let mut blk = start;
+    while blk < end {
+        let x_base = (col_ind[blk] as usize) * bs;
+        let v_base = blk * b2 + lr * bs;
+        if comptime!(b_const > 0u32) {
+            #[unroll]
+            for lc in 0..b_const {
+                let lcu = lc as usize;
+                let av = values[v_base + lcu];
+                let kr = x_base + lcu;
+                acc0 += av * b_mat[kr + b_col0];
+                if c1_valid {
+                    acc1 += av * b_mat[kr + b_col1];
+                }
+                if c2_valid {
+                    acc2 += av * b_mat[kr + b_col2];
+                }
+                if c3_valid {
+                    acc3 += av * b_mat[kr + b_col3];
+                }
+            }
+        } else {
+            let mut lc = 0usize;
+            while lc < bs {
+                let av = values[v_base + lc];
+                let kr = x_base + lc;
+                acc0 += av * b_mat[kr + b_col0];
+                if c1_valid {
+                    acc1 += av * b_mat[kr + b_col1];
+                }
+                if c2_valid {
+                    acc2 += av * b_mat[kr + b_col2];
+                }
+                if c3_valid {
+                    acc3 += av * b_mat[kr + b_col3];
+                }
+                lc += 1;
+            }
+        }
+        blk += 1;
+    }
+
+    let c_idx0 = row + col0 * ldc;
+    if comptime!(beta_is_zero) {
+        c_mat[c_idx0] = alpha * acc0;
+        if c1_valid {
+            c_mat[row + (col0 + 1) * ldc] = alpha * acc1;
+        }
+        if c2_valid {
+            c_mat[row + (col0 + 2) * ldc] = alpha * acc2;
+        }
+        if c3_valid {
+            c_mat[row + (col0 + 3) * ldc] = alpha * acc3;
+        }
+    } else {
+        c_mat[c_idx0] = alpha * acc0 + beta * c_mat[c_idx0];
+        if c1_valid {
+            let i1 = row + (col0 + 1) * ldc;
+            c_mat[i1] = alpha * acc1 + beta * c_mat[i1];
+        }
+        if c2_valid {
+            let i2 = row + (col0 + 2) * ldc;
+            c_mat[i2] = alpha * acc2 + beta * c_mat[i2];
+        }
+        if c3_valid {
+            let i3 = row + (col0 + 3) * ldc;
+            c_mat[i3] = alpha * acc3 + beta * c_mat[i3];
+        }
+    }
+}
+
+/// 1-column-per-thread BSR SpMM kernel (fallback for narrow `n < 4` or huge `m` grids).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_spmm_col1_kernel<F: Float + CubeElement>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    b_mat: &Array<F>,
+    c_mat: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    m_u32: u32,
+    n_u32: u32,
+    ldb_u32: u32,
+    ldc_u32: u32,
+    b_dyn: u32,
+    #[comptime] b_const: u32,
+    #[comptime] beta_is_zero: bool,
+) {
+    let col = CUBE_POS_Y as usize;
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    if col >= n {
+        terminate!();
+    }
+    let bs = b_dyn as usize;
+    let b2 = bs * bs;
+    let ldb = ldb_u32 as usize;
+    let ldc = ldc_u32 as usize;
+    let b_col = col * ldb;
+    let c_col = col * ldc;
+
+    let mut row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while row < m {
+        let brow = row / bs;
+        let lr = row - brow * bs;
+        let start = row_ptr[brow] as usize;
+        let end = row_ptr[brow + 1] as usize;
+        let mut acc = F::new(0.0);
+        let mut blk = start;
+        while blk < end {
+            let x_base = (col_ind[blk] as usize) * bs + b_col;
+            let v_base = blk * b2 + lr * bs;
+            if comptime!(b_const > 0u32) {
+                #[unroll]
+                for lc in 0..b_const {
+                    let lcu = lc as usize;
+                    acc += values[v_base + lcu] * b_mat[x_base + lcu];
+                }
+            } else {
+                let mut lc = 0usize;
+                while lc < bs {
+                    acc += values[v_base + lc] * b_mat[x_base + lc];
+                    lc += 1;
+                }
+            }
+            blk += 1;
+        }
+        let c_idx = row + c_col;
+        if comptime!(beta_is_zero) {
+            c_mat[c_idx] = alpha * acc;
+        } else {
+            c_mat[c_idx] = alpha * acc + beta * c_mat[c_idx];
+        }
+        row += stride;
+    }
+}
+
+/// Deterministic GPU BSR × Dense matrix-matrix multiplication:
+/// $C \leftarrow \alpha \operatorname{op}(A) B + \beta C$.
+///
+/// Both `B` and `C` are column-major [`DenseMatrix`] operands. Strictly respects BLAS `beta == 0`
+/// overwrite semantics (never reads uninitialized/NaN entries of `C`).
+pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    trans_a: Transpose,
+    alpha: F,
+    a: &BsrMatrix<R, F>,
+    b: &DenseMatrix<R, F>,
+    beta: F,
+    c: &mut DenseMatrix<R, F>,
+) -> Result<()> {
+    let (m, k) = match trans_a {
+        Transpose::NoTrans => (a.nrows(), a.ncols()),
+        Transpose::Trans => (a.ncols(), a.nrows()),
+    };
+    let n = b.ncols();
+
+    if b.nrows() != k {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "bsr_spmm (B.nrows vs op(A).ncols)",
+            expected: k,
+            actual: b.nrows(),
+        });
+    }
+    if c.nrows() != m {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "bsr_spmm (C.nrows vs op(A).nrows)",
+            expected: m,
+            actual: c.nrows(),
+        });
+    }
+    if c.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "bsr_spmm (C.ncols vs B.ncols)",
+            expected: n,
+            actual: c.ncols(),
+        });
+    }
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+
+    let a_owned;
+    let a_eff = match trans_a {
+        Transpose::NoTrans => a,
+        Transpose::Trans => {
+            a_owned = bsr_transpose(client, a)?;
+            &a_owned
+        }
+    };
+
+    let bs = a_eff.block_size();
+    let b_const = match bs {
+        1 | 2 | 3 | 4 | 6 | 8 | 9 => bs as u32,
+        _ => 0u32,
+    };
+    let beta_is_zero = beta == F::new(0.0);
+    let gx = m.div_ceil(WORKGROUP_SIZE as usize) as u32;
+
+    if n >= 4 && gx <= MAX_GRID_BLOCKS && n.div_ceil(4) as u32 <= MAX_GRID_BLOCKS {
+        let gy = n.div_ceil(4) as u32;
+        unsafe {
+            bsr_spmm_col4_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(gx, gy, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                a_eff.row_ptr_arg(),
+                a_eff.col_ind_arg(),
+                a_eff.values_arg(),
+                b.as_array_arg(),
+                c.as_array_arg(),
+                alpha,
+                beta,
+                m as u32,
+                n as u32,
+                b.ld() as u32,
+                c.ld() as u32,
+                bs as u32,
+                b_const,
+                beta_is_zero,
+            );
+        }
+    } else {
+        let gx_clamped = gx.clamp(1, MAX_GRID_BLOCKS);
+        let gy = n as u32;
+        unsafe {
+            bsr_spmm_col1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(gx_clamped, gy, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                a_eff.row_ptr_arg(),
+                a_eff.col_ind_arg(),
+                a_eff.values_arg(),
+                b.as_array_arg(),
+                c.as_array_arg(),
+                alpha,
+                beta,
+                m as u32,
+                n as u32,
+                b.ld() as u32,
+                c.ld() as u32,
+                bs as u32,
+                b_const,
+                beta_is_zero,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Level-Scheduled GPU BSR SpTRSV (BsrTriangularAnalysis + bsr_sptrsv)
+// ============================================================================
+
+const BSR_FUSED_LEVEL_MAX_WIDTH: usize = 1024;
+
+#[derive(Debug, Clone, Copy)]
+enum BsrWaveGroup {
+    Fused {
+        lvl_start: usize,
+        lvl_end: usize,
+        threads: u32,
+    },
+    Wide {
+        start: usize,
+        count: usize,
+    },
+}
+
+fn build_bsr_wavefront_schedule<R: Runtime>(
+    client: &ComputeClient<R>,
+    mb: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    uplo: Uplo,
+) -> (usize, Handle, Handle, Vec<BsrWaveGroup>) {
+    let mut row_level = vec![0usize; mb];
+    let mut max_level = 0usize;
+
+    match uplo {
+        Uplo::Lower => {
+            for brow in 0..mb {
+                let start = row_ptr[brow] as usize;
+                let end = row_ptr[brow + 1] as usize;
+                let mut lvl = 0usize;
+                for &c in &col_ind[start..end] {
+                    let bcol = c as usize;
+                    if bcol < brow {
+                        lvl = lvl.max(row_level[bcol] + 1);
+                    }
+                }
+                row_level[brow] = lvl;
+                max_level = max_level.max(lvl);
+            }
+        }
+        Uplo::Upper => {
+            for brow in (0..mb).rev() {
+                let start = row_ptr[brow] as usize;
+                let end = row_ptr[brow + 1] as usize;
+                let mut lvl = 0usize;
+                for &c in &col_ind[start..end] {
+                    let bcol = c as usize;
+                    if bcol > brow && bcol < mb {
+                        lvl = lvl.max(row_level[bcol] + 1);
+                    }
+                }
+                row_level[brow] = lvl;
+                max_level = max_level.max(lvl);
+            }
+        }
+    }
+
+    let num_levels = if mb == 0 { 0 } else { max_level + 1 };
+    let mut counts = vec![0usize; num_levels];
+    for &l in &row_level {
+        counts[l] += 1;
+    }
+    let mut level_offsets = Vec::with_capacity(num_levels + 1);
+    level_offsets.push(0usize);
+    for &c in &counts {
+        level_offsets.push(level_offsets.last().copied().unwrap() + c);
+    }
+
+    let mut cursor = level_offsets[..num_levels].to_vec();
+    let mut rows_packed = vec![0i32; mb];
+    for (brow, &lvl) in row_level.iter().enumerate() {
+        let pos = cursor[lvl];
+        rows_packed[pos] = brow as i32;
+        cursor[lvl] += 1;
+    }
+
+    let max_wg = max_fused_workgroup_size(client) as usize;
+    let mut groups = Vec::new();
+    let mut lvl = 0usize;
+    while lvl < num_levels {
+        let count = level_offsets[lvl + 1] - level_offsets[lvl];
+        if count == 0 {
+            lvl += 1;
+            continue;
+        }
+        if count <= BSR_FUSED_LEVEL_MAX_WIDTH {
+            let run_start = lvl;
+            let mut run_max = count;
+            while lvl < num_levels
+                && (level_offsets[lvl + 1] - level_offsets[lvl]) <= BSR_FUSED_LEVEL_MAX_WIDTH
+            {
+                let w = level_offsets[lvl + 1] - level_offsets[lvl];
+                if w > run_max {
+                    run_max = w;
+                }
+                lvl += 1;
+            }
+            if lvl - run_start >= 2 {
+                let threads = run_max
+                    .next_power_of_two()
+                    .clamp(WORKGROUP_SIZE as usize, max_wg) as u32;
+                groups.push(BsrWaveGroup::Fused {
+                    lvl_start: run_start,
+                    lvl_end: lvl,
+                    threads,
+                });
+            } else {
+                groups.push(BsrWaveGroup::Wide {
+                    start: level_offsets[run_start],
+                    count: level_offsets[run_start + 1] - level_offsets[run_start],
+                });
+            }
+        } else {
+            groups.push(BsrWaveGroup::Wide {
+                start: level_offsets[lvl],
+                count,
+            });
+            lvl += 1;
+        }
+    }
+
+    let level_offsets_u32: Vec<u32> = level_offsets.iter().map(|&v| v as u32).collect();
+    let level_rows = if mb == 0 {
+        client.empty(size_of::<i32>())
+    } else {
+        client.create_from_slice(i32::as_bytes(&rows_packed))
+    };
+    let level_offsets_dev = client.create_from_slice(u32::as_bytes(&level_offsets_u32));
+    (num_levels, level_rows, level_offsets_dev, groups)
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_solve_block_row<F: Float>(
+    brow: usize,
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    rhs: &Array<F>,
+    x: &mut Array<F>,
+    b: usize,
+    #[comptime] b_const: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let start = row_ptr[brow] as usize;
+    let end = row_ptr[brow + 1] as usize;
+    let brow_i32 = brow as i32;
+
+    if comptime!(b_const == 3u32) {
+        let x_row = brow * 3;
+        let mut s0 = rhs[x_row];
+        let mut s1 = rhs[x_row + 1];
+        let mut s2 = rhs[x_row + 2];
+        let mut diag_blk = end;
+
+        let mut blk = start;
+        while blk < end {
+            let bcol = col_ind[blk];
+            if bcol == brow_i32 {
+                diag_blk = blk;
+            } else if (comptime!(is_lower) && bcol < brow_i32)
+                || (comptime!(!is_lower) && bcol > brow_i32)
+            {
+                let xc = (bcol as usize) * 3;
+                let x0 = x[xc];
+                let x1 = x[xc + 1];
+                let x2 = x[xc + 2];
+                let v = blk * 9;
+                s0 -= values[v] * x0 + values[v + 1] * x1 + values[v + 2] * x2;
+                s1 -= values[v + 3] * x0 + values[v + 4] * x1 + values[v + 5] * x2;
+                s2 -= values[v + 6] * x0 + values[v + 7] * x1 + values[v + 8] * x2;
+            }
+            blk += 1;
+        }
+
+        if diag_blk < end {
+            let d = diag_blk * 9;
+            if comptime!(is_lower) {
+                if comptime!(!is_unit) {
+                    s0 /= values[d];
+                }
+                s1 -= values[d + 3] * s0;
+                if comptime!(!is_unit) {
+                    s1 /= values[d + 4];
+                }
+                s2 -= values[d + 6] * s0 + values[d + 7] * s1;
+                if comptime!(!is_unit) {
+                    s2 /= values[d + 8];
+                }
+            } else {
+                if comptime!(!is_unit) {
+                    s2 /= values[d + 8];
+                }
+                s1 -= values[d + 5] * s2;
+                if comptime!(!is_unit) {
+                    s1 /= values[d + 4];
+                }
+                s0 -= values[d + 1] * s1 + values[d + 2] * s2;
+                if comptime!(!is_unit) {
+                    s0 /= values[d];
+                }
+            }
+        }
+        x[x_row] = s0;
+        x[x_row + 1] = s1;
+        x[x_row + 2] = s2;
+    } else if comptime!(b_const == 4u32) {
+        let x_row = brow * 4;
+        let mut s0 = rhs[x_row];
+        let mut s1 = rhs[x_row + 1];
+        let mut s2 = rhs[x_row + 2];
+        let mut s3 = rhs[x_row + 3];
+        let mut diag_blk = end;
+
+        let mut blk = start;
+        while blk < end {
+            let bcol = col_ind[blk];
+            if bcol == brow_i32 {
+                diag_blk = blk;
+            } else if (comptime!(is_lower) && bcol < brow_i32)
+                || (comptime!(!is_lower) && bcol > brow_i32)
+            {
+                let xc = (bcol as usize) * 4;
+                let x0 = x[xc];
+                let x1 = x[xc + 1];
+                let x2 = x[xc + 2];
+                let x3 = x[xc + 3];
+                let v = blk * 16;
+                s0 -= values[v] * x0
+                    + values[v + 1] * x1
+                    + values[v + 2] * x2
+                    + values[v + 3] * x3;
+                s1 -= values[v + 4] * x0
+                    + values[v + 5] * x1
+                    + values[v + 6] * x2
+                    + values[v + 7] * x3;
+                s2 -= values[v + 8] * x0
+                    + values[v + 9] * x1
+                    + values[v + 10] * x2
+                    + values[v + 11] * x3;
+                s3 -= values[v + 12] * x0
+                    + values[v + 13] * x1
+                    + values[v + 14] * x2
+                    + values[v + 15] * x3;
+            }
+            blk += 1;
+        }
+
+        if diag_blk < end {
+            let d = diag_blk * 16;
+            if comptime!(is_lower) {
+                if comptime!(!is_unit) {
+                    s0 /= values[d];
+                }
+                s1 -= values[d + 4] * s0;
+                if comptime!(!is_unit) {
+                    s1 /= values[d + 5];
+                }
+                s2 -= values[d + 8] * s0 + values[d + 9] * s1;
+                if comptime!(!is_unit) {
+                    s2 /= values[d + 10];
+                }
+                s3 -= values[d + 12] * s0 + values[d + 13] * s1 + values[d + 14] * s2;
+                if comptime!(!is_unit) {
+                    s3 /= values[d + 15];
+                }
+            } else {
+                if comptime!(!is_unit) {
+                    s3 /= values[d + 15];
+                }
+                s2 -= values[d + 11] * s3;
+                if comptime!(!is_unit) {
+                    s2 /= values[d + 10];
+                }
+                s1 -= values[d + 6] * s2 + values[d + 7] * s3;
+                if comptime!(!is_unit) {
+                    s1 /= values[d + 5];
+                }
+                s0 -= values[d + 1] * s1 + values[d + 2] * s2 + values[d + 3] * s3;
+                if comptime!(!is_unit) {
+                    s0 /= values[d];
+                }
+            }
+        }
+        x[x_row] = s0;
+        x[x_row + 1] = s1;
+        x[x_row + 2] = s2;
+        x[x_row + 3] = s3;
+    } else {
+        let b2 = b * b;
+        let x_row_base = brow * b;
+
+        let mut diag_blk = end;
+        let mut lr = 0usize;
+        while lr < b {
+            x[x_row_base + lr] = rhs[x_row_base + lr];
+            lr += 1;
+        }
+
+        let mut blk = start;
+        while blk < end {
+            let bcol = col_ind[blk];
+            if bcol == brow_i32 {
+                diag_blk = blk;
+            } else if (comptime!(is_lower) && bcol < brow_i32)
+                || (comptime!(!is_lower) && bcol > brow_i32)
+            {
+                let x_col_base = (bcol as usize) * b;
+                let v_blk = blk * b2;
+                let mut r = 0usize;
+                while r < b {
+                    let mut sum = F::new(0.0);
+                    let v_row = v_blk + r * b;
+                    let mut c = 0usize;
+                    while c < b {
+                        sum += values[v_row + c] * x[x_col_base + c];
+                        c += 1;
+                    }
+                    x[x_row_base + r] -= sum;
+                    r += 1;
+                }
+            }
+            blk += 1;
+        }
+
+        if diag_blk < end {
+            let d_base = diag_blk * b2;
+            if comptime!(is_lower) {
+                let mut r = 0usize;
+                while r < b {
+                    let mut sum = x[x_row_base + r];
+                    let mut c = 0usize;
+                    while c < r {
+                        sum -= values[d_base + r * b + c] * x[x_row_base + c];
+                        c += 1;
+                    }
+                    if comptime!(is_unit) {
+                        x[x_row_base + r] = sum;
+                    } else {
+                        x[x_row_base + r] = sum / values[d_base + r * b + r];
+                    }
+                    r += 1;
+                }
+            } else {
+                let mut step = 0usize;
+                while step < b {
+                    let r = b - 1 - step;
+                    let mut sum = x[x_row_base + r];
+                    let mut c = r + 1;
+                    while c < b {
+                        sum -= values[d_base + r * b + c] * x[x_row_base + c];
+                        c += 1;
+                    }
+                    if comptime!(is_unit) {
+                        x[x_row_base + r] = sum;
+                    } else {
+                        x[x_row_base + r] = sum / values[d_base + r * b + r];
+                    }
+                    step += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_wide_kernel<F: Float>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    rhs: &Array<F>,
+    x: &mut Array<F>,
+    level_rows: &Array<i32>,
+    b_u32: u32,
+    level_start_u32: u32,
+    level_count_u32: u32,
+    #[comptime] b_const: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+    let b = b_u32 as usize;
+    while idx < count {
+        let brow = level_rows[start + idx] as usize;
+        bsr_sptrsv_solve_block_row::<F>(
+            brow, row_ptr, col_ind, values, rhs, x, b, b_const, is_lower, is_unit,
+        );
+        idx += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_fused_kernel<F: Float>(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    values: &Array<F>,
+    rhs: &Array<F>,
+    x: &mut Array<F>,
+    level_rows: &Array<i32>,
+    level_offsets: &Array<u32>,
+    b_u32: u32,
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] b_const: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let block_dim = CUBE_DIM_X as usize;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+    let b = b_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut idx = tid;
+        while idx < count {
+            let brow = level_rows[start + idx] as usize;
+            bsr_sptrsv_solve_block_row::<F>(
+                brow, row_ptr, col_ind, values, rhs, x, b, b_const, is_lower, is_unit,
+            );
+            idx += block_dim;
+        }
+        sync_storage();
+        lvl += 1;
+    }
+}
+
+/// Precomputed DAG wavefront schedule for level-scheduled GPU BSR sparse triangular solve
+/// ([`bsr_sptrsv`]).
+pub struct BsrTriangularAnalysis<R: Runtime> {
+    mb: usize,
+    block_size: usize,
+    uplo: Uplo,
+    num_levels: usize,
+    level_rows: Handle,
+    level_offsets_dev: Handle,
+    groups: Vec<BsrWaveGroup>,
+    _marker: PhantomData<R>,
+}
+
+impl<R: Runtime> BsrTriangularAnalysis<R> {
+    /// Analyze a square [`BsrMatrix`] for either a lower (`Uplo::Lower`) or upper (`Uplo::Upper`)
+    /// triangular solve.
+    pub fn analyze_bsr<F: Float + CubeElement>(
+        client: &ComputeClient<R>,
+        a: &BsrMatrix<R, F>,
+        uplo: Uplo,
+    ) -> Result<Self> {
+        if a.num_block_rows() != a.num_block_cols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrTriangularAnalysis::analyze_bsr (matrix must be square)",
+                expected: a.num_block_rows(),
+                actual: a.num_block_cols(),
+            });
+        }
+        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
+        Self::analyze(client, a.num_block_rows(), a.block_size(), &row_ptr, &col_ind, uplo)
+    }
+
+    /// Analyze a square 0-based BSR block sparsity pattern `(mb, block_size, row_ptr, col_ind)`.
+    pub fn analyze(
+        client: &ComputeClient<R>,
+        mb: usize,
+        block_size: usize,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        uplo: Uplo,
+    ) -> Result<Self> {
+        if block_size == 0 {
+            return Err(LibreSparseError::InvalidConfig(
+                "BsrTriangularAnalysis: block_size must be >= 1".to_string(),
+            ));
+        }
+        if row_ptr.len() != mb + 1 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "BsrTriangularAnalysis: row_ptr length {} != mb + 1 ({})",
+                row_ptr.len(),
+                mb + 1
+            )));
+        }
+        let (num_levels, level_rows, level_offsets_dev, groups) =
+            build_bsr_wavefront_schedule(client, mb, row_ptr, col_ind, uplo);
+        Ok(Self {
+            mb,
+            block_size,
+            uplo,
+            num_levels,
+            level_rows,
+            level_offsets_dev,
+            groups,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Number of block rows.
+    #[inline]
+    pub fn num_block_rows(&self) -> usize {
+        self.mb
+    }
+
+    /// Dense micro-block dimension `b`.
+    #[inline]
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// Active triangle (`Uplo::Lower` or `Uplo::Upper`).
+    #[inline]
+    pub fn uplo(&self) -> Uplo {
+        self.uplo
+    }
+
+    /// Number of DAG wavefront levels.
+    #[inline]
+    pub fn num_levels(&self) -> usize {
+        self.num_levels
+    }
+}
+
+/// Level-scheduled GPU BSR sparse triangular solve: $L x = b$ (`Uplo::Lower`) or $U x = b$
+/// (`Uplo::Upper`), supporting both [`Diag::NonUnit`] and [`Diag::Unit`] diagonal blocks.
+///
+/// Diagonal blocks are treated as scalar lower-triangular (`Uplo::Lower`) or scalar
+/// upper-triangular (`Uplo::Upper`), matching `cuSPARSE` `bsrsv2` / `bsric02` / `bsrilu02`.
+/// Performs **zero allocations** and **zero host synchronization**.
+pub fn bsr_sptrsv<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    analysis: &BsrTriangularAnalysis<R>,
+    diag: Diag,
+    a: &BsrMatrix<R, F>,
+    rhs: &DeviceVec<R, F>,
+    x: &mut DeviceVec<R, F>,
+) -> Result<()> {
+    if a.num_block_rows() != analysis.mb
+        || a.num_block_cols() != analysis.mb
+        || a.block_size() != analysis.block_size
+    {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "bsr_sptrsv (matrix vs BsrTriangularAnalysis)",
+            expected: analysis.mb * analysis.block_size,
+            actual: a.nrows(),
+        });
+    }
+    let n = a.nrows();
+    if rhs.len() != n || x.len() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "bsr_sptrsv (rhs/x vs A.nrows)",
+            expected: n,
+            actual: x.len(),
+        });
+    }
+    if n == 0 {
+        return Ok(());
+    }
+
+    let is_lower = analysis.uplo == Uplo::Lower;
+    let is_unit = diag == Diag::Unit;
+    let b_u32 = a.block_size() as u32;
+    let b_const = if b_u32 == 3 || b_u32 == 4 { b_u32 } else { 0 };
+
+    for &grp in &analysis.groups {
+        match grp {
+            BsrWaveGroup::Fused {
+                lvl_start,
+                lvl_end,
+                threads,
+            } => unsafe {
+                bsr_sptrsv_fused_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(threads),
+                    a.row_ptr_arg(),
+                    a.col_ind_arg(),
+                    a.values_arg(),
+                    rhs.as_array_arg(),
+                    x.as_array_arg(),
+                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), analysis.mb.max(1)),
+                    ArrayArg::from_raw_parts(
+                        analysis.level_offsets_dev.clone(),
+                        analysis.num_levels + 1,
+                    ),
+                    b_u32,
+                    lvl_start as u32,
+                    lvl_end as u32,
+                    b_const,
+                    is_lower,
+                    is_unit,
+                );
+            },
+            BsrWaveGroup::Wide { start, count } => {
+                let (cc, cd) = launch_config_1d(count);
+                unsafe {
+                    bsr_sptrsv_wide_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc,
+                        cd,
+                        a.row_ptr_arg(),
+                        a.col_ind_arg(),
+                        a.values_arg(),
+                        rhs.as_array_arg(),
+                        x.as_array_arg(),
+                        ArrayArg::from_raw_parts(analysis.level_rows.clone(), analysis.mb.max(1)),
+                        b_u32,
+                        start as u32,
+                        count as u32,
+                        b_const,
+                        is_lower,
+                        is_unit,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// GPU Wavefront BSR-IC(0) & BSR-ILU(0) Preconditioners
+// ============================================================================
+
+/// Gather `b x b` blocks from source BSR into sorted factor BSR and reset `status[0] = 0`.
+#[cube(launch_unchecked)]
+fn gather_bsr_factor_blocks_kernel<F: Float>(
+    src_vals: &Array<F>,
+    block_map: &Array<i32>,
+    dst_vals: &mut Array<F>,
+    status: &mut Array<i32>,
+    dst_nnzb_u32: u32,
+    b2_u32: u32,
+) {
+    if ABSOLUTE_POS == 0 {
+        status[0] = 0i32;
+    }
+    let b2 = b2_u32 as usize;
+    let total = (dst_nnzb_u32 as usize) * b2;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let dst_blk = idx / b2;
+        let rem = idx - dst_blk * b2;
+        let src_blk = block_map[dst_blk] as usize;
+        dst_vals[idx] = src_vals[src_blk * b2 + rem];
+        idx += stride;
+    }
+}
+
+#[cube]
+fn bsr_ic0_factorize_block_row<F: Float>(
+    brow: usize,
+    b: usize,
+    l_row_ptr: &Array<i32>,
+    entry_meta: &Array<u32>,
+    dot_pairs: &Array<u32>,
+    l_vals: &mut Array<F>,
+    status: &mut Array<i32>,
+) {
+    let b2 = b * b;
+    let row_start = l_row_ptr[brow] as usize;
+    let row_end = l_row_ptr[brow + 1] as usize;
+    let row_diag = row_end - 1;
+    let zero = F::new(0.0);
+    let one = F::new(1.0);
+
+    // 1. Strictly lower off-diagonal blocks p = (brow, j), j < brow.
+    let mut p = row_start;
+    while p < row_diag {
+        let base = p * 2;
+        let j = entry_meta[base] as usize;
+        let k_start = entry_meta[base + 1] as usize;
+        let k_end = entry_meta[base + 3] as usize;
+        let p_off = p * b2;
+
+        // R_p = A_p - sum_{(pi, pj)} L_{pi} * L_{pj}^T
+        if k_start < k_end {
+            let mut r = 0usize;
+            while r < b {
+                let mut c = 0usize;
+                while c < b {
+                    let mut sum = l_vals[p_off + r * b + c];
+                    let mut k = k_start;
+                    while k < k_end {
+                        let pi_off = (dot_pairs[k * 2] as usize) * b2 + r * b;
+                        let pj_off = (dot_pairs[k * 2 + 1] as usize) * b2 + c * b;
+                        let mut m = 0usize;
+                        while m < b {
+                            sum -= l_vals[pi_off + m] * l_vals[pj_off + m];
+                            m += 1;
+                        }
+                        k += 1;
+                    }
+                    l_vals[p_off + r * b + c] = sum;
+                    c += 1;
+                }
+                r += 1;
+            }
+        }
+
+        // Right triangular solve: L_p * L_{jj}^T = R_p (L_{jj} is lower-triangular at j_diag).
+        let j_diag_off = ((l_row_ptr[j + 1] as usize) - 1) * b2;
+        let mut r = 0usize;
+        while r < b {
+            let pr = p_off + r * b;
+            let mut c = 0usize;
+            while c < b {
+                let mut s = l_vals[pr + c];
+                let jc = j_diag_off + c * b;
+                let mut m = 0usize;
+                while m < c {
+                    s -= l_vals[pr + m] * l_vals[jc + m];
+                    m += 1;
+                }
+                l_vals[pr + c] = s / l_vals[jc + c];
+                c += 1;
+            }
+            r += 1;
+        }
+        p += 1;
+    }
+
+    // 2. Diagonal block: S = A_{ii} - sum_{p < row_diag} L_p * L_p^T, then Cholesky(S).
+    let d_off = row_diag * b2;
+    let mut r = 0usize;
+    while r < b {
+        let mut c = 0usize;
+        while c <= r {
+            let mut s = l_vals[d_off + r * b + c];
+            let mut q = row_start;
+            while q < row_diag {
+                let qr = q * b2 + r * b;
+                let qc = q * b2 + c * b;
+                let mut m = 0usize;
+                while m < b {
+                    s -= l_vals[qr + m] * l_vals[qc + m];
+                    m += 1;
+                }
+                q += 1;
+            }
+            l_vals[d_off + r * b + c] = s;
+            c += 1;
+        }
+        // Clear strictly upper triangle of diagonal block so L^T via transpose is clean.
+        let mut cu = r + 1;
+        while cu < b {
+            l_vals[d_off + r * b + cu] = zero;
+            cu += 1;
+        }
+        r += 1;
+    }
+
+    // In-place b x b lower-triangular Cholesky on l_vals[d_off..d_off + b2].
+    let mut c = 0usize;
+    while c < b {
+        let cc_idx = d_off + c * b + c;
+        let mut d = l_vals[cc_idx];
+        let mut m = 0usize;
+        while m < c {
+            let v = l_vals[d_off + c * b + m];
+            d -= v * v;
+            m += 1;
+        }
+        let mut inv_d = one;
+        if d > zero {
+            let diag = F::sqrt(d);
+            l_vals[cc_idx] = diag;
+            inv_d = one / diag;
+        } else {
+            status[0] = (brow * b + c + 1) as i32;
+            l_vals[cc_idx] = one;
+        }
+        let mut rr = c + 1;
+        while rr < b {
+            let mut s = l_vals[d_off + rr * b + c];
+            let mut mm = 0usize;
+            while mm < c {
+                s -= l_vals[d_off + rr * b + mm] * l_vals[d_off + c * b + mm];
+                mm += 1;
+            }
+            l_vals[d_off + rr * b + c] = s * inv_d;
+            rr += 1;
+        }
+        c += 1;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ic0_wide_kernel<F: Float>(
+    l_row_ptr: &Array<i32>,
+    entry_meta: &Array<u32>,
+    dot_pairs: &Array<u32>,
+    l_vals: &mut Array<F>,
+    level_rows: &Array<i32>,
+    status: &mut Array<i32>,
+    b_u32: u32,
+    level_start_u32: u32,
+    level_count_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+    let b = b_u32 as usize;
+    while idx < count {
+        let brow = level_rows[start + idx] as usize;
+        bsr_ic0_factorize_block_row::<F>(
+            brow, b, l_row_ptr, entry_meta, dot_pairs, l_vals, status,
+        );
+        idx += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ic0_fused_kernel<F: Float>(
+    l_row_ptr: &Array<i32>,
+    entry_meta: &Array<u32>,
+    dot_pairs: &Array<u32>,
+    l_vals: &mut Array<F>,
+    level_rows: &Array<i32>,
+    level_offsets: &Array<u32>,
+    status: &mut Array<i32>,
+    b_u32: u32,
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let block_dim = CUBE_DIM_X as usize;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+    let b = b_u32 as usize;
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut idx = tid;
+        while idx < count {
+            let brow = level_rows[start + idx] as usize;
+            bsr_ic0_factorize_block_row::<F>(
+                brow, b, l_row_ptr, entry_meta, dot_pairs, l_vals, status,
+            );
+            idx += block_dim;
+        }
+        sync_storage();
+        lvl += 1;
+    }
+}
+
+/// GPU wavefront block Incomplete Cholesky `BSR-IC(0)` preconditioner ($A \approx L L^T$)
+/// for SPD [`BsrMatrix`] systems (coupled multi-DOF FEM / elasticity / block normal equations).
+///
+/// Matches `cuSPARSE` `bsric02` conventions: strictly lower blocks are full `b x b` blocks and
+/// diagonal blocks are lower-triangular Cholesky factors. Performs **zero allocations** during
+/// [`Preconditioner::apply`] and [`Self::refactorize`].
+pub struct BsrIc0Preconditioner<R: Runtime, F: Float + CubeElement> {
+    mb: usize,
+    b: usize,
+    src_nnzb: usize,
+    l: BsrMatrix<R, F>,
+    l_t: BsrMatrix<R, F>,
+    l_transpose_plan: CsrTransposePlan<R>,
+    lower_block_map: Handle,
+    entry_meta: Handle,
+    entry_meta_len: usize,
+    dot_pairs: Handle,
+    dot_pairs_len: usize,
+    l_analysis: BsrTriangularAnalysis<R>,
+    u_analysis: BsrTriangularAnalysis<R>,
+    status: Handle,
+    scratch: Handle,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<R, F> {
+    /// Analyze the block sparsity pattern of SPD `a` and compute its initial GPU `BSR-IC(0)`
+    /// factorization.
+    pub fn from_bsr(client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<Self> {
+        if a.num_block_rows() != a.num_block_cols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrIc0Preconditioner::from_bsr (matrix must be square)",
+                expected: a.num_block_rows(),
+                actual: a.num_block_cols(),
+            });
+        }
+        let mb = a.num_block_rows();
+        let b = a.block_size();
+        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
+
+        // Build strictly sorted lower-triangular block CSR pattern + source block map.
+        let mut l_rp = Vec::with_capacity(mb + 1);
+        let mut l_ci = Vec::new();
+        let mut lower_map = Vec::new();
+        l_rp.push(0i32);
+
+        let mut row_entries: Vec<(i32, i32)> = Vec::new();
+        for brow in 0..mb {
+            row_entries.clear();
+            let start = row_ptr[brow] as usize;
+            let end = row_ptr[brow + 1] as usize;
+            let mut has_diag = false;
+            for (off, &bc) in col_ind[start..end].iter().enumerate() {
+                let c = bc as usize;
+                if c <= brow {
+                    if c == brow {
+                        has_diag = true;
+                    }
+                    row_entries.push((bc, (start + off) as i32));
+                }
+            }
+            if !has_diag {
+                return Err(LibreSparseError::InvalidCsr(format!(
+                    "BsrIc0Preconditioner: missing diagonal block at block row {brow}"
+                )));
+            }
+            row_entries.sort_unstable_by_key(|&(c, _)| c);
+            for &(c, src_blk) in &row_entries {
+                l_ci.push(c);
+                lower_map.push(src_blk);
+            }
+            l_rp.push(l_ci.len() as i32);
+        }
+
+        let l_nnzb = l_ci.len();
+
+        // Precompute zero-branch block dot-pair schedule.
+        let mut entry_meta = Vec::with_capacity(2 * (l_nnzb + 1));
+        let mut dot_pairs: Vec<u32> = Vec::new();
+        for brow in 0..mb {
+            let rs = l_rp[brow] as usize;
+            let re = l_rp[brow + 1] as usize;
+            let r_diag = re - 1;
+            for p in rs..re {
+                let j = l_ci[p] as usize;
+                let pair_start = (dot_pairs.len() / 2) as u32;
+                entry_meta.push(j as u32);
+                entry_meta.push(pair_start);
+                if p < r_diag {
+                    let js = l_rp[j] as usize;
+                    let j_diag = (l_rp[j + 1] as usize) - 1;
+                    let mut pi = rs;
+                    let mut pj = js;
+                    while pi < p && pj < j_diag {
+                        let ci = l_ci[pi];
+                        let cj = l_ci[pj];
+                        if ci == cj {
+                            dot_pairs.push(pi as u32);
+                            dot_pairs.push(pj as u32);
+                            pi += 1;
+                            pj += 1;
+                        } else if ci < cj {
+                            pi += 1;
+                        } else {
+                            pj += 1;
+                        }
+                    }
+                }
+            }
+        }
+        entry_meta.push(0u32);
+        entry_meta.push((dot_pairs.len() / 2) as u32);
+
+        let entry_meta_len = entry_meta.len();
+        let dot_pairs_len = dot_pairs.len().max(2);
+        let l_rp_h = client.create_from_slice(i32::as_bytes(&l_rp));
+        let l_ci_h = if l_nnzb == 0 {
+            client.empty(size_of::<i32>())
+        } else {
+            client.create_from_slice(i32::as_bytes(&l_ci))
+        };
+        let l_vals_h = client.empty((l_nnzb * b * b).max(1) * size_of::<F>());
+        let l = BsrMatrix::from_raw_parts_unchecked(mb, mb, b, l_nnzb, l_rp_h, l_ci_h, l_vals_h);
+
+        // Precompute transpose plan for L^T so refactorize updates L^T in 1 launch.
+        let dummy_vals = client.empty(l_nnzb.max(1) * size_of::<f32>());
+        let l_block_csr = CsrMatrix::<R, f32>::from_raw_parts_unchecked(
+            mb,
+            mb,
+            l_nnzb,
+            l.row_ptr_handle().clone(),
+            l.col_ind_handle().clone(),
+            dummy_vals,
+        );
+        let l_transpose_plan = CsrTransposePlan::analyze(client, &l_block_csr)?;
+        let lt_vals_h = client.empty((l_nnzb * b * b).max(1) * size_of::<F>());
+        let l_t = BsrMatrix::from_raw_parts_unchecked(
+            mb,
+            mb,
+            b,
+            l_nnzb,
+            l_transpose_plan.row_ptr_handle().clone(),
+            l_transpose_plan.col_ind_handle().clone(),
+            lt_vals_h,
+        );
+
+        let l_analysis = BsrTriangularAnalysis::analyze(client, mb, b, &l_rp, &l_ci, Uplo::Lower)?;
+        let u_analysis = BsrTriangularAnalysis::analyze_bsr(client, &l_t, Uplo::Upper)?;
+
+        let lower_block_map = if l_nnzb == 0 {
+            client.empty(size_of::<i32>())
+        } else {
+            client.create_from_slice(i32::as_bytes(&lower_map))
+        };
+        let entry_meta_h = client.create_from_slice(u32::as_bytes(&entry_meta));
+        let dot_pairs_h = if dot_pairs.is_empty() {
+            client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
+        } else {
+            client.create_from_slice(u32::as_bytes(&dot_pairs))
+        };
+        let status = client.create_from_slice(i32::as_bytes(&[0i32]));
+        let scratch = client.empty((mb * b).max(1) * size_of::<F>());
+
+        let mut prec = Self {
+            mb,
+            b,
+            src_nnzb: a.nnzb(),
+            l,
+            l_t,
+            l_transpose_plan,
+            lower_block_map,
+            entry_meta: entry_meta_h,
+            entry_meta_len,
+            dot_pairs: dot_pairs_h,
+            dot_pairs_len,
+            l_analysis,
+            u_analysis,
+            status,
+            scratch,
+        };
+        prec.refactorize(client, a)?;
+        Ok(prec)
+    }
+
+    /// Recompute the `BSR-IC(0)` factor on GPU asynchronously (zero allocations, zero host sync).
+    pub fn refactorize_unchecked(
+        &mut self,
+        client: &ComputeClient<R>,
+        a: &BsrMatrix<R, F>,
+    ) -> Result<()> {
+        if a.num_block_rows() != self.mb
+            || a.num_block_cols() != self.mb
+            || a.block_size() != self.b
+            || a.nnzb() != self.src_nnzb
+        {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrIc0Preconditioner::refactorize",
+                expected: self.mb * self.b,
+                actual: a.nrows(),
+            });
+        }
+        if self.mb == 0 {
+            return Ok(());
+        }
+
+        let b2 = self.b * self.b;
+        let l_nnzb = self.l.nnzb();
+        let total = l_nnzb * b2;
+        let (cc_g, cd_g) = launch_config_1d(total.max(1));
+        unsafe {
+            gather_bsr_factor_blocks_kernel::launch_unchecked::<F, R>(
+                client,
+                cc_g,
+                cd_g,
+                a.values_arg(),
+                ArrayArg::from_raw_parts(self.lower_block_map.clone(), l_nnzb.max(1)),
+                self.l.values_arg(),
+                ArrayArg::from_raw_parts(self.status.clone(), 1),
+                l_nnzb as u32,
+                b2 as u32,
+            );
+        }
+
+        for &grp in &self.l_analysis.groups {
+            match grp {
+                BsrWaveGroup::Fused {
+                    lvl_start,
+                    lvl_end,
+                    threads,
+                } => unsafe {
+                    bsr_ic0_fused_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(threads),
+                        self.l.row_ptr_arg(),
+                        ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                        ArrayArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
+                        self.l.values_arg(),
+                        ArrayArg::from_raw_parts(
+                            self.l_analysis.level_rows.clone(),
+                            self.mb.max(1),
+                        ),
+                        ArrayArg::from_raw_parts(
+                            self.l_analysis.level_offsets_dev.clone(),
+                            self.l_analysis.num_levels + 1,
+                        ),
+                        ArrayArg::from_raw_parts(self.status.clone(), 1),
+                        self.b as u32,
+                        lvl_start as u32,
+                        lvl_end as u32,
+                    );
+                },
+                BsrWaveGroup::Wide { start, count } => {
+                    let (cc, cd) = launch_config_1d(count);
+                    unsafe {
+                        bsr_ic0_wide_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc,
+                            cd,
+                            self.l.row_ptr_arg(),
+                            ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                            ArrayArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
+                            self.l.values_arg(),
+                            ArrayArg::from_raw_parts(
+                                self.l_analysis.level_rows.clone(),
+                                self.mb.max(1),
+                            ),
+                            ArrayArg::from_raw_parts(self.status.clone(), 1),
+                            self.b as u32,
+                            start as u32,
+                            count as u32,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Update L^T values in 1 GPU launch using the cached transpose permutation.
+        if total > 0 {
+            let (cc_t, cd_t) = launch_config_1d(total);
+            unsafe {
+                bsr_transpose_blocks_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_t,
+                    cd_t,
+                    self.l.values_arg(),
+                    self.l_transpose_plan.perm_arg(),
+                    self.l_t.values_arg(),
+                    l_nnzb as u32,
+                    self.b as u32,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Recompute the `BSR-IC(0)` factor on GPU and verify that all Cholesky pivots are positive.
+    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<()> {
+        self.refactorize_unchecked(client, a)?;
+        if self.mb == 0 {
+            return Ok(());
+        }
+        let bytes = client
+            .read_one(self.status.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let info = *i32::from_bytes(&bytes).first().unwrap_or(&0);
+        if info != 0 {
+            return Err(LibreSparseError::NotPositiveDefinite {
+                pivot: info as usize,
+            });
+        }
+        Ok(())
+    }
+
+    /// Borrow the lower-triangular BSR factor `L`.
+    #[inline]
+    pub fn factor_l(&self) -> &BsrMatrix<R, F> {
+        &self.l
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
+    for BsrIc0Preconditioner<R, F>
+{
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        r: &DeviceVec<R, F>,
+        z: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        let n = self.mb * self.b;
+        if r.len() != n || z.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrIc0Preconditioner::apply",
+                expected: n,
+                actual: z.len(),
+            });
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let mut y = DeviceVec::<R, F>::from_handle(self.scratch.clone(), n);
+        bsr_sptrsv(client, &self.l_analysis, Diag::NonUnit, &self.l, r, &mut y)?;
+        bsr_sptrsv(client, &self.u_analysis, Diag::NonUnit, &self.l_t, &y, z)
+    }
+}
+
+// ============================================================================
+// GPU Wavefront BSR-ILU(0) Preconditioner
+// ============================================================================
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_factorize_block_row<F: Float>(
+    brow: usize,
+    b: usize,
+    lu_row_ptr: &Array<i32>,
+    diag_pos: &Array<i32>,
+    entry_meta: &Array<u32>,
+    elim_pairs: &Array<u32>,
+    lu_vals: &mut Array<F>,
+    status: &mut Array<i32>,
+) {
+    let b2 = b * b;
+    let row_start = lu_row_ptr[brow] as usize;
+    let row_end = lu_row_ptr[brow + 1] as usize;
+    let row_diag = diag_pos[brow] as usize;
+    let row_diag_off = row_diag * b2;
+    let zero = F::new(0.0);
+    let one = F::new(1.0);
+
+    let mut p = row_start;
+    while p < row_end {
+        let base = p * 2;
+        let j = entry_meta[base] as usize;
+        let k_start = entry_meta[base + 1] as usize;
+        let k_end = entry_meta[base + 3] as usize;
+        let p_off = p * b2;
+
+        // 1. Subtract sum_{(pi, pj)} L_{pi} * U_{pj}.
+        if k_start < k_end {
+            let mut r = 0usize;
+            while r < b {
+                let mut c = 0usize;
+                while c < b {
+                    let mut sum = lu_vals[p_off + r * b + c];
+                    let mut k = k_start;
+                    while k < k_end {
+                        let pi_off = (elim_pairs[k * 2] as usize) * b2 + r * b;
+                        let pj_off = (elim_pairs[k * 2 + 1] as usize) * b2 + c;
+                        let mut m = 0usize;
+                        while m < b {
+                            sum -= lu_vals[pi_off + m] * lu_vals[pj_off + m * b];
+                            m += 1;
+                        }
+                        k += 1;
+                    }
+                    lu_vals[p_off + r * b + c] = sum;
+                    c += 1;
+                }
+                r += 1;
+            }
+        }
+
+        // 2. Triangular solve / diagonal LU depending on j vs brow.
+        if j < brow {
+            // Strictly lower block: solve L_p * U_{jj} = R_p (U_{jj} is upper triangle of j_diag).
+            let j_diag_off = (diag_pos[j] as usize) * b2;
+            let mut r = 0usize;
+            while r < b {
+                let pr = p_off + r * b;
+                let mut c = 0usize;
+                while c < b {
+                    let mut s = lu_vals[pr + c];
+                    let mut m = 0usize;
+                    while m < c {
+                        s -= lu_vals[pr + m] * lu_vals[j_diag_off + m * b + c];
+                        m += 1;
+                    }
+                    lu_vals[pr + c] = s / lu_vals[j_diag_off + c * b + c];
+                    c += 1;
+                }
+                r += 1;
+            }
+        } else if j == brow {
+            // Diagonal block: in-place Doolittle LU (unit lower L_{ii}, upper U_{ii}).
+            let mut k = 0usize;
+            while k < b {
+                let piv = lu_vals[p_off + k * b + k];
+                let mut inv_piv = one;
+                if piv == zero {
+                    status[0] = (brow * b + k + 1) as i32;
+                    lu_vals[p_off + k * b + k] = one;
+                } else {
+                    inv_piv = one / piv;
+                }
+                let mut r = k + 1;
+                while r < b {
+                    let lik = lu_vals[p_off + r * b + k] * inv_piv;
+                    lu_vals[p_off + r * b + k] = lik;
+                    let mut c = k + 1;
+                    while c < b {
+                        let ukc = lu_vals[p_off + k * b + c];
+                        lu_vals[p_off + r * b + c] -= lik * ukc;
+                        c += 1;
+                    }
+                    r += 1;
+                }
+                k += 1;
+            }
+        } else {
+            // Strictly upper block: solve L_{ii} * U_p = R_p (L_{ii} is unit lower of row_diag).
+            let mut r = 0usize;
+            while r < b {
+                let mut c = 0usize;
+                while c < b {
+                    let mut s = lu_vals[p_off + r * b + c];
+                    let mut m = 0usize;
+                    while m < r {
+                        s -= lu_vals[row_diag_off + r * b + m] * lu_vals[p_off + m * b + c];
+                        m += 1;
+                    }
+                    lu_vals[p_off + r * b + c] = s;
+                    c += 1;
+                }
+                r += 1;
+            }
+        }
+        p += 1;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_wide_kernel<F: Float>(
+    lu_row_ptr: &Array<i32>,
+    diag_pos: &Array<i32>,
+    entry_meta: &Array<u32>,
+    elim_pairs: &Array<u32>,
+    lu_vals: &mut Array<F>,
+    level_rows: &Array<i32>,
+    status: &mut Array<i32>,
+    b_u32: u32,
+    level_start_u32: u32,
+    level_count_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+    let b = b_u32 as usize;
+    while idx < count {
+        let brow = level_rows[start + idx] as usize;
+        bsr_ilu0_factorize_block_row::<F>(
+            brow, b, lu_row_ptr, diag_pos, entry_meta, elim_pairs, lu_vals, status,
+        );
+        idx += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_fused_kernel<F: Float>(
+    lu_row_ptr: &Array<i32>,
+    diag_pos: &Array<i32>,
+    entry_meta: &Array<u32>,
+    elim_pairs: &Array<u32>,
+    lu_vals: &mut Array<F>,
+    level_rows: &Array<i32>,
+    level_offsets: &Array<u32>,
+    status: &mut Array<i32>,
+    b_u32: u32,
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let block_dim = CUBE_DIM_X as usize;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+    let b = b_u32 as usize;
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut idx = tid;
+        while idx < count {
+            let brow = level_rows[start + idx] as usize;
+            bsr_ilu0_factorize_block_row::<F>(
+                brow, b, lu_row_ptr, diag_pos, entry_meta, elim_pairs, lu_vals, status,
+            );
+            idx += block_dim;
+        }
+        sync_storage();
+        lvl += 1;
+    }
+}
+
+/// GPU wavefront block Incomplete LU `BSR-ILU(0)` preconditioner ($A \approx L U$) for general
+/// non-symmetric [`BsrMatrix`] systems.
+///
+/// Matches `cuSPARSE` `bsrilu02` conventions: stores combined `L + U` in a single BSR matrix
+/// (unit lower-triangular `L_{ii}` and non-unit upper-triangular `U_{ii}` in-place on diagonal
+/// blocks). Performs **zero allocations** during [`Preconditioner::apply`] and
+/// [`Self::refactorize`].
+pub struct BsrIlu0Preconditioner<R: Runtime, F: Float + CubeElement> {
+    mb: usize,
+    b: usize,
+    src_nnzb: usize,
+    lu: BsrMatrix<R, F>,
+    src_block_map: Handle,
+    diag_pos: Handle,
+    entry_meta: Handle,
+    entry_meta_len: usize,
+    elim_pairs: Handle,
+    elim_pairs_len: usize,
+    l_analysis: BsrTriangularAnalysis<R>,
+    u_analysis: BsrTriangularAnalysis<R>,
+    status: Handle,
+    scratch: Handle,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<R, F> {
+    /// Analyze the block sparsity pattern of general square `a` and compute its initial GPU
+    /// `BSR-ILU(0)` factorization.
+    pub fn from_bsr(client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<Self> {
+        if a.num_block_rows() != a.num_block_cols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrIlu0Preconditioner::from_bsr (matrix must be square)",
+                expected: a.num_block_rows(),
+                actual: a.num_block_cols(),
+            });
+        }
+        let mb = a.num_block_rows();
+        let b = a.block_size();
+        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
+
+        // Sort each block row and record diagonal block positions + source block map.
+        let mut lu_rp = Vec::with_capacity(mb + 1);
+        let mut lu_ci = Vec::with_capacity(col_ind.len());
+        let mut src_map = Vec::with_capacity(col_ind.len());
+        let mut diag_pos_host = Vec::with_capacity(mb);
+        lu_rp.push(0i32);
+
+        let mut row_entries: Vec<(i32, i32)> = Vec::new();
+        for brow in 0..mb {
+            row_entries.clear();
+            let start = row_ptr[brow] as usize;
+            let end = row_ptr[brow + 1] as usize;
+            for (off, &bc) in col_ind[start..end].iter().enumerate() {
+                row_entries.push((bc, (start + off) as i32));
+            }
+            row_entries.sort_unstable_by_key(|&(c, _)| c);
+            let mut d_pos = None;
+            for &(c, src_blk) in &row_entries {
+                if c as usize == brow {
+                    d_pos = Some(lu_ci.len() as i32);
+                }
+                lu_ci.push(c);
+                src_map.push(src_blk);
+            }
+            let dp = d_pos.ok_or_else(|| {
+                LibreSparseError::InvalidCsr(format!(
+                    "BsrIlu0Preconditioner: missing diagonal block at block row {brow}"
+                ))
+            })?;
+            diag_pos_host.push(dp);
+            lu_rp.push(lu_ci.len() as i32);
+        }
+
+        let nnzb = lu_ci.len();
+
+        // Precompute zero-branch block elimination schedule: for each block p = (brow, j),
+        // find all matched pairs (pi, pj) where col[pi] = k < min(brow, j) and row k contains j at pj.
+        let mut entry_meta = Vec::with_capacity(2 * (nnzb + 1));
+        let mut elim_pairs: Vec<u32> = Vec::new();
+        for brow in 0..mb {
+            let rs = lu_rp[brow] as usize;
+            let re = lu_rp[brow + 1] as usize;
+            let r_diag = diag_pos_host[brow] as usize;
+            for p in rs..re {
+                let j = lu_ci[p] as usize;
+                let pair_start = (elim_pairs.len() / 2) as u32;
+                entry_meta.push(j as u32);
+                entry_meta.push(pair_start);
+                let k_limit = brow.min(j);
+                let mut pi = rs;
+                while pi < r_diag {
+                    let k = lu_ci[pi] as usize;
+                    if k >= k_limit {
+                        break;
+                    }
+                    let ks = (diag_pos_host[k] as usize) + 1;
+                    let ke = lu_rp[k + 1] as usize;
+                    if let Ok(rel) = lu_ci[ks..ke].binary_search(&(j as i32)) {
+                        let pj = ks + rel;
+                        elim_pairs.push(pi as u32);
+                        elim_pairs.push(pj as u32);
+                    }
+                    pi += 1;
+                }
+            }
+        }
+        entry_meta.push(0u32);
+        entry_meta.push((elim_pairs.len() / 2) as u32);
+
+        let entry_meta_len = entry_meta.len();
+        let elim_pairs_len = elim_pairs.len().max(2);
+
+        let lu_rp_h = client.create_from_slice(i32::as_bytes(&lu_rp));
+        let lu_ci_h = if nnzb == 0 {
+            client.empty(size_of::<i32>())
+        } else {
+            client.create_from_slice(i32::as_bytes(&lu_ci))
+        };
+        let lu_vals_h = client.empty((nnzb * b * b).max(1) * size_of::<F>());
+        let lu = BsrMatrix::from_raw_parts_unchecked(mb, mb, b, nnzb, lu_rp_h, lu_ci_h, lu_vals_h);
+
+        let l_analysis =
+            BsrTriangularAnalysis::analyze(client, mb, b, &lu_rp, &lu_ci, Uplo::Lower)?;
+        let u_analysis =
+            BsrTriangularAnalysis::analyze(client, mb, b, &lu_rp, &lu_ci, Uplo::Upper)?;
+
+        let src_block_map = if nnzb == 0 {
+            client.empty(size_of::<i32>())
+        } else {
+            client.create_from_slice(i32::as_bytes(&src_map))
+        };
+        let diag_pos = if mb == 0 {
+            client.empty(size_of::<i32>())
+        } else {
+            client.create_from_slice(i32::as_bytes(&diag_pos_host))
+        };
+        let entry_meta_h = client.create_from_slice(u32::as_bytes(&entry_meta));
+        let elim_pairs_h = if elim_pairs.is_empty() {
+            client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
+        } else {
+            client.create_from_slice(u32::as_bytes(&elim_pairs))
+        };
+        let status = client.create_from_slice(i32::as_bytes(&[0i32]));
+        let scratch = client.empty((mb * b).max(1) * size_of::<F>());
+
+        let mut prec = Self {
+            mb,
+            b,
+            src_nnzb: a.nnzb(),
+            lu,
+            src_block_map,
+            diag_pos,
+            entry_meta: entry_meta_h,
+            entry_meta_len,
+            elim_pairs: elim_pairs_h,
+            elim_pairs_len,
+            l_analysis,
+            u_analysis,
+            status,
+            scratch,
+        };
+        prec.refactorize(client, a)?;
+        Ok(prec)
+    }
+
+    /// Recompute the `BSR-ILU(0)` factors on GPU asynchronously (zero allocations, zero host sync).
+    pub fn refactorize_unchecked(
+        &mut self,
+        client: &ComputeClient<R>,
+        a: &BsrMatrix<R, F>,
+    ) -> Result<()> {
+        if a.num_block_rows() != self.mb
+            || a.num_block_cols() != self.mb
+            || a.block_size() != self.b
+            || a.nnzb() != self.src_nnzb
+        {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrIlu0Preconditioner::refactorize",
+                expected: self.mb * self.b,
+                actual: a.nrows(),
+            });
+        }
+        if self.mb == 0 {
+            return Ok(());
+        }
+
+        let b2 = self.b * self.b;
+        let nnzb = self.lu.nnzb();
+        let total = nnzb * b2;
+        let (cc_g, cd_g) = launch_config_1d(total.max(1));
+        unsafe {
+            gather_bsr_factor_blocks_kernel::launch_unchecked::<F, R>(
+                client,
+                cc_g,
+                cd_g,
+                a.values_arg(),
+                ArrayArg::from_raw_parts(self.src_block_map.clone(), nnzb.max(1)),
+                self.lu.values_arg(),
+                ArrayArg::from_raw_parts(self.status.clone(), 1),
+                nnzb as u32,
+                b2 as u32,
+            );
+        }
+
+        for &grp in &self.l_analysis.groups {
+            match grp {
+                BsrWaveGroup::Fused {
+                    lvl_start,
+                    lvl_end,
+                    threads,
+                } => unsafe {
+                    bsr_ilu0_fused_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(threads),
+                        self.lu.row_ptr_arg(),
+                        ArrayArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                        ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                        ArrayArg::from_raw_parts(self.elim_pairs.clone(), self.elim_pairs_len),
+                        self.lu.values_arg(),
+                        ArrayArg::from_raw_parts(
+                            self.l_analysis.level_rows.clone(),
+                            self.mb.max(1),
+                        ),
+                        ArrayArg::from_raw_parts(
+                            self.l_analysis.level_offsets_dev.clone(),
+                            self.l_analysis.num_levels + 1,
+                        ),
+                        ArrayArg::from_raw_parts(self.status.clone(), 1),
+                        self.b as u32,
+                        lvl_start as u32,
+                        lvl_end as u32,
+                    );
+                },
+                BsrWaveGroup::Wide { start, count } => {
+                    let (cc, cd) = launch_config_1d(count);
+                    unsafe {
+                        bsr_ilu0_wide_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc,
+                            cd,
+                            self.lu.row_ptr_arg(),
+                            ArrayArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                            ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                            ArrayArg::from_raw_parts(self.elim_pairs.clone(), self.elim_pairs_len),
+                            self.lu.values_arg(),
+                            ArrayArg::from_raw_parts(
+                                self.l_analysis.level_rows.clone(),
+                                self.mb.max(1),
+                            ),
+                            ArrayArg::from_raw_parts(self.status.clone(), 1),
+                            self.b as u32,
+                            start as u32,
+                            count as u32,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recompute the `BSR-ILU(0)` factors on GPU and verify that no zero pivot occurred.
+    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<()> {
+        self.refactorize_unchecked(client, a)?;
+        if self.mb == 0 {
+            return Ok(());
+        }
+        let bytes = client
+            .read_one(self.status.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let info = *i32::from_bytes(&bytes).first().unwrap_or(&0);
+        if info != 0 {
+            return Err(LibreSparseError::NumericalBreakdown {
+                iteration: 0,
+                reason: format!("BsrIlu0Preconditioner encountered a zero pivot at row {}", info - 1),
+            });
+        }
+        Ok(())
+    }
+
+    /// Borrow the combined `L + U` BSR factor matrix.
+    #[inline]
+    pub fn factor_lu(&self) -> &BsrMatrix<R, F> {
+        &self.lu
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
+    for BsrIlu0Preconditioner<R, F>
+{
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        r: &DeviceVec<R, F>,
+        z: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        let n = self.mb * self.b;
+        if r.len() != n || z.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrIlu0Preconditioner::apply",
+                expected: n,
+                actual: z.len(),
+            });
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let mut y = DeviceVec::<R, F>::from_handle(self.scratch.clone(), n);
+        bsr_sptrsv(client, &self.l_analysis, Diag::Unit, &self.lu, r, &mut y)?;
+        bsr_sptrsv(client, &self.u_analysis, Diag::NonUnit, &self.lu, &y, z)
+    }
+}
+
+// ============================================================================
+// GPU BSR x BSR SpGEMM (BsrSpgemmPlan, bsr_spgemm, bsr_gram)
+// ============================================================================
+
+/// Pack `(brow, bcol)` coordinates per output block into `coords[2*blk..2*blk+2]`.
+#[cube(launch_unchecked)]
+fn pack_block_coords_kernel(
+    c_row_ptr: &Array<i32>,
+    c_col_ind: &Array<i32>,
+    coords: &mut Array<i32>,
+    mb_u32: u32,
+) {
+    let mut brow = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let mb = mb_u32 as usize;
+    while brow < mb {
+        let start = c_row_ptr[brow] as usize;
+        let end = c_row_ptr[brow + 1] as usize;
+        let brow_i32 = brow as i32;
+        let mut blk = start;
+        while blk < end {
+            coords[blk * 2] = brow_i32;
+            coords[blk * 2 + 1] = c_col_ind[blk];
+            blk += 1;
+        }
+        brow += stride;
+    }
+}
+
+/// Check if every block row of `B` has strictly ascending `col_ind`.
+#[cube(launch_unchecked)]
+fn check_bsr_sorted_kernel(
+    row_ptr: &Array<i32>,
+    col_ind: &Array<i32>,
+    unsorted_flag: &mut Array<u32>,
+    mb_u32: u32,
+) {
+    let mut brow = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let mb = mb_u32 as usize;
+    while brow < mb {
+        let start = row_ptr[brow] as usize;
+        let end = row_ptr[brow + 1] as usize;
+        if start + 1 < end {
+            let mut p = start + 1;
+            while p < end {
+                if col_ind[p] <= col_ind[p - 1] {
+                    unsorted_flag[0] = 1u32;
+                }
+                p += 1;
+            }
+        }
+        brow += stride;
+    }
+}
+
+/// Deterministic GPU BSR SpGEMM numeric kernel (8 storage buffers, zero atomics, zero SMEM):
+/// 1 thread per output scalar `(c_blk, lr, lc)` computes
+/// `C[brow, bcol][lr, lc] = sum_k sum_m A[brow, k][lr, m] * B[k, bcol][m, lc]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_spgemm_numeric_kernel<F: Float + CubeElement>(
+    a_row_ptr: &Array<i32>,
+    a_col_ind: &Array<i32>,
+    a_vals: &Array<F>,
+    b_row_ptr: &Array<i32>,
+    b_col_ind: &Array<i32>,
+    b_vals: &Array<F>,
+    c_coords: &Array<i32>,
+    c_vals: &mut Array<F>,
+    nnzb_c_u32: u32,
+    b_dyn: u32,
+    #[comptime] b_const: u32,
+    #[comptime] b_is_sorted: bool,
+) {
+    let bs = b_dyn as usize;
+    let b2 = bs * bs;
+    let total = (nnzb_c_u32 as usize) * b2;
+
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+
+    while idx < total {
+        let c_blk = idx / b2;
+        let rem = idx - c_blk * b2;
+        let lr = rem / bs;
+        let lc = rem - lr * bs;
+
+        let brow = c_coords[c_blk * 2] as usize;
+        let bcol = c_coords[c_blk * 2 + 1];
+
+        let a_start = a_row_ptr[brow] as usize;
+        let a_end = a_row_ptr[brow + 1] as usize;
+
+        let mut acc = F::new(0.0);
+        let mut pa = a_start;
+        while pa < a_end {
+            let k = a_col_ind[pa] as usize;
+            let b_start = b_row_ptr[k] as usize;
+            let b_end = b_row_ptr[k + 1] as usize;
+
+            let mut pb_found = b_end;
+            if comptime!(b_is_sorted) {
+                let mut lo = b_start;
+                let mut hi = b_end;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let mc = b_col_ind[mid];
+                    if mc == bcol {
+                        pb_found = mid;
+                        lo = hi;
+                    } else if mc < bcol {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            } else {
+                let mut pb = b_start;
+                while pb < b_end {
+                    if b_col_ind[pb] == bcol {
+                        pb_found = pb;
+                        pb = b_end;
+                    } else {
+                        pb += 1;
+                    }
+                }
+            }
+
+            if pb_found < b_end {
+                let a_off = pa * b2 + lr * bs;
+                let b_off = pb_found * b2 + lc;
+                if comptime!(b_const > 0u32) {
+                    #[unroll]
+                    for m in 0..b_const {
+                        let mu = m as usize;
+                        acc += a_vals[a_off + mu] * b_vals[b_off + mu * bs];
+                    }
+                } else {
+                    let mut m = 0usize;
+                    while m < bs {
+                        acc += a_vals[a_off + m] * b_vals[b_off + m * bs];
+                        m += 1;
+                    }
+                }
+            }
+            pa += 1;
+        }
+
+        c_vals[idx] = acc;
+        idx += stride;
+    }
+}
+
+/// Reusable symbolic plan for deterministic GPU BSR × BSR matrix multiplication ($C = A B$).
+pub struct BsrSpgemmPlan<R: Runtime> {
+    mb: usize,
+    kb: usize,
+    nb: usize,
+    block_size: usize,
+    nnzb_c: usize,
+    b_is_sorted: bool,
+    c_row_ptr: Handle,
+    c_col_ind: Handle,
+    c_coords: Handle,
+    _marker: PhantomData<R>,
+}
+
+impl<R: Runtime> BsrSpgemmPlan<R> {
+    /// Analyze the block sparsity patterns of `a` (`mb x kb`, block size `b`) and `b`
+    /// (`kb x nb`, block size `b`) on GPU to construct the exact sorted output pattern of $C = A B$.
+    pub fn analyze<F: Float + CubeElement>(
+        client: &ComputeClient<R>,
+        a: &BsrMatrix<R, F>,
+        b: &BsrMatrix<R, F>,
+    ) -> Result<Self> {
+        if a.block_size() != b.block_size() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrSpgemmPlan::analyze (block_size mismatch)",
+                expected: a.block_size(),
+                actual: b.block_size(),
+            });
+        }
+        if a.num_block_cols() != b.num_block_rows() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrSpgemmPlan::analyze (A.num_block_cols vs B.num_block_rows)",
+                expected: a.num_block_cols(),
+                actual: b.num_block_rows(),
+            });
+        }
+
+        let mb = a.num_block_rows();
+        let kb = a.num_block_cols();
+        let nb = b.num_block_cols();
+        let block_size = a.block_size();
+
+        // Check if B's block column indices are strictly sorted per row.
+        let unsorted_flag = client.create_from_slice(u32::as_bytes(&[0u32]));
+        if kb > 0 && b.nnzb() > 0 {
+            let (cc_s, cd_s) = launch_config_1d(kb);
+            unsafe {
+                check_bsr_sorted_kernel::launch_unchecked::<R>(
+                    client,
+                    cc_s,
+                    cd_s,
+                    b.row_ptr_arg(),
+                    b.col_ind_arg(),
+                    ArrayArg::from_raw_parts(unsorted_flag.clone(), 1),
+                    kb as u32,
+                );
+            }
+        }
+        let ubytes = client
+            .read_one(unsorted_flag)
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let b_is_sorted = *u32::from_bytes(&ubytes).first().unwrap_or(&0) == 0;
+
+        // Reuse our deterministic GPU CSR SpGEMM on the block sparsity structure so even
+        // wide/large rows get fully populated & strictly sorted c_col_ind.
+        let dummy_a = client.create_from_slice(f32::as_bytes(&vec![1.0f32; a.nnzb().max(1)]));
+        let dummy_b = client.create_from_slice(f32::as_bytes(&vec![1.0f32; b.nnzb().max(1)]));
+        let a_blk = CsrMatrix::<R, f32>::from_raw_parts_unchecked(
+            mb,
+            kb,
+            a.nnzb(),
+            a.row_ptr_handle().clone(),
+            a.col_ind_handle().clone(),
+            dummy_a,
+        );
+        let b_blk = CsrMatrix::<R, f32>::from_raw_parts_unchecked(
+            kb,
+            nb,
+            b.nnzb(),
+            b.row_ptr_handle().clone(),
+            b.col_ind_handle().clone(),
+            dummy_b,
+        );
+        let c_blk = csr_spgemm(client, &a_blk, &b_blk)?;
+        let nnzb_c = c_blk.nnz();
+        let c_row_ptr = c_blk.row_ptr_handle().clone();
+        let c_col_ind = c_blk.col_ind_handle().clone();
+
+        let c_coords = client.empty((2 * nnzb_c).max(2) * size_of::<i32>());
+        if mb > 0 && nnzb_c > 0 {
+            let (cc_p, cd_p) = launch_config_1d(mb);
+            unsafe {
+                pack_block_coords_kernel::launch_unchecked::<R>(
+                    client,
+                    cc_p,
+                    cd_p,
+                    ArrayArg::from_raw_parts(c_row_ptr.clone(), mb + 1),
+                    ArrayArg::from_raw_parts(c_col_ind.clone(), nnzb_c),
+                    ArrayArg::from_raw_parts(c_coords.clone(), 2 * nnzb_c),
+                    mb as u32,
+                );
+            }
+        }
+
+        Ok(Self {
+            mb,
+            kb,
+            nb,
+            block_size,
+            nnzb_c,
+            b_is_sorted,
+            c_row_ptr,
+            c_col_ind,
+            c_coords,
+            _marker: PhantomData,
+        })
+    }
+
+    #[inline]
+    pub fn num_block_rows(&self) -> usize {
+        self.mb
+    }
+
+    #[inline]
+    pub fn num_block_cols(&self) -> usize {
+        self.nb
+    }
+
+    #[inline]
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    #[inline]
+    pub fn nnzb(&self) -> usize {
+        self.nnzb_c
+    }
+
+    /// Compute $C = A B$ using this symbolic plan, returning a newly allocated [`BsrMatrix`].
+    pub fn compute<F: Float + CubeElement>(
+        &self,
+        client: &ComputeClient<R>,
+        a: &BsrMatrix<R, F>,
+        b: &BsrMatrix<R, F>,
+    ) -> Result<BsrMatrix<R, F>> {
+        let c_vals =
+            client.empty((self.nnzb_c * self.block_size * self.block_size).max(1) * size_of::<F>());
+        let mut c = BsrMatrix::from_raw_parts_unchecked(
+            self.mb,
+            self.nb,
+            self.block_size,
+            self.nnzb_c,
+            self.c_row_ptr.clone(),
+            self.c_col_ind.clone(),
+            c_vals,
+        );
+        self.update_values(client, a, b, &mut c)?;
+        Ok(c)
+    }
+
+    /// Recompute numeric block values of $C = A B$ in-place with **zero allocations** and
+    /// **zero host synchronization**.
+    pub fn update_values<F: Float + CubeElement>(
+        &self,
+        client: &ComputeClient<R>,
+        a: &BsrMatrix<R, F>,
+        b: &BsrMatrix<R, F>,
+        c: &mut BsrMatrix<R, F>,
+    ) -> Result<()> {
+        if a.num_block_rows() != self.mb
+            || a.num_block_cols() != self.kb
+            || b.num_block_rows() != self.kb
+            || b.num_block_cols() != self.nb
+            || a.block_size() != self.block_size
+            || b.block_size() != self.block_size
+            || c.block_size() != self.block_size
+            || c.nnzb() != self.nnzb_c
+        {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "BsrSpgemmPlan::update_values",
+                expected: self.nnzb_c,
+                actual: c.nnzb(),
+            });
+        }
+        if self.nnzb_c == 0 {
+            return Ok(());
+        }
+
+        let bs = self.block_size;
+        let b_const = match bs {
+            1 | 2 | 3 | 4 | 6 | 8 | 9 => bs as u32,
+            _ => 0u32,
+        };
+        let total = self.nnzb_c * bs * bs;
+        let (cc, cd) = launch_config_1d(total);
+        unsafe {
+            bsr_spgemm_numeric_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.row_ptr_arg(),
+                a.col_ind_arg(),
+                a.values_arg(),
+                b.row_ptr_arg(),
+                b.col_ind_arg(),
+                b.values_arg(),
+                ArrayArg::from_raw_parts(self.c_coords.clone(), 2 * self.nnzb_c),
+                c.values_arg(),
+                self.nnzb_c as u32,
+                bs as u32,
+                b_const,
+                self.b_is_sorted,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic GPU BSR × BSR matrix multiplication: $C = A B$ (sorted BSR output).
+pub fn bsr_spgemm<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &BsrMatrix<R, F>,
+    b: &BsrMatrix<R, F>,
+) -> Result<BsrMatrix<R, F>> {
+    let plan = BsrSpgemmPlan::analyze(client, a, b)?;
+    plan.compute(client, a, b)
+}
+
+/// Deterministic GPU BSR Gram / block normal-equations matrix: $G = A^T A$.
+pub fn bsr_gram<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    a: &BsrMatrix<R, F>,
+) -> Result<BsrMatrix<R, F>> {
+    let at = bsr_transpose(client, a)?;
+    bsr_spgemm(client, &at, a)
 }

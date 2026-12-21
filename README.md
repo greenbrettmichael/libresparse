@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tiers 1–7 Complete
+## Current Status: Tiers 1–8 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Ergonomic context & device containers**: `GpuContext<R>` (`Backend`, `Scalar`, `prelude::*`, `sync`, `flush`, `memory_cleanup`, `csr_from_host_usize`), `DeviceVec<R, T>` (`write_slice`), `DeviceScalar<R, F>` (`write_value`), and validated 0-based `CsrMatrix<R, F>` (`from_host_usize`, GPU `sort_indices`).
@@ -54,7 +54,12 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Mixed-Precision Iterative Refinement (Indefinite, Unsymmetric & GMRES-IR)**: `mixed_precision_dense_lu_solve` (**6.64× CUDA / 6.36× WGPU-SPIRV** speedup over `f64` at `n = 8192`), `mixed_precision_sparse_ldlt_{refine,solve}` (**2.08×** over `f64` and **1.63× faster than `cuDSS f64`** on 3D `24³`), `mixed_precision_sparse_lu_{refine,solve}`, and generic Carson–Higham `mixed_precision_gmres_ir_refine` wrapping any `DirectSolver<R, f32>` inside `f64` `FGMRES`.
 - **Rank-Revealing Dense Least Squares**: 3-kernel zero-sync fused blocked BLAS-3 column-pivoted Householder QR (`geqp3`, `qr_pivoted_solve`, `qr_pivoted_solve_mat`) with 100%-aligned vectorized `GEMV` and Drmac–Bujanovic safe norm downdates (**423 GFLOP/s `f32` / 203 GFLOP/s `f64`** at `4096×2048`, **0.68×** of unpivoted `cuSOLVER dgeqrf`), plus divide-and-conquer SVD minimum-2-norm least squares (`gelsd`, `gelsd_mat`, **1.75×–1.80× faster than `cuSOLVER gesvd+gemv`** in `f64`).
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all seven implemented tiers and planned future tiers.
+### Tier 8 — Algebraic Multigrid (AMG) & Block-Sparse (`BSR`) Preconditioners
+- **GPU-Native Smoothers & Graph Coloring**: Portable GPU Jones–Plassmann–Luby `gpu_graph_coloring` (`GraphColoring`), unconditionally convergent `L1JacobiSmoother`, SpMV-only polynomial `ChebyshevSmoother` + `estimate_spectral_radius`, and parallel `MulticolorGsSmoother` (forward/backward/symmetric Gauss–Seidel & SOR).
+- **Smoothed-Aggregation & Classical PMIS AMG (`AmgPreconditioner`)**: GPU strength-of-connection, parallel MIS-2 aggregation (`Coarsening::SmoothedAggregation`) and PMIS C/F splitting (`Coarsening::ClassicalPmis`), smoothed prolongators, Galerkin coarse operators $A_c = P^T A P$, V/W/K-cycles, exact `DenseCholesky`/`SparseCholesky`/`DenseLu` coarse solves, and pattern-reusing `refactorize`. Delivers mesh-independent $O(N)$ PCG convergence (`12–14` iters `f64`, `6` iters `f32` up to `768²` / `590K` DOFs) — beating `cuSPARSE IC(0)-PCG` solve by **264×–304×** on 2D `512²`/`768²` `f64` and beating `cuDSS 0.7.0` factor+solve by **20.4×** on 3D `64³` `f64` (**75.7×** end-to-end).
+- **BSR Algebra & Preconditioners**: Block-tiled `bsr_spmm` (**1.05×–1.44× faster than `cuSPARSE bsrmm` in `f64`** and **1.70×–2.47× faster in `f32`**, reaching **2.46 TFLOP/s** CUDA / **1.78 TFLOP/s** SPIR-V / **1.37 TFLOP/s** WGSL), level-scheduled `BsrTriangularAnalysis` + `bsr_sptrsv` (with register-resident `b = 3, 4` fast paths), GPU `BsrIc0Preconditioner` & `BsrIlu0Preconditioner`, and hash-based `BsrSpgemmPlan` + `bsr_spgemm` + `bsr_gram`.
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all eight implemented tiers and planned future tiers.
 
 ## Feature Flags
 
@@ -273,6 +278,20 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `gelsd` `1024×1024` / `2048×1024` (`f64`) | 215.15 / 298.02 ms (`gesvd+gemv`) | **119.62 / 170.01 ms** | **115.24 / 183.58 ms** | **1.80× / 1.75×** |
 | `DenseLu` `n=8192` (`f64` / `f32→f64` IR) | 646.13 / 61.45 ms (`DSgesv`) | **603.16 ms** (`1.07×`) / **84.98 ms (7.09× IR)** | **612.96** / **95.38 ms (6.43× IR)** | **1.07×** (`f64`) |
 | `SparseLdlt` 3D `24³` (`f64` / `f32→f64` IR) | 10.58 ms (`cuDSS f64`) | 13.06 / **6.32 ms (2.07× IR)** | 19.22 / **10.13 ms** | **1.67×** vs `cuDSS f64` |
+
+### Tier 8 Scaled (Algebraic Multigrid, GPU Smoothers & BSR Algebra/Preconditioners vs CUDA 12.8)
+
+| Workload | Native cuSPARSE / cuDSS 0.7.0 | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `bsr_spmm` `b=3`, `nrhs=32` (`f64` / `f32`) | 0.606 / 0.232 ms (`bsrmm`) | **0.421 ms (447 GF/s)** / **0.094 ms (2.00 TF/s)** | 0.653 / **0.135 ms** (`WGSL: 0.196 ms`) | **1.44× / 2.47×** |
+| `bsr_spmm` `b=4`, `nrhs=32` (`f64` / `f32`) | 0.595 / 0.267 ms (`bsrmm`) | 0.664 ms / **0.136 ms (2.46 TF/s)** | 0.643 / **0.188 ms** (`WGSL: 0.245 ms`) | 0.90× / **1.96×** |
+| `bsr_ic0` PCG `b=3` `128²` (`f64` 15 it / `f32` 5 it) | 27.58 / 4.85 ms (`bsric02`) | **28.74 / 5.55 ms** | 36.31 / **5.27 ms** (`WGSL: 7.62 ms`) | **0.96× / 0.87×** |
+| `bsr_spgemm` num / `bsr_gram` `b=3` (`f64` / `f32`) | — *(no native BSR SpGEMM)* | **0.093 / 0.714 ms** (`f64`), **0.075 / 0.537 ms** (`f32`) | **0.169 / 1.144** (`f64`), **0.152 / 1.037** (`f32`) | — |
+| `SA-AMG` `2D 512²` `f64` (`setup` / `ref` / `PCG`) | 17.0 / 1,370 ms (`IC(0)`) · 912 ms (`cuDSS`) | **19.8 / 13.3 / 5.19 ms** (12 it) | 45.8 / 18.1 / **7.21 ms** (12 it) | **264×** vs `IC(0)` PCG (**36.5×** vs `cuDSS`) |
+| `SA-AMG` `2D 768²` `f64` (`setup` / `ref` / `PCG`) | 38.3 / 3,230 ms (`IC(0)`) · 46.4 ms (`cuDSS` f+s) | **29.3 / 11.7 / 10.62 ms** (14 it) | 54.4 / 22.1 / **14.49 ms** (14 it) | **304×** vs `IC(0)` PCG (**2.08×** vs `cuDSS` f+s) |
+| `SA-AMG` `3D 64³` `f64` (`setup` / `PCG`) | 7.6 / 49.4 ms (`IC(0)`) · 675 ms (`cuDSS` f+s) | **23.1 / 10.00 ms** (18 it) | 55.6 / **11.91 ms** (18 it) | **4.95×** vs `IC(0)` PCG (**20.4×** vs `cuDSS` f+s) |
+| `SA-AMG` `2D 768²` `f32` (`setup` / `ref` / `PCG`) | 36.1 / 86.6 ms (`IC(0)`) · 23.5 ms (`cuDSS` f+s) | **30.5 / 9.0 / 3.49 ms** (6 it) | 46.6 / 15.1 / **4.00 ms** (`WGSL: 3.94 ms`) | **24.8×** vs `IC(0)` PCG (**1.89×** vs `cuDSS` f+s) |
+| `SA-AMG` `3D 64³` `f32` (`setup` / `PCG`) | 6.6 / 4.52 ms (`IC(0)`) · 102 ms (`cuDSS` f+s) | **28.1 / 2.15 ms** (6 it) | 54.6 / **4.04 ms** (`WGSL: 3.99 ms`) | **2.11×** vs `IC(0)` PCG (**3.38×** vs `cuDSS` f+s) |
 
 ## C / C++ Bindings (`libresparse-capi`)
 
