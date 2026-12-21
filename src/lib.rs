@@ -56,6 +56,17 @@
 //!   [`RefinementConfig`], [`RefinementReport`],
 //!   [`mixed_precision_dense_cholesky_solve`], [`mixed_precision_sparse_cholesky_solve`],
 //!   [`mixed_precision_sparse_cholesky_refine`].
+//! - **Sparse Iterative Eigensolvers & Randomized / Truncated SVD**:
+//!   [`EigenTarget`], [`NonSymEigenTarget`], [`SparseEigenResult`], [`NonSymEigenResult`],
+//!   [`LobpcgConfig`], [`lobpcg_solve`], [`lobpcg_solve_generalized`],
+//!   [`LanczosConfig`], [`lanczos_eig`], [`lanczos_eig_b_inner`],
+//!   [`ArnoldiConfig`], [`arnoldi_eig`],
+//!   [`ShiftInvertSymConfig`], [`ShiftInvertSymOperator`], [`shift_invert_sym_eig`],
+//!   [`shift_invert_sym_eig_with_operator`],
+//!   [`ShiftInvertNonSymConfig`], [`ShiftInvertNonSymOperator`], [`shift_invert_nonsym_eig`],
+//!   [`shift_invert_nonsym_eig_with_operator`],
+//!   [`RsvdConfig`], [`TruncatedSvdResult`], [`rsvd_operator`], [`rsvd_csr`], [`rsvd_csr_pair`],
+//!   [`rsvd_dense`].
 //! - **Advanced / Low-Level Escape Hatches**: [`low_level`] (custom kernel scratch buffers,
 //!   symbolic ordering internals, multi-stream pool, and the raw `cubecl` crate).
 
@@ -74,7 +85,9 @@ mod error;
 mod geqp3;
 mod interop;
 mod krylov;
+mod krylov_eigen;
 mod krylov_ext;
+mod lobpcg;
 mod lu;
 mod ordering;
 mod pcg;
@@ -82,11 +95,14 @@ mod precond;
 mod qr;
 mod radix_sort;
 mod refinement;
+mod rsvd;
+mod shift_invert;
 mod smoothers;
 mod sparse_cholesky;
 mod sparse_ldlt;
 mod sparse_lu;
 mod sparse_qr;
+mod spectral_common;
 mod spgemm;
 mod spmm;
 mod spmv;
@@ -216,6 +232,21 @@ pub use sparse_qr::{SparseQr, SymbolicQr};
 pub use symbolic::{SupernodeConfig, SymbolicCholesky};
 
 // ----------------------------------------------------------------------------
+// Sparse Iterative Eigensolvers & Randomized / Truncated SVD (Tier 9)
+// ----------------------------------------------------------------------------
+pub use krylov_eigen::{
+    ArnoldiConfig, LanczosConfig, arnoldi_eig, lanczos_eig, lanczos_eig_b_inner,
+};
+pub use lobpcg::{LobpcgConfig, lobpcg_solve, lobpcg_solve_generalized};
+pub use rsvd::{RsvdConfig, TruncatedSvdResult, rsvd_csr, rsvd_csr_pair, rsvd_dense, rsvd_operator};
+pub use shift_invert::{
+    ShiftInvertNonSymConfig, ShiftInvertNonSymOperator, ShiftInvertSymConfig,
+    ShiftInvertSymOperator, shift_invert_nonsym_eig, shift_invert_nonsym_eig_with_operator,
+    shift_invert_sym_eig, shift_invert_sym_eig_with_operator,
+};
+pub use spectral_common::{EigenTarget, NonSymEigenResult, NonSymEigenTarget, SparseEigenResult};
+
+// ----------------------------------------------------------------------------
 // Curated Prelude & Low-Level Escape Hatch
 // ----------------------------------------------------------------------------
 
@@ -229,28 +260,33 @@ pub mod prelude {
 
     pub use crate::{
         AmgConfig, AmgCycle, AmgHierarchyStats, AmgMethod, AmgPreconditioner, AmgSmootherKind,
-        BiCgStabSolver, BlockJacobiPreconditioner, BlockSchurEliminator, BsrIc0Preconditioner,
-        BsrIlu0Preconditioner, BsrMatrix, BsrSpgemmPlan, BsrTriangularAnalysis, CgnrSolver,
-        ChebyshevConfig, ChebyshevSmoother, CoarseSolverKind, CsrMatrix, CsrTransposePair,
-        DenseCholesky, DenseLu, DenseMatrix, DenseView, DenseViewMut, DeviceScalar, DeviceVec,
-        Diag, DirectSolver, FcgConfig, FcgSolver, FgmresSolver, GelsdMatResult, GelsdResult,
-        GenEigType, Geqp3Result, GmresConfig, GmresSolver, GraphColoring, Ic0Preconditioner,
-        IdentityPreconditioner, IdrsConfig, IdrsSolver, Ilu0Preconditioner, Inertia,
-        IterativeConfig, JacobiPreconditioner, L1JacobiSmoother, LdltConfig, LibreSparseError,
-        LinearOperator, LsmrSolver, LsqrSolver, MatrixMarketSymmetry, MinresSolver,
-        MulticolorGsConfig, MulticolorGsSmoother, Ordering, PcgSolver, Preconditioner,
-        QrPivotedSolveMatResult, QrPivotedSolveResult, RectangularOperator, RefinementConfig,
-        RefinementReport, Result, SchurCsrPlan, SchurLinearOperator, Side, Smoother, SolveReport,
-        SparseCholesky, SparseLdlt, SparseLu, SparseLuConfig, SparseQr, SweepDirection,
-        SymbolicLu, SymbolicQr, Transpose, Uplo, VbsrMatrix, bicgstab_solve, bsr_gram, bsr_spgemm,
-        bsr_spmm, bsr_spmv, bsr_spmv_op, bsr_sptrsv, bsr_transpose, cgnr_solve,
-        estimate_spectral_radius, fcg_solve, fgmres_solve, gelsd, gelsd_mat, gemm_view, geqp3,
-        gmres_solve, gpu_graph_coloring, idrs_solve, lsmr_solve, lsqr_solve, minres_solve,
-        mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
+        ArnoldiConfig, BiCgStabSolver, BlockJacobiPreconditioner, BlockSchurEliminator,
+        BsrIc0Preconditioner, BsrIlu0Preconditioner, BsrMatrix, BsrSpgemmPlan,
+        BsrTriangularAnalysis, CgnrSolver, ChebyshevConfig, ChebyshevSmoother, CoarseSolverKind,
+        CsrMatrix, CsrTransposePair, DenseCholesky, DenseLu, DenseMatrix, DenseView, DenseViewMut,
+        DeviceScalar, DeviceVec, Diag, DirectSolver, EigenTarget, FcgConfig, FcgSolver,
+        FgmresSolver, GelsdMatResult, GelsdResult, GenEigType, Geqp3Result, GmresConfig,
+        GmresSolver, GraphColoring, Ic0Preconditioner, IdentityPreconditioner, IdrsConfig,
+        IdrsSolver, Ilu0Preconditioner, Inertia, IterativeConfig, JacobiPreconditioner,
+        L1JacobiSmoother, LanczosConfig, LdltConfig, LibreSparseError, LinearOperator,
+        LobpcgConfig, LsmrSolver, LsqrSolver, MatrixMarketSymmetry, MinresSolver,
+        MulticolorGsConfig, MulticolorGsSmoother, NonSymEigenResult, NonSymEigenTarget, Ordering,
+        PcgSolver, Preconditioner, QrPivotedSolveMatResult, QrPivotedSolveResult,
+        RectangularOperator, RefinementConfig, RefinementReport, Result, RsvdConfig, SchurCsrPlan,
+        SchurLinearOperator, ShiftInvertNonSymConfig, ShiftInvertNonSymOperator,
+        ShiftInvertSymConfig, ShiftInvertSymOperator, Side, Smoother, SolveReport, SparseCholesky,
+        SparseEigenResult, SparseLdlt, SparseLu, SparseLuConfig, SparseQr, SweepDirection,
+        SymbolicLu, SymbolicQr, Transpose, TruncatedSvdResult, Uplo, VbsrMatrix, arnoldi_eig,
+        bicgstab_solve, bsr_gram, bsr_spgemm, bsr_spmm, bsr_spmv, bsr_spmv_op, bsr_sptrsv,
+        bsr_transpose, cgnr_solve, estimate_spectral_radius, fcg_solve, fgmres_solve, gelsd,
+        gelsd_mat, gemm_view, geqp3, gmres_solve, gpu_graph_coloring, idrs_solve, lanczos_eig,
+        lanczos_eig_b_inner, lobpcg_solve, lobpcg_solve_generalized, lsmr_solve, lsqr_solve,
+        minres_solve, mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
         mixed_precision_sparse_ldlt_refine, mixed_precision_sparse_ldlt_solve,
         mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, pcg_solve,
-        qr_pivoted_solve, qr_pivoted_solve_mat, sygvd, syrk_view, trsm_view, vbsr_spmv,
-        vbsr_spmv_op,
+        qr_pivoted_solve, qr_pivoted_solve_mat, rsvd_csr, rsvd_csr_pair, rsvd_dense, rsvd_operator,
+        shift_invert_nonsym_eig, shift_invert_nonsym_eig_with_operator, shift_invert_sym_eig,
+        shift_invert_sym_eig_with_operator, sygvd, syrk_view, trsm_view, vbsr_spmv, vbsr_spmv_op,
     };
 }
 

@@ -2148,6 +2148,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
         }
         gemv(client, Transpose::NoTrans, F::new(1.0), self, x, F::new(0.0), y)
     }
+
+    fn apply_mat(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DenseMatrix<R, F>,
+        y: &mut DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        if self.nrows() != self.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::apply_mat (matrix must be square)",
+                expected: self.nrows(),
+                actual: self.ncols(),
+            });
+        }
+        crate::blas3::gemm(
+            client,
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
+    }
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
@@ -2179,5 +2207,47 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         y: &mut DeviceVec<R, F>,
     ) -> Result<()> {
         gemv(client, Transpose::Trans, F::new(1.0), self, x, F::new(0.0), y)
+    }
+
+    fn apply_mat(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DenseMatrix<R, F>,
+        y: &mut DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        crate::blas3::gemm(
+            client,
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
+    }
+
+    fn apply_transpose_mat(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DenseMatrix<R, F>,
+        y: &mut DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        crate::blas3::gemm(
+            client,
+            Transpose::Trans,
+            Transpose::NoTrans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
     }
 }

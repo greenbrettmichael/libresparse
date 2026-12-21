@@ -4708,8 +4708,10 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
         let grid_x = m.div_ceil(TILE16);
         let grid_y = n.div_ceil(TILE16);
         let blocks16 = grid_x * grid_y;
-        let max_slices = (k / 64).clamp(2, 32);
-        let slices = 128usize.div_ceil(blocks16).clamp(2, max_slices);
+        let slice_cap = if blocks16 <= 4 && k >= 4096 { 128 } else { 32 };
+        let max_slices = (k / 64).clamp(2, slice_cap);
+        let target_blocks = if blocks16 <= 4 && k >= 4096 { 256 } else { 128 };
+        let slices = target_blocks.div_ceil(blocks16).clamp(2, max_slices);
         let k_chunk = k.div_ceil(slices).div_ceil(TILE_K) * TILE_K;
         let mn = m * n;
         let partials_len = slices * mn;

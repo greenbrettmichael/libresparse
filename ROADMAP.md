@@ -188,18 +188,27 @@ Delivers mesh-independent $O(N)$ iterative convergence for large 2D/3D elliptic 
 
 ---
 
-## Tier 9 — Sparse Iterative Eigensolvers & Truncated / Randomized SVD [Planned]
+## Tier 9 — Sparse Iterative Eigensolvers & Truncated / Randomized SVD [Implemented]
 
-Extends spectral and low-rank decompositions from dense matrices to large-scale sparse and matrix-free operators:
+Extends spectral and low-rank decompositions from dense matrices to large-scale sparse and matrix-free operators with BLAS-3 block `apply_mat` / `apply_transpose_mat` acceleration across CUDA, Vulkan SPIR-V, and WebGPU/WGSL:
 
-- **Preconditioned Block Eigensolver (`LOBPCG`)**
-  - Standard ($Ax = \lambda x$) and generalized ($Ax = \lambda Bx$) symmetric sparse eigensolver working directly with arbitrary `LinearOperator` and `Preconditioner` implementations (including AMG and `IC(0)`).
-- **Krylov Spectral Solvers (ARPACK / SLEPc Parity)**
-  - Thick-Restart Lanczos for large symmetric sparse operators and Implicitly Restarted Arnoldi / Krylov-Schur for non-symmetric sparse operators.
-- **Shift-and-Invert Spectral Transformation**
-  - Interior eigenpair computation around a target shift $\sigma$ by reusing `SparseLdlt` (symmetric indefinite) and `SparseLu` (non-symmetric) on $(A - \sigma B)^{-1}$.
-- **Randomized & Truncated SVD (Halko–Martinsson–Tropp)**
-  - Fast rank-$k$ SVD of large sparse or dense matrices via subspace iteration (`csr_spmm` + `geqrf` + small `gesvd`) for PCA, model order reduction, and low-rank approximation.
+- **Shared Spectral Infrastructure (`src/spectral_common.rs`, `src/traits.rs`, `src/blas3.rs`)**
+  - Unified `EigenTarget`, `NonSymEigenTarget`, `SparseEigenResult`, and `NonSymEigenResult` (LAPACK `dgeev` real/imag conjugate-pair column packing), BLAS-3 `LinearOperator::apply_mat` / `RectangularOperator::apply_mat` / `Preconditioner::apply_mat` across `CsrMatrix`, `CsrTransposePair`, `BsrMatrix`, `DenseMatrix`, `JacobiPreconditioner`, `AmgPreconditioner`, and `IdentityPreconditioner`.
+  - Pure-`u32` GPU Box–Muller Gaussian PRNG (WebGPU/WGSL & Vulkan SPIR-V `f64`-safe), fused GPU block-residual & column-norm reductions, BLAS-3 **Cholesky-QR2** tall-skinny orthonormalization (`thin_qr_orthonormalize_host_r`, with automatic Householder `geqrf`+`ormqr` fallback and 128-slice Split-K Gram GEMMs), plus host `f64` EISPACK `tred2`/`tql2` symmetric eigensolver, Francis double-shift real Schur decomposition with exact `1×1`/`2×2` Sylvester block reordering, and Hestenes one-sided Jacobi small SVD (`cpu_small_svd`).
+- **Preconditioned Block Eigensolver (`LOBPCG`, `src/lobpcg.rs`)**
+  - Standard ($Ax = \lambda x$) and generalized ($Ax = \lambda Bx$, $B$ SPD) symmetric sparse eigensolver (`lobpcg_solve`, `lobpcg_solve_generalized`, `LobpcgConfig`) working with arbitrary `LinearOperator` and `Preconditioner` implementations (including `AmgPreconditioner` and `JacobiPreconditioner`), featuring contiguous `[X, W, P]` single-GEMM subspace projections, adaptive SVQB $B$-orthonormalization, soft locking, and zero `B`-copy fast paths when $B = I$.
+  - Achieves mesh-independent convergence with `AmgPreconditioner` (`17 → 18` iters `f64`, `7 → 7` iters `f32` across `2D 256² → 512²` / `262K` DOFs), beating `cuSPARSE LOBPCG+IC(0)` by **42.7× in `f64`** (`117.59 ms` vs `5,020 ms`) and **48.3× in `f32`** (`14.88 ms` vs `718.8 ms`, **27.3× even on WebGPU/WGSL**) on `2D 256²`, and by **3.59× `f64` / 4.48× `f32`** on `3D 48³`.
+- **Krylov Spectral Solvers — ARPACK / SLEPc Parity (`src/krylov_eigen.rs`)**
+  - **Thick-Restart Lanczos** (`lanczos_eig`, `lanczos_eig_b_inner`, `LanczosConfig`, Wu–Simon 2000) supporting all four `EigenTarget`s and $B$-inner-product operators, with double-buffered GPU Krylov bases and single-sync GPU-accumulated CGS2 full reorthogonalization — beating native `cuSPARSE+cuBLAS` across all 5 `f32` workloads (**1.19×–1.95×**) and on `2D 256²` LA/SA & `3D 48³` SA in `f64` (**1.15×–1.32×**).
+  - **Krylov–Schur / Implicitly Restarted Arnoldi** (`arnoldi_eig`, `ArnoldiConfig`, Stewart 2001) supporting all five `NonSymEigenTarget`s (`LM`, `SM`, `LR`, `SR`, `LI`) with unconditionally backward-stable real-Schur restarts and conjugate-pair preservation (`42.2 ms` `f64` / `28.8 ms` `f32` on `2D 128²`, `126.3 ms` `f64` / `62.5 ms` `f32` on `2D 256²`).
+- **Shift-and-Invert Spectral Transformation (`src/shift_invert.rs`)**
+  - `ShiftInvertSymOperator` + `shift_invert_sym_eig` (reusing GPU `SparseLdlt` on $A - \sigma B$ with exact Sylvester `Inertia` eigenvalue counting + $B$-inner-product Lanczos) and `ShiftInvertNonSymOperator` + `shift_invert_nonsym_eig` (reusing GPU `SparseLu` + Krylov–Schur Arnoldi).
+  - Beats `cuDSS 0.7.0` factorization by **1.78×–2.34×** (`f64` & `f32`) and end-to-end interior eigenpair solve by **1.17×–1.60×** across `2D 128²`, `2D 256²`, and `3D 24³` (`max_res ≤ 1.4e-12` in `f64`, with `2×` faster factorization than `cuDSS 0.7.0` even on Vulkan SPIR-V and WebGPU/WGSL).
+- **Randomized & Truncated SVD — Halko–Martinsson–Tropp (`src/rsvd.rs`)**
+  - `rsvd_csr`, `rsvd_csr_pair`, `rsvd_dense`, and matrix-free `rsvd_operator` (`RsvdConfig`, `TruncatedSvdResult`) for both tall and wide matrices using GPU Gaussian sketching, BLAS-3 `csr_spmm`/`gemm` power iteration, Cholesky-QR2 stabilization, `f64` CPU one-sided Jacobi small SVD (`l ≤ 128`, GPU `gesvd` fallback for `l > 128`), and direct `Vt = Vt_hat * Q_B^T` lifting.
+  - Beats native `cuSPARSE+cuSOLVER` sparse `rSVD` (`100K×40K`, `1.6M` nnz, `q=2`) by **2.93×–3.36× in `f64`** (`12.11 / 19.54 ms` vs `35.51 / 65.64 ms`) and **2.10×–2.11× in `f32`** (`5.98 / 10.37 ms` vs `12.60 / 21.75 ms`, **1.74×–1.76× faster even on WGSL**); dense `4096×2048` `f64` (`k=32`) reaches `13.65 ms` (`309.8 GFLOP/s`), **1.09× faster** than `cuBLAS+cuSOLVER` and **102× faster** than full `cuSOLVER gesvd`.
+- **Verification & Scaled Benchmarks (`tests/tier9.rs`, `benches/tier9.rs`, `benches/tier9_cuda_baseline.cpp`)**
+  - Full 3-backend integration test coverage (30/30 passing across CUDA `f32`/`f64`, WGPU-SPIRV `f32`/`f64`, and WGPU-WGSL `f32`), plus scaled head-to-head benchmarks against native CUDA 12.8 (`cuBLAS` + `cuSPARSE` + `cuSOLVER` + `cuDSS 0.7.0`).
 
 ---
 

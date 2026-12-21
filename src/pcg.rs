@@ -34,6 +34,18 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for IdentityPrecon
         z.copy_from(client, r)
     }
 
+    fn apply_mat(
+        &self,
+        client: &ComputeClient<R>,
+        r: &crate::dense::DenseMatrix<R, F>,
+        z: &mut crate::dense::DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        z.copy_from(client, r)
+    }
+
     #[inline]
     fn is_identity(&self) -> bool {
         true
@@ -139,6 +151,18 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for JacobiPrecondi
         z: &mut DeviceVec<R, F>,
     ) -> Result<()> {
         hadamard_mul(client, &self.inv_diag, r, z)
+    }
+
+    fn apply_mat(
+        &self,
+        client: &ComputeClient<R>,
+        r: &crate::dense::DenseMatrix<R, F>,
+        z: &mut crate::dense::DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        crate::dense::dense_scale_rows_vec(client, &self.inv_diag, r, z)
     }
 
     #[inline]

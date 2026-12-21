@@ -598,6 +598,184 @@ pub fn cast_dense<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement
     dst
 }
 
+#[cube(launch_unchecked)]
+fn dense_copy_col_to_vec_kernel<F: Float>(
+    mat: &Array<F>,
+    vec: &mut Array<F>,
+    col_off_u32: u32,
+    nrows_u32: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let base = col_off_u32 as usize;
+    let n = nrows_u32 as usize;
+    while i < n {
+        vec[i] = mat[base + i];
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn dense_copy_vec_to_col_kernel<F: Float>(
+    vec: &Array<F>,
+    mat: &mut Array<F>,
+    col_off_u32: u32,
+    nrows_u32: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let base = col_off_u32 as usize;
+    let n = nrows_u32 as usize;
+    while i < n {
+        mat[base + i] = vec[i];
+        i += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn dense_scale_rows_vec_kernel<F: Float>(
+    scale: &Array<F>,
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    nrows_u32: u32,
+    ncols_u32: u32,
+    src_ld_u32: u32,
+    dst_ld_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let m = nrows_u32 as usize;
+    let total = m * (ncols_u32 as usize);
+    let sld = src_ld_u32 as usize;
+    let dld = dst_ld_u32 as usize;
+    while idx < total {
+        let col = idx / m;
+        let row = idx - col * m;
+        dst[row + col * dld] = scale[row] * src[row + col * sld];
+        idx += stride;
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
+    /// Copy column `col` of `self` into `dst` (`dst.len() == self.nrows()`) on GPU (zero host sync).
+    pub(crate) fn copy_col_to_vec(
+        &self,
+        client: &ComputeClient<R>,
+        col: usize,
+        dst: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        if col >= self.ncols {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::copy_col_to_vec (col out of bounds)",
+                expected: self.ncols,
+                actual: col,
+            });
+        }
+        if dst.len() != self.nrows {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::copy_col_to_vec",
+                expected: self.nrows,
+                actual: dst.len(),
+            });
+        }
+        if self.nrows > 0 {
+            let (cc, cd) = launch_config_1d(self.nrows);
+            unsafe {
+                dense_copy_col_to_vec_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    self.as_array_arg(),
+                    dst.as_array_arg(),
+                    (col * self.ld) as u32,
+                    self.nrows as u32,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy `src` (`src.len() == self.nrows()`) into column `col` of `self` on GPU (zero host sync).
+    pub(crate) fn copy_vec_to_col(
+        &mut self,
+        client: &ComputeClient<R>,
+        col: usize,
+        src: &DeviceVec<R, F>,
+    ) -> Result<()> {
+        if col >= self.ncols {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::copy_vec_to_col (col out of bounds)",
+                expected: self.ncols,
+                actual: col,
+            });
+        }
+        if src.len() != self.nrows {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::copy_vec_to_col",
+                expected: self.nrows,
+                actual: src.len(),
+            });
+        }
+        if self.nrows > 0 {
+            let (cc, cd) = launch_config_1d(self.nrows);
+            unsafe {
+                dense_copy_vec_to_col_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    src.as_array_arg(),
+                    self.as_array_arg(),
+                    (col * self.ld) as u32,
+                    self.nrows as u32,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Row-scale a dense matrix on GPU: `dst[i, j] = scale[i] * src[i, j]`.
+pub(crate) fn dense_scale_rows_vec<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    scale: &DeviceVec<R, F>,
+    src: &DenseMatrix<R, F>,
+    dst: &mut DenseMatrix<R, F>,
+) -> Result<()> {
+    if scale.len() != src.nrows() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "dense_scale_rows_vec (scale.len != src.nrows)",
+            expected: src.nrows(),
+            actual: scale.len(),
+        });
+    }
+    if dst.nrows() != src.nrows() || dst.ncols() != src.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "dense_scale_rows_vec (dst shape)",
+            expected: src.nrows() * src.ncols(),
+            actual: dst.nrows() * dst.ncols(),
+        });
+    }
+    let total = src.nrows() * src.ncols();
+    if total > 0 {
+        let (cc, cd) = launch_config_1d(total);
+        unsafe {
+            dense_scale_rows_vec_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                scale.as_array_arg(),
+                src.as_array_arg(),
+                dst.as_array_arg(),
+                src.nrows() as u32,
+                src.ncols() as u32,
+                src.ld() as u32,
+                dst.ld() as u32,
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Add a diagonal damping shift in-place on device:
 /// `A[i, i] <- A[i, i] + lambda * diag[i]` (or `A[i, i] + lambda` when `diag` is `None`).
 pub fn dense_add_diagonal<R: Runtime, F: Float + CubeElement>(

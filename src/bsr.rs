@@ -677,6 +677,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
     ) -> Result<()> {
         bsr_spmv(client, F::new(1.0), self, x, F::new(0.0), y)
     }
+
+    fn apply_mat(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DenseMatrix<R, F>,
+        y: &mut DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        bsr_spmm(
+            client,
+            Transpose::NoTrans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
+    }
 }
 
 // ============================================================================

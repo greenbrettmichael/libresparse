@@ -492,6 +492,33 @@ impl<R: Runtime, F: Float + CubeElement> LinearOperator<R, F> for CsrMatrix<R, F
         csr_spmv(client, F::new(1.0), self, x, F::new(0.0), y)
     }
 
+    fn apply_mat(
+        &self,
+        client: &ComputeClient<R>,
+        x: &crate::dense::DenseMatrix<R, F>,
+        y: &mut crate::dense::DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        if self.nrows() != self.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "LinearOperator::apply_mat (CsrMatrix must be square)",
+                expected: self.nrows(),
+                actual: self.ncols(),
+            });
+        }
+        crate::spmm::csr_spmm(
+            client,
+            crate::descriptors::Transpose::NoTrans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
+    }
+
     #[inline]
     fn as_csr(&self) -> Option<&CsrMatrix<R, F>> {
         Some(self)

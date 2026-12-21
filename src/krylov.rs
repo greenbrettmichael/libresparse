@@ -103,6 +103,46 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
     ) -> Result<()> {
         csr_spmv(client, F::new(1.0), &self.a_t, x, F::new(0.0), y)
     }
+
+    fn apply_mat(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DenseMatrix<R, F>,
+        y: &mut DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        crate::spmm::csr_spmm(
+            client,
+            Transpose::NoTrans,
+            F::new(1.0),
+            &self.a,
+            x,
+            F::new(0.0),
+            y,
+        )
+    }
+
+    fn apply_transpose_mat(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DenseMatrix<R, F>,
+        y: &mut DenseMatrix<R, F>,
+    ) -> Result<()>
+    where
+        F: CubeElement + num_traits::Float,
+    {
+        crate::spmm::csr_spmm(
+            client,
+            Transpose::NoTrans,
+            F::new(1.0),
+            &self.a_t,
+            x,
+            F::new(0.0),
+            y,
+        )
+    }
 }
 
 /// Configuration for restarted right-preconditioned [`gmres_solve`] and [`GmresSolver`].
