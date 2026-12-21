@@ -144,20 +144,23 @@ Portable C99 / C++11 shared & static library interface (`capi/`) enabling native
 
 ---
 
-## Tier 7 — Optimization, Bundle Adjustment (Ceres) & Flexible/Refined Solvers [Planned]
+## Tier 7 — Optimization, Bundle Adjustment (Ceres) & Flexible/Refined Solvers [Implemented]
 
-Targets end-to-end GPU acceleration for nonlinear least-squares, bundle adjustment (`SPARSE_SCHUR` / `DENSE_SCHUR` / `ITERATIVE_SCHUR`), interior-point optimization (Ipopt / Clarabel / HiGHS), and ill-conditioned rectangular systems:
+Delivers end-to-end GPU acceleration for nonlinear least-squares, bundle adjustment (`SPARSE_SCHUR` / `DENSE_SCHUR` / `ITERATIVE_SCHUR`), interior-point optimization (Ipopt / Clarabel / HiGHS), and ill-conditioned rectangular systems:
 
-- **Variable-Block Sparse (`VBSR`) & GPU Schur Complement Elimination**
-  - Heterogeneous block-sparse storage supporting mixed parameter block sizes (e.g., $6{\times}6$ / $9{\times}9$ camera blocks paired with $3{\times}3$ landmark blocks).
-  - Fused GPU point-block elimination forming the reduced camera matrix $S = B - E C^{-1} E^T$ and reduced right-hand side $g_S = g_B - E C^{-1} g_C$ directly on device (both explicit sparse/dense $S$ and implicit matrix-free Schur operator application).
-- **Least-Squares & Flexible Krylov Solvers**
-  - `LSMR` and `LSQR` (Golub–Kahan bidiagonalization) for damped rectangular least-squares $\min \|Ax - b\|_2^2 + \lambda^2 \|Dx\|_2^2$ without squaring the condition number as in `CGNR`.
-  - Flexible Krylov (`FGMRES`, `FCG`) supporting variable or nonlinear inner preconditioners (e.g., inexact Schur complements, inner Krylov solves, or adaptive smoothers), plus `IDR(s)` for low-memory strongly non-symmetric systems.
-- **Mixed-Precision Iterative Refinement for Indefinite & Unsymmetric Solvers**
-  - Extend `src/refinement.rs` beyond SPD Cholesky to `SparseLdlt`, `SparseLu`, and `DenseLu` (`f32` factorization paired with `f64` residual evaluation and iterative refinement / GMRES-IR).
-- **Rank-Revealing Dense Least Squares**
-  - Column-pivoted Householder QR (`geqp3`) and divide-and-conquer SVD least squares (`gelsd`) for rank-deficient Jacobians and minimum-norm solutions.
+- **Variable-Block Sparse (`VBSR`) & GPU Schur Complement Elimination (`src/vbsr.rs`)**
+  - `VbsrMatrix<R, F>` storing heterogeneous block-sparse matrices with arbitrary row/column block partitions (e.g., mixed `6×6` / `9×9` camera blocks paired with `3×3` landmark blocks), `update_values`, `vbsr_spmv`, and `vbsr_spmv_op` (`NoTrans` & `Trans` using packed `u32` metadata, `<= 5` storage buffers, zero float atomics).
+  - `BlockSchurEliminator<R, F>` (`analyze`, `factorize_c`, `eliminate_rhs`, `eliminate_dense` for `DENSE_SCHUR`, `build_csr_plan` / `SchurCsrPlan` / `eliminate_csr` for `SPARSE_SCHUR`, `apply_schur` / `as_linear_operator` / `SchurLinearOperator` for `ITERATIVE_SCHUR`, and `back_substitute`), performing per-landmark GPU Cholesky $C_k = L_k L_k^T$ and $Y = E L_C^{-T}$ to form $S = B - Y Y^T$ and $g_S = g_B - E C^{-1} g_C$ directly on device.
+- **Least-Squares & Flexible Krylov Solvers (`src/krylov_ext.rs`)**
+  - Workspace-reusable and convenience Golub–Kahan solvers `LsqrSolver` / `lsqr_solve` and `LsmrSolver` / `lsmr_solve` for $M$-preconditioned damped rectangular least-squares $\min \|Ax - b\|_2^2 + \|Dx\|_2^2$ without squaring the condition number as in `CGNR`.
+  - Flexible Krylov solvers `FgmresSolver` / `fgmres_solve` (right-preconditioned Arnoldi with separate `Z` basis) and `FcgConfig` / `FcgSolver` / `fcg_solve` (Notay's truncated flexible CG with BLAS-2 `gemv` ring-buffer orthogonalization), plus right-preconditioned `IdrsConfig` / `IdrsSolver` / `idrs_solve` (Induced Dimension Reduction $\text{IDR}(s)$ with Sleijpen–van der Vorst $\omega$-stabilization).
+- **Mixed-Precision Iterative Refinement for Indefinite & Unsymmetric Solvers (`src/refinement.rs`)**
+  - Extended `src/refinement.rs` with `mixed_precision_dense_lu_solve`, `mixed_precision_sparse_ldlt_refine`, `mixed_precision_sparse_ldlt_solve`, `mixed_precision_sparse_lu_refine`, `mixed_precision_sparse_lu_solve`, and generic Carson–Higham `mixed_precision_gmres_ir_refine<R, A, S>` (wrapping any `DirectSolver<R, f32>` as a right preconditioner inside `f64` `fgmres_solve`).
+- **Rank-Revealing Dense Least Squares (`src/geqp3.rs`, `src/svd.rs`)**
+  - Blocked BLAS-3 column-pivoted Householder QR (`geqp3`, `Geqp3Result`, `NB = 32`, Drmac–Bujanovic safe norm downdate with early panel termination and trailing `gemm_submatrix`) and rank-revealing solvers (`qr_pivoted_solve`, `qr_pivoted_solve_mat`, `QrPivotedSolveResult`, `QrPivotedSolveMatResult`).
+  - Divide-and-conquer SVD minimum-2-norm least-squares solvers (`gelsd`, `gelsd_mat`, `GelsdResult`, `GelsdMatResult`) reusing `gesvd(SvdJob::Thin)` with GPU singular-value filtering.
+- **Verification & Benchmarks (`tests/tier7.rs`, `benches/tier7.rs`)**
+  - Full integration test coverage across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU-WGSL (`f32`), plus GPU benchmarks on BA Schur elimination, rectangular/flexible Krylov, mixed-precision refinement (**1.99× CUDA / 2.71× WGPU-SPIRV** speedup on `n=2048` `DenseLu`), `geqp3`, and `gelsd`.
 
 ---
 

@@ -10,15 +10,17 @@
 //! - When [`SvdJob::Thin`] is requested, `u` is `m x k` with orthonormal columns ($U^T U = I_k$)
 //!   and `vt` is `k x n` with orthonormal rows ($V^T V = I_k$).
 
+use core::mem::size_of;
+
 use cubecl::prelude::*;
 
 use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
-use crate::blas2::gemv_submatrix;
-use crate::blas3::gemm_submatrix;
+use crate::blas2::{gemv, gemv_submatrix};
+use crate::blas3::{gemm, gemm_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::Transpose;
 use crate::eigen::{tridiag_ql, tridiag_stedc};
-use crate::error::Result;
+use crate::error::{LibreSparseError, Result};
 use crate::qr::{geqrf, ormqr, ormqr_submatrix};
 use crate::types::{DeviceVec, launch_config_1d};
 
@@ -1414,3 +1416,268 @@ pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         vt: Some(vt),
     })
 }
+
+// ============================================================================
+// Divide-and-Conquer SVD Least Squares (`gelsd`, `gelsd_mat`)
+// ============================================================================
+
+/// Result of single-RHS SVD minimum-norm least-squares solver [`gelsd`].
+pub struct GelsdResult<R: Runtime, F: Float> {
+    /// Minimum-2-norm solution vector `x` (length `n`) minimizing $\|A x - b\|_2$.
+    pub x: DeviceVec<R, F>,
+    /// Singular values of `A` in descending order (length `min(m, n)`).
+    pub singular_values: DeviceVec<R, F>,
+    /// Effective numerical rank of `A` (number of singular values strictly greater than
+    /// `rcond * sigma_max`).
+    pub rank: usize,
+}
+
+/// Result of multi-RHS SVD minimum-norm least-squares solver [`gelsd_mat`].
+pub struct GelsdMatResult<R: Runtime, F: Float> {
+    /// Minimum-2-norm solution matrix `X` (`n x nrhs`) minimizing $\|A X - B\|_F$.
+    pub x: DenseMatrix<R, F>,
+    /// Singular values of `A` in descending order (length `min(m, n)`).
+    pub singular_values: DeviceVec<R, F>,
+    /// Effective numerical rank of `A`.
+    pub rank: usize,
+}
+
+/// Scale vector `y[i] *= scale[i]`.
+#[cube(launch_unchecked)]
+fn scale_vec_elemwise_kernel<F: Float + CubeElement>(
+    scale: &Array<F>,
+    y: &mut Array<F>,
+    k_u32: u32,
+) {
+    let k = k_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while i < k {
+        y[i] = y[i] * scale[i];
+        i += stride;
+    }
+}
+
+/// Scale rows of column-major `Y` (`k x nrhs`, `ld = k`): `Y[r + c * k] *= scale[r]`.
+#[cube(launch_unchecked)]
+fn scale_mat_rows_kernel<F: Float + CubeElement>(
+    scale: &Array<F>,
+    y: &mut Array<F>,
+    k_u32: u32,
+    nrhs_u32: u32,
+) {
+    let k = k_u32 as usize;
+    let nrhs = nrhs_u32 as usize;
+    let total = k * nrhs;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % k;
+        y[idx] = y[idx] * scale[r];
+        idx += stride;
+    }
+}
+
+fn compute_svd_inv_scale<F: Float + num_traits::Float>(
+    sv: &[F],
+    m: usize,
+    n: usize,
+    rcond: Option<f64>,
+) -> (Vec<F>, usize) {
+    let k = sv.len();
+    if k == 0 {
+        return (Vec::new(), 0);
+    }
+    let s_max = sv[0].to_f64().unwrap_or(0.0);
+    if !s_max.is_finite() || s_max <= 0.0 {
+        return (vec![F::new(0.0); k], 0);
+    }
+    let eps = if size_of::<F>() == 4 {
+        f32::EPSILON as f64
+    } else {
+        f64::EPSILON
+    };
+    let rcond_eff = rcond
+        .filter(|&r| r.is_finite() && r >= 0.0)
+        .unwrap_or_else(|| (m.max(n) as f64) * eps);
+    let thresh = rcond_eff * s_max;
+
+    let mut inv = Vec::with_capacity(k);
+    let mut rank = 0usize;
+    for &s in sv {
+        let sf = s.to_f64().unwrap_or(0.0);
+        if sf > thresh {
+            rank += 1;
+            let inv_val = 1.0 / sf;
+            inv.push(F::new(inv_val as f32) + F::new((inv_val - (inv_val as f32) as f64) as f32));
+        } else {
+            inv.push(F::new(0.0));
+        }
+    }
+    (inv, rank)
+}
+
+/// Solve the general (possibly rank-deficient, overdetermined, or underdetermined) linear
+/// least-squares problem $\min_x \|A x - b\|_2$ via divide-and-conquer SVD ([`gesvd`]), returning
+/// the **minimum-2-norm** solution $x = V \Sigma^+ U^T b$ and effective numerical rank.
+///
+/// Mirrors LAPACK `dgelsd`/`sgelsd`:
+/// - Singular values $\sigma_i \le \text{rcond} \cdot \sigma_0$ are treated as zero.
+/// - Passing `rcond = None` (or a negative value) selects the machine-precision default
+///   $\max(m, n) \cdot \varepsilon$.
+pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &DenseMatrix<R, F>,
+    b: &DeviceVec<R, F>,
+    rcond: Option<f64>,
+) -> Result<GelsdResult<R, F>> {
+    let m = a.nrows();
+    let n = a.ncols();
+    if b.len() != m {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "gelsd b length",
+            expected: m,
+            actual: b.len(),
+        });
+    }
+    if m == 0 || n == 0 {
+        return Ok(GelsdResult {
+            x: DeviceVec::zeros(client, n),
+            singular_values: DeviceVec::zeros(client, 0),
+            rank: 0,
+        });
+    }
+
+    let svd = gesvd(client, SvdJob::Thin, a)?;
+    let u = svd.u.expect("SvdJob::Thin produces U");
+    let vt = svd.vt.expect("SvdJob::Thin produces Vt");
+    let k = m.min(n);
+
+    let sv_host = svd.singular_values.to_vec(client)?;
+    let (inv_host, rank) = compute_svd_inv_scale(&sv_host, m, n, rcond);
+    if rank == 0 {
+        return Ok(GelsdResult {
+            x: DeviceVec::zeros(client, n),
+            singular_values: svd.singular_values,
+            rank: 0,
+        });
+    }
+
+    // y = U^T * b (length k)
+    let mut y = DeviceVec::<R, F>::zeros(client, k);
+    gemv(client, Transpose::Trans, F::new(1.0), &u, b, F::new(0.0), &mut y)?;
+
+    // y[i] *= inv_sigma[i]
+    let inv_dev = DeviceVec::<R, F>::from_slice(client, &inv_host);
+    let (cc, cd) = launch_config_1d(k);
+    unsafe {
+        scale_vec_elemwise_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            inv_dev.as_array_arg(),
+            y.as_array_arg(),
+            k as u32,
+        );
+    }
+
+    // x = V * y = (Vt)^T * y (length n)
+    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    gemv(client, Transpose::Trans, F::new(1.0), &vt, &y, F::new(0.0), &mut x)?;
+
+    Ok(GelsdResult {
+        x,
+        singular_values: svd.singular_values,
+        rank,
+    })
+}
+
+/// Multi-RHS divide-and-conquer SVD minimum-norm least-squares solver $\min_X \|A X - B\|_F$
+/// returning $X = V \Sigma^+ U^T B$ (`n x nrhs`) and effective numerical rank.
+pub fn gelsd_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &DenseMatrix<R, F>,
+    b: &DenseMatrix<R, F>,
+    rcond: Option<f64>,
+) -> Result<GelsdMatResult<R, F>> {
+    let m = a.nrows();
+    let n = a.ncols();
+    let nrhs = b.ncols();
+    if b.nrows() != m {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "gelsd_mat B nrows",
+            expected: m,
+            actual: b.nrows(),
+        });
+    }
+    if m == 0 || n == 0 || nrhs == 0 {
+        return Ok(GelsdMatResult {
+            x: DenseMatrix::zeros(client, n, nrhs),
+            singular_values: DeviceVec::zeros(client, m.min(n)),
+            rank: 0,
+        });
+    }
+
+    let svd = gesvd(client, SvdJob::Thin, a)?;
+    let u = svd.u.expect("SvdJob::Thin produces U");
+    let vt = svd.vt.expect("SvdJob::Thin produces Vt");
+    let k = m.min(n);
+
+    let sv_host = svd.singular_values.to_vec(client)?;
+    let (inv_host, rank) = compute_svd_inv_scale(&sv_host, m, n, rcond);
+    if rank == 0 {
+        return Ok(GelsdMatResult {
+            x: DenseMatrix::zeros(client, n, nrhs),
+            singular_values: svd.singular_values,
+            rank: 0,
+        });
+    }
+
+    // Y = U^T * B (k x nrhs)
+    let mut y = DenseMatrix::<R, F>::zeros(client, k, nrhs);
+    gemm(
+        client,
+        Transpose::Trans,
+        Transpose::NoTrans,
+        F::new(1.0),
+        &u,
+        b,
+        F::new(0.0),
+        &mut y,
+    )?;
+
+    // Y[i, :] *= inv_sigma[i]
+    let inv_dev = DeviceVec::<R, F>::from_slice(client, &inv_host);
+    let (cc, cd) = launch_config_1d(k * nrhs);
+    unsafe {
+        scale_mat_rows_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            inv_dev.as_array_arg(),
+            y.as_array_arg(),
+            k as u32,
+            nrhs as u32,
+        );
+    }
+
+    // X = (Vt)^T * Y (n x nrhs)
+    let mut x = DenseMatrix::<R, F>::zeros(client, n, nrhs);
+    gemm(
+        client,
+        Transpose::Trans,
+        Transpose::NoTrans,
+        F::new(1.0),
+        &vt,
+        &y,
+        F::new(0.0),
+        &mut x,
+    )?;
+
+    Ok(GelsdMatResult {
+        x,
+        singular_values: svd.singular_values,
+        rank,
+    })
+}
+

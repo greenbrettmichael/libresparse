@@ -70,8 +70,10 @@ mod dense;
 mod descriptors;
 mod eigen;
 mod error;
+mod geqp3;
 mod interop;
 mod krylov;
+mod krylov_ext;
 mod lu;
 mod ordering;
 mod pcg;
@@ -92,6 +94,7 @@ mod svd;
 mod symbolic;
 mod traits;
 mod types;
+mod vbsr;
 
 // ----------------------------------------------------------------------------
 // Context, Backend & Scalar Ergonomics
@@ -116,6 +119,9 @@ pub use types::{
 };
 pub use dense::{DenseMatrix, DenseView, DenseViewMut, cast_dense, dense_add_diagonal};
 pub use bsr::{BsrMatrix, bsr_spmv, bsr_spmv_op, bsr_transpose};
+pub use vbsr::{
+    BlockSchurEliminator, SchurCsrPlan, SchurLinearOperator, VbsrMatrix, vbsr_spmv, vbsr_spmv_op,
+};
 pub use batched::{
     BatchedCholeskyStatus, BatchedDenseMatrix, BatchedLuPivots, BatchedLuStatus,
     gemm_strided_batched, geqrf_strided_batched, getrf_strided_batched,
@@ -150,12 +156,16 @@ pub use cholesky::{
     potrf_uplo_device_status, potrs, potrs_uplo, potrs_vec, potrs_vec_uplo,
 };
 pub use eigen::{EigJob, EigenResult, GenEigType, syevd, sygvd};
+pub use geqp3::{
+    Geqp3Result, QrPivotedSolveMatResult, QrPivotedSolveResult, geqp3, qr_pivoted_solve,
+    qr_pivoted_solve_mat,
+};
 pub use lu::{
     DenseLu, LuPivots, LuStatus, getrf, getrf_device_status, getrs, getrs_vec, lu_solve,
     lu_solve_mat,
 };
 pub use qr::{geqrf, ormqr, ormqr_vec, qr_solve, qr_solve_mat};
-pub use svd::{SvdJob, SvdResult, gesvd};
+pub use svd::{GelsdMatResult, GelsdResult, SvdJob, SvdResult, gelsd, gelsd_mat, gesvd};
 
 // ----------------------------------------------------------------------------
 // Iterative Solvers & Preconditioners
@@ -163,6 +173,10 @@ pub use svd::{SvdJob, SvdResult, gesvd};
 pub use krylov::{
     BiCgStabSolver, CgnrSolver, CsrTransposePair, GmresConfig, GmresSolver, MinresSolver,
     bicgstab_solve, cgnr_solve, gmres_solve, minres_solve,
+};
+pub use krylov_ext::{
+    FcgConfig, FcgSolver, FgmresSolver, IdrsConfig, IdrsSolver, LsmrSolver, LsqrSolver, fcg_solve,
+    fgmres_solve, idrs_solve, lsmr_solve, lsqr_solve,
 };
 pub use pcg::{
     IdentityPreconditioner, IterativeConfig, JacobiPreconditioner, PcgSolver, SolveReport,
@@ -176,7 +190,10 @@ pub use precond::{BlockJacobiPreconditioner, Ic0Preconditioner, Ilu0Precondition
 pub use ordering::Ordering;
 pub use refinement::{
     RefinementConfig, RefinementReport, mixed_precision_dense_cholesky_solve,
+    mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
     mixed_precision_sparse_cholesky_refine, mixed_precision_sparse_cholesky_solve,
+    mixed_precision_sparse_ldlt_refine, mixed_precision_sparse_ldlt_solve,
+    mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve,
 };
 pub use sparse_cholesky::SparseCholesky;
 pub use sparse_ldlt::{Inertia, LdltConfig, LdltInertiaStatus, SparseLdlt};
@@ -197,15 +214,24 @@ pub mod prelude {
     pub use crate::{WgpuDevice, WgpuRuntime};
 
     pub use crate::{
-        BiCgStabSolver, BlockJacobiPreconditioner, BsrMatrix, CgnrSolver, CsrMatrix,
-        CsrTransposePair, DenseCholesky, DenseLu, DenseMatrix, DenseView, DenseViewMut,
-        DeviceScalar, DeviceVec, Diag, DirectSolver, GenEigType, GmresConfig, GmresSolver,
-        Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner, Inertia, IterativeConfig,
-        JacobiPreconditioner, LdltConfig, LibreSparseError, LinearOperator, MatrixMarketSymmetry,
-        MinresSolver, Ordering, PcgSolver, Preconditioner, RectangularOperator, RefinementConfig,
-        RefinementReport, Result, Side, SolveReport, SparseCholesky, SparseLdlt, SparseLu,
-        SparseLuConfig, SparseQr, SymbolicLu, SymbolicQr, Transpose, Uplo, bicgstab_solve,
-        cgnr_solve, gemm_view, gmres_solve, minres_solve, pcg_solve, sygvd, syrk_view, trsm_view,
+        BiCgStabSolver, BlockJacobiPreconditioner, BlockSchurEliminator, BsrMatrix, CgnrSolver,
+        CsrMatrix, CsrTransposePair, DenseCholesky, DenseLu, DenseMatrix, DenseView, DenseViewMut,
+        DeviceScalar, DeviceVec, Diag, DirectSolver, FcgConfig, FcgSolver, FgmresSolver,
+        GelsdMatResult, GelsdResult, GenEigType, Geqp3Result, GmresConfig, GmresSolver,
+        Ic0Preconditioner, IdentityPreconditioner, IdrsConfig, IdrsSolver, Ilu0Preconditioner,
+        Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig, LibreSparseError,
+        LinearOperator, LsmrSolver, LsqrSolver, MatrixMarketSymmetry, MinresSolver, Ordering,
+        PcgSolver, Preconditioner, QrPivotedSolveMatResult, QrPivotedSolveResult,
+        RectangularOperator, RefinementConfig, RefinementReport, Result, SchurCsrPlan,
+        SchurLinearOperator, Side, SolveReport, SparseCholesky, SparseLdlt, SparseLu,
+        SparseLuConfig, SparseQr, SymbolicLu, SymbolicQr, Transpose, Uplo, VbsrMatrix,
+        bicgstab_solve, cgnr_solve, fcg_solve, fgmres_solve, gelsd, gelsd_mat, gemm_view, geqp3,
+        gmres_solve, idrs_solve, lsmr_solve, lsqr_solve, minres_solve,
+        mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
+        mixed_precision_sparse_ldlt_refine, mixed_precision_sparse_ldlt_solve,
+        mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, pcg_solve,
+        qr_pivoted_solve, qr_pivoted_solve_mat, sygvd, syrk_view, trsm_view, vbsr_spmv,
+        vbsr_spmv_op,
     };
 }
 
