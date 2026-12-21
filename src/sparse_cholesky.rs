@@ -3162,3 +3162,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     }
 }
 
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<R, F>
+    for SparseCholesky<R, F>
+{
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim()
+    }
+
+    #[inline]
+    fn is_factorized(&self) -> bool {
+        self.is_factorized()
+    }
+
+    fn solve(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        SparseCholesky::solve(self, client, b, x)
+    }
+
+    fn solve_mat(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        SparseCholesky::solve_mat(self, client, b, x)
+    }
+}
+
+

@@ -350,6 +350,476 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
         CsrMatrix::<R, f32>::from_host(ctx, 2, 2, &[0, 1, 2], &[0, 5], &[1.0, 1.0]),
         Err(LibreSparseError::InvalidCsr(_))
     ));
+
+    // -------------------------------------------------------------------------
+    // 7. Workspace-reusable Krylov solvers (PcgSolver, CgnrSolver, BiCgStabSolver,
+    //    GmresSolver, MinresSolver)
+    // -------------------------------------------------------------------------
+    let b2 = ctx.vec_from_slice(&[6.0f32, 4.0, 4.0, 6.0]); // A * [2, 2, 2, 2]
+    let mut pcg_ws = PcgSolver::<R, f32>::new(ctx, 4);
+    assert_eq!(pcg_ws.dim(), 4);
+    let mut x1 = ctx.zeros::<f32>(4);
+    let mut x2 = ctx.zeros::<f32>(4);
+    let rep1 = pcg_ws
+        .solve(ctx, &a, &jac, &b, &mut x1, &cfg)
+        .unwrap()
+        .into_result()
+        .unwrap();
+    assert!(rep1.converged);
+    let rep2 = pcg_ws
+        .solve(ctx, &a, &jac, &b2, &mut x2, &cfg)
+        .unwrap()
+        .into_result()
+        .unwrap();
+    assert!(rep2.converged);
+    assert_vec_close_f32(&x1.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 1.0], 1e-4);
+    assert_vec_close_f32(&x2.to_vec(ctx).unwrap(), &[2.0, 2.0, 2.0, 2.0], 1e-4);
+
+    // Dimension mismatch against workspace dim fails cleanly.
+    let small_a = ctx
+        .csr_from_host(2, 2, &[0, 1, 2], &[0, 1], &[2.0f32, 2.0])
+        .unwrap();
+    let small_b = ctx.vec_from_slice(&[2.0f32, 2.0]);
+    let mut small_x = ctx.zeros::<f32>(2);
+    assert!(matches!(
+        pcg_ws.solve(ctx, &small_a, &IdentityPreconditioner, &small_b, &mut small_x, &cfg),
+        Err(LibreSparseError::DimensionMismatch { .. })
+    ));
+
+    // CgnrSolver reusing workspace across two solves on a 4x3 full-column-rank matrix.
+    let j_csr = ctx
+        .csr_from_host(
+            4,
+            3,
+            &[0, 1, 2, 3, 6],
+            &[0, 1, 2, 0, 1, 2],
+            &[2.0f32, 2.0, 2.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+    let j_pair = CsrTransposePair::new(ctx, j_csr).unwrap();
+    let mut cgnr_ws = CgnrSolver::<R, f32>::new(ctx, 4, 3);
+    assert_eq!((cgnr_ws.nrows(), cgnr_ws.ncols()), (4, 3));
+    let rhs1 = ctx.vec_from_slice(&[2.0f32, 2.0, 2.0, 3.0]); // J * [1, 1, 1]
+    let rhs2 = ctx.vec_from_slice(&[4.0f32, 2.0, 6.0, 6.0]); // J * [2, 1, 3]
+    let mut sol_cgnr = ctx.zeros::<f32>(3);
+    assert!(cgnr_ws
+        .solve(ctx, &j_pair, None, &IdentityPreconditioner, &rhs1, &mut sol_cgnr, &cfg)
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .converged);
+    assert_vec_close_f32(&sol_cgnr.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0], 1e-4);
+    sol_cgnr.write_slice(ctx, &[0.0f32, 0.0, 0.0]).unwrap();
+    assert!(cgnr_ws
+        .solve(ctx, &j_pair, None, &IdentityPreconditioner, &rhs2, &mut sol_cgnr, &cfg)
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .converged);
+    assert_vec_close_f32(&sol_cgnr.to_vec(ctx).unwrap(), &[2.0, 1.0, 3.0], 1e-4);
+
+    // BiCgStabSolver & GmresSolver on a non-symmetric 4x4 matrix.
+    let nonsym = ctx
+        .csr_from_host(
+            4,
+            4,
+            &[0, 2, 5, 8, 10],
+            &[0, 1, 0, 1, 2, 1, 2, 3, 2, 3],
+            &[4.0f32, -2.0, -0.5, 4.0, -2.0, -0.5, 4.0, -2.0, -0.5, 4.0],
+        )
+        .unwrap();
+    let ns_b1 = ctx.vec_from_slice(&[2.0f32, 1.5, 1.5, 3.5]); // A * [1, 1, 1, 1]
+    let ns_b2 = ctx.vec_from_slice(&[4.0f32, 3.0, 3.0, 7.0]); // A * [2, 2, 2, 2]
+
+    let mut bicg_ws = BiCgStabSolver::<R, f32>::new(ctx, 4);
+    assert_eq!(bicg_ws.dim(), 4);
+    let mut xb = ctx.zeros::<f32>(4);
+    assert!(bicg_ws
+        .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b1, &mut xb, &cfg)
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .converged);
+    assert_vec_close_f32(&xb.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 1.0], 1e-4);
+    xb.write_slice(ctx, &[0.0f32; 4]).unwrap();
+    assert!(bicg_ws
+        .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b2, &mut xb, &cfg)
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .converged);
+    assert_vec_close_f32(&xb.to_vec(ctx).unwrap(), &[2.0, 2.0, 2.0, 2.0], 1e-4);
+
+    // GmresSolver starting with max_restart=2 then dynamically growing to restart=4.
+    let mut gmres_ws = GmresSolver::<R, f32>::new(ctx, 4, 2);
+    assert_eq!((gmres_ws.dim(), gmres_ws.max_restart()), (4, 2));
+    let gmres_cfg_2 = GmresConfig {
+        max_iters: 40,
+        restart: 2,
+        rtol: 1e-6,
+        atol: 0.0,
+        reorthogonalize: true,
+    };
+    let gmres_cfg_4 = GmresConfig {
+        restart: 4,
+        ..gmres_cfg_2
+    };
+    let mut xg = ctx.zeros::<f32>(4);
+    assert!(gmres_ws
+        .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b1, &mut xg, &gmres_cfg_2)
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .converged);
+    assert_vec_close_f32(&xg.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 1.0], 1e-4);
+    xg.write_slice(ctx, &[0.0f32; 4]).unwrap();
+    assert!(gmres_ws
+        .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b2, &mut xg, &gmres_cfg_4)
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .converged);
+    assert_eq!(gmres_ws.max_restart(), 4);
+    assert_vec_close_f32(&xg.to_vec(ctx).unwrap(), &[2.0, 2.0, 2.0, 2.0], 1e-4);
+
+    // MinresSolver on a symmetric indefinite 4x4 matrix.
+    let indef = ctx
+        .csr_from_host(
+            4,
+            4,
+            &[0, 2, 5, 8, 10],
+            &[0, 1, 0, 1, 2, 1, 2, 3, 2, 3],
+            &[3.0f32, 1.0, 1.0, -3.0, 1.0, 1.0, 4.0, 1.0, 1.0, -4.0],
+        )
+        .unwrap();
+    let ind_b1 = ctx.vec_from_slice(&[4.0f32, -1.0, 6.0, -3.0]); // A * [1, 1, 1, 1]
+    let ind_b2 = ctx.vec_from_slice(&[8.0f32, -2.0, 12.0, -6.0]); // A * [2, 2, 2, 2]
+    let mut minres_ws = MinresSolver::<R, f32>::new(ctx, 4);
+    assert_eq!(minres_ws.dim(), 4);
+    let mut xm = ctx.zeros::<f32>(4);
+    assert!(minres_ws
+        .solve(ctx, &indef, &IdentityPreconditioner, &ind_b1, &mut xm, &cfg)
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .converged);
+    assert_vec_close_f32(&xm.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 1.0], 1e-4);
+    xm.write_slice(ctx, &[0.0f32; 4]).unwrap();
+    assert!(minres_ws
+        .solve(ctx, &indef, &IdentityPreconditioner, &ind_b2, &mut xm, &cfg)
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .converged);
+    assert_vec_close_f32(&xm.to_vec(ctx).unwrap(), &[2.0, 2.0, 2.0, 2.0], 1e-4);
+
+    // -------------------------------------------------------------------------
+    // 8. Zero-copy DenseView / DenseViewMut, BLAS-3 view ops, from_vec/into_vec,
+    //    and polymorphic DirectSolver trait
+    // -------------------------------------------------------------------------
+    let raw_v = ctx.vec_from_slice(&[1.0f32, 2.0, 3.0, 4.0]);
+    let mat_from_v = DenseMatrix::from_vec(raw_v);
+    assert_eq!((mat_from_v.nrows(), mat_from_v.ncols()), (4, 1));
+    assert_eq!(mat_from_v.to_col_major_vec(ctx).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+    let vec_back = mat_from_v.into_vec().unwrap();
+    assert_eq!(vec_back.to_vec(ctx).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+
+    // Submatrix slicing, nested views, copy_from, and to_owned_matrix.
+    let big = ctx
+        .dense_from_col_major(
+            4,
+            4,
+            &[
+                1.0f32, 2.0, 3.0, 4.0, // col 0
+                5.0, 6.0, 7.0, 8.0, // col 1
+                9.0, 10.0, 11.0, 12.0, // col 2
+                13.0, 14.0, 15.0, 16.0, // col 3
+            ],
+        )
+        .unwrap();
+    let sub = big.submatrix(1, 1, 2, 2).unwrap();
+    assert_eq!(sub.to_col_major_vec(ctx).unwrap(), vec![6.0, 7.0, 10.0, 11.0]);
+    assert_eq!(sub.col(1).unwrap().to_col_major_vec(ctx).unwrap(), vec![10.0, 11.0]);
+    let sub_owned = sub.to_owned_matrix(ctx).unwrap();
+    assert_eq!(sub_owned.to_col_major_vec(ctx).unwrap(), vec![6.0, 7.0, 10.0, 11.0]);
+    assert!(matches!(
+        big.submatrix(0, 0, 5, 2),
+        Err(LibreSparseError::DimensionMismatch { .. })
+    ));
+
+    // gemm_view on an interior 2x2 submatrix of a 4x4 matrix leaves border entries untouched.
+    let mut c_big = ctx.dense_zeros::<f32>(4, 4);
+    c_big.write_col_major(ctx, &[99.0f32; 16]).unwrap();
+    let lhs_v = ctx
+        .dense_from_col_major(2, 2, &[1.0f32, 0.0, 0.0, 2.0])
+        .unwrap();
+    let rhs_v = ctx
+        .dense_from_col_major(2, 2, &[3.0f32, 4.0, 5.0, 6.0])
+        .unwrap();
+    {
+        let mut c_sub = c_big.submatrix_mut(1, 1, 2, 2).unwrap();
+        gemm_view(
+            ctx,
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            1.0f32,
+            lhs_v.as_view(),
+            rhs_v.as_view(),
+            0.0f32,
+            &mut c_sub,
+        )
+        .unwrap();
+    }
+    let c_host = c_big.to_col_major_vec(ctx).unwrap();
+    assert_eq!(c_host[0], 99.0);
+    assert_eq!(c_host[15], 99.0);
+    assert_vec_close_f32(&[c_host[5], c_host[6], c_host[9], c_host[10]], &[3.0, 8.0, 5.0, 12.0], 1e-4);
+
+    // syrk_view and trsm_view on submatrix views.
+    let mut sym_big = ctx.dense_zeros::<f32>(3, 3);
+    {
+        let mut sym_sub = sym_big.submatrix_mut(0, 0, 2, 2).unwrap();
+        syrk_view(
+            ctx,
+            Uplo::Lower,
+            Transpose::NoTrans,
+            1.0f32,
+            lhs_v.as_view(),
+            0.0f32,
+            &mut sym_sub,
+        )
+        .unwrap();
+    }
+    let mut rhs_big = ctx
+        .dense_from_col_major(3, 2, &[2.0f32, 8.0, 0.0, 4.0, 12.0, 0.0])
+        .unwrap();
+    {
+        let l_tri = sym_big.submatrix(0, 0, 2, 2).unwrap();
+        let mut b_sub = rhs_big.rows_mut(0, 2).unwrap();
+        trsm_view(
+            ctx,
+            Side::Left,
+            Uplo::Lower,
+            Transpose::NoTrans,
+            Diag::NonUnit,
+            1.0f32,
+            l_tri,
+            &mut b_sub,
+        )
+        .unwrap();
+    }
+    // sym_sub lower = diag(1, 4), so solving L * X = [[2, 4], [8, 12]] gives [[2, 4], [2, 3]].
+    assert_vec_close_f32(
+        &rhs_big.rows(0, 2).unwrap().to_col_major_vec(ctx).unwrap(),
+        &[2.0, 2.0, 4.0, 3.0],
+        1e-4,
+    );
+
+    // Unified object-safe DirectSolver across SparseCholesky, SparseLdlt, DenseCholesky, DenseLu.
+    fn solve_dyn<R: Backend>(
+        ctx: &GpuContext<R>,
+        solver: &mut dyn DirectSolver<R, f32>,
+        b: &DeviceVec<R, f32>,
+        b_mat: &DenseMatrix<R, f32>,
+    ) {
+        assert!(solver.is_factorized());
+        assert_eq!(solver.dim(), 4);
+        let mut x = ctx.zeros::<f32>(4);
+        solver.solve(ctx, b, &mut x).unwrap();
+        assert_vec_close_f32(&x.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 1.0], 1e-4);
+
+        let mut x_mat = ctx.dense_zeros::<f32>(4, 2);
+        solver.solve_mat(ctx, b_mat, &mut x_mat).unwrap();
+        assert_vec_close_f32(
+            &x_mat.to_col_major_vec(ctx).unwrap(),
+            &[1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+            1e-4,
+        );
+    }
+
+    let dense_spd = ctx
+        .dense_from_row_major(
+            4,
+            4,
+            &[
+                4.0f32, -1.0, 0.0, 0.0, //
+                -1.0, 4.0, -1.0, 0.0, //
+                0.0, -1.0, 4.0, -1.0, //
+                0.0, 0.0, -1.0, 4.0,
+            ],
+        )
+        .unwrap();
+
+    // Re-factorize SparseCholesky & SparseLdlt so all 4 solvers are active.
+    chol.factorize(ctx, &a).unwrap();
+    ldlt.factorize(ctx, &a).unwrap();
+
+    let mut dchol_l = DenseCholesky::<R, f32>::new(Uplo::Lower);
+    assert!(!dchol_l.is_factorized());
+    assert!(matches!(
+        dchol_l.solve(ctx, &b, &mut x),
+        Err(LibreSparseError::NotFactorized("DenseCholesky"))
+    ));
+    dchol_l.factorize(ctx, &dense_spd).unwrap();
+    let mut dchol_u = DenseCholesky::factorize_new(ctx, Uplo::Upper, &dense_spd).unwrap();
+
+    let mut dlu = DenseLu::<R, f32>::new();
+    assert!(!dlu.is_factorized());
+    assert!(matches!(
+        dlu.solve(ctx, &b, &mut x),
+        Err(LibreSparseError::NotFactorized("DenseLu"))
+    ));
+    dlu.factorize(ctx, &dense_spd).unwrap();
+
+    solve_dyn(ctx, &mut chol, &b, &b_mat);
+    solve_dyn(ctx, &mut ldlt, &b, &b_mat);
+    solve_dyn(ctx, &mut dchol_l, &b, &b_mat);
+    solve_dyn(ctx, &mut dchol_u, &b, &b_mat);
+    solve_dyn(ctx, &mut dlu, &b, &b_mat);
+
+    // Failed factorize resets DenseCholesky and DenseLu to NotFactorized.
+    let bad_dense = ctx
+        .dense_from_col_major(2, 2, &[-1.0f32, 0.0, 0.0, 2.0])
+        .unwrap();
+    assert!(matches!(
+        dchol_l.factorize(ctx, &bad_dense),
+        Err(LibreSparseError::NotPositiveDefinite { .. })
+    ));
+    assert!(!dchol_l.is_factorized());
+
+    let sing2 = ctx
+        .dense_from_col_major(2, 2, &[1.0f32, 2.0, 2.0, 4.0])
+        .unwrap();
+    assert!(matches!(
+        dlu.factorize(ctx, &sing2),
+        Err(LibreSparseError::SingularMatrix { .. })
+    ));
+    assert!(!dlu.is_factorized());
+
+    // -------------------------------------------------------------------------
+    // 9. Explicit sync/flush, in-place host staging, usize CSR, GPU sort_indices
+    // -------------------------------------------------------------------------
+    ctx.flush().unwrap();
+    ctx.sync().unwrap();
+    sync_device(ctx).unwrap();
+    ctx.memory_cleanup();
+
+    let mut v_stage = ctx.zeros::<f32>(3);
+    v_stage.write_slice(ctx, &[7.0, 8.0, 9.0]).unwrap();
+    assert_eq!(v_stage.to_vec(ctx).unwrap(), vec![7.0, 8.0, 9.0]);
+    assert!(matches!(
+        v_stage.write_slice(ctx, &[1.0, 2.0]),
+        Err(LibreSparseError::DimensionMismatch { .. })
+    ));
+
+    let mut s_stage = ctx.scalar(1.0f32);
+    s_stage.write_value(ctx, 42.0f32);
+    assert_eq!(s_stage.to_host(ctx).unwrap(), 42.0f32);
+
+    let mut d_stage = ctx.dense_zeros::<f32>(2, 2);
+    d_stage.write_row_major(ctx, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    assert_eq!(d_stage.to_col_major_vec(ctx).unwrap(), vec![1.0, 3.0, 2.0, 4.0]);
+
+    // usize CSR ingestion + i32 overflow guard.
+    let csr_u = ctx
+        .csr_from_host_usize(
+            2,
+            2,
+            &[0usize, 2, 4],
+            &[0usize, 1, 0, 1],
+            &[4.0f32, 1.0, 1.0, 3.0],
+        )
+        .unwrap();
+    assert!(csr_u.is_sorted());
+    assert!(matches!(
+        ctx.csr_from_host_usize(
+            2,
+            2,
+            &[0usize, 1, 2],
+            &[0usize, (i32::MAX as usize) + 1],
+            &[1.0f32, 1.0],
+        ),
+        Err(LibreSparseError::InvalidCsr(_))
+    ));
+
+    // GPU sort_indices turns unsorted CSR into sorted CSR usable by csr_geam.
+    let now_sorted = unsorted.sort_indices(ctx).unwrap();
+    assert!(now_sorted.is_sorted());
+    let sum_geam = csr_geam(ctx, 1.0f32, &now_sorted, 1.0f32, &sorted2).unwrap();
+    let (_, _, sum_vals) = sum_geam.to_host(ctx).unwrap();
+    assert_vec_close_f32(&sum_vals, &[4.0, 2.0, 2.0, 4.0], 1e-5);
+    // Fast-path when already sorted preserves exact values.
+    let already = sorted2.sort_indices(ctx).unwrap();
+    assert!(already.is_sorted());
+    assert_eq!(already.to_host(ctx).unwrap(), sorted2.to_host(ctx).unwrap());
+
+    // -------------------------------------------------------------------------
+    // 10. Pure-Rust Matrix Market (.mtx) loader
+    // -------------------------------------------------------------------------
+    let mm_sym = "\
+%%MatrixMarket matrix coordinate real symmetric
+% 3x3 SPD tridiagonal
+3 3 5
+1 1 4.0
+2 1 -1.0
+2 2 4.0
+3 2 -1.0
+3 3 4.0
+";
+    let mm_csr = CsrMatrix::<R, f32>::from_matrix_market_str(ctx, mm_sym).unwrap();
+    assert!(mm_csr.is_sorted());
+    assert_eq!((mm_csr.nrows(), mm_csr.ncols(), mm_csr.nnz()), (3, 3, 7));
+    let mut mm_chol = SparseCholesky::analyze_csr(ctx, &mm_csr, Ordering::Amd).unwrap();
+    mm_chol.factorize(ctx, &mm_csr).unwrap();
+    let mm_b = ctx.vec_from_slice(&[3.0f32, 2.0, 3.0]);
+    let mut mm_x = ctx.zeros::<f32>(3);
+    mm_chol.solve(ctx, &mm_b, &mut mm_x).unwrap();
+    assert_vec_close_f32(&mm_x.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0], 1e-4);
+
+    let mm_skew = "\
+%%MatrixMarket matrix coordinate integer skew-symmetric
+3 3 2
+2 1 5
+3 2 -2
+";
+    let mm_skew_dense = DenseMatrix::<R, f32>::from_matrix_market_str(ctx, mm_skew).unwrap();
+    assert_vec_close_f32(
+        &mm_skew_dense.to_col_major_vec(ctx).unwrap(),
+        &[0.0, 5.0, 0.0, -5.0, 0.0, -2.0, 0.0, 2.0, 0.0],
+        1e-5,
+    );
+
+    let mm_pattern = "\
+%%MatrixMarket matrix coordinate pattern symmetric
+2 2 2
+1 1
+2 1
+";
+    let mm_pat_dense = DenseMatrix::<R, f32>::from_matrix_market_str(ctx, mm_pattern).unwrap();
+    assert_vec_close_f32(&mm_pat_dense.to_col_major_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 0.0], 1e-5);
+
+    let mm_arr_sym = "\
+%%MatrixMarket matrix array real symmetric
+2 2
+4.0
+1.5
+3.0
+";
+    let mm_arr_dense = DenseMatrix::<R, f32>::from_matrix_market_str(ctx, mm_arr_sym).unwrap();
+    assert_vec_close_f32(&mm_arr_dense.to_col_major_vec(ctx).unwrap(), &[4.0, 1.5, 1.5, 3.0], 1e-5);
+
+    // File loader round-trip using temp file.
+    let tmp_path = std::env::temp_dir().join("libresparse_test_mm.mtx");
+    std::fs::write(&tmp_path, mm_sym).unwrap();
+    let mm_file_csr = CsrMatrix::<R, f32>::from_matrix_market_file(ctx, &tmp_path).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(mm_file_csr.nnz(), 7);
+
+    // Malformed Matrix Market input returns InvalidConfig.
+    assert!(matches!(
+        CsrMatrix::<R, f32>::from_matrix_market_str(ctx, "not a matrix market header\n"),
+        Err(LibreSparseError::InvalidConfig(_))
+    ));
 }
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]

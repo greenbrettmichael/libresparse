@@ -258,6 +258,29 @@ impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
         }
     }
 
+    /// Overwrite the device vector in-place from a host slice of identical length.
+    ///
+    /// Validates `data.len() == self.len()` and recycles the previous buffer in the runtime pool.
+    pub fn write_slice(&mut self, client: &ComputeClient<R>, data: &[T]) -> Result<()> {
+        if data.len() != self.len {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DeviceVec::write_slice",
+                expected: self.len,
+                actual: data.len(),
+            });
+        }
+        if !data.is_empty() {
+            self.handle = client.create_from_slice(T::as_bytes(data));
+        }
+        Ok(())
+    }
+
+    /// Consume the vector and return its underlying CubeCL buffer handle (zero-copy conversion).
+    #[inline]
+    pub(crate) fn into_handle(self) -> Handle {
+        self.handle
+    }
+
     /// Copy the device vector contents back to a host `Vec<T>`.
     pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<T>> {
         if self.len == 0 {
@@ -404,6 +427,11 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
             handle,
             _marker: PhantomData,
         }
+    }
+
+    /// Overwrite the device scalar in-place from a host value.
+    pub fn write_value(&mut self, client: &ComputeClient<R>, value: F) {
+        self.handle = client.create_from_slice(F::as_bytes(&[value]));
     }
 
     /// Read the scalar value back to the host.
@@ -696,6 +724,40 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
             values: values_handle,
             _marker: PhantomData,
         })
+    }
+
+    /// Validate and upload a 0-based CSR matrix whose host indices are `usize` (as in `sprs`,
+    /// `faer`, or standard Rust collections).
+    ///
+    /// Returns [`LibreSparseError::InvalidCsr`] if any pointer or column index exceeds `i32::MAX`
+    /// instead of silently truncating.
+    pub fn from_host_usize(
+        client: &ComputeClient<R>,
+        nrows: usize,
+        ncols: usize,
+        row_ptr: &[usize],
+        col_ind: &[usize],
+        values: &[F],
+    ) -> Result<Self> {
+        let mut rp_i32 = Vec::with_capacity(row_ptr.len());
+        for (i, &v) in row_ptr.iter().enumerate() {
+            let vi = i32::try_from(v).map_err(|_| {
+                LibreSparseError::InvalidCsr(format!(
+                    "row_ptr[{i}] = {v} exceeds i32::MAX (use CsrMatrix64 for >2^31-1 non-zeros)"
+                ))
+            })?;
+            rp_i32.push(vi);
+        }
+        let mut ci_i32 = Vec::with_capacity(col_ind.len());
+        for (k, &v) in col_ind.iter().enumerate() {
+            let vi = i32::try_from(v).map_err(|_| {
+                LibreSparseError::InvalidCsr(format!(
+                    "col_ind[{k}] = {v} exceeds i32::MAX (use CsrMatrix64 for >2^31-1 columns)"
+                ))
+            })?;
+            ci_i32.push(vi);
+        }
+        Self::from_host(client, nrows, ncols, &rp_i32, &ci_i32, values)
     }
 
     /// Extract the main diagonal of a square CSR matrix on the device.

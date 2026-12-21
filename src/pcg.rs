@@ -2,6 +2,7 @@
 //! and basic preconditioners ([`IdentityPreconditioner`], [`JacobiPreconditioner`]).
 
 use cubecl::prelude::*;
+use cubecl::server::Handle;
 
 use crate::blas1::{
     DotScratch, axpy, dot_into_with_scratch, hadamard_mul, pcg_update_p_from_rho,
@@ -11,6 +12,13 @@ use crate::error::{LibreSparseError, Result};
 use crate::spmv::csr_spmv_and_dot;
 use crate::traits::{LinearOperator, Preconditioner};
 use crate::types::{CsrMatrix, DeviceScalar, DeviceVec, launch_config_1d};
+
+#[cube(launch_unchecked)]
+fn zero_u32_kernel(flag: &mut Array<u32>) {
+    if ABSOLUTE_POS == 0 {
+        flag[0] = 0u32;
+    }
+}
 
 /// No-op identity preconditioner (`z <- r`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -217,12 +225,343 @@ impl SolveReport {
     }
 }
 
+/// Workspace-reusable Preconditioned Conjugate Gradient (PCG) solver.
+///
+/// Pre-allocates all GPU working vectors, reduction scratch buffers, and device-resident scalars
+/// once in [`PcgSolver::new`] so repeated calls to [`PcgSolver::solve`] (e.g., inside nonlinear
+/// optimization, time-stepping, or interior-point loops) perform **zero GPU allocations**.
+pub struct PcgSolver<R: Runtime, F: Float> {
+    dim: usize,
+    scratch: DotScratch<R, F>,
+    r: DeviceVec<R, F>,
+    z: DeviceVec<R, F>,
+    p: DeviceVec<R, F>,
+    ap: DeviceVec<R, F>,
+    rho: DeviceScalar<R, F>,
+    rho_new: DeviceScalar<R, F>,
+    pap: DeviceScalar<R, F>,
+    rr: DeviceScalar<R, F>,
+    bb: DeviceScalar<R, F>,
+    breakdown_flag: Handle,
+}
+
+impl<R: Runtime, F: Float + CubeElement> PcgSolver<R, F> {
+    /// Allocate a reusable PCG GPU workspace for `n x n` linear systems.
+    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+        Self {
+            dim: n,
+            scratch: DotScratch::<R, F>::new(client, n),
+            r: DeviceVec::<R, F>::uninit(client, n),
+            z: DeviceVec::<R, F>::uninit(client, n),
+            p: DeviceVec::<R, F>::uninit(client, n),
+            ap: DeviceVec::<R, F>::uninit(client, n),
+            rho: DeviceScalar::<R, F>::uninit(client),
+            rho_new: DeviceScalar::<R, F>::uninit(client),
+            pap: DeviceScalar::<R, F>::uninit(client),
+            rr: DeviceScalar::<R, F>::uninit(client),
+            bb: DeviceScalar::<R, F>::uninit(client),
+            breakdown_flag: client.create_from_slice(u32::as_bytes(&[0u32])),
+        }
+    }
+
+    /// Problem dimension `n` this workspace was allocated for.
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
+    /// Solve the symmetric positive-definite linear system `A x = b` reusing this workspace with
+    /// **zero GPU allocations**.
+    ///
+    /// `x` serves as both the initial guess on entry and the computed solution on exit.
+    pub fn solve<Op, P>(
+        &mut self,
+        client: &ComputeClient<R>,
+        op: &Op,
+        precond: &P,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+        config: &IterativeConfig,
+    ) -> Result<SolveReport>
+    where
+        Op: LinearOperator<R, F> + ?Sized,
+        P: Preconditioner<R, F> + ?Sized,
+    {
+        config.validate()?;
+
+        let n = self.dim;
+        if op.nrows() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "PcgSolver::solve (operator nrows vs workspace dim)",
+                expected: n,
+                actual: op.nrows(),
+            });
+        }
+        if b.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "PcgSolver::solve (b vs operator nrows)",
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        if x.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "PcgSolver::solve (x vs operator nrows)",
+                expected: n,
+                actual: x.len(),
+            });
+        }
+        if n == 0 {
+            return Ok(SolveReport {
+                converged: true,
+                iterations: 0,
+                residual_norm: 0.0,
+                initial_residual_norm: 0.0,
+                relative_residual: 0.0,
+            });
+        }
+
+        // Compute ||b||_2.
+        dot_into_with_scratch(client, b, b, &mut self.bb, &mut self.scratch)?;
+        let bb_host = self
+            .bb
+            .to_host(client)?
+            .to_f64()
+            .ok_or_else(|| LibreSparseError::NumericalBreakdown {
+                iteration: 0,
+                reason: "failed to convert ||b||^2 to f64".to_string(),
+            })?;
+        if !bb_host.is_finite() || bb_host < 0.0 {
+            return Err(LibreSparseError::NumericalBreakdown {
+                iteration: 0,
+                reason: format!("non-finite or negative ||b||^2 = {bb_host}"),
+            });
+        }
+        let b_norm = bb_host.sqrt();
+        let tol = config.atol.max(config.rtol * b_norm);
+
+        // r_0 = b - A x_0
+        op.apply(client, x, &mut self.ap)?;
+        self.r.copy_from(client, b)?;
+        axpy(client, F::new(-1.0), &self.ap, &mut self.r)?;
+
+        dot_into_with_scratch(client, &self.r, &self.r, &mut self.rr, &mut self.scratch)?;
+        let rr0 = self
+            .rr
+            .to_host(client)?
+            .to_f64()
+            .ok_or_else(|| LibreSparseError::NumericalBreakdown {
+                iteration: 0,
+                reason: "failed to convert ||r_0||^2 to f64".to_string(),
+            })?;
+        if !rr0.is_finite() || rr0 < 0.0 {
+            return Err(LibreSparseError::NumericalBreakdown {
+                iteration: 0,
+                reason: format!("non-finite or negative ||r_0||^2 = {rr0}"),
+            });
+        }
+        let initial_residual_norm = rr0.sqrt();
+        if initial_residual_norm <= tol || config.max_iters == 0 {
+            let rel = if b_norm > 0.0 {
+                initial_residual_norm / b_norm
+            } else {
+                initial_residual_norm
+            };
+            return Ok(SolveReport {
+                converged: initial_residual_norm <= tol,
+                iterations: 0,
+                residual_norm: initial_residual_norm,
+                initial_residual_norm,
+                relative_residual: rel,
+            });
+        }
+
+        // z_0 = M^{-1} r_0, p_0 = z_0, rho_0 = <r_0, z_0>
+        precond.apply(client, &self.r, &mut self.z)?;
+        self.p.copy_from(client, &self.z)?;
+        dot_into_with_scratch(client, &self.r, &self.z, &mut self.rho, &mut self.scratch)?;
+
+        // Reset breakdown flag in-place on device (zero allocation).
+        unsafe {
+            zero_u32_kernel::launch_unchecked::<R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(1),
+                ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+            );
+        }
+        let mut last_residual_norm = initial_residual_norm;
+
+        let csr_fast = op.as_csr();
+        let is_identity = precond.is_identity();
+        let jacobi_diag = precond.jacobi_inv_diag();
+
+        for iter in 1..=config.max_iters {
+            // Fused q = A p and pap = <p, A p>.
+            if let Some(csr) = csr_fast {
+                csr_spmv_and_dot(
+                    client,
+                    csr,
+                    &self.p,
+                    &mut self.ap,
+                    &mut self.pap,
+                    &mut self.scratch,
+                )?;
+            } else {
+                op.apply(client, &self.p, &mut self.ap)?;
+                dot_into_with_scratch(
+                    client,
+                    &self.p,
+                    &self.ap,
+                    &mut self.pap,
+                    &mut self.scratch,
+                )?;
+            }
+
+            let should_check = iter % config.check_interval == 0 || iter == config.max_iters;
+            let rr_opt = if should_check {
+                Some(&mut self.rr)
+            } else {
+                None
+            };
+
+            // Fused alpha = rho / pap (with non-SPD breakdown check), x/r update, z = M^{-1} r,
+            // and rho_new = <r, z> (plus rr = <r, r> on convergence-check iterations).
+            if is_identity {
+                pcg_update_x_r_identity_dot(
+                    client,
+                    &self.rho,
+                    &self.pap,
+                    &self.breakdown_flag,
+                    &self.p,
+                    &self.ap,
+                    x,
+                    &mut self.r,
+                    &mut self.z,
+                    &mut self.rho_new,
+                    rr_opt,
+                    &mut self.scratch,
+                )?;
+            } else if let Some(inv_diag) = jacobi_diag {
+                if inv_diag.len() != self.r.len() {
+                    return Err(LibreSparseError::DimensionMismatch {
+                        context: "JacobiPreconditioner (inv_diag vs r)",
+                        expected: self.r.len(),
+                        actual: inv_diag.len(),
+                    });
+                }
+                pcg_update_x_r_jacobi_dot(
+                    client,
+                    &self.rho,
+                    &self.pap,
+                    &self.breakdown_flag,
+                    &self.p,
+                    &self.ap,
+                    inv_diag,
+                    x,
+                    &mut self.r,
+                    &mut self.z,
+                    &mut self.rho_new,
+                    rr_opt,
+                    &mut self.scratch,
+                )?;
+            } else {
+                pcg_update_x_r_from_scalars(
+                    client,
+                    &self.rho,
+                    &self.pap,
+                    &self.breakdown_flag,
+                    &self.p,
+                    &self.ap,
+                    x,
+                    &mut self.r,
+                )?;
+                if let Some(rr_out) = rr_opt {
+                    dot_into_with_scratch(client, &self.r, &self.r, rr_out, &mut self.scratch)?;
+                }
+                precond.apply(client, &self.r, &mut self.z)?;
+                dot_into_with_scratch(
+                    client,
+                    &self.r,
+                    &self.z,
+                    &mut self.rho_new,
+                    &mut self.scratch,
+                )?;
+            }
+
+            if should_check {
+                let reads = client.read(vec![
+                    self.rr.handle().clone(),
+                    self.breakdown_flag.clone(),
+                ]);
+                let broke = *u32::from_bytes(&reads[1]).first().unwrap_or(&0) != 0;
+                if broke {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: "non-positive curvature (p^T A p <= 0) — matrix is not SPD"
+                            .to_string(),
+                    });
+                }
+                let rr_val = *F::from_bytes(&reads[0]).first().ok_or_else(|| {
+                    LibreSparseError::DeviceError("short residual norm read".to_string())
+                })?;
+                let rr_host = rr_val.to_f64().unwrap_or(f64::NAN);
+                if !rr_host.is_finite() || rr_host < 0.0 {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: format!(
+                            "non-finite or negative ||r||^2 ({rr_host}) — matrix may not be SPD"
+                        ),
+                    });
+                }
+                let r_norm = rr_host.sqrt();
+                last_residual_norm = r_norm;
+
+                if r_norm <= tol {
+                    let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+                    return Ok(SolveReport {
+                        converged: true,
+                        iterations: iter,
+                        residual_norm: r_norm,
+                        initial_residual_norm,
+                        relative_residual: rel,
+                    });
+                }
+                if iter == config.max_iters {
+                    break;
+                }
+            }
+
+            // Fused beta = rho_new / rho and p <- z + beta * p.
+            pcg_update_p_from_rho(client, &self.rho_new, &self.rho, &self.z, &mut self.p)?;
+
+            // Swap device scalar handles with zero GPU overhead.
+            core::mem::swap(&mut self.rho, &mut self.rho_new);
+        }
+
+        let rel = if b_norm > 0.0 {
+            last_residual_norm / b_norm
+        } else {
+            last_residual_norm
+        };
+        Ok(SolveReport {
+            converged: false,
+            iterations: config.max_iters,
+            residual_norm: last_residual_norm,
+            initial_residual_norm,
+            relative_residual: rel,
+        })
+    }
+}
+
 /// Solve the symmetric positive-definite linear system `A x = b` using Preconditioned Conjugate
 /// Gradient (PCG) with device-resident scalars and fused GPU update kernels.
 ///
 /// `x` serves as both the initial guess on entry and the computed solution on exit.
-/// Between periodic convergence checks (every `config.check_interval` iterations), the solver
-/// performs zero host-device synchronizations and zero device memory allocations.
+/// For repeated solves of the same dimension `n`, prefer [`PcgSolver`] to avoid reallocating
+/// GPU workspace buffers on every call.
 pub fn pcg_solve<R, F, Op, P>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -238,7 +577,6 @@ where
     P: Preconditioner<R, F> + ?Sized,
 {
     config.validate()?;
-
     let n = op.nrows();
     if b.len() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -263,205 +601,8 @@ where
             relative_residual: 0.0,
         });
     }
-
-    let mut scratch = DotScratch::<R, F>::new(client, n);
-
-    // Pre-allocate all working vectors and device-resident scalars once.
-    let mut r = DeviceVec::<R, F>::uninit(client, n);
-    let mut z = DeviceVec::<R, F>::uninit(client, n);
-    let mut p = DeviceVec::<R, F>::uninit(client, n);
-    let mut ap = DeviceVec::<R, F>::uninit(client, n);
-
-    let mut rho = DeviceScalar::<R, F>::uninit(client);
-    let mut rho_new = DeviceScalar::<R, F>::uninit(client);
-    let mut pap = DeviceScalar::<R, F>::uninit(client);
-    let mut rr = DeviceScalar::<R, F>::uninit(client);
-    let mut bb = DeviceScalar::<R, F>::uninit(client);
-
-    // Compute ||b||_2.
-    dot_into_with_scratch(client, b, b, &mut bb, &mut scratch)?;
-    let bb_host = bb
-        .to_host(client)?
-        .to_f64()
-        .ok_or_else(|| LibreSparseError::NumericalBreakdown {
-            iteration: 0,
-            reason: "failed to convert ||b||^2 to f64".to_string(),
-        })?;
-    if !bb_host.is_finite() || bb_host < 0.0 {
-        return Err(LibreSparseError::NumericalBreakdown {
-            iteration: 0,
-            reason: format!("non-finite or negative ||b||^2 = {bb_host}"),
-        });
-    }
-    let b_norm = bb_host.sqrt();
-    let tol = config.atol.max(config.rtol * b_norm);
-
-    // r_0 = b - A x_0
-    op.apply(client, x, &mut ap)?;
-    r.copy_from(client, b)?;
-    axpy(client, F::new(-1.0), &ap, &mut r)?;
-
-    dot_into_with_scratch(client, &r, &r, &mut rr, &mut scratch)?;
-    let rr0 = rr
-        .to_host(client)?
-        .to_f64()
-        .ok_or_else(|| LibreSparseError::NumericalBreakdown {
-            iteration: 0,
-            reason: "failed to convert ||r_0||^2 to f64".to_string(),
-        })?;
-    if !rr0.is_finite() || rr0 < 0.0 {
-        return Err(LibreSparseError::NumericalBreakdown {
-            iteration: 0,
-            reason: format!("non-finite or negative ||r_0||^2 = {rr0}"),
-        });
-    }
-    let initial_residual_norm = rr0.sqrt();
-    if initial_residual_norm <= tol || config.max_iters == 0 {
-        let rel = if b_norm > 0.0 {
-            initial_residual_norm / b_norm
-        } else {
-            initial_residual_norm
-        };
-        return Ok(SolveReport {
-            converged: initial_residual_norm <= tol,
-            iterations: 0,
-            residual_norm: initial_residual_norm,
-            initial_residual_norm,
-            relative_residual: rel,
-        });
-    }
-
-    // z_0 = M^{-1} r_0, p_0 = z_0, rho_0 = <r_0, z_0>
-    precond.apply(client, &r, &mut z)?;
-    p.copy_from(client, &z)?;
-    dot_into_with_scratch(client, &r, &z, &mut rho, &mut scratch)?;
-
-    let breakdown_flag = client.create_from_slice(u32::as_bytes(&[0u32]));
-    let mut last_residual_norm = initial_residual_norm;
-
-    let csr_fast = op.as_csr();
-    let is_identity = precond.is_identity();
-    let jacobi_diag = precond.jacobi_inv_diag();
-
-    for iter in 1..=config.max_iters {
-        // Fused q = A p and pap = <p, A p>.
-        if let Some(csr) = csr_fast {
-            csr_spmv_and_dot(client, csr, &p, &mut ap, &mut pap, &mut scratch)?;
-        } else {
-            op.apply(client, &p, &mut ap)?;
-            dot_into_with_scratch(client, &p, &ap, &mut pap, &mut scratch)?;
-        }
-
-        let should_check = iter % config.check_interval == 0 || iter == config.max_iters;
-        let rr_opt = if should_check { Some(&mut rr) } else { None };
-
-        // Fused alpha = rho / pap (with non-SPD breakdown check), x/r update, z = M^{-1} r,
-        // and rho_new = <r, z> (plus rr = <r, r> on convergence-check iterations).
-        if is_identity {
-            pcg_update_x_r_identity_dot(
-                client,
-                &rho,
-                &pap,
-                &breakdown_flag,
-                &p,
-                &ap,
-                x,
-                &mut r,
-                &mut z,
-                &mut rho_new,
-                rr_opt,
-                &mut scratch,
-            )?;
-        } else if let Some(inv_diag) = jacobi_diag {
-            if inv_diag.len() != r.len() {
-                return Err(LibreSparseError::DimensionMismatch {
-                    context: "JacobiPreconditioner (inv_diag vs r)",
-                    expected: r.len(),
-                    actual: inv_diag.len(),
-                });
-            }
-            pcg_update_x_r_jacobi_dot(
-                client,
-                &rho,
-                &pap,
-                &breakdown_flag,
-                &p,
-                &ap,
-                inv_diag,
-                x,
-                &mut r,
-                &mut z,
-                &mut rho_new,
-                rr_opt,
-                &mut scratch,
-            )?;
-        } else {
-            pcg_update_x_r_from_scalars(client, &rho, &pap, &breakdown_flag, &p, &ap, x, &mut r)?;
-            if let Some(rr_out) = rr_opt {
-                dot_into_with_scratch(client, &r, &r, rr_out, &mut scratch)?;
-            }
-            precond.apply(client, &r, &mut z)?;
-            dot_into_with_scratch(client, &r, &z, &mut rho_new, &mut scratch)?;
-        }
-
-        if should_check {
-            let reads = client.read(vec![rr.handle().clone(), breakdown_flag.clone()]);
-            let broke = *u32::from_bytes(&reads[1]).first().unwrap_or(&0) != 0;
-            if broke {
-                return Err(LibreSparseError::NumericalBreakdown {
-                    iteration: iter,
-                    reason: "non-positive curvature (p^T A p <= 0) — matrix is not SPD".to_string(),
-                });
-            }
-            let rr_val = *F::from_bytes(&reads[0]).first().ok_or_else(|| {
-                LibreSparseError::DeviceError("short residual norm read".to_string())
-            })?;
-            let rr_host = rr_val.to_f64().unwrap_or(f64::NAN);
-            if !rr_host.is_finite() || rr_host < 0.0 {
-                return Err(LibreSparseError::NumericalBreakdown {
-                    iteration: iter,
-                    reason: format!(
-                        "non-finite or negative ||r||^2 ({rr_host}) — matrix may not be SPD"
-                    ),
-                });
-            }
-            let r_norm = rr_host.sqrt();
-            last_residual_norm = r_norm;
-
-            if r_norm <= tol {
-                let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
-                return Ok(SolveReport {
-                    converged: true,
-                    iterations: iter,
-                    residual_norm: r_norm,
-                    initial_residual_norm,
-                    relative_residual: rel,
-                });
-            }
-            if iter == config.max_iters {
-                break;
-            }
-        }
-
-        // Fused beta = rho_new / rho and p <- z + beta * p.
-        pcg_update_p_from_rho(client, &rho_new, &rho, &z, &mut p)?;
-
-        // Swap device scalar handles with zero GPU overhead.
-        core::mem::swap(&mut rho, &mut rho_new);
-    }
-
-    let rel = if b_norm > 0.0 {
-        last_residual_norm / b_norm
-    } else {
-        last_residual_norm
-    };
-    Ok(SolveReport {
-        converged: false,
-        iterations: config.max_iters,
-        residual_norm: last_residual_norm,
-        initial_residual_norm,
-        relative_residual: rel,
-    })
+    let mut solver = PcgSolver::<R, F>::new(client, n);
+    solver.solve(client, op, precond, b, x, config)
 }
 
 #[cfg(test)]

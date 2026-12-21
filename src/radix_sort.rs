@@ -839,3 +839,76 @@ pub fn coo_to_csr<R: Runtime, F: Float + CubeElement>(
     let vals_dev = DeviceVec::from_slice(client, values);
     coo_to_csr_device(client, nrows, ncols, &rows_dev, &cols_dev, &vals_dev)
 }
+
+#[cube(launch_unchecked)]
+fn csr_expand_rows_kernel(
+    row_ptr: &Array<i32>,
+    rows_out: &mut Array<i32>,
+    nrows_u32: u32,
+    nnz_u32: u32,
+) {
+    let mut k = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nnz = nnz_u32 as usize;
+    let nrows = nrows_u32 as usize;
+    while k < nnz {
+        // Upper-bound binary search: largest `r` in 0..nrows such that row_ptr[r] <= k.
+        let mut lo = 0usize;
+        let mut hi = nrows;
+        let ki = k as i32;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if row_ptr[mid] <= ki {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        rows_out[k] = lo as i32;
+        k += stride;
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
+    /// Return a canonically sorted copy of this CSR matrix with strictly ascending column indices
+    /// per row and any duplicate `(row, col)` entries deterministically summed on GPU.
+    ///
+    /// Useful after ingesting unsorted CSR data (e.g., from external formats) before calling
+    /// routines that require sorted rows such as [`crate::csr_geam`] or [`crate::CsrGeamPlan`].
+    pub fn sort_indices(&self, client: &ComputeClient<R>) -> Result<Self> {
+        let nrows = self.nrows();
+        let ncols = self.ncols();
+        let nnz = self.nnz();
+        if self.is_sorted() || nnz == 0 {
+            let vals_src = DeviceVec::<R, F>::from_handle(self.values_handle().clone(), nnz);
+            let vals_copy = vals_src.clone_device(client);
+            return Ok(CsrMatrix::from_raw_parts_with_meta(
+                nrows,
+                ncols,
+                nnz,
+                self.pattern_id(),
+                true,
+                self.row_ptr_handle().clone(),
+                self.col_ind_handle().clone(),
+                vals_copy.into_handle(),
+            ));
+        }
+
+        let rows_dev = DeviceVec::<R, i32>::uninit(client, nnz);
+        let (cc, cd) = launch_config_1d(nnz);
+        unsafe {
+            csr_expand_rows_kernel::launch_unchecked::<R>(
+                client,
+                cc,
+                cd,
+                self.row_ptr_arg(),
+                rows_dev.as_array_arg(),
+                nrows as u32,
+                nnz as u32,
+            );
+        }
+        let cols_dev = DeviceVec::<R, i32>::from_handle(self.col_ind_handle().clone(), nnz);
+        let vals_dev = DeviceVec::<R, F>::from_handle(self.values_handle().clone(), nnz);
+        coo_to_csr_device(client, nrows, ncols, &rows_dev, &cols_dev, &vals_dev)
+    }
+}

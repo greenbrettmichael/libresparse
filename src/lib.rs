@@ -1,7 +1,7 @@
 //! `libresparse` — Portable GPU dense and sparse matrix linear solver library built on [CubeCL](https://github.com/tracel-ai/cubecl).
 //!
 //! ## Getting Started
-//! Start with [`GpuContext`] (no direct `cubecl` dependency required) or import [`prelude::*`]:
+//! Start with [`GpuContext`] (no direct `cubecl` dependency required) or import [`prelude`]:
 //!
 //! ```rust,no_run
 //! use libresparse::prelude::*;
@@ -19,12 +19,15 @@
 //! ```
 //!
 //! ## Public Surface Overview
-//! - **Context & Backend Ergonomics**: [`GpuContext`], [`Backend`], [`Scalar`], [`ComputeClient`],
-//!   and feature-gated [`CudaDevice`]/[`CudaRuntime`] (`cuda`), [`WgpuDevice`]/[`WgpuRuntime`] (`wgpu`).
-//! - **Containers & Descriptors**: [`DeviceVec`], [`DeviceScalar`], [`CsrMatrix`], [`CsrMatrix64`],
-//!   [`BsrMatrix`], [`DenseMatrix`], [`BatchedDenseMatrix`], [`Transpose`], [`Uplo`], [`Diag`], [`Side`].
+//! - **Context & Backend Ergonomics**: [`GpuContext`], [`sync_device`], [`Backend`], [`Scalar`],
+//!   [`ComputeClient`], and feature-gated `CudaDevice`/`CudaRuntime` (`cuda`),
+//!   `WgpuDevice`/`WgpuRuntime` (`wgpu`).
+//! - **Containers, Views & Descriptors**: [`DeviceVec`], [`DeviceScalar`], [`CsrMatrix`],
+//!   [`CsrMatrix64`], [`BsrMatrix`], [`DenseMatrix`], [`DenseView`], [`DenseViewMut`],
+//!   [`BatchedDenseMatrix`], [`MatrixMarketSymmetry`], [`Transpose`], [`Uplo`], [`Diag`], [`Side`].
 //! - **BLAS L1/L2/L3 & Sparse Algebra**: [`scal`], [`axpy`], [`axpby`], [`dot`], [`nrm2`],
 //!   [`inf_norm`], [`iamax`], [`gemv`], [`trsv`], [`gemm`], [`syrk`], [`trsm`],
+//!   [`gemm_view`], [`syrk_view`], [`trsm_view`],
 //!   [`csr_spmv`], [`csr_spmv_op`], [`csr_spmv_i64`], [`bsr_spmv`], [`bsr_spmv_op`],
 //!   [`csr_spmm`], [`csr_transpose`], [`CsrTransposePlan`], [`bsr_transpose`],
 //!   [`csr_geam`], [`CsrGeamPlan`], [`csr_spgemm`], [`CsrSpgemmPlan`], [`csr_gram`],
@@ -32,10 +35,12 @@
 //!   [`radix_sort_u32_pairs`], [`radix_sort_u32_pairs_device`].
 //! - **Iterative Solvers & Preconditioners**: [`LinearOperator`], [`RectangularOperator`],
 //!   [`Preconditioner`], [`IterativeConfig`], [`GmresConfig`], [`SolveReport`],
+//!   [`PcgSolver`], [`CgnrSolver`], [`BiCgStabSolver`], [`GmresSolver`], [`MinresSolver`],
 //!   [`pcg_solve`], [`cgnr_solve`], [`bicgstab_solve`], [`gmres_solve`], [`minres_solve`],
 //!   [`IdentityPreconditioner`], [`JacobiPreconditioner`], [`Ic0Preconditioner`],
 //!   [`Ilu0Preconditioner`], [`BlockJacobiPreconditioner`], [`CsrTransposePair`].
 //! - **Dense Direct Solvers, Eigensolver, SVD & Strided-Batched**:
+//!   [`DirectSolver`], [`DenseCholesky`], [`DenseLu`],
 //!   [`potrf`], [`potrs`], [`potrs_vec`], [`potrf_uplo`], [`potrs_uplo`], [`potrs_vec_uplo`],
 //!   [`geqrf`], [`ormqr`], [`ormqr_vec`], [`qr_solve`], [`qr_solve_mat`],
 //!   [`getrf`], [`getrs`], [`getrs_vec`], [`lu_solve`], [`lu_solve_mat`],
@@ -61,6 +66,7 @@ mod dense;
 mod descriptors;
 mod eigen;
 mod error;
+mod interop;
 mod krylov;
 mod lu;
 mod ordering;
@@ -84,7 +90,7 @@ mod types;
 // ----------------------------------------------------------------------------
 // Context, Backend & Scalar Ergonomics
 // ----------------------------------------------------------------------------
-pub use context::{Backend, GpuContext, Scalar};
+pub use context::{Backend, GpuContext, Scalar, sync_device};
 pub use cubecl::client::ComputeClient;
 #[cfg(feature = "cuda")]
 pub use cubecl::cuda::{CudaDevice, CudaRuntime};
@@ -96,12 +102,13 @@ pub use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 // ----------------------------------------------------------------------------
 pub use descriptors::{Diag, Side, Transpose, Uplo};
 pub use error::{LibreSparseError, Result};
-pub use traits::{LinearOperator, Preconditioner, RectangularOperator};
+pub use interop::MatrixMarketSymmetry;
+pub use traits::{DirectSolver, LinearOperator, Preconditioner, RectangularOperator};
 pub use types::{
     CsrMatrix, CsrMatrix64, DeviceScalar, DeviceVec, csr_add_diagonal, csr_cast_values,
     csr_row_norms_sq, csr_scale_cols,
 };
-pub use dense::{DenseMatrix, cast_dense, dense_add_diagonal};
+pub use dense::{DenseMatrix, DenseView, DenseViewMut, cast_dense, dense_add_diagonal};
 pub use bsr::{BsrMatrix, bsr_spmv, bsr_spmv_op, bsr_transpose};
 pub use batched::{
     BatchedCholeskyStatus, BatchedDenseMatrix, gemm_strided_batched, potrf_strided_batched,
@@ -117,7 +124,7 @@ pub use blas1::{
     inf_norm_into, nrm2, nrm2_into, scal, scal_device,
 };
 pub use blas2::{gemv, trsv};
-pub use blas3::{gemm, syrk, trsm};
+pub use blas3::{gemm, gemm_view, syrk, syrk_view, trsm, trsm_view};
 pub use radix_sort::{
     coo_to_csr, coo_to_csr_device, radix_sort_u32_pairs, radix_sort_u32_pairs_device,
 };
@@ -130,12 +137,13 @@ pub use sptrsv::{CsrTriangularAnalysis, csr_sptrsv};
 // Dense Direct Solvers, Eigensolver & SVD
 // ----------------------------------------------------------------------------
 pub use cholesky::{
-    CholeskyStatus, potrf, potrf_device_status, potrf_uplo, potrf_uplo_device_status, potrs,
-    potrs_uplo, potrs_vec, potrs_vec_uplo,
+    CholeskyStatus, DenseCholesky, potrf, potrf_device_status, potrf_uplo,
+    potrf_uplo_device_status, potrs, potrs_uplo, potrs_vec, potrs_vec_uplo,
 };
 pub use eigen::{EigJob, EigenResult, syevd};
 pub use lu::{
-    LuPivots, LuStatus, getrf, getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat,
+    DenseLu, LuPivots, LuStatus, getrf, getrf_device_status, getrs, getrs_vec, lu_solve,
+    lu_solve_mat,
 };
 pub use qr::{geqrf, ormqr, ormqr_vec, qr_solve, qr_solve_mat};
 pub use svd::{SvdJob, SvdResult, gesvd};
@@ -144,10 +152,12 @@ pub use svd::{SvdJob, SvdResult, gesvd};
 // Iterative Solvers & Preconditioners
 // ----------------------------------------------------------------------------
 pub use krylov::{
-    CsrTransposePair, GmresConfig, bicgstab_solve, cgnr_solve, gmres_solve, minres_solve,
+    BiCgStabSolver, CgnrSolver, CsrTransposePair, GmresConfig, GmresSolver, MinresSolver,
+    bicgstab_solve, cgnr_solve, gmres_solve, minres_solve,
 };
 pub use pcg::{
-    IdentityPreconditioner, IterativeConfig, JacobiPreconditioner, SolveReport, pcg_solve,
+    IdentityPreconditioner, IterativeConfig, JacobiPreconditioner, PcgSolver, SolveReport,
+    pcg_solve,
 };
 pub use precond::{BlockJacobiPreconditioner, Ic0Preconditioner, Ilu0Preconditioner};
 
@@ -169,19 +179,21 @@ pub use symbolic::{SupernodeConfig, SymbolicCholesky};
 
 /// Commonly used types, traits, and solvers for quick ergonomic imports (`use libresparse::prelude::*;`).
 pub mod prelude {
-    pub use crate::context::{Backend, GpuContext, Scalar};
+    pub use crate::context::{Backend, GpuContext, Scalar, sync_device};
     #[cfg(feature = "cuda")]
     pub use crate::{CudaDevice, CudaRuntime};
     #[cfg(feature = "wgpu")]
     pub use crate::{WgpuDevice, WgpuRuntime};
 
     pub use crate::{
-        BlockJacobiPreconditioner, BsrMatrix, CsrMatrix, CsrTransposePair, DenseMatrix,
-        DeviceScalar, DeviceVec, Diag, GmresConfig, Ic0Preconditioner, IdentityPreconditioner,
-        Ilu0Preconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig,
-        LibreSparseError, LinearOperator, Ordering, Preconditioner, RectangularOperator,
-        RefinementConfig, RefinementReport, Result, Side, SolveReport, SparseCholesky, SparseLdlt,
-        Transpose, Uplo, bicgstab_solve, cgnr_solve, gmres_solve, minres_solve, pcg_solve,
+        BiCgStabSolver, BlockJacobiPreconditioner, BsrMatrix, CgnrSolver, CsrMatrix,
+        CsrTransposePair, DenseCholesky, DenseLu, DenseMatrix, DenseView, DenseViewMut,
+        DeviceScalar, DeviceVec, Diag, DirectSolver, GmresConfig, GmresSolver, Ic0Preconditioner,
+        IdentityPreconditioner, Ilu0Preconditioner, Inertia, IterativeConfig, JacobiPreconditioner,
+        LdltConfig, LibreSparseError, LinearOperator, MatrixMarketSymmetry, MinresSolver, Ordering,
+        PcgSolver, Preconditioner, RectangularOperator, RefinementConfig, RefinementReport, Result,
+        Side, SolveReport, SparseCholesky, SparseLdlt, Transpose, Uplo, bicgstab_solve, cgnr_solve,
+        gemm_view, gmres_solve, minres_solve, pcg_solve, syrk_view, trsm_view,
     };
 }
 

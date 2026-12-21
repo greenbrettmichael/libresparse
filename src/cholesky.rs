@@ -1794,3 +1794,238 @@ pub fn potrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ) -> Result<()> {
     potrs_vec_uplo(client, Uplo::Lower, l, x)
 }
+
+/// Stateful dense Cholesky direct solver ($A = L L^T$ or $A = U^T U$) implementing
+/// [`DirectSolver`](crate::DirectSolver).
+///
+/// Wraps [`potrf_uplo`], [`potrs_uplo`], and [`potrs_vec_uplo`] with out-of-place solve semantics,
+/// buffer reuse across repeated `factorize` calls of the same dimension, and
+/// [`NotFactorized`](LibreSparseError::NotFactorized) protection before or after a failed
+/// factorization.
+pub struct DenseCholesky<R: Runtime, F: Float> {
+    uplo: Uplo,
+    dim: usize,
+    factor: Option<DenseMatrix<R, F>>,
+    factorized: bool,
+}
+
+impl<R: Runtime, F: Float> DenseCholesky<R, F> {
+    /// Create an empty, unfactorized dense Cholesky solver for triangle `uplo`.
+    pub fn new(uplo: Uplo) -> Self {
+        Self {
+            uplo,
+            dim: 0,
+            factor: None,
+            factorized: false,
+        }
+    }
+
+    /// Which triangle (`Uplo::Lower` or `Uplo::Upper`) is factorized.
+    #[inline]
+    pub fn uplo(&self) -> Uplo {
+        self.uplo
+    }
+
+    /// Dimension `n` of the most recently factorized `n x n` matrix (`0` if never factorized).
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Returns `true` if a valid Cholesky factor is currently stored.
+    #[inline]
+    pub fn is_factorized(&self) -> bool {
+        self.factorized
+    }
+
+    /// Borrow the underlying Cholesky factor matrix if a valid factorization is stored.
+    #[inline]
+    pub fn factor(&self) -> Option<&DenseMatrix<R, F>> {
+        if self.factorized {
+            self.factor.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F> {
+    /// Convenience constructor that clones `a` on device and immediately factorizes it.
+    pub fn factorize_new(
+        client: &ComputeClient<R>,
+        uplo: Uplo,
+        a: &DenseMatrix<R, F>,
+    ) -> Result<Self> {
+        let mut solver = Self::new(uplo);
+        solver.factorize(client, a)?;
+        Ok(solver)
+    }
+
+    /// Copy `a` into internal device storage (reusing existing GPU allocation when the dimension
+    /// matches) and compute its Cholesky factorization.
+    ///
+    /// If `a` is not symmetric positive definite, `self.is_factorized()` becomes `false` and
+    /// [`LibreSparseError::NotPositiveDefinite`] is returned.
+    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<()> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseCholesky::factorize (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        let n = a.nrows();
+        self.factorized = false;
+        self.dim = n;
+
+        let reuse = self
+            .factor
+            .as_ref()
+            .is_some_and(|f| f.nrows() == n && f.ncols() == n);
+        if reuse {
+            let f = self.factor.as_mut().expect("checked reuse");
+            f.as_view_mut().copy_from(client, a.as_view())?;
+        } else {
+            self.factor = Some(a.clone_device(client));
+        }
+
+        let f = self.factor.as_mut().expect("factor initialized");
+        potrf_uplo(client, self.uplo, f)?;
+        self.factorized = true;
+        Ok(())
+    }
+
+    /// Factorize `a` in-place without an extra device copy, taking ownership of its buffer.
+    pub fn factorize_in_place(
+        &mut self,
+        client: &ComputeClient<R>,
+        mut a: DenseMatrix<R, F>,
+    ) -> Result<()> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseCholesky::factorize_in_place (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        self.factorized = false;
+        self.dim = a.nrows();
+        potrf_uplo(client, self.uplo, &mut a)?;
+        self.factor = Some(a);
+        self.factorized = true;
+        Ok(())
+    }
+
+    /// Solve $A x = b$ out-of-place, writing the solution into `x`.
+    pub fn solve(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("DenseCholesky"));
+        }
+        let factor = self
+            .factor
+            .as_ref()
+            .ok_or(LibreSparseError::NotFactorized("DenseCholesky"))?;
+        let n = self.dim;
+        if b.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseCholesky::solve (vector b)",
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        if x.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseCholesky::solve (vector x)",
+                expected: n,
+                actual: x.len(),
+            });
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        x.copy_from(client, b)?;
+        potrs_vec_uplo(client, self.uplo, factor, x)
+    }
+
+    /// Solve $A X = B$ out-of-place for multiple column-major right-hand sides `b`, writing $X$
+    /// into `x`.
+    pub fn solve_mat(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("DenseCholesky"));
+        }
+        let factor = self
+            .factor
+            .as_ref()
+            .ok_or(LibreSparseError::NotFactorized("DenseCholesky"))?;
+        let n = self.dim;
+        if b.nrows() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseCholesky::solve_mat (B rows)",
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        if x.nrows() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseCholesky::solve_mat (X rows)",
+                expected: n,
+                actual: x.nrows(),
+            });
+        }
+        if b.ncols() != x.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseCholesky::solve_mat (RHS count)",
+                expected: b.ncols(),
+                actual: x.ncols(),
+            });
+        }
+        if n == 0 || b.ncols() == 0 {
+            return Ok(());
+        }
+        x.as_view_mut().copy_from(client, b.as_view())?;
+        potrs_uplo(client, self.uplo, factor, x)
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<R, F>
+    for DenseCholesky<R, F>
+{
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim()
+    }
+
+    #[inline]
+    fn is_factorized(&self) -> bool {
+        self.is_factorized()
+    }
+
+    fn solve(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        DenseCholesky::solve(self, client, b, x)
+    }
+
+    fn solve_mat(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        DenseCholesky::solve_mat(self, client, b, x)
+    }
+}
+

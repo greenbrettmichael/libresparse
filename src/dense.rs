@@ -641,3 +641,522 @@ pub fn dense_add_diagonal<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
+#[cube(launch_unchecked)]
+fn copy_submatrix_2d_kernel<F: Float + CubeElement>(
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    src_off_u32: u32,
+    src_ld_u32: u32,
+    dst_off_u32: u32,
+    dst_ld_u32: u32,
+    nrows_u32: u32,
+    ncols_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let nrows = nrows_u32 as usize;
+    let total = nrows * (ncols_u32 as usize);
+    let src_off = src_off_u32 as usize;
+    let src_ld = src_ld_u32 as usize;
+    let dst_off = dst_off_u32 as usize;
+    let dst_ld = dst_ld_u32 as usize;
+    while idx < total {
+        let col = idx / nrows;
+        let row = idx - col * nrows;
+        dst[dst_off + row + col * dst_ld] = src[src_off + row + col * src_ld];
+        idx += stride;
+    }
+}
+
+/// Zero-copy immutable submatrix view over a [`DenseMatrix<R, F>`].
+pub struct DenseView<'a, R: Runtime, F: Float> {
+    matrix: &'a DenseMatrix<R, F>,
+    row_offset: usize,
+    col_offset: usize,
+    nrows: usize,
+    ncols: usize,
+}
+
+impl<'a, R: Runtime, F: Float> Clone for DenseView<'a, R, F> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, R: Runtime, F: Float> Copy for DenseView<'a, R, F> {}
+
+/// Zero-copy mutable submatrix view over a [`DenseMatrix<R, F>`].
+pub struct DenseViewMut<'a, R: Runtime, F: Float> {
+    matrix: &'a mut DenseMatrix<R, F>,
+    row_offset: usize,
+    col_offset: usize,
+    nrows: usize,
+    ncols: usize,
+}
+
+fn validate_submatrix_bounds(
+    context: &'static str,
+    parent_rows: usize,
+    parent_cols: usize,
+    row: usize,
+    col: usize,
+    nrows: usize,
+    ncols: usize,
+) -> Result<()> {
+    if row.saturating_add(nrows) > parent_rows {
+        return Err(LibreSparseError::DimensionMismatch {
+            context,
+            expected: parent_rows,
+            actual: row.saturating_add(nrows),
+        });
+    }
+    if col.saturating_add(ncols) > parent_cols {
+        return Err(LibreSparseError::DimensionMismatch {
+            context,
+            expected: parent_cols,
+            actual: col.saturating_add(ncols),
+        });
+    }
+    Ok(())
+}
+
+impl<R: Runtime, F: Float> DenseMatrix<R, F> {
+    /// Borrow the full matrix as a zero-copy [`DenseView`].
+    #[inline]
+    pub fn as_view(&self) -> DenseView<'_, R, F> {
+        DenseView {
+            matrix: self,
+            row_offset: 0,
+            col_offset: 0,
+            nrows: self.nrows,
+            ncols: self.ncols,
+        }
+    }
+
+    /// Mutably borrow the full matrix as a zero-copy [`DenseViewMut`].
+    #[inline]
+    pub fn as_view_mut(&mut self) -> DenseViewMut<'_, R, F> {
+        let nrows = self.nrows;
+        let ncols = self.ncols;
+        DenseViewMut {
+            matrix: self,
+            row_offset: 0,
+            col_offset: 0,
+            nrows,
+            ncols,
+        }
+    }
+
+    /// Borrow an immutable zero-copy submatrix view covering rows `row..row+nrows` and columns
+    /// `col..col+ncols`.
+    pub fn submatrix(
+        &self,
+        row: usize,
+        col: usize,
+        nrows: usize,
+        ncols: usize,
+    ) -> Result<DenseView<'_, R, F>> {
+        validate_submatrix_bounds(
+            "DenseMatrix::submatrix",
+            self.nrows,
+            self.ncols,
+            row,
+            col,
+            nrows,
+            ncols,
+        )?;
+        Ok(DenseView {
+            matrix: self,
+            row_offset: row,
+            col_offset: col,
+            nrows,
+            ncols,
+        })
+    }
+
+    /// Borrow a mutable zero-copy submatrix view covering rows `row..row+nrows` and columns
+    /// `col..col+ncols`.
+    pub fn submatrix_mut(
+        &mut self,
+        row: usize,
+        col: usize,
+        nrows: usize,
+        ncols: usize,
+    ) -> Result<DenseViewMut<'_, R, F>> {
+        validate_submatrix_bounds(
+            "DenseMatrix::submatrix_mut",
+            self.nrows,
+            self.ncols,
+            row,
+            col,
+            nrows,
+            ncols,
+        )?;
+        Ok(DenseViewMut {
+            matrix: self,
+            row_offset: row,
+            col_offset: col,
+            nrows,
+            ncols,
+        })
+    }
+
+    /// Borrow column `j` as a zero-copy `nrows × 1` [`DenseView`].
+    #[inline]
+    pub fn col(&self, j: usize) -> Result<DenseView<'_, R, F>> {
+        self.submatrix(0, j, self.nrows, 1)
+    }
+
+    /// Mutably borrow column `j` as a zero-copy `nrows × 1` [`DenseViewMut`].
+    #[inline]
+    pub fn col_mut(&mut self, j: usize) -> Result<DenseViewMut<'_, R, F>> {
+        let nrows = self.nrows;
+        self.submatrix_mut(0, j, nrows, 1)
+    }
+
+    /// Borrow columns `col..col+ncols` as a zero-copy [`DenseView`].
+    #[inline]
+    pub fn cols(&self, col: usize, ncols: usize) -> Result<DenseView<'_, R, F>> {
+        self.submatrix(0, col, self.nrows, ncols)
+    }
+
+    /// Mutably borrow columns `col..col+ncols` as a zero-copy [`DenseViewMut`].
+    #[inline]
+    pub fn cols_mut(&mut self, col: usize, ncols: usize) -> Result<DenseViewMut<'_, R, F>> {
+        let nrows = self.nrows;
+        self.submatrix_mut(0, col, nrows, ncols)
+    }
+
+    /// Borrow rows `row..row+nrows` as a zero-copy [`DenseView`].
+    #[inline]
+    pub fn rows(&self, row: usize, nrows: usize) -> Result<DenseView<'_, R, F>> {
+        self.submatrix(row, 0, nrows, self.ncols)
+    }
+
+    /// Mutably borrow rows `row..row+nrows` as a zero-copy [`DenseViewMut`].
+    #[inline]
+    pub fn rows_mut(&mut self, row: usize, nrows: usize) -> Result<DenseViewMut<'_, R, F>> {
+        let ncols = self.ncols;
+        self.submatrix_mut(row, 0, nrows, ncols)
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
+    /// Reinterpret a [`DeviceVec<R, F>`] of length `n` as an `n × 1` column-major [`DenseMatrix`]
+    /// with **zero GPU allocation or copy**.
+    #[inline]
+    pub fn from_vec(vec: DeviceVec<R, F>) -> Self {
+        let n = vec.len();
+        Self {
+            handle: vec.into_handle(),
+            nrows: n,
+            ncols: 1,
+            ld: n,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Reinterpret a tightly packed `n × 1` [`DenseMatrix`] (`ncols == 1 && ld == nrows`) as a
+    /// [`DeviceVec<R, F>`] with **zero GPU allocation or copy**.
+    pub fn into_vec(self) -> Result<DeviceVec<R, F>> {
+        if self.ncols != 1 {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::into_vec (expected 1 column)",
+                expected: 1,
+                actual: self.ncols,
+            });
+        }
+        if self.ld != self.nrows {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::into_vec (matrix must be tightly packed: ld == nrows)",
+                expected: self.nrows,
+                actual: self.ld,
+            });
+        }
+        Ok(DeviceVec::from_handle(self.handle, self.nrows))
+    }
+
+    /// Overwrite this dense matrix in-place from a tightly packed column-major host slice of
+    /// length `nrows * ncols`.
+    pub fn write_col_major(&mut self, client: &ComputeClient<R>, data: &[F]) -> Result<()> {
+        let expected = self.nrows.saturating_mul(self.ncols);
+        if data.len() != expected {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::write_col_major",
+                expected,
+                actual: data.len(),
+            });
+        }
+        if expected == 0 {
+            return Ok(());
+        }
+        if self.ld == self.nrows {
+            self.handle = client.create_from_slice(F::as_bytes(data));
+        } else {
+            let tmp = Self::from_col_major(client, self.nrows, self.ncols, data)?;
+            self.as_view_mut().copy_from(client, tmp.as_view())?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite this dense matrix in-place from a row-major host slice of length `nrows * ncols`.
+    pub fn write_row_major(&mut self, client: &ComputeClient<R>, data: &[F]) -> Result<()> {
+        let expected = self.nrows.saturating_mul(self.ncols);
+        if data.len() != expected {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::write_row_major",
+                expected,
+                actual: data.len(),
+            });
+        }
+        if expected == 0 {
+            return Ok(());
+        }
+        let mut col_major = vec![F::new(0.0); expected];
+        for r in 0..self.nrows {
+            for c in 0..self.ncols {
+                col_major[r + c * self.nrows] = data[r * self.ncols + c];
+            }
+        }
+        self.write_col_major(client, &col_major)
+    }
+}
+
+impl<'a, R: Runtime, F: Float> DenseView<'a, R, F> {
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    #[inline]
+    pub fn ld(&self) -> usize {
+        self.matrix.ld()
+    }
+
+    #[inline]
+    pub fn row_offset(&self) -> usize {
+        self.row_offset
+    }
+
+    #[inline]
+    pub fn col_offset(&self) -> usize {
+        self.col_offset
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nrows == 0 || self.ncols == 0
+    }
+
+    /// Element offset of entry `(0, 0)` of this view inside the parent matrix's column-major buffer.
+    #[inline]
+    pub fn linear_offset(&self) -> usize {
+        self.row_offset + self.col_offset * self.matrix.ld()
+    }
+
+    #[inline]
+    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
+        self.matrix.as_array_arg()
+    }
+
+    #[inline]
+    pub(crate) fn raw_buf(&self) -> RawBuf<'_> {
+        self.matrix.raw_buf()
+    }
+
+    /// Further slice this view into a nested submatrix view.
+    pub fn submatrix(
+        &self,
+        row: usize,
+        col: usize,
+        nrows: usize,
+        ncols: usize,
+    ) -> Result<DenseView<'a, R, F>> {
+        validate_submatrix_bounds(
+            "DenseView::submatrix",
+            self.nrows,
+            self.ncols,
+            row,
+            col,
+            nrows,
+            ncols,
+        )?;
+        Ok(DenseView {
+            matrix: self.matrix,
+            row_offset: self.row_offset + row,
+            col_offset: self.col_offset + col,
+            nrows,
+            ncols,
+        })
+    }
+
+    /// Borrow column `j` of this view as an `nrows × 1` [`DenseView`].
+    #[inline]
+    pub fn col(&self, j: usize) -> Result<DenseView<'a, R, F>> {
+        self.submatrix(0, j, self.nrows, 1)
+    }
+}
+
+impl<'a, R: Runtime, F: Float + CubeElement> DenseView<'a, R, F> {
+    /// Materialize this submatrix view into a new tightly packed [`DenseMatrix`] on GPU (zero host sync).
+    pub fn to_owned_matrix(&self, client: &ComputeClient<R>) -> Result<DenseMatrix<R, F>> {
+        let mut out = DenseMatrix::<R, F>::uninit(client, self.nrows, self.ncols);
+        out.as_view_mut().copy_from(client, *self)?;
+        Ok(out)
+    }
+
+    /// Copy the submatrix elements back to host in tightly packed column-major order (`nrows * ncols`).
+    pub fn to_col_major_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owned = self.to_owned_matrix(client)?;
+        owned.to_col_major_vec(client)
+    }
+}
+
+impl<'a, R: Runtime, F: Float> DenseViewMut<'a, R, F> {
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    #[inline]
+    pub fn ld(&self) -> usize {
+        self.matrix.ld()
+    }
+
+    #[inline]
+    pub fn row_offset(&self) -> usize {
+        self.row_offset
+    }
+
+    #[inline]
+    pub fn col_offset(&self) -> usize {
+        self.col_offset
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nrows == 0 || self.ncols == 0
+    }
+
+    /// Element offset of entry `(0, 0)` of this view inside the parent matrix's column-major buffer.
+    #[inline]
+    pub fn linear_offset(&self) -> usize {
+        self.row_offset + self.col_offset * self.matrix.ld()
+    }
+
+    /// Reborrow this mutable view as an immutable [`DenseView`].
+    #[inline]
+    pub fn as_view(&self) -> DenseView<'_, R, F> {
+        DenseView {
+            matrix: self.matrix,
+            row_offset: self.row_offset,
+            col_offset: self.col_offset,
+            nrows: self.nrows,
+            ncols: self.ncols,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
+        self.matrix.as_array_arg()
+    }
+
+    #[inline]
+    pub(crate) fn raw_buf(&self) -> RawBuf<'_> {
+        self.matrix.raw_buf()
+    }
+
+    /// Further slice this mutable view into a nested mutable submatrix view.
+    pub fn submatrix_mut(
+        &mut self,
+        row: usize,
+        col: usize,
+        nrows: usize,
+        ncols: usize,
+    ) -> Result<DenseViewMut<'_, R, F>> {
+        validate_submatrix_bounds(
+            "DenseViewMut::submatrix_mut",
+            self.nrows,
+            self.ncols,
+            row,
+            col,
+            nrows,
+            ncols,
+        )?;
+        Ok(DenseViewMut {
+            matrix: self.matrix,
+            row_offset: self.row_offset + row,
+            col_offset: self.col_offset + col,
+            nrows,
+            ncols,
+        })
+    }
+
+    /// Mutably borrow column `j` of this view as an `nrows × 1` [`DenseViewMut`].
+    #[inline]
+    pub fn col_mut(&mut self, j: usize) -> Result<DenseViewMut<'_, R, F>> {
+        let nrows = self.nrows;
+        self.submatrix_mut(0, j, nrows, 1)
+    }
+}
+
+impl<'a, R: Runtime, F: Float + CubeElement> DenseViewMut<'a, R, F> {
+    /// Copy elements from `src` into `self` entirely on GPU (zero host sync).
+    pub fn copy_from(&mut self, client: &ComputeClient<R>, src: DenseView<'_, R, F>) -> Result<()> {
+        if self.nrows != src.nrows || self.ncols != src.ncols {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseViewMut::copy_from",
+                expected: self.nrows * self.ncols,
+                actual: src.nrows * src.ncols,
+            });
+        }
+        let total = self.nrows * self.ncols;
+        if total == 0 {
+            return Ok(());
+        }
+        let (cc, cd) = launch_config_1d(total);
+        unsafe {
+            copy_submatrix_2d_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                src.as_array_arg(),
+                self.as_array_arg(),
+                src.linear_offset() as u32,
+                src.ld() as u32,
+                self.linear_offset() as u32,
+                self.ld() as u32,
+                self.nrows as u32,
+                self.ncols as u32,
+            );
+        }
+        Ok(())
+    }
+
+    /// Materialize this submatrix view into a new tightly packed [`DenseMatrix`] on GPU.
+    #[inline]
+    pub fn to_owned_matrix(&self, client: &ComputeClient<R>) -> Result<DenseMatrix<R, F>> {
+        self.as_view().to_owned_matrix(client)
+    }
+
+    /// Copy the submatrix elements back to host in tightly packed column-major order.
+    #[inline]
+    pub fn to_col_major_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
+        self.as_view().to_col_major_vec(client)
+    }
+}
+

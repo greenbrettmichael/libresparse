@@ -1814,5 +1814,278 @@ pub fn lu_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     getrs(client, Transpose::NoTrans, a, &ipiv, b)
 }
 
+/// Stateful dense LU direct solver ($P A = L U$ with partial pivoting) implementing
+/// [`DirectSolver`](crate::DirectSolver).
+///
+/// Wraps [`getrf`], [`getrs`], and [`getrs_vec`] with out-of-place solve semantics, buffer reuse
+/// across repeated `factorize` calls of the same dimension, and
+/// [`NotFactorized`](LibreSparseError::NotFactorized) protection before or after a failed
+/// factorization.
+pub struct DenseLu<R: Runtime, F: Float> {
+    dim: usize,
+    factor: Option<DenseMatrix<R, F>>,
+    pivots: Option<LuPivots<R>>,
+    factorized: bool,
+}
+
+impl<R: Runtime, F: Float> Default for DenseLu<R, F> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R: Runtime, F: Float> DenseLu<R, F> {
+    /// Create an empty, unfactorized dense LU solver.
+    pub fn new() -> Self {
+        Self {
+            dim: 0,
+            factor: None,
+            pivots: None,
+            factorized: false,
+        }
+    }
+
+    /// Dimension `n` of the most recently factorized `n x n` matrix (`0` if never factorized).
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Returns `true` if valid LU factors and pivots are currently stored.
+    #[inline]
+    pub fn is_factorized(&self) -> bool {
+        self.factorized
+    }
+
+    /// Borrow the packed `L / U` factor matrix if a valid factorization is stored.
+    #[inline]
+    pub fn factor(&self) -> Option<&DenseMatrix<R, F>> {
+        if self.factorized {
+            self.factor.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Borrow the partial-pivoting row interchange array if a valid factorization is stored.
+    #[inline]
+    pub fn pivots(&self) -> Option<&LuPivots<R>> {
+        if self.factorized {
+            self.pivots.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
+    /// Convenience constructor that clones `a` on device and immediately factorizes it.
+    pub fn factorize_new(client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<Self> {
+        let mut solver = Self::new();
+        solver.factorize(client, a)?;
+        Ok(solver)
+    }
+
+    /// Copy `a` into internal device storage (reusing existing GPU allocation when the dimension
+    /// matches) and compute its partial-pivoting LU factorization.
+    ///
+    /// If `a` is singular, `self.is_factorized()` becomes `false` and
+    /// [`LibreSparseError::SingularMatrix`] is returned.
+    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<()> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseLu::factorize (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        let n = a.nrows();
+        self.factorized = false;
+        self.pivots = None;
+        self.dim = n;
+
+        let reuse = self
+            .factor
+            .as_ref()
+            .is_some_and(|f| f.nrows() == n && f.ncols() == n);
+        if reuse {
+            let f = self.factor.as_mut().expect("checked reuse");
+            f.as_view_mut().copy_from(client, a.as_view())?;
+        } else {
+            self.factor = Some(a.clone_device(client));
+        }
+
+        let f = self.factor.as_mut().expect("factor initialized");
+        let ipiv = getrf(client, f)?;
+        self.pivots = Some(ipiv);
+        self.factorized = true;
+        Ok(())
+    }
+
+    /// Factorize `a` in-place without an extra device copy, taking ownership of its buffer.
+    pub fn factorize_in_place(
+        &mut self,
+        client: &ComputeClient<R>,
+        mut a: DenseMatrix<R, F>,
+    ) -> Result<()> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseLu::factorize_in_place (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        self.factorized = false;
+        self.pivots = None;
+        self.dim = a.nrows();
+        let ipiv = getrf(client, &mut a)?;
+        self.factor = Some(a);
+        self.pivots = Some(ipiv);
+        self.factorized = true;
+        Ok(())
+    }
+
+    /// Solve $\operatorname{op}(A) x = b$ out-of-place, writing the solution into `x`.
+    pub fn solve_op(
+        &mut self,
+        client: &ComputeClient<R>,
+        trans: Transpose,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("DenseLu"));
+        }
+        let factor = self
+            .factor
+            .as_ref()
+            .ok_or(LibreSparseError::NotFactorized("DenseLu"))?;
+        let ipiv = self
+            .pivots
+            .as_ref()
+            .ok_or(LibreSparseError::NotFactorized("DenseLu"))?;
+        let n = self.dim;
+        if b.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseLu::solve (vector b)",
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        if x.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseLu::solve (vector x)",
+                expected: n,
+                actual: x.len(),
+            });
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        x.copy_from(client, b)?;
+        getrs_vec(client, trans, factor, ipiv, x)
+    }
+
+    /// Solve $A x = b$ out-of-place, writing the solution into `x`.
+    pub fn solve(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        self.solve_op(client, Transpose::NoTrans, b, x)
+    }
+
+    /// Solve $\operatorname{op}(A) X = B$ out-of-place for multiple column-major right-hand sides.
+    pub fn solve_mat_op(
+        &mut self,
+        client: &ComputeClient<R>,
+        trans: Transpose,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("DenseLu"));
+        }
+        let factor = self
+            .factor
+            .as_ref()
+            .ok_or(LibreSparseError::NotFactorized("DenseLu"))?;
+        let ipiv = self
+            .pivots
+            .as_ref()
+            .ok_or(LibreSparseError::NotFactorized("DenseLu"))?;
+        let n = self.dim;
+        if b.nrows() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseLu::solve_mat (B rows)",
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        if x.nrows() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseLu::solve_mat (X rows)",
+                expected: n,
+                actual: x.nrows(),
+            });
+        }
+        if b.ncols() != x.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseLu::solve_mat (RHS count)",
+                expected: b.ncols(),
+                actual: x.ncols(),
+            });
+        }
+        if n == 0 || b.ncols() == 0 {
+            return Ok(());
+        }
+        x.as_view_mut().copy_from(client, b.as_view())?;
+        getrs(client, trans, factor, ipiv, x)
+    }
+
+    /// Solve $A X = B$ out-of-place for multiple column-major right-hand sides.
+    pub fn solve_mat(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        self.solve_mat_op(client, Transpose::NoTrans, b, x)
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<R, F>
+    for DenseLu<R, F>
+{
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim()
+    }
+
+    #[inline]
+    fn is_factorized(&self) -> bool {
+        self.is_factorized()
+    }
+
+    fn solve(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        DenseLu::solve(self, client, b, x)
+    }
+
+    fn solve_mat(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        DenseLu::solve_mat(self, client, b, x)
+    }
+}
+
 #[allow(dead_code)]
 const _ASSERT_WG: u32 = WORKGROUP_SIZE;

@@ -5117,6 +5117,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     }
 }
 
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<R, F>
+    for SparseLdlt<R, F>
+{
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim()
+    }
+
+    #[inline]
+    fn is_factorized(&self) -> bool {
+        self.is_factorized()
+    }
+
+    fn solve(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        SparseLdlt::solve(self, client, b, x)
+    }
+
+    fn solve_mat(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        SparseLdlt::solve_mat(self, client, b, x)
+    }
+}
+
 #[cube(launch_unchecked)]
 fn copy_col_out_kernel<F: Float>(
     mat: &Array<F>,

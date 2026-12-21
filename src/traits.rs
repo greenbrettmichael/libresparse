@@ -5,6 +5,7 @@
 
 use cubecl::prelude::*;
 
+use crate::dense::DenseMatrix;
 use crate::error::Result;
 use crate::types::{CsrMatrix, DeviceVec};
 
@@ -75,5 +76,36 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
         client: &ComputeClient<R>,
         x: &DeviceVec<R, F>,
         y: &mut DeviceVec<R, F>,
+    ) -> Result<()>;
+}
+
+/// Unified, object-safe interface for factorized direct linear solvers (`SparseCholesky`,
+/// `SparseLdlt`, `DenseCholesky`, `DenseLu`).
+///
+/// Allows downstream optimization and simulation code to swap direct solver backends generically
+/// (including via `&mut dyn DirectSolver<R, F>`) while keeping out-of-place solve semantics and
+/// [`NotFactorized`](crate::LibreSparseError::NotFactorized) safety guarantees uniform.
+pub trait DirectSolver<R: Runtime, F: Float> {
+    /// Dimension `n` of the square `n x n` linear system.
+    fn dim(&self) -> usize;
+
+    /// Returns `true` if valid numeric factors are currently populated.
+    fn is_factorized(&self) -> bool;
+
+    /// Solve `A * x = b` for a single right-hand side `b`, writing the solution into `x`.
+    fn solve(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DeviceVec<R, F>,
+        x: &mut DeviceVec<R, F>,
+    ) -> Result<()>;
+
+    /// Solve `A * X = B` for multiple column-major right-hand sides `B`, writing the solution
+    /// into `X`.
+    fn solve_mat(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
     ) -> Result<()>;
 }

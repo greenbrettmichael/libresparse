@@ -7,7 +7,7 @@
 use cubecl::prelude::*;
 
 use crate::blas1::plane_reduce_params;
-use crate::dense::{DenseMatrix, RawBuf, scale_submatrix};
+use crate::dense::{DenseMatrix, DenseView, DenseViewMut, RawBuf, scale_submatrix};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 
@@ -5049,6 +5049,168 @@ pub fn trsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         a.ld(),
         b.raw_buf(),
         0,
+        b.ld(),
+    );
+    Ok(())
+}
+
+/// Zero-copy submatrix `gemm`: `C <- alpha * op(A) * op(B) + beta * C` operating directly on
+/// [`DenseView`] / [`DenseViewMut`] slices without copying.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    trans_a: Transpose,
+    trans_b: Transpose,
+    alpha: F,
+    a: DenseView<'_, R, F>,
+    b: DenseView<'_, R, F>,
+    beta: F,
+    c: &mut DenseViewMut<'_, R, F>,
+) -> Result<()> {
+    let (m, ka) = match trans_a {
+        Transpose::NoTrans => (a.nrows(), a.ncols()),
+        Transpose::Trans => (a.ncols(), a.nrows()),
+    };
+    let (kb, n) = match trans_b {
+        Transpose::NoTrans => (b.nrows(), b.ncols()),
+        Transpose::Trans => (b.ncols(), b.nrows()),
+    };
+    if ka != kb {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "gemm_view (inner dimension k)",
+            expected: ka,
+            actual: kb,
+        });
+    }
+    if c.nrows() != m {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "gemm_view (C nrows)",
+            expected: m,
+            actual: c.nrows(),
+        });
+    }
+    if c.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "gemm_view (C ncols)",
+            expected: n,
+            actual: c.ncols(),
+        });
+    }
+    gemm_submatrix(
+        client,
+        trans_a,
+        trans_b,
+        m,
+        n,
+        ka,
+        alpha,
+        a.raw_buf(),
+        a.linear_offset(),
+        a.ld(),
+        b.raw_buf(),
+        b.linear_offset(),
+        b.ld(),
+        beta,
+        c.raw_buf(),
+        c.linear_offset(),
+        c.ld(),
+    );
+    Ok(())
+}
+
+/// Zero-copy submatrix symmetric rank-`k` update (`syrk`) operating directly on
+/// [`DenseView`] / [`DenseViewMut`] slices without copying.
+#[allow(clippy::too_many_arguments)]
+pub fn syrk_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    uplo: Uplo,
+    trans: Transpose,
+    alpha: F,
+    a: DenseView<'_, R, F>,
+    beta: F,
+    c: &mut DenseViewMut<'_, R, F>,
+) -> Result<()> {
+    if c.nrows() != c.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "syrk_view (C must be square)",
+            expected: c.nrows(),
+            actual: c.ncols(),
+        });
+    }
+    let (n, k) = match trans {
+        Transpose::NoTrans => (a.nrows(), a.ncols()),
+        Transpose::Trans => (a.ncols(), a.nrows()),
+    };
+    if c.nrows() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "syrk_view (C dimension)",
+            expected: n,
+            actual: c.nrows(),
+        });
+    }
+    syrk_submatrix(
+        client,
+        uplo,
+        trans,
+        n,
+        k,
+        alpha,
+        a.raw_buf(),
+        a.linear_offset(),
+        a.ld(),
+        beta,
+        c.raw_buf(),
+        c.linear_offset(),
+        c.ld(),
+    );
+    Ok(())
+}
+
+/// Zero-copy submatrix triangular solve (`trsm`) operating directly on
+/// [`DenseView`] / [`DenseViewMut`] slices without copying.
+#[allow(clippy::too_many_arguments)]
+pub fn trsm_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    side: Side,
+    uplo: Uplo,
+    trans: Transpose,
+    diag: Diag,
+    alpha: F,
+    a: DenseView<'_, R, F>,
+    b: &mut DenseViewMut<'_, R, F>,
+) -> Result<()> {
+    if a.nrows() != a.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "trsm_view (matrix A must be square)",
+            expected: a.nrows(),
+            actual: a.ncols(),
+        });
+    }
+    let expected_a_dim = match side {
+        Side::Left => b.nrows(),
+        Side::Right => b.ncols(),
+    };
+    if a.nrows() != expected_a_dim {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "trsm_view (A dimension vs B)",
+            expected: expected_a_dim,
+            actual: a.nrows(),
+        });
+    }
+    trsm_submatrix(
+        client,
+        side,
+        uplo,
+        trans,
+        diag,
+        b.nrows(),
+        b.ncols(),
+        alpha,
+        a.raw_buf(),
+        a.linear_offset(),
+        a.ld(),
+        b.raw_buf(),
+        b.linear_offset(),
         b.ld(),
     );
     Ok(())

@@ -6,7 +6,7 @@ use cubecl::prelude::*;
 
 use crate::dense::DenseMatrix;
 use crate::descriptors::Uplo;
-use crate::error::Result;
+use crate::error::{LibreSparseError, Result};
 use crate::radix_sort::coo_to_csr;
 use crate::types::{CsrMatrix, DeviceScalar, DeviceVec};
 
@@ -128,6 +128,19 @@ impl<R: Runtime> GpuContext<R> {
         CsrMatrix::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
+    /// Validate and upload a host 0-based CSR matrix with `usize` indices into a [`CsrMatrix<R, F>`].
+    #[inline]
+    pub fn csr_from_host_usize<F: Float + CubeElement>(
+        &self,
+        nrows: usize,
+        ncols: usize,
+        row_ptr: &[usize],
+        col_ind: &[usize],
+        values: &[F],
+    ) -> Result<CsrMatrix<R, F>> {
+        CsrMatrix::from_host_usize(&self.client, nrows, ncols, row_ptr, col_ind, values)
+    }
+
     /// Expand a host triangular-only CSR matrix into a full symmetric [`CsrMatrix<R, F>`].
     #[inline]
     pub fn csr_from_symmetric_triangle<F: Scalar>(
@@ -153,6 +166,24 @@ impl<R: Runtime> GpuContext<R> {
     ) -> Result<CsrMatrix<R, F>> {
         coo_to_csr(&self.client, nrows, ncols, rows, cols, values)
     }
+
+    /// Block the host thread until all previously submitted GPU work on this context has completed.
+    pub fn sync(&self) -> Result<()> {
+        sync_device(&self.client)
+    }
+
+    /// Flush all queued GPU commands to the underlying device stream without blocking for completion.
+    pub fn flush(&self) -> Result<()> {
+        self.client
+            .flush()
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))
+    }
+}
+
+/// Block the host thread until all previously submitted GPU work on `client` has completed.
+pub fn sync_device<R: Runtime>(client: &ComputeClient<R>) -> Result<()> {
+    cubecl::future::block_on(client.sync())
+        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))
 }
 
 impl<R: Runtime> Deref for GpuContext<R> {
