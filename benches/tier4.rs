@@ -21,9 +21,9 @@ use cubecl::prelude::*;
 use libresparse::{
     BatchedDenseMatrix, BlockJacobiPreconditioner, CsrMatrix, CsrTransposePair, CsrTransposePlan,
     DenseMatrix, DeviceVec, GmresConfig, Ic0Preconditioner, IdentityPreconditioner,
-    Ilu0Preconditioner, KrylovConfig, PcgConfig, Preconditioner, Transpose,
-    bicgstab_solve, cgnr_solve, csr_spmm, csr_transpose, gemm_strided_batched, gmres_solve,
-    minres_solve, pcg_solve, potrf_strided_batched_device_status, potrs_strided_batched,
+    Ilu0Preconditioner, IterativeConfig, Preconditioner, Transpose, bicgstab_solve, cgnr_solve,
+    csr_spmm, csr_transpose, gemm_strided_batched, gmres_solve, minres_solve, pcg_solve,
+    potrf_strided_batched_device_status, potrs_strided_batched,
 };
 
 trait BenchFloat: Float + CubeElement + num_traits::Float {
@@ -269,7 +269,7 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         }
         let full_ms = median_secs(samples) * 1e3;
 
-        let plan = CsrTransposePlan::analyze(client, &a);
+        let plan = CsrTransposePlan::analyze(client, &a).unwrap();
         let mut at = plan.transpose(client, &a).unwrap();
         for _ in 0..3 {
             plan.update_values(client, &a, &mut at).unwrap();
@@ -508,11 +508,11 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let app_ms = median_secs(app_samples) * 1e3;
 
         let rtol = if F::IS_F64 { 1e-6 } else { 1e-4 };
-        let cfg = PcgConfig {
+        let cfg = IterativeConfig {
             max_iters: 1000,
             rtol,
             atol: 0.0,
-            ..PcgConfig::default()
+            ..IterativeConfig::default()
         };
         let zeros = DeviceVec::<R, F>::zeros(client, n);
         let mut x = DeviceVec::zeros(client, n);
@@ -581,11 +581,11 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let app_ms = median_secs(app_samples) * 1e3;
 
         let rtol = if F::IS_F64 { 1e-6 } else { 1e-4 };
-        let kcfg = KrylovConfig {
+        let kcfg = IterativeConfig {
             max_iters: 500,
             rtol,
             atol: 0.0,
-            ..KrylovConfig::default()
+            ..IterativeConfig::default()
         };
         let zeros = DeviceVec::<R, F>::zeros(client, n);
         let mut x = DeviceVec::zeros(client, n);
@@ -688,11 +688,11 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let b = DeviceVec::from_slice(client, &b_h);
         let zeros = DeviceVec::<R, F>::zeros(client, n);
         let mut x = DeviceVec::zeros(client, n);
-        let cfg = KrylovConfig {
+        let cfg = IterativeConfig {
             max_iters: 200,
             rtol: if F::IS_F64 { 1e-6 } else { 1e-4 },
             atol: 0.0,
-            ..KrylovConfig::default()
+            ..IterativeConfig::default()
         };
         let rep = cgnr_solve(
             client,
@@ -745,11 +745,11 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let b = DeviceVec::fill(client, n, F::from_f64_lossy(1.0));
         let zeros = DeviceVec::<R, F>::zeros(client, n);
         let mut x = DeviceVec::zeros(client, n);
-        let cfg = KrylovConfig {
+        let cfg = IterativeConfig {
             max_iters: 400,
             rtol: if F::IS_F64 { 1e-6 } else { 1e-4 },
             atol: 0.0,
-            ..KrylovConfig::default()
+            ..IterativeConfig::default()
         };
         let rep = minres_solve(client, &a, &IdentityPreconditioner, &b, &mut x, &cfg).unwrap();
         sync_device(client);

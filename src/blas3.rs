@@ -7,7 +7,8 @@
 use cubecl::prelude::*;
 
 use crate::blas1::plane_reduce_params;
-use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo, scale_submatrix};
+use crate::dense::{DenseMatrix, RawBuf, scale_submatrix};
+use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 
 /// Output tile height (rows) per workgroup in large `gemm` and `syrk`.

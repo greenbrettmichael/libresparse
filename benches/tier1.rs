@@ -10,9 +10,10 @@ use core::mem::size_of;
 use std::time::Instant;
 
 use cubecl::prelude::*;
+use libresparse::low_level::{DotScratch, dot_into_with_scratch};
 use libresparse::{
-    CsrMatrix, DeviceScalar, DeviceVec, DotScratch, JacobiPreconditioner, PcgConfig, axpy,
-    csr_spmv, dot_into_with_scratch, inf_norm_into, pcg_solve,
+    CsrMatrix, DeviceScalar, DeviceVec, IterativeConfig, JacobiPreconditioner, axpy, csr_spmv,
+    inf_norm_into, pcg_solve,
 };
 
 trait BenchFloat: Float + CubeElement + num_traits::Float {
@@ -439,7 +440,7 @@ fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) 
             .map(|i| F::from_f64_lossy(((i as f64) * 0.11).cos() + 0.5))
             .collect();
         let b = DeviceVec::<R, F>::from_slice(client, &b_host);
-        let cfg = PcgConfig {
+        let cfg = IterativeConfig {
             max_iters: 3_000,
             rtol,
             atol: 0.0,

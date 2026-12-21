@@ -10,7 +10,8 @@ use cubecl::prelude::*;
 use crate::blas1::{cast_vec_into, nrm2};
 use crate::blas2::gemv;
 use crate::cholesky::{potrf, potrs_vec};
-use crate::dense::{DenseMatrix, Transpose, cast_dense};
+use crate::dense::{DenseMatrix, cast_dense};
+use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
 use crate::sparse_cholesky::SparseCholesky;
 use crate::spmv::csr_spmv;
@@ -38,6 +39,7 @@ impl Default for RefinementConfig {
 }
 
 /// Convergence report from mixed-precision iterative refinement.
+#[must_use = "check report.converged or call .into_result()?"]
 #[derive(Debug, Clone, Copy)]
 pub struct RefinementReport {
     /// Number of `f32` correction solves applied after the initial solve.
@@ -48,6 +50,20 @@ pub struct RefinementReport {
     pub relative_residual: f64,
     /// Whether the target tolerance was reached.
     pub converged: bool,
+}
+
+impl RefinementReport {
+    /// Convert a non-converged refinement report into [`LibreSparseError::NonConvergence`].
+    pub fn into_result(self) -> Result<Self> {
+        if self.converged {
+            Ok(self)
+        } else {
+            Err(LibreSparseError::NonConvergence {
+                iterations: self.iterations,
+                residual_norm: self.residual_norm,
+            })
+        }
+    }
 }
 
 #[cube(launch_unchecked)]

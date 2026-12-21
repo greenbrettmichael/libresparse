@@ -23,10 +23,12 @@ use cubecl::server::Handle;
 
 use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv_submatrix;
-use crate::dense::{DenseMatrix, Diag, RawBuf, Transpose, Uplo};
+use crate::dense::{DenseMatrix, RawBuf};
+use crate::descriptors::{Diag, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
+use crate::ordering::Ordering;
 use crate::stream::StreamPool;
-use crate::symbolic::{Ordering, SupernodeConfig, SymbolicCholesky};
+use crate::symbolic::{SupernodeConfig, SymbolicCholesky};
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
 const SMALL_SNODE_COLS: usize = 32;
@@ -110,7 +112,15 @@ impl<R: Runtime> LdltInertiaStatus<R> {
     }
 
     #[inline]
-    pub fn handle(&self) -> &Handle {
+    pub(crate) fn from_handle(handle: Handle) -> Self {
+        Self {
+            handle,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn handle(&self) -> &Handle {
         &self.handle
     }
 
@@ -3601,6 +3611,7 @@ struct LdltLevelPlan {
 /// GPU supernodal / multifrontal sparse symmetric indefinite $L D L^T$ direct solver.
 pub struct SparseLdlt<R: Runtime, F: Float + CubeElement> {
     symbolic: SymbolicCholesky,
+    expected_pattern_id: Option<u64>,
     config: LdltConfig,
     // Static symbolic tables on device.
     perm_dev: Handle,
@@ -3628,7 +3639,9 @@ pub struct SparseLdlt<R: Runtime, F: Float + CubeElement> {
     z_buf: Handle,
     w_buf: Handle,
     fwd_work: Handle,
+    status: LdltInertiaStatus<R>,
     last_inertia: Inertia,
+    factorized: bool,
     _marker: PhantomData<(R, F)>,
 }
 
@@ -3655,11 +3668,50 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ) -> Result<Self> {
         let symbolic =
             SymbolicCholesky::analyze_with_config(n, row_ptr, col_ind, ordering, config.supernode)?;
-        Ok(Self::from_symbolic(client, symbolic, config))
+        Ok(Self::from_symbolic_with_config(client, symbolic, config))
     }
 
-    /// Construct a GPU [`SparseLdlt`] solver from a precomputed [`SymbolicCholesky`].
-    pub fn from_symbolic(
+    /// Run symbolic analysis directly from a device-resident [`CsrMatrix`] (reading only its
+    /// integer sparsity pattern `row_ptr` and `col_ind`, not its numeric values) with default
+    /// [`LdltConfig`] and bind this solver to `a`'s sparsity pattern identity.
+    pub fn analyze_csr<Src: Float + CubeElement>(
+        client: &ComputeClient<R>,
+        a: &CsrMatrix<R, Src>,
+        ordering: Ordering,
+    ) -> Result<Self> {
+        Self::analyze_csr_with_config(client, a, ordering, LdltConfig::default())
+    }
+
+    /// Same as [`Self::analyze_csr`] with an explicit [`LdltConfig`].
+    pub fn analyze_csr_with_config<Src: Float + CubeElement>(
+        client: &ComputeClient<R>,
+        a: &CsrMatrix<R, Src>,
+        ordering: Ordering,
+        config: LdltConfig,
+    ) -> Result<Self> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "SparseLdlt::analyze_csr (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
+        let mut solver =
+            Self::analyze_with_config(client, a.nrows(), &row_ptr, &col_ind, ordering, config)?;
+        solver.expected_pattern_id = Some(a.pattern_id());
+        Ok(solver)
+    }
+
+    /// Construct a GPU [`SparseLdlt`] solver from a precomputed [`SymbolicCholesky`] with default
+    /// [`LdltConfig`].
+    pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicCholesky) -> Self {
+        Self::from_symbolic_with_config(client, symbolic, LdltConfig::default())
+    }
+
+    /// Construct a GPU [`SparseLdlt`] solver from a precomputed [`SymbolicCholesky`] and explicit
+    /// [`LdltConfig`].
+    pub fn from_symbolic_with_config(
         client: &ComputeClient<R>,
         symbolic: SymbolicCholesky,
         config: LdltConfig,
@@ -4014,9 +4066,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         let z_buf = client.empty(n.max(1) * elem_f);
         let w_buf = client.empty(n.max(1) * elem_f);
         let fwd_work = client.empty(symbolic.max_fwd_work_len.max(1) * elem_f);
+        let status = LdltInertiaStatus::zero(client);
 
         Self {
             symbolic,
+            expected_pattern_id: None,
             config,
             perm_dev,
             inv_perm_dev,
@@ -4042,16 +4096,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             z_buf,
             w_buf,
             fwd_work,
+            status,
             last_inertia: Inertia::default(),
+            factorized: false,
             _marker: PhantomData,
         }
     }
 
+    /// Matrix dimension `n`.
     #[inline]
-    pub fn n(&self) -> usize {
+    pub fn dim(&self) -> usize {
         self.symbolic.n
     }
 
+    /// Returns `true` if numeric factors are currently populated and valid for [`Self::solve`].
+    #[inline]
+    pub fn is_factorized(&self) -> bool {
+        self.factorized
+    }
+
+    /// Underlying symbolic factorization plan.
     #[inline]
     pub fn symbolic(&self) -> &SymbolicCholesky {
         &self.symbolic
@@ -4064,7 +4128,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     }
 
     /// Perform GPU numeric $L D L^T$ factorization with **zero host synchronization** and **zero
-    /// workspace allocations**, returning a device-resident [`LdltInertiaStatus`].
+    /// workspace allocations**, returning an owned handle to the device-resident [`LdltInertiaStatus`].
     pub fn factorize_device_status(
         &mut self,
         client: &ComputeClient<R>,
@@ -4075,7 +4139,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseLdlt::factorize (A dimensions)",
                 expected: n,
-                actual: a.nrows(),
+                actual: a.nrows().max(a.ncols()),
             });
         }
         if a.nnz() != self.symbolic.nnz_a {
@@ -4085,9 +4149,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 actual: a.nnz(),
             });
         }
+        if let Some(expected) = self.expected_pattern_id
+            && a.pattern_id() != expected
+        {
+            return Err(LibreSparseError::InvalidCsr(
+                "SparseLdlt::factorize: matrix sparsity pattern does not match the matrix passed to analyze_csr; update values via update_values() or re-run analyze_csr()"
+                    .into(),
+            ));
+        }
 
-        let status = LdltInertiaStatus::zero(client);
+        let status = LdltInertiaStatus::from_handle(self.status.handle().clone());
         if n == 0 {
+            self.factorized = true;
             return Ok(status);
         }
 
@@ -4621,6 +4694,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
         }
 
+        self.factorized = true;
         Ok(status)
     }
 
@@ -4630,20 +4704,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
     ) -> Result<Inertia> {
+        self.factorized = false;
         let status = self.factorize_device_status(client, a)?;
-        let inertia = status.read_inertia(client)?;
+        let inertia = match status.read_inertia(client) {
+            Ok(inertia) => inertia,
+            Err(err) => {
+                self.factorized = false;
+                return Err(err);
+            }
+        };
         self.last_inertia = inertia;
+        self.factorized = true;
         Ok(inertia)
     }
 
     /// Solve $A x = b$ using the current GPU $L D L^T$ factors (zero workspace allocations, zero
     /// host synchronization).
     pub fn solve(
-        &self,
+        &mut self,
         client: &ComputeClient<R>,
         b: &DeviceVec<R, F>,
         x: &mut DeviceVec<R, F>,
     ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("SparseLdlt"));
+        }
         let n = self.symbolic.n;
         if b.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4907,16 +4992,89 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Ok(())
     }
 
-    /// Solve $A X = B$ for a dense matrix of right-hand sides `b` (overwriting `b` in-place).
+    /// Solve $A X = B$ for multiple right-hand sides stored in column-major [`DenseMatrix`]es
+    /// (out-of-place, matching [`crate::SparseCholesky::solve_mat`]).
     pub fn solve_mat(
-        &self,
+        &mut self,
         client: &ComputeClient<R>,
-        b: &mut DenseMatrix<R, F>,
+        b: &DenseMatrix<R, F>,
+        x: &mut DenseMatrix<R, F>,
     ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("SparseLdlt"));
+        }
         let n = self.symbolic.n;
         if b.nrows() != n {
             return Err(LibreSparseError::DimensionMismatch {
-                context: "SparseLdlt::solve_mat (B nrows)",
+                context: "SparseLdlt::solve_mat (B rows)",
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        if x.nrows() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "SparseLdlt::solve_mat (X rows)",
+                expected: n,
+                actual: x.nrows(),
+            });
+        }
+        if b.ncols() != x.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "SparseLdlt::solve_mat (RHS count)",
+                expected: b.ncols(),
+                actual: x.ncols(),
+            });
+        }
+        let nrhs = b.ncols();
+        if n == 0 || nrhs == 0 {
+            return Ok(());
+        }
+        let rhs_col = DeviceVec::<R, F>::uninit(client, n);
+        let mut sol_col = DeviceVec::<R, F>::uninit(client, n);
+        let ld_b = b.ld();
+        let ld_x = x.ld();
+        let (cc, cd) = launch_config_1d(n);
+        for c in 0..nrhs {
+            unsafe {
+                copy_col_out_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc.clone(),
+                    cd,
+                    b.raw_buf().as_arg(),
+                    rhs_col.as_array_arg(),
+                    (c * ld_b) as u32,
+                    n as u32,
+                );
+            }
+            self.solve(client, &rhs_col, &mut sol_col)?;
+            unsafe {
+                copy_col_in_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc.clone(),
+                    cd,
+                    sol_col.as_array_arg(),
+                    x.raw_buf().as_arg(),
+                    (c * ld_x) as u32,
+                    n as u32,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Solve $A X = B$ for a dense matrix of right-hand sides `b` (overwriting `b` in-place).
+    pub fn solve_mat_in_place(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("SparseLdlt"));
+        }
+        let n = self.symbolic.n;
+        if b.nrows() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "SparseLdlt::solve_mat_in_place (B nrows)",
                 expected: n,
                 actual: b.nrows(),
             });

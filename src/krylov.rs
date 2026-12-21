@@ -4,9 +4,9 @@
 //! - [`gmres_solve`]: Right-preconditioned restarted `GMRES(m)` using BLAS-2 CGS2 orthogonalization
 //! - [`minres_solve`]: Preconditioned MINRES for symmetric indefinite systems $A x = b$
 //!
-//! All solvers reuse [`LinearOperator`] and [`Preconditioner`] from [`crate::pcg`], execute inner
-//! iterations on device with zero per-iteration GPU allocations, and run portably across CUDA,
-//! Vulkan SPIR-V, and WebGPU/WGSL.
+//! All solvers reuse [`LinearOperator`], [`Preconditioner`], [`RectangularOperator`],
+//! [`IterativeConfig`], and [`SolveReport`], execute inner iterations on device with zero
+//! per-iteration GPU allocations, and run portably across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
 
 use core::mem::size_of;
 
@@ -17,73 +17,18 @@ use crate::blas1::{
     DotScratch, add_diag_sq_mul, axpy, dot_into_with_scratch, nrm2, scal,
 };
 use crate::blas2::gemv;
-use crate::dense::{DenseMatrix, Transpose};
+use crate::dense::DenseMatrix;
+use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
-use crate::pcg::{LinearOperator, PcgConfig, Preconditioner, pcg_solve};
+use crate::pcg::{IterativeConfig, SolveReport, pcg_solve};
 use crate::spmm::CsrTransposePlan;
 use crate::spmv::csr_spmv;
+use crate::traits::{LinearOperator, Preconditioner, RectangularOperator};
 use crate::types::{CsrMatrix, DeviceScalar, DeviceVec, best_vector_size, launch_config_1d};
 
 // ============================================================================
-// Traits, Configs & Reports
+// CSR Transpose Pair & GMRES Config
 // ============================================================================
-
-/// Rectangular linear operator supporting both forward ($A x$) and transpose ($A^T y$) action.
-pub trait RectangularOperator<R: Runtime, F: Float> {
-    /// Number of rows `m` of `A`.
-    fn nrows(&self) -> usize;
-
-    /// Number of columns `n` of `A`.
-    fn ncols(&self) -> usize;
-
-    /// Forward action: overwrite `y` (length `m`) with `A * x` (length `n`).
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()>;
-
-    /// Transpose action: overwrite `y` (length `n`) with `A^T * x` (length `m`).
-    fn apply_transpose(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()>;
-}
-
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
-    for DenseMatrix<R, F>
-{
-    #[inline]
-    fn nrows(&self) -> usize {
-        DenseMatrix::nrows(self)
-    }
-
-    #[inline]
-    fn ncols(&self) -> usize {
-        DenseMatrix::ncols(self)
-    }
-
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
-        gemv(client, Transpose::NoTrans, F::new(1.0), self, x, F::new(0.0), y)
-    }
-
-    fn apply_transpose(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
-        gemv(client, Transpose::Trans, F::new(1.0), self, x, F::new(0.0), y)
-    }
-}
 
 /// Paired `(A, A^T)` CSR operator for fast atomic-free forward and transpose SpMV (e.g., CGNR).
 ///
@@ -98,7 +43,7 @@ pub struct CsrTransposePair<R: Runtime, F: Float> {
 impl<R: Runtime, F: Float + CubeElement> CsrTransposePair<R, F> {
     /// Build a `(A, A^T)` pair on GPU from CSR matrix `a`.
     pub fn new(client: &ComputeClient<R>, a: CsrMatrix<R, F>) -> Result<Self> {
-        let plan = CsrTransposePlan::analyze(client, &a);
+        let plan = CsrTransposePlan::analyze(client, &a)?;
         let a_t = plan.transpose(client, &a)?;
         Ok(Self { a, a_t, plan })
     }
@@ -162,56 +107,6 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
     }
 }
 
-/// Configuration for [`cgnr_solve`], [`bicgstab_solve`], and [`minres_solve`].
-#[derive(Debug, Clone, Copy)]
-pub struct KrylovConfig {
-    /// Maximum number of iterations.
-    pub max_iters: usize,
-    /// Relative residual tolerance: `||r||_2 <= max(atol, rtol * ||b||_2)`.
-    pub rtol: f64,
-    /// Absolute residual tolerance floor.
-    pub atol: f64,
-    /// Iterations between host convergence checks (for CGNR; BiCGSTAB/MINRES check scalar norms).
-    pub check_interval: usize,
-}
-
-impl Default for KrylovConfig {
-    fn default() -> Self {
-        Self {
-            max_iters: 1_000,
-            rtol: 1e-8,
-            atol: 0.0,
-            check_interval: 10,
-        }
-    }
-}
-
-impl KrylovConfig {
-    fn validate(&self) -> Result<()> {
-        if self.max_iters == 0 {
-            return Err(LibreSparseError::InvalidConfig(
-                "KrylovConfig::max_iters must be >= 1".into(),
-            ));
-        }
-        if !self.rtol.is_finite() || self.rtol < 0.0 {
-            return Err(LibreSparseError::InvalidConfig(
-                "KrylovConfig::rtol must be finite and >= 0".into(),
-            ));
-        }
-        if !self.atol.is_finite() || self.atol < 0.0 {
-            return Err(LibreSparseError::InvalidConfig(
-                "KrylovConfig::atol must be finite and >= 0".into(),
-            ));
-        }
-        if self.check_interval == 0 {
-            return Err(LibreSparseError::InvalidConfig(
-                "KrylovConfig::check_interval must be >= 1".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Configuration for restarted right-preconditioned [`gmres_solve`].
 #[derive(Debug, Clone, Copy)]
 pub struct GmresConfig {
@@ -262,33 +157,6 @@ impl GmresConfig {
             ));
         }
         Ok(())
-    }
-}
-
-/// Convergence report returned by Tier 4 Krylov solvers.
-#[derive(Debug, Clone, Copy)]
-pub struct KrylovReport {
-    /// Number of iterations executed.
-    pub iterations: usize,
-    /// Final Euclidean residual norm `||r||_2`.
-    pub residual_norm: f64,
-    /// Relative residual norm `||r||_2 / ||b||_2` (or `||r||_2` if `||b||_2 == 0`).
-    pub relative_residual: f64,
-    /// Whether convergence tolerance was met.
-    pub converged: bool,
-}
-
-impl KrylovReport {
-    /// Convert a non-converged report into [`LibreSparseError::NonConvergence`].
-    pub fn into_result(self) -> Result<Self> {
-        if self.converged {
-            Ok(self)
-        } else {
-            Err(LibreSparseError::NonConvergence {
-                iterations: self.iterations,
-                residual_norm: self.residual_norm,
-            })
-        }
     }
 }
 
@@ -476,13 +344,13 @@ fn f_to_f64<F: Float + num_traits::Float>(v: F) -> f64 {
 // 1. CGNR (Conjugate Gradient on Normal Equations: (J^T J + D^2) x = J^T b)
 // ============================================================================
 
-struct NormalEquationsOp<'a, R: Runtime, F: Float, O: RectangularOperator<R, F>> {
+struct NormalEquationsOp<'a, R: Runtime, F: Float, O: RectangularOperator<R, F> + ?Sized> {
     op: &'a O,
     diag_damping: Option<&'a DeviceVec<R, F>>,
     tmp_handle: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement, O: RectangularOperator<R, F>> LinearOperator<R, F>
+impl<R: Runtime, F: Float + CubeElement, O: RectangularOperator<R, F> + ?Sized> LinearOperator<R, F>
     for NormalEquationsOp<'_, R, F, O>
 {
     #[inline]
@@ -519,13 +387,13 @@ pub fn cgnr_solve<R, F, O, P>(
     precond: &P,
     b: &DeviceVec<R, F>,
     x: &mut DeviceVec<R, F>,
-    config: &KrylovConfig,
-) -> Result<KrylovReport>
+    config: &IterativeConfig,
+) -> Result<SolveReport>
 where
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    O: RectangularOperator<R, F>,
-    P: Preconditioner<R, F>,
+    O: RectangularOperator<R, F> + ?Sized,
+    P: Preconditioner<R, F> + ?Sized,
 {
     config.validate()?;
     let m = op.nrows();
@@ -568,24 +436,7 @@ where
         tmp_handle,
     };
 
-    let pcg_cfg = PcgConfig {
-        max_iters: config.max_iters,
-        rtol: config.rtol,
-        atol: config.atol,
-        check_interval: config.check_interval,
-    };
-    let report = pcg_solve(client, &normal_op, precond, &rhs, x, &pcg_cfg)?;
-    let rel = if report.initial_residual_norm > 0.0 {
-        report.residual_norm / report.initial_residual_norm
-    } else {
-        report.residual_norm
-    };
-    Ok(KrylovReport {
-        iterations: report.iterations,
-        residual_norm: report.residual_norm,
-        relative_residual: rel,
-        converged: report.converged,
-    })
+    pcg_solve(client, &normal_op, precond, &rhs, x, config)
 }
 
 // ============================================================================
@@ -602,13 +453,13 @@ pub fn bicgstab_solve<R, F, A, P>(
     precond: &P,
     b: &DeviceVec<R, F>,
     x: &mut DeviceVec<R, F>,
-    config: &KrylovConfig,
-) -> Result<KrylovReport>
+    config: &IterativeConfig,
+) -> Result<SolveReport>
 where
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F>,
-    P: Preconditioner<R, F>,
+    A: LinearOperator<R, F> + ?Sized,
+    P: Preconditioner<R, F> + ?Sized,
 {
     config.validate()?;
     let n = op.nrows();
@@ -645,13 +496,15 @@ where
     r.copy_from(client, &tmp_b)?;
 
     let mut r_norm = dot_f64_scratch(client, &r, &r, &mut scalar_tmp, &mut scratch)?.sqrt();
+    let initial_r_norm = r_norm;
     if r_norm <= tol {
         let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
-        return Ok(KrylovReport {
+        return Ok(SolveReport {
+            converged: true,
             iterations: 0,
             residual_norm: r_norm,
+            initial_residual_norm: initial_r_norm,
             relative_residual: rel,
-            converged: true,
         });
     }
 
@@ -730,11 +583,12 @@ where
         if s_norm <= tol {
             axpy(client, f_from_f64::<F>(alpha), &y, x)?;
             let rel = if b_norm > 0.0 { s_norm / b_norm } else { s_norm };
-            return Ok(KrylovReport {
+            return Ok(SolveReport {
+                converged: true,
                 iterations: iter,
                 residual_norm: s_norm,
+                initial_residual_norm: initial_r_norm,
                 relative_residual: rel,
-                converged: true,
             });
         }
 
@@ -772,11 +626,12 @@ where
         r_norm = dot_f64_scratch(client, &r, &r, &mut scalar_tmp, &mut scratch)?.sqrt();
         if r_norm <= tol {
             let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
-            return Ok(KrylovReport {
+            return Ok(SolveReport {
+                converged: true,
                 iterations: iter,
                 residual_norm: r_norm,
+                initial_residual_norm: initial_r_norm,
                 relative_residual: rel,
-                converged: true,
             });
         }
         if !omega.is_finite() || omega.abs() == 0.0 {
@@ -789,11 +644,12 @@ where
     }
 
     let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
-    Ok(KrylovReport {
+    Ok(SolveReport {
+        converged: false,
         iterations: config.max_iters,
         residual_norm: r_norm,
+        initial_residual_norm: initial_r_norm,
         relative_residual: rel,
-        converged: false,
     })
 }
 
@@ -814,12 +670,12 @@ pub fn gmres_solve<R, F, A, P>(
     b: &DeviceVec<R, F>,
     x: &mut DeviceVec<R, F>,
     config: &GmresConfig,
-) -> Result<KrylovReport>
+) -> Result<SolveReport>
 where
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F>,
-    P: Preconditioner<R, F>,
+    A: LinearOperator<R, F> + ?Sized,
+    P: Preconditioner<R, F> + ?Sized,
 {
     config.validate()?;
     let n = op.nrows();
@@ -865,6 +721,7 @@ where
 
     let mut total_iters = 0usize;
     let mut last_resid;
+    let mut initial_r_norm: Option<f64> = None;
 
     loop {
         // Compute true residual r = b - A * x.
@@ -873,14 +730,16 @@ where
         axpy(client, F::new(-1.0), &w, &mut r)?;
 
         let beta = dot_f64_scratch(client, &r, &r, &mut scalar_tmp, &mut scratch)?.sqrt();
+        let init_r = *initial_r_norm.get_or_insert(beta);
         last_resid = beta;
         if beta <= tol {
             let rel = if b_norm > 0.0 { beta / b_norm } else { beta };
-            return Ok(KrylovReport {
+            return Ok(SolveReport {
+                converged: true,
                 iterations: total_iters,
                 residual_norm: beta,
+                initial_residual_norm: init_r,
                 relative_residual: rel,
-                converged: true,
             });
         }
         if total_iters >= config.max_iters {
@@ -1067,11 +926,12 @@ where
             let true_r = dot_f64_scratch(client, &r, &r, &mut scalar_tmp, &mut scratch)?.sqrt();
             if true_r <= tol {
                 let rel = if b_norm > 0.0 { true_r / b_norm } else { true_r };
-                return Ok(KrylovReport {
+                return Ok(SolveReport {
+                    converged: true,
                     iterations: total_iters,
                     residual_norm: true_r,
+                    initial_residual_norm: init_r,
                     relative_residual: rel,
-                    converged: true,
                 });
             }
         }
@@ -1082,11 +942,12 @@ where
     } else {
         last_resid
     };
-    Ok(KrylovReport {
+    Ok(SolveReport {
+        converged: false,
         iterations: total_iters,
         residual_norm: last_resid,
+        initial_residual_norm: initial_r_norm.unwrap_or(last_resid),
         relative_residual: rel,
-        converged: false,
     })
 }
 
@@ -1102,13 +963,13 @@ pub fn minres_solve<R, F, A, P>(
     precond: &P,
     b: &DeviceVec<R, F>,
     x: &mut DeviceVec<R, F>,
-    config: &KrylovConfig,
-) -> Result<KrylovReport>
+    config: &IterativeConfig,
+) -> Result<SolveReport>
 where
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F>,
-    P: Preconditioner<R, F>,
+    A: LinearOperator<R, F> + ?Sized,
+    P: Preconditioner<R, F> + ?Sized,
 {
     config.validate()?;
     let n = op.nrows();
@@ -1150,11 +1011,12 @@ where
         } else {
             r0_norm
         };
-        return Ok(KrylovReport {
+        return Ok(SolveReport {
+            converged: true,
             iterations: 0,
             residual_norm: r0_norm,
+            initial_residual_norm: r0_norm,
             relative_residual: rel,
-            converged: true,
         });
     }
 
@@ -1279,11 +1141,12 @@ where
             last_resid = true_r;
             if true_r <= tol || beta == 0.0 {
                 let rel = if b_norm > 0.0 { true_r / b_norm } else { true_r };
-                return Ok(KrylovReport {
+                return Ok(SolveReport {
+                    converged: true_r <= tol,
                     iterations: iter,
                     residual_norm: true_r,
+                    initial_residual_norm: r0_norm,
                     relative_residual: rel,
-                    converged: true_r <= tol,
                 });
             }
         }
@@ -1294,10 +1157,11 @@ where
     } else {
         last_resid
     };
-    Ok(KrylovReport {
+    Ok(SolveReport {
+        converged: false,
         iterations: config.max_iters,
         residual_norm: last_resid,
+        initial_residual_norm: r0_norm,
         relative_residual: rel,
-        converged: false,
     })
 }

@@ -3,8 +3,10 @@
 use cubecl::prelude::*;
 
 use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_sum, plane_reduce_params};
-use crate::dense::{DenseMatrix, Diag, RawBuf, Transpose, Uplo};
+use crate::dense::{DenseMatrix, RawBuf};
+use crate::descriptors::{Diag, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
+use crate::traits::{LinearOperator, RectangularOperator};
 use crate::types::{DeviceVec, MAX_GRID_BLOCKS};
 
 /// Rows processed per workgroup in 2D K-sliced `gemv` (NoTrans).
@@ -1534,4 +1536,61 @@ pub fn trsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         0,
     );
     Ok(())
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
+    for DenseMatrix<R, F>
+{
+    #[inline]
+    fn nrows(&self) -> usize {
+        DenseMatrix::nrows(self)
+    }
+
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DeviceVec<R, F>,
+        y: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        if self.nrows() != self.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "DenseMatrix::apply (matrix must be square)",
+                expected: self.nrows(),
+                actual: self.ncols(),
+            });
+        }
+        gemv(client, Transpose::NoTrans, F::new(1.0), self, x, F::new(0.0), y)
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
+    for DenseMatrix<R, F>
+{
+    #[inline]
+    fn nrows(&self) -> usize {
+        DenseMatrix::nrows(self)
+    }
+
+    #[inline]
+    fn ncols(&self) -> usize {
+        DenseMatrix::ncols(self)
+    }
+
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DeviceVec<R, F>,
+        y: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        gemv(client, Transpose::NoTrans, F::new(1.0), self, x, F::new(0.0), y)
+    }
+
+    fn apply_transpose(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DeviceVec<R, F>,
+        y: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        gemv(client, Transpose::Trans, F::new(1.0), self, x, F::new(0.0), y)
+    }
 }

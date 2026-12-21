@@ -12,7 +12,8 @@ use cubecl::server::Handle;
 use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv;
 use crate::blas3::{syrk_submatrix, trsm_submatrix};
-use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo};
+use crate::dense::{DenseMatrix, RawBuf};
+use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::types::DeviceVec;
 
@@ -47,9 +48,18 @@ impl<R: Runtime> CholeskyStatus<R> {
         }
     }
 
+    /// Wrap an existing device status handle (`1 x i32`).
+    #[inline]
+    pub(crate) fn from_handle(handle: Handle) -> Self {
+        Self {
+            handle,
+            _marker: PhantomData,
+        }
+    }
+
     /// Underlying CubeCL buffer handle (`1 x i32`).
     #[inline]
-    pub fn handle(&self) -> &Handle {
+    pub(crate) fn handle(&self) -> &Handle {
         &self.handle
     }
 

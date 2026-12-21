@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::dense::{Diag, Uplo};
+use crate::descriptors::{Diag, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::types::{
     CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d, max_fused_workgroup_size,
@@ -41,6 +41,7 @@ pub struct CsrTriangularAnalysis<R: Runtime> {
     uplo: Uplo,
     sorted: bool,
     num_levels: usize,
+    expected_pattern_id: Option<u64>,
     level_rows: Handle,
     level_offsets_dev: Handle,
     groups: Vec<WavefrontGroup>,
@@ -48,6 +49,27 @@ pub struct CsrTriangularAnalysis<R: Runtime> {
 }
 
 impl<R: Runtime> CsrTriangularAnalysis<R> {
+    /// Analyze a device-resident square [`CsrMatrix`] for either a lower (`Uplo::Lower`) or upper
+    /// (`Uplo::Upper`) triangular solve, downloading only its index structure (`row_ptr`,
+    /// `col_ind`) and binding the schedule to `a`'s sparsity pattern identity.
+    pub fn analyze_csr<F: Float + CubeElement>(
+        client: &ComputeClient<R>,
+        a: &CsrMatrix<R, F>,
+        uplo: Uplo,
+    ) -> Result<Self> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "CsrTriangularAnalysis::analyze_csr (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
+        let mut analysis = Self::analyze(client, a.nrows(), &row_ptr, &col_ind, uplo)?;
+        analysis.expected_pattern_id = Some(a.pattern_id());
+        Ok(analysis)
+    }
+
     /// Analyze a square 0-based CSR sparsity pattern `(n, row_ptr, col_ind)` for either a lower
     /// (`Uplo::Lower`) or upper (`Uplo::Upper`) triangular solve and upload the wavefront row
     /// schedule to device.
@@ -68,13 +90,36 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
                 n + 1
             )));
         }
-        let nnz = row_ptr[n] as usize;
-        if col_ind.len() != nnz {
+        if row_ptr[0] != 0 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "CsrTriangularAnalysis: 0-based CSR requires row_ptr[0] == 0, got {}",
+                row_ptr[0]
+            )));
+        }
+        let nnz_i32 = row_ptr[n];
+        if nnz_i32 < 0 || col_ind.len() != nnz_i32 as usize {
             return Err(LibreSparseError::InvalidCsr(format!(
                 "CsrTriangularAnalysis: col_ind length {} != row_ptr[n] ({})",
                 col_ind.len(),
-                nnz
+                nnz_i32
             )));
+        }
+        for i in 0..n {
+            if row_ptr[i + 1] < row_ptr[i] {
+                return Err(LibreSparseError::InvalidCsr(format!(
+                    "CsrTriangularAnalysis: row_ptr is not monotonic at row {i}: {} > {}",
+                    row_ptr[i],
+                    row_ptr[i + 1]
+                )));
+            }
+        }
+        let n_i32 = n as i32;
+        for (idx, &c) in col_ind.iter().enumerate() {
+            if c < 0 || c >= n_i32 {
+                return Err(LibreSparseError::InvalidCsr(format!(
+                    "CsrTriangularAnalysis: col_ind[{idx}] = {c} out of bounds [0, {n})"
+                )));
+            }
         }
 
         let mut row_level = vec![0usize; n];
@@ -206,6 +251,7 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
             uplo,
             sorted,
             num_levels,
+            expected_pattern_id: None,
             level_rows,
             level_offsets_dev,
             groups,
@@ -382,6 +428,13 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
     x: &mut DeviceVec<R, F>,
 ) -> Result<()> {
     let n = analysis.dim();
+    if let Some(expected_id) = analysis.expected_pattern_id
+        && a.pattern_id() != expected_id
+    {
+        return Err(LibreSparseError::InvalidCsr(
+            "csr_sptrsv: CSR sparsity pattern does not match CsrTriangularAnalysis (re-analyze or update values in place)".to_string(),
+        ));
+    }
     if a.nrows() != n || a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_sptrsv (matrix A vs analysis)",

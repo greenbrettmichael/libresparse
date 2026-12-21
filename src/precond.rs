@@ -13,11 +13,11 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::batched::{BatchedDenseMatrix, potrf_strided_batched};
-use crate::dense::{Diag, Uplo};
+use crate::descriptors::{Diag, Uplo};
 use crate::error::{LibreSparseError, Result};
-use crate::pcg::Preconditioner;
 use crate::spmm::CsrTransposePlan;
 use crate::sptrsv::{CsrTriangularAnalysis, csr_sptrsv, csr_sptrsv_inv_diag};
+use crate::traits::Preconditioner;
 use crate::types::{
     CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d, max_fused_workgroup_size,
 };
@@ -278,6 +278,7 @@ fn ic0_fused_levels_kernel<F: Float>(
 pub struct Ic0Preconditioner<R: Runtime, F: Float> {
     n: usize,
     src_nnz: usize,
+    src_pattern_id: u64,
     l: CsrMatrix<R, F>,
     l_t: CsrMatrix<R, F>,
     l_transpose_plan: CsrTransposePlan<R>,
@@ -308,7 +309,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
             });
         }
         let n = a.nrows();
-        let (row_ptr, col_ind, _) = a.to_host(client)?;
+        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
 
         // Build strictly sorted lower-triangular CSR pattern + source value index map.
         let mut l_row_ptr = Vec::with_capacity(n + 1);
@@ -415,9 +416,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         let lower_analysis =
             CsrTriangularAnalysis::analyze(client, n, &l_row_ptr, &l_col_ind, Uplo::Lower)?;
 
-        let l_transpose_plan = CsrTransposePlan::analyze(client, &l);
+        let l_transpose_plan = CsrTransposePlan::analyze(client, &l)?;
         let l_t = l_transpose_plan.transpose(client, &l)?;
-        let (lt_rp, lt_ci, _) = l_t.to_host(client)?;
+        let (lt_rp, lt_ci) = l_t.pattern_to_host(client)?;
         let upper_analysis =
             CsrTriangularAnalysis::analyze(client, n, &lt_rp, &lt_ci, Uplo::Upper)?;
 
@@ -427,6 +428,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         let mut precond = Self {
             n,
             src_nnz: a.nnz(),
+            src_pattern_id: a.pattern_id(),
             l,
             l_t,
             l_transpose_plan,
@@ -463,6 +465,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "Ic0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
+                    .into(),
+            ));
+        }
+        if a.pattern_id() != self.src_pattern_id {
+            return Err(LibreSparseError::InvalidCsr(
+                "Ic0Preconditioner::refactorize: matrix sparsity pattern does not match the matrix passed to from_csr; update values via update_values() or re-run from_csr()"
                     .into(),
             ));
         }
@@ -726,6 +734,7 @@ fn ilu0_fused_levels_kernel<F: Float>(
 pub struct Ilu0Preconditioner<R: Runtime, F: Float> {
     n: usize,
     src_nnz: usize,
+    src_pattern_id: u64,
     lu: CsrMatrix<R, F>,
     src_map: Handle,
     row_info: Handle,
@@ -756,7 +765,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
             });
         }
         let n = a.nrows();
-        let (row_ptr, col_ind, _) = a.to_host(client)?;
+        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
 
         let mut lu_row_ptr = Vec::with_capacity(n + 1);
         let mut lu_col_ind = Vec::with_capacity(a.nnz());
@@ -881,6 +890,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
         let mut precond = Self {
             n,
             src_nnz: a.nnz(),
+            src_pattern_id: a.pattern_id(),
             lu,
             src_map: src_map_h,
             row_info: row_info_h,
@@ -917,6 +927,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "Ilu0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
+                    .into(),
+            ));
+        }
+        if a.pattern_id() != self.src_pattern_id {
+            return Err(LibreSparseError::InvalidCsr(
+                "Ilu0Preconditioner::refactorize: matrix sparsity pattern does not match the matrix passed to from_csr; update values via update_values() or re-run from_csr()"
                     .into(),
             ));
         }

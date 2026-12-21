@@ -1,122 +1,16 @@
-//! Preconditioned Conjugate Gradient (PCG) solver, operator traits, and preconditioners.
+//! Preconditioned Conjugate Gradient (PCG) solver, canonical iterative configuration/report types,
+//! and basic preconditioners ([`IdentityPreconditioner`], [`JacobiPreconditioner`]).
 
 use cubecl::prelude::*;
-use cubecl::server::Handle;
 
 use crate::blas1::{
     DotScratch, axpy, dot_into_with_scratch, hadamard_mul, pcg_update_p_from_rho,
     pcg_update_x_r_from_scalars, pcg_update_x_r_identity_dot, pcg_update_x_r_jacobi_dot,
 };
 use crate::error::{LibreSparseError, Result};
-use crate::spmv::{csr_spmv, csr_spmv_and_dot};
+use crate::spmv::csr_spmv_and_dot;
+use crate::traits::{LinearOperator, Preconditioner};
 use crate::types::{CsrMatrix, DeviceScalar, DeviceVec, launch_config_1d};
-
-/// Symmetric linear operator `y <- A * x` usable by iterative solvers.
-pub trait LinearOperator<R: Runtime, F: Float> {
-    /// Dimension `n` of the square `n x n` operator.
-    fn nrows(&self) -> usize;
-
-    /// Apply the operator: overwrite `y` with `A * x`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()>;
-
-    /// Apply the operator (`y <- A * x`) and simultaneously accumulate `x^T y` into `dot_out`.
-    ///
-    /// Default implementation calls [`Self::apply`] followed by [`dot_into_with_scratch`].
-    fn apply_and_dot(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-        dot_out: &mut DeviceScalar<R, F>,
-        scratch: &mut DotScratch<R, F>,
-    ) -> Result<()>
-    where
-        F: CubeElement,
-    {
-        self.apply(client, x, y)?;
-        dot_into_with_scratch(client, x, y, dot_out, scratch)
-    }
-}
-
-impl<R: Runtime, F: Float + CubeElement> LinearOperator<R, F> for CsrMatrix<R, F> {
-    #[inline]
-    fn nrows(&self) -> usize {
-        CsrMatrix::nrows(self)
-    }
-
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
-        if self.nrows() != self.ncols() {
-            return Err(LibreSparseError::DimensionMismatch {
-                context: "LinearOperator::apply (CsrMatrix must be square)",
-                expected: self.nrows(),
-                actual: self.ncols(),
-            });
-        }
-        csr_spmv(client, F::new(1.0), self, x, F::new(0.0), y)
-    }
-
-    fn apply_and_dot(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-        dot_out: &mut DeviceScalar<R, F>,
-        scratch: &mut DotScratch<R, F>,
-    ) -> Result<()> {
-        csr_spmv_and_dot(client, self, x, y, dot_out, scratch)
-    }
-}
-
-/// Symmetric positive-definite preconditioner `z <- M^{-1} * r`.
-pub trait Preconditioner<R: Runtime, F: Float> {
-    /// Apply the preconditioner: overwrite `z` with `M^{-1} * r`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()>;
-
-    /// Fused PCG inner step: compute `alpha = rho / pap`, update `x` and `r`, apply `z = M^{-1} r`,
-    /// and accumulate `rho_new = <r, z>` (plus `rr = <r, r>` when `rr_out` is `Some`).
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    fn pcg_update_x_r_and_apply_dot(
-        &self,
-        client: &ComputeClient<R>,
-        rho: &DeviceScalar<R, F>,
-        pap: &DeviceScalar<R, F>,
-        breakdown: &Handle,
-        p: &DeviceVec<R, F>,
-        ap: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-        r: &mut DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-        rho_new: &mut DeviceScalar<R, F>,
-        rr_out: Option<&mut DeviceScalar<R, F>>,
-        scratch: &mut DotScratch<R, F>,
-    ) -> Result<()>
-    where
-        F: CubeElement,
-    {
-        pcg_update_x_r_from_scalars(client, rho, pap, breakdown, p, ap, x, r)?;
-        if let Some(rr) = rr_out {
-            dot_into_with_scratch(client, r, r, rr, scratch)?;
-        }
-        self.apply(client, r, z)?;
-        dot_into_with_scratch(client, r, z, rho_new, scratch)
-    }
-}
 
 /// No-op identity preconditioner (`z <- r`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -132,24 +26,9 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for IdentityPrecon
         z.copy_from(client, r)
     }
 
-    fn pcg_update_x_r_and_apply_dot(
-        &self,
-        client: &ComputeClient<R>,
-        rho: &DeviceScalar<R, F>,
-        pap: &DeviceScalar<R, F>,
-        breakdown: &Handle,
-        p: &DeviceVec<R, F>,
-        ap: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-        r: &mut DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-        rho_new: &mut DeviceScalar<R, F>,
-        rr_out: Option<&mut DeviceScalar<R, F>>,
-        scratch: &mut DotScratch<R, F>,
-    ) -> Result<()> {
-        pcg_update_x_r_identity_dot(
-            client, rho, pap, breakdown, p, ap, x, r, z, rho_new, rr_out, scratch,
-        )
+    #[inline]
+    fn is_identity(&self) -> bool {
+        true
     }
 }
 
@@ -254,85 +133,77 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for JacobiPrecondi
         hadamard_mul(client, &self.inv_diag, r, z)
     }
 
-    fn pcg_update_x_r_and_apply_dot(
-        &self,
-        client: &ComputeClient<R>,
-        rho: &DeviceScalar<R, F>,
-        pap: &DeviceScalar<R, F>,
-        breakdown: &Handle,
-        p: &DeviceVec<R, F>,
-        ap: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-        r: &mut DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-        rho_new: &mut DeviceScalar<R, F>,
-        rr_out: Option<&mut DeviceScalar<R, F>>,
-        scratch: &mut DotScratch<R, F>,
-    ) -> Result<()> {
-        if self.inv_diag.len() != r.len() {
-            return Err(LibreSparseError::DimensionMismatch {
-                context: "JacobiPreconditioner (inv_diag vs r)",
-                expected: r.len(),
-                actual: self.inv_diag.len(),
-            });
-        }
-        pcg_update_x_r_jacobi_dot(
-            client,
-            rho,
-            pap,
-            breakdown,
-            p,
-            ap,
-            &self.inv_diag,
-            x,
-            r,
-            z,
-            rho_new,
-            rr_out,
-            scratch,
-        )
+    #[inline]
+    fn jacobi_inv_diag(&self) -> Option<&DeviceVec<R, F>> {
+        Some(&self.inv_diag)
     }
 }
 
-/// Configuration for [`pcg_solve`].
+/// Canonical configuration for iterative linear solvers (`pcg_solve`, `cgnr_solve`,
+/// `bicgstab_solve`, and `minres_solve`).
 #[derive(Debug, Clone, Copy)]
-pub struct PcgConfig {
-    /// Maximum number of PCG iterations.
+pub struct IterativeConfig {
+    /// Maximum number of iterations.
     pub max_iters: usize,
     /// Relative residual tolerance: converges when `||r||_2 <= max(atol, rtol * ||b||_2)`.
     pub rtol: f64,
-    /// Absolute residual tolerance: converges when `||r||_2 <= max(atol, rtol * ||b||_2)`.
+    /// Absolute residual tolerance floor: converges when `||r||_2 <= max(atol, rtol * ||b||_2)`.
     pub atol: f64,
-    /// Sync the residual norm to the host only once every `check_interval` iterations
-    /// (and on the final iteration). Must be `>= 1`.
+    /// Iterations between host convergence checks (for `pcg_solve` and `cgnr_solve`). Must be `>= 1`.
     pub check_interval: usize,
 }
 
-impl Default for PcgConfig {
+impl Default for IterativeConfig {
     fn default() -> Self {
         Self {
             max_iters: 1_000,
-            rtol: 1e-6,
+            rtol: 1e-8,
             atol: 0.0,
             check_interval: 10,
         }
     }
 }
 
-/// Convergence summary returned by [`pcg_solve`].
+impl IterativeConfig {
+    /// Validate configuration parameters before launching an iterative solver.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.check_interval == 0 {
+            return Err(LibreSparseError::InvalidConfig(
+                "IterativeConfig::check_interval must be >= 1".to_string(),
+            ));
+        }
+        if !self.rtol.is_finite() || self.rtol < 0.0 {
+            return Err(LibreSparseError::InvalidConfig(
+                "IterativeConfig::rtol must be finite and >= 0".to_string(),
+            ));
+        }
+        if !self.atol.is_finite() || self.atol < 0.0 {
+            return Err(LibreSparseError::InvalidConfig(
+                "IterativeConfig::atol must be finite and >= 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Convergence summary returned by all iterative linear solvers (`pcg_solve`, `cgnr_solve`,
+/// `bicgstab_solve`, `gmres_solve`, and `minres_solve`).
+#[must_use = "check report.converged or call .into_result()?"]
 #[derive(Debug, Clone, Copy)]
-pub struct PcgReport {
+pub struct SolveReport {
     /// `true` if the stopping tolerance was satisfied.
     pub converged: bool,
-    /// Number of PCG iterations executed.
+    /// Number of iterations executed.
     pub iterations: usize,
     /// Final Euclidean residual norm `||r_k||_2`.
     pub residual_norm: f64,
     /// Initial Euclidean residual norm `||b - A x_0||_2`.
     pub initial_residual_norm: f64,
+    /// Final relative residual norm `||r_k||_2 / ||b||_2` (or `||r_k||_2` if `||b||_2 == 0`).
+    pub relative_residual: f64,
 }
 
-impl PcgReport {
+impl SolveReport {
     /// Convert a non-converged report into [`LibreSparseError::NonConvergence`].
     pub fn into_result(self) -> Result<Self> {
         if self.converged {
@@ -358,29 +229,15 @@ pub fn pcg_solve<R, F, Op, P>(
     precond: &P,
     b: &DeviceVec<R, F>,
     x: &mut DeviceVec<R, F>,
-    config: &PcgConfig,
-) -> Result<PcgReport>
+    config: &IterativeConfig,
+) -> Result<SolveReport>
 where
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F>,
-    P: Preconditioner<R, F>,
+    Op: LinearOperator<R, F> + ?Sized,
+    P: Preconditioner<R, F> + ?Sized,
 {
-    if config.check_interval == 0 {
-        return Err(LibreSparseError::InvalidConfig(
-            "check_interval must be >= 1".to_string(),
-        ));
-    }
-    if !config.rtol.is_finite() || config.rtol < 0.0 {
-        return Err(LibreSparseError::InvalidConfig(
-            "rtol must be finite and >= 0".to_string(),
-        ));
-    }
-    if !config.atol.is_finite() || config.atol < 0.0 {
-        return Err(LibreSparseError::InvalidConfig(
-            "atol must be finite and >= 0".to_string(),
-        ));
-    }
+    config.validate()?;
 
     let n = op.nrows();
     if b.len() != n {
@@ -398,11 +255,12 @@ where
         });
     }
     if n == 0 {
-        return Ok(PcgReport {
+        return Ok(SolveReport {
             converged: true,
             iterations: 0,
             residual_norm: 0.0,
             initial_residual_norm: 0.0,
+            relative_residual: 0.0,
         });
     }
 
@@ -459,11 +317,17 @@ where
     }
     let initial_residual_norm = rr0.sqrt();
     if initial_residual_norm <= tol || config.max_iters == 0 {
-        return Ok(PcgReport {
+        let rel = if b_norm > 0.0 {
+            initial_residual_norm / b_norm
+        } else {
+            initial_residual_norm
+        };
+        return Ok(SolveReport {
             converged: initial_residual_norm <= tol,
             iterations: 0,
             residual_norm: initial_residual_norm,
             initial_residual_norm,
+            relative_residual: rel,
         });
     }
 
@@ -475,28 +339,70 @@ where
     let breakdown_flag = client.create_from_slice(u32::as_bytes(&[0u32]));
     let mut last_residual_norm = initial_residual_norm;
 
+    let csr_fast = op.as_csr();
+    let is_identity = precond.is_identity();
+    let jacobi_diag = precond.jacobi_inv_diag();
+
     for iter in 1..=config.max_iters {
         // Fused q = A p and pap = <p, A p>.
-        op.apply_and_dot(client, &p, &mut ap, &mut pap, &mut scratch)?;
+        if let Some(csr) = csr_fast {
+            csr_spmv_and_dot(client, csr, &p, &mut ap, &mut pap, &mut scratch)?;
+        } else {
+            op.apply(client, &p, &mut ap)?;
+            dot_into_with_scratch(client, &p, &ap, &mut pap, &mut scratch)?;
+        }
 
         let should_check = iter % config.check_interval == 0 || iter == config.max_iters;
+        let rr_opt = if should_check { Some(&mut rr) } else { None };
 
         // Fused alpha = rho / pap (with non-SPD breakdown check), x/r update, z = M^{-1} r,
         // and rho_new = <r, z> (plus rr = <r, r> on convergence-check iterations).
-        precond.pcg_update_x_r_and_apply_dot(
-            client,
-            &rho,
-            &pap,
-            &breakdown_flag,
-            &p,
-            &ap,
-            x,
-            &mut r,
-            &mut z,
-            &mut rho_new,
-            if should_check { Some(&mut rr) } else { None },
-            &mut scratch,
-        )?;
+        if is_identity {
+            pcg_update_x_r_identity_dot(
+                client,
+                &rho,
+                &pap,
+                &breakdown_flag,
+                &p,
+                &ap,
+                x,
+                &mut r,
+                &mut z,
+                &mut rho_new,
+                rr_opt,
+                &mut scratch,
+            )?;
+        } else if let Some(inv_diag) = jacobi_diag {
+            if inv_diag.len() != r.len() {
+                return Err(LibreSparseError::DimensionMismatch {
+                    context: "JacobiPreconditioner (inv_diag vs r)",
+                    expected: r.len(),
+                    actual: inv_diag.len(),
+                });
+            }
+            pcg_update_x_r_jacobi_dot(
+                client,
+                &rho,
+                &pap,
+                &breakdown_flag,
+                &p,
+                &ap,
+                inv_diag,
+                x,
+                &mut r,
+                &mut z,
+                &mut rho_new,
+                rr_opt,
+                &mut scratch,
+            )?;
+        } else {
+            pcg_update_x_r_from_scalars(client, &rho, &pap, &breakdown_flag, &p, &ap, x, &mut r)?;
+            if let Some(rr_out) = rr_opt {
+                dot_into_with_scratch(client, &r, &r, rr_out, &mut scratch)?;
+            }
+            precond.apply(client, &r, &mut z)?;
+            dot_into_with_scratch(client, &r, &z, &mut rho_new, &mut scratch)?;
+        }
 
         if should_check {
             let reads = client.read(vec![rr.handle().clone(), breakdown_flag.clone()]);
@@ -523,11 +429,13 @@ where
             last_residual_norm = r_norm;
 
             if r_norm <= tol {
-                return Ok(PcgReport {
+                let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+                return Ok(SolveReport {
                     converged: true,
                     iterations: iter,
                     residual_norm: r_norm,
                     initial_residual_norm,
+                    relative_residual: rel,
                 });
             }
             if iter == config.max_iters {
@@ -542,11 +450,17 @@ where
         core::mem::swap(&mut rho, &mut rho_new);
     }
 
-    Ok(PcgReport {
+    let rel = if b_norm > 0.0 {
+        last_residual_norm / b_norm
+    } else {
+        last_residual_norm
+    };
+    Ok(SolveReport {
         converged: false,
         iterations: config.max_iters,
         residual_norm: last_residual_norm,
         initial_residual_norm,
+        relative_residual: rel,
     })
 }
 
@@ -555,8 +469,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pcg_config_default_is_valid() {
-        let cfg = PcgConfig::default();
+    fn iterative_config_default_is_valid() {
+        let cfg = IterativeConfig::default();
+        assert!(cfg.validate().is_ok());
         assert!(cfg.max_iters > 0);
         assert!(cfg.rtol > 0.0);
         assert!(cfg.atol >= 0.0);
@@ -564,20 +479,22 @@ mod tests {
     }
 
     #[test]
-    fn pcg_report_into_result_converts_non_convergence() {
-        let ok_report = PcgReport {
+    fn solve_report_into_result_converts_non_convergence() {
+        let ok_report = SolveReport {
             converged: true,
             iterations: 12,
             residual_norm: 1e-9,
             initial_residual_norm: 1.0,
+            relative_residual: 1e-9,
         };
         assert!(ok_report.into_result().is_ok());
 
-        let fail_report = PcgReport {
+        let fail_report = SolveReport {
             converged: false,
             iterations: 100,
             residual_norm: 1e-2,
             initial_residual_norm: 1.0,
+            relative_residual: 1e-2,
         };
         assert!(matches!(
             fail_report.into_result(),

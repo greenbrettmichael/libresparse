@@ -26,20 +26,20 @@
 use std::time::Instant;
 
 use cubecl::prelude::*;
+use libresparse::low_level::{DotScratch, dot_into_with_scratch};
 use libresparse::{
     BatchedDenseMatrix, BlockJacobiPreconditioner, BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64,
     CsrSpgemmPlan, CsrTransposePair, CsrTransposePlan, CsrTriangularAnalysis, DenseMatrix,
-    DeviceScalar, DeviceVec, Diag, DotScratch, EigJob, GmresConfig, Ic0Preconditioner,
-    IdentityPreconditioner, Ilu0Preconditioner, JacobiPreconditioner, KrylovConfig, Ordering,
-    PcgConfig, Preconditioner, Side, SparseCholesky, SparseLdlt, SvdJob, Transpose, Uplo, axpy,
-    bicgstab_solve, bsr_spmv, bsr_spmv_op, bsr_transpose, cgnr_solve, coo_to_csr_device, csr_geam,
-    csr_gram, csr_row_norms_sq, csr_scale_cols, csr_spgemm, csr_spmm, csr_spmv, csr_spmv_i64,
-    csr_spmv_op, csr_sptrsv, csr_transpose, dot_into_with_scratch, gemm, gemm_strided_batched,
-    gemv, geqrf, gesvd, getrf_device_status, getrs, gmres_solve, iamax, inf_norm_into,
-    minres_solve, nrm2_into, ormqr, pcg_solve, potrf_device_status,
-    potrf_strided_batched_device_status, potrf_uplo_device_status, potrs, potrs_strided_batched,
-    potrs_uplo, qr_solve_mat, radix_sort_u32_pairs_device, scal, syevd, syrk,
-    syrk_strided_batched, trsm, trsm_strided_batched, trsv,
+    DeviceScalar, DeviceVec, Diag, EigJob, GmresConfig, Ic0Preconditioner, IdentityPreconditioner,
+    Ilu0Preconditioner, IterativeConfig, JacobiPreconditioner, Ordering, Preconditioner, Side,
+    SparseCholesky, SparseLdlt, SvdJob, Transpose, Uplo, axpy, bicgstab_solve, bsr_spmv,
+    bsr_spmv_op, bsr_transpose, cgnr_solve, coo_to_csr_device, csr_geam, csr_gram,
+    csr_row_norms_sq, csr_scale_cols, csr_spgemm, csr_spmm, csr_spmv, csr_spmv_i64, csr_spmv_op,
+    csr_sptrsv, csr_transpose, gemm, gemm_strided_batched, gemv, geqrf, gesvd,
+    getrf_device_status, getrs, gmres_solve, iamax, inf_norm_into, minres_solve, nrm2_into, ormqr,
+    pcg_solve, potrf_device_status, potrf_strided_batched_device_status, potrf_uplo_device_status,
+    potrs, potrs_strided_batched, potrs_uplo, qr_solve_mat, radix_sort_u32_pairs_device, scal,
+    syevd, syrk, syrk_strided_batched, trsm, trsm_strided_batched, trsv,
 };
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
@@ -455,7 +455,7 @@ fn build_rect_jacobian<F: BenchFloat>(
     (rp, ci, vals)
 }
 
-fn build_coo_2d_dup<F: BenchFloat>(g: usize) -> (usize, Vec<u32>, Vec<u32>, Vec<F>) {
+fn build_coo_2d_dup<F: BenchFloat>(g: usize) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
     // 2D 5-point stencil emitted twice in shuffled order (tests GPU sort + duplicate coalescing).
     let n = g * g;
     let est = 10 * n;
@@ -469,13 +469,13 @@ fn build_coo_2d_dup<F: BenchFloat>(g: usize) -> (usize, Vec<u32>, Vec<u32>, Vec<
             let yy = if pass == 0 { y } else { g - 1 - y };
             for x in 0..g {
                 let xx = if pass == 0 { x } else { g - 1 - x };
-                let u = (yy * g + xx) as u32;
+                let u = (yy * g + xx) as i32;
                 rows.push(u);
                 cols.push(u);
                 vals.push(half_diag);
                 if yy > 0 {
                     rows.push(u);
-                    cols.push(u - g as u32);
+                    cols.push(u - g as i32);
                     vals.push(half_off);
                 }
                 if xx > 0 {
@@ -490,7 +490,7 @@ fn build_coo_2d_dup<F: BenchFloat>(g: usize) -> (usize, Vec<u32>, Vec<u32>, Vec<
                 }
                 if yy + 1 < g {
                     rows.push(u);
-                    cols.push(u + g as u32);
+                    cols.push(u + g as i32);
                     vals.push(half_off);
                 }
             }
@@ -1169,7 +1169,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let nnz_c = c0.nnz();
         let plan = CsrSpgemmPlan::analyze(client, &a, &a).unwrap();
         let mut c_plan = plan.compute(client, &a, &a).unwrap();
-        plan.compute_values(client, &a, &a, &mut c_plan).unwrap();
+        plan.update_values(client, &a, &a, &mut c_plan).unwrap();
         sync_device(client);
 
         let mut t_full = Vec::with_capacity(5);
@@ -1182,7 +1182,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let mut t_plan = Vec::with_capacity(5);
         for _ in 0..5 {
             let t0 = Instant::now();
-            plan.compute_values(client, &a, &a, &mut c_plan).unwrap();
+            plan.update_values(client, &a, &a, &mut c_plan).unwrap();
             sync_device(client);
             t_plan.push(t0.elapsed().as_secs_f64());
         }
@@ -1407,7 +1407,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let b_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 123))).collect();
         let b = DeviceVec::from_slice(client, &b_h);
         let mut x = DeviceVec::<R, F>::zeros(client, n);
-        let cfg = PcgConfig {
+        let cfg = IterativeConfig {
             max_iters: 500,
             rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
             atol: 0.0,
@@ -1440,7 +1440,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let b_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 456))).collect();
         let b = DeviceVec::from_slice(client, &b_h);
         let mut x = DeviceVec::<R, F>::zeros(client, n);
-        let cfg = PcgConfig {
+        let cfg = IterativeConfig {
             max_iters: 400,
             rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
             atol: 0.0,
@@ -1743,15 +1743,15 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| splitmix64(i as u64 + 777) as u32)
                 .collect();
             let vals_h: Vec<u32> = (0..n_pairs).map(|i| i as u32).collect();
-            let d_keys = client.create_from_slice(u32::as_bytes(&keys_h));
-            let d_vals = client.create_from_slice(u32::as_bytes(&vals_h));
-            let _ = radix_sort_u32_pairs_device(client, &d_keys, &d_vals, n_pairs, 32);
+            let d_keys = DeviceVec::from_slice(client, &keys_h);
+            let d_vals = DeviceVec::from_slice(client, &vals_h);
+            let _ = radix_sort_u32_pairs_device(client, &d_keys, &d_vals, 32).unwrap();
             sync_device(client);
 
             let mut times = Vec::with_capacity(5);
             for _ in 0..5 {
                 let t0 = Instant::now();
-                let _ = radix_sort_u32_pairs_device(client, &d_keys, &d_vals, n_pairs, 32);
+                let _ = radix_sort_u32_pairs_device(client, &d_keys, &d_vals, 32).unwrap();
                 sync_device(client);
                 times.push(t0.elapsed().as_secs_f64());
             }
@@ -1770,10 +1770,10 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
     for &g in &[1000usize, 1414] {
         let (n, rows_h, cols_h, vals_h) = build_coo_2d_dup::<F>(g);
         let nnz_coo = rows_h.len();
-        let d_rows = client.create_from_slice(u32::as_bytes(&rows_h));
-        let d_cols = client.create_from_slice(u32::as_bytes(&cols_h));
-        let d_vals = client.create_from_slice(F::as_bytes(&vals_h));
-        let csr0 = coo_to_csr_device::<R, F>(client, n, n, nnz_coo, &d_rows, &d_cols, &d_vals).unwrap();
+        let d_rows = DeviceVec::from_slice(client, &rows_h);
+        let d_cols = DeviceVec::from_slice(client, &cols_h);
+        let d_vals = DeviceVec::from_slice(client, &vals_h);
+        let csr0 = coo_to_csr_device::<R, F>(client, n, n, &d_rows, &d_cols, &d_vals).unwrap();
         let nnz_out = csr0.nnz();
         drop(csr0);
         sync_device(client);
@@ -1781,7 +1781,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let mut times = Vec::with_capacity(5);
         for _ in 0..5 {
             let t0 = Instant::now();
-            let csr = coo_to_csr_device::<R, F>(client, n, n, nnz_coo, &d_rows, &d_cols, &d_vals).unwrap();
+            let csr = coo_to_csr_device::<R, F>(client, n, n, &d_rows, &d_cols, &d_vals).unwrap();
             sync_device(client);
             times.push(t0.elapsed().as_secs_f64());
             drop(csr);
@@ -1847,7 +1847,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let (n, rp, ci, vals) = build_poisson_2d::<F>(2000, 0.1);
         let nnz = vals.len();
         let mut a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-        let plan = CsrTransposePlan::analyze(client, &a);
+        let plan = CsrTransposePlan::analyze(client, &a).unwrap();
         let mut a_t = plan.transpose(client, &a).unwrap();
         let _ = csr_transpose(client, &a).unwrap();
         let x_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 31))).collect();
@@ -2057,7 +2057,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             t_fac.push(t0.elapsed().as_secs_f64());
         }
 
-        let kcfg = KrylovConfig {
+        let kcfg = IterativeConfig {
             max_iters: 200,
             rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
             atol: 0.0,
@@ -2151,7 +2151,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let b = DeviceVec::from_slice(client, &b_h);
         let mut x = DeviceVec::<R, F>::zeros(client, ncols);
         let id = IdentityPreconditioner;
-        let cfg = KrylovConfig {
+        let cfg = IterativeConfig {
             max_iters: 100,
             rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
             atol: 0.0,
@@ -2184,7 +2184,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let b = DeviceVec::from_slice(client, &b_h);
         let mut x = DeviceVec::<R, F>::zeros(client, n);
         let id = IdentityPreconditioner;
-        let cfg = KrylovConfig {
+        let cfg = IterativeConfig {
             max_iters: 200,
             rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
             atol: 0.0,

@@ -7,10 +7,10 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 ## Current Status: Tier 1, Tier 2, Tier 3, Tier 4 & Tier 5 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
-- **Device-resident containers**: `DeviceVec<R, F>`, `DeviceScalar<R, F>`, and validated 0-based `CsrMatrix<R, F>`.
-- **BLAS Level-1**: `scal`, `scal_device`, `axpy`, `axpy_device`, multi-stage parallel GPU tree reductions (`dot`, `dot_into`, `inf_norm`, `inf_norm_into`, `iamax`), and fused PCG update kernels (`compute_alpha`, `compute_beta`, `pcg_update_x_r`, `pcg_update_p`).
+- **Ergonomic context & device containers**: `GpuContext<R>` (`Backend`, `Scalar`, `prelude::*`), `DeviceVec<R, T>`, `DeviceScalar<R, F>`, and validated 0-based `CsrMatrix<R, F>`.
+- **BLAS Level-1**: `scal`, `scal_device`, `axpy`, `axpy_device`, multi-stage parallel GPU tree reductions (`dot`, `dot_into`, `inf_norm`, `inf_norm_into`, `iamax`), and low-level fused PCG update kernels (`low_level::{compute_alpha, compute_beta, pcg_update_x_r, pcg_update_p}`).
 - **Deterministic CSR SpMV**: `csr_spmv` (`y <- alpha * A * x + beta * y`) with fixed-order per-row accumulation for bit-reproducible outputs and BLAS-compliant `beta == 0` overwrite semantics.
-- **Preconditioned Conjugate Gradient**: `pcg_solve` with `LinearOperator` / `Preconditioner` traits, `IdentityPreconditioner`, and GPU-constructed `JacobiPreconditioner`. Inner iterations execute entirely on device with zero allocations and zero host-device synchronizations between periodic `check_interval` residual checks.
+- **Preconditioned Conjugate Gradient**: `pcg_solve` with object-safe `LinearOperator` / `Preconditioner` traits, unified `IterativeConfig` / `#[must_use] SolveReport`, `IdentityPreconditioner`, and GPU-constructed `JacobiPreconditioner`. Inner iterations execute entirely on device with zero allocations and zero host-device synchronizations between periodic `check_interval` residual checks.
 
 ### Tier 2 — Dense Direct Solvers (`cuSOLVER Dense` + `cuBLAS L2/L3`)
 - **Column-major dense container**: `DenseMatrix<R, F>` with explicit leading dimension `ld`, `LinearOperator` integration, and BLAS enums (`Transpose`, `Uplo`, `Diag`, `Side`).
@@ -21,23 +21,23 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 ### Tier 3 — Sparse Direct SPD Cholesky (`cuDSS` / `cuSOLVER Sparse` + `CUB` Radix Sort)
 - **Portable GPU Radix Sort & Deterministic COO-to-CSR**: Pure-`u32` 4-bit LSD radix sort (`radix_sort_u32_pairs`, `radix_sort_u32_pairs_device`) with recursive Blelloch scan (2 KB SMEM, zero atomics, ~2.0 B keys/s on CUDA and ~1.8 B keys/s on Vulkan/WGSL) powering deterministic duplicate-merging GPU COO-to-CSR assembly (`coo_to_csr`, `coo_to_csr_device`).
-- **Level-Scheduled GPU CSR SpTRSV**: `CsrTriangularAnalysis` + `csr_sptrsv` for `Lower`/`Upper`, `NonUnit`/`Unit` triangular solves with zero atomics.
+- **Level-Scheduled GPU CSR SpTRSV**: `CsrTriangularAnalysis` (`analyze` / `analyze_csr`) + `csr_sptrsv` for `Lower`/`Upper`, `NonUnit`/`Unit` triangular solves with zero atomics and pattern-mismatch validation.
 - **CPU Symbolic Analysis & AMD Ordering**: Quotient-graph Approximate Minimum Degree (`Ordering::Amd`), `Ordering::Natural`, and `Ordering::Custom`, Liu elimination tree, post-ordering, Gilbert–Ng–Peyton exact column counts, relaxed supernode amalgamation (`SupernodeConfig`), static contribution-block liveness workspace packing, conflict-free child-rank extend-add batches, and deterministic forward-solve gather tables (`SymbolicCholesky`).
-- **GPU Supernodal / Multifrontal Sparse Cholesky**: `SparseCholesky<R, F>` (`analyze`, `factorize`, `factorize_device_status`, `solve`, `solve_mat`) with **zero GPU workspace allocations**, **zero float atomics**, and **zero host sync** during numeric refactorization and solve — combining batched shared-memory small-supernode kernels with Tier 2 BLAS-3 large-front updates.
+- **GPU Supernodal / Multifrontal Sparse Cholesky**: `SparseCholesky<R, F>` (`analyze_csr`, `analyze`, `factorize`, `factorize_device_status`, `solve`, `solve_mat`) with **zero GPU workspace allocations**, **zero float atomics**, and **zero host sync** during numeric refactorization and solve — combining batched shared-memory small-supernode kernels with Tier 2 BLAS-3 large-front updates.
 
 ### Tier 4 — Ceres & Iterative Completeness (`cuSPARSE` / `cuBLAS Batched` / Krylov / Mixed-Precision)
 - **GPU CSR Transpose, Transpose SpMV & SpMM**: Deterministic `csr_transpose`, reusable `CsrTransposePlan` (`update_values` in a single coalesced launch), `csr_spmv_op`, and 4-column register-tiled `csr_spmm` (**3.1×–5.8× faster than `cusparseSpMM` in `f64`**, **>1.1 TFLOP/s in `f32`**).
 - **Strided-Batched Dense BLAS & LAPACK**: `BatchedDenseMatrix<R, F>`, `gemm_strided_batched`, `syrk_strided_batched`, `potrf_strided_batched` / `potrf_strided_batched_device_status`, `trsm_strided_batched`, `potrs_strided_batched`, and `potrs_vec_strided_batched` (zero-barrier tiny kernels + bank-conflict-free cooperative SMEM kernels up to `32×32`, beating `cuBLAS`/`cuSOLVER` by **1.2×–6.0×**).
 - **GPU Sparse & Block Preconditioners**: Precomputed zero-branch wavefront `Ic0Preconditioner` and `Ilu0Preconditioner` with reciprocal-diagonal division-free SpTRSV and async `refactorize_unchecked` (beating `cusparseCsric02`/`cusparseCsrilu02` + `cusparseSpSV` across both `f64` and `f32`), plus `BlockJacobiPreconditioner`.
-- **General, Rectangular & Indefinite Krylov Solvers**: Damped normal-equations `cgnr_solve` (`RectangularOperator` + `CsrTransposePair`), right-preconditioned `bicgstab_solve` and restarted `gmres_solve`, and symmetric indefinite `minres_solve`.
+- **General, Rectangular & Indefinite Krylov Solvers**: Damped normal-equations `cgnr_solve` (`RectangularOperator` + `CsrTransposePair`), right-preconditioned `bicgstab_solve` and restarted `gmres_solve`, and symmetric indefinite `minres_solve` — all sharing `IterativeConfig` and `SolveReport`.
 - **Mixed-Precision Iterative Refinement & LM Helpers**: `mixed_precision_dense_cholesky_solve` (**2.3×–3.5× speedup** over pure `f64` to `~1e-13` residual), `mixed_precision_sparse_cholesky_solve` (**1.3×–1.7× speedup**), plus `axpby`, `nrm2`, `cast_vec`, `cast_dense`, `csr_cast_values`, `dense_add_diagonal`, `csr_add_diagonal`, `csr_scale_cols`, and `csr_row_norms_sq`.
 
 ### Tier 5 — Full Library Completeness (`cuSPARSE BSR/SpGEMM/64I` + `cuSOLVER LU/Eig/SVD` + `cuDSS Indefinite LDL^T`)
 - **Upper Cholesky & Triangular CSR Ingestion**: `potrf_uplo`, `potrf_uplo_device_status`, `potrs_uplo`, `potrs_vec_uplo` supporting both `Uplo::Lower` and `Uplo::Upper` (**1.3×–4.4× faster than `cuSOLVER` in `f64`**), plus `CsrMatrix::from_symmetric_triangle`.
 - **64-bit Index CSR & Block-Sparse Row (`BSR`)**: `CsrMatrix64<R, F>` + `csr_spmv_i64` (2-limb portable `u32` indexing compatible with WebGPU/WGSL), and `BsrMatrix<R, F>` (`from_host`, `from_csr`, `to_csr`) with specialized `bsr_spmv`, `bsr_spmv_op`, and `bsr_transpose` (**up to 1.07 TB/s in `f64`**).
 - **Sparse Matrix Algebra (`GeAM`, `SpGEMM`, `Gram`)**: GPU `csr_geam` / `CsrGeamPlan`, two-phase hash-based GPU `csr_spgemm` / `CsrSpgemmPlan` (**2.0×–3.2× faster than `cusparseSpGEMM`**), and normal-equations `csr_gram` ($J^T J$).
-- **Multilevel Nested Dissection Ordering**: Pure-Rust multilevel heavy-edge coarsening, greedy/BFS bisection with FM vertex-separator refinement, and AMD leaf ordering (`Ordering::NestedDissection`, `nested_dissection_order`) cutting 3D `24³` Cholesky fill by **12.7%** and `f64` factorization time by **1.45×–1.63×**.
-- **Sparse Symmetric Indefinite $L D L^T$ (`SparseLdlt`)**: GPU multifrontal supernodal solver with zero-sync blocked Bunch–Kaufman $1{\times}1$/$2{\times}2$ pivoting (`BK_PANEL_NB = 32`), BLAS-3 trailing updates, SMEM-resident small-supernode solves, exact inertia tracking (`Inertia`, `LdltInertiaStatus`), and multi-RHS solves.
+- **Multilevel Nested Dissection Ordering**: Pure-Rust multilevel heavy-edge coarsening, greedy/BFS bisection with FM vertex-separator refinement, and AMD leaf ordering (`Ordering::NestedDissection`) cutting 3D `24³` Cholesky fill by **12.7%** and `f64` factorization time by **1.45×–1.63×**.
+- **Sparse Symmetric Indefinite $L D L^T$ (`SparseLdlt`)**: GPU multifrontal supernodal solver (`analyze_csr`, `analyze`, `factorize`, `factorize_device_status`, `solve`, `solve_mat`, `solve_mat_in_place`) with zero-sync blocked Bunch–Kaufman $1{\times}1$/$2{\times}2$ pivoting (`BK_PANEL_NB = 32`), BLAS-3 trailing updates, SMEM-resident small-supernode solves, exact inertia tracking (`Inertia`, `LdltInertiaStatus`), and multi-RHS solves.
 - **Dense LU with Partial Pivoting**: Two-level blocked `getrf` / `getrf_device_status` (`NB = 128`, `IB = 16`) with warp-level pivot argmax, deferred left swaps, `getrs` / `getrs_vec` (**2.9×–3.8× faster than `cuSOLVER` in `f64`**), `lu_solve`, and `lu_solve_mat`.
 - **Dense Symmetric Eigensolver & Thin SVD**: Blocked GPU Householder tridiagonalization (`sytrd`) + persistent-pool bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with GPU-resident root assembly and compact-WY back-transformation (`syevd`), plus blocked GPU bidiagonalization (`gebrd`) + Chan's R-SVD (`gesvd`, **1.17×–1.72× faster than `cuSOLVER` in `f64`**).
 
@@ -47,8 +47,8 @@ See [ROADMAP.md](ROADMAP.md) for full architectural details across all five tier
 
 | Feature | Description |
 | --- | --- |
-| `cuda` | Enables the CubeCL CUDA backend (`cubecl::cuda::CudaRuntime`). |
-| `wgpu` | Enables the CubeCL WGPU backend (`cubecl::wgpu::WgpuRuntime`) using WGSL/Vulkan/Metal. |
+| `cuda` | Enables the CubeCL CUDA backend (`GpuContext::cuda`, `CudaRuntime`). |
+| `wgpu` | Enables the CubeCL WGPU backend (`GpuContext::wgpu`, `WgpuRuntime`) using WGSL/Vulkan/Metal. |
 | `wgpu-spirv` | Enables Vulkan SPIR-V code generation via WGPU (`cubecl/wgpu-spirv`). |
 
 No backend feature is enabled by default so downstream crates choose their target runtime explicitly.
@@ -60,7 +60,7 @@ No backend feature is enabled by default so downstream crates choose their targe
 
 ## Quickstart
 
-Add `libresparse` to your `Cargo.toml` with your desired backend feature:
+Add `libresparse` to your `Cargo.toml` with your desired backend feature (no direct `cubecl` dependency required):
 
 ```toml
 [dependencies]
@@ -70,34 +70,26 @@ libresparse = { git = "https://github.com/greenbrettmichael/libresparse", featur
 ### Sparse SPD solve with Jacobi-PCG (Tier 1)
 
 ```rust
-use cubecl::cuda::{CudaDevice, CudaRuntime};
-use cubecl::prelude::*;
-use libresparse::{CsrMatrix, DeviceVec, JacobiPreconditioner, PcgConfig, pcg_solve};
+use libresparse::prelude::*;
+use libresparse::{IterativeConfig, JacobiPreconditioner, pcg_solve};
 
 fn main() -> libresparse::Result<()> {
-    let client = CudaRuntime::client(&CudaDevice::default());
+    let ctx = GpuContext::cuda(0); // or GpuContext::wgpu()
 
-    let row_ptr = [0i32, 2, 5, 7];
-    let col_ind = [0i32, 1, 0, 1, 2, 1, 2];
-    let values = [2.0f64, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0];
-
-    let a = CsrMatrix::<CudaRuntime, f64>::from_host(
-        &client, 3, 3, &row_ptr, &col_ind, &values,
+    let a = ctx.csr_from_host(
+        3, 3,
+        &[0, 2, 5, 7],
+        &[0, 1, 0, 1, 2, 1, 2],
+        &[2.0f64, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0],
     )?;
-    let b = DeviceVec::<CudaRuntime, f64>::from_slice(&client, &[1.0, 0.0, 1.0]);
-    let mut x = DeviceVec::<CudaRuntime, f64>::zeros(&client, 3);
+    let b = ctx.vec_from_slice(&[1.0f64, 0.0, 1.0]);
+    let mut x = ctx.zeros::<f64>(3);
 
-    let precond = JacobiPreconditioner::from_csr(&client, &a)?;
-    let config = PcgConfig {
-        max_iters: 100,
-        rtol: 1e-10,
-        atol: 0.0,
-        check_interval: 5,
-    };
+    let precond = JacobiPreconditioner::from_csr(&ctx, &a)?;
+    let cfg = IterativeConfig { max_iters: 100, rtol: 1e-10, ..Default::default() };
 
-    let report = pcg_solve(&client, &a, &precond, &b, &mut x, &config)?;
-    assert!(report.converged);
-    println!("x = {:?}", x.to_vec(&client)?); // [1.0, 1.0, 1.0]
+    pcg_solve(&ctx, &a, &precond, &b, &mut x, &cfg)?.into_result()?;
+    println!("x = {:?}", x.to_vec(&ctx)?); // [1.0, 1.0, 1.0]
     Ok(())
 }
 ```
@@ -105,28 +97,23 @@ fn main() -> libresparse::Result<()> {
 ### Dense SPD Cholesky & Least-Squares QR (Tier 2)
 
 ```rust
-use cubecl::cuda::{CudaDevice, CudaRuntime};
-use cubecl::prelude::*;
-use libresparse::{DenseMatrix, DeviceVec, potrf, potrs_vec, qr_solve};
+use libresparse::prelude::*;
+use libresparse::{potrf, potrs_vec, qr_solve};
 
 fn main() -> libresparse::Result<()> {
-    let client = CudaRuntime::client(&CudaDevice::default());
+    let ctx = GpuContext::cuda(0);
 
     // Dense SPD Cholesky solve: A * x = b
-    let mut a = DenseMatrix::<CudaRuntime, f64>::from_row_major(
-        &client, 2, 2, &[4.0, 2.0, 2.0, 3.0],
-    )?;
-    let mut b = DeviceVec::<CudaRuntime, f64>::from_slice(&client, &[10.0, 8.0]);
-    potrf(&client, &mut a)?;          // A <- L (lower Cholesky factor)
-    potrs_vec(&client, &a, &mut b)?;  // b <- A^{-1} b = [1.75, 1.5]
+    let mut a = ctx.dense_from_row_major(2, 2, &[4.0f64, 2.0, 2.0, 3.0])?;
+    let mut b = ctx.vec_from_slice(&[10.0f64, 8.0]);
+    potrf(&ctx, &mut a)?;          // A <- L (lower Cholesky factor)
+    potrs_vec(&ctx, &a, &mut b)?;  // b <- A^{-1} b = [1.75, 1.5]
 
     // Overdetermined linear least squares: min_x ||J x - r||_2
-    let mut j = DenseMatrix::<CudaRuntime, f64>::from_row_major(
-        &client, 3, 2, &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-    )?;
-    let r = DeviceVec::<CudaRuntime, f64>::from_slice(&client, &[1.0, 2.0, 2.0]);
-    let x = qr_solve(&client, &mut j, &r)?;
-    println!("chol = {:?}, qr = {:?}", b.to_vec(&client)?, x.to_vec(&client)?);
+    let mut j = ctx.dense_from_row_major(3, 2, &[1.0f64, 0.0, 0.0, 1.0, 1.0, 1.0])?;
+    let r = ctx.vec_from_slice(&[1.0f64, 2.0, 2.0]);
+    let x = qr_solve(&ctx, &mut j, &r)?;
+    println!("chol = {:?}, qr = {:?}", b.to_vec(&ctx)?, x.to_vec(&ctx)?);
     Ok(())
 }
 ```
@@ -134,30 +121,28 @@ fn main() -> libresparse::Result<()> {
 ### Sparse Direct SPD Cholesky & GPU COO-to-CSR (Tier 3)
 
 ```rust
-use cubecl::cuda::{CudaDevice, CudaRuntime};
-use cubecl::prelude::*;
-use libresparse::{DeviceVec, Ordering, SparseCholesky, coo_to_csr};
+use libresparse::prelude::*;
+use libresparse::{Ordering, SparseCholesky};
 
 fn main() -> libresparse::Result<()> {
-    let client = CudaRuntime::client(&CudaDevice::default());
+    let ctx = GpuContext::cuda(0);
 
     // Assemble a symmetric 3x3 tridiagonal SPD matrix on GPU from unsorted COO triplets.
-    let rows = [0, 0, 1, 1, 1, 2, 2];
-    let cols = [0, 1, 0, 1, 2, 1, 2];
-    let vals = [2.0f64, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0];
-    let a = coo_to_csr(&client, 3, 3, &rows, &cols, &vals)?;
-    let (row_ptr, col_ind, _) = a.to_host(&client)?;
+    let a = ctx.csr_from_coo(
+        3, 3,
+        &[0, 0, 1, 1, 1, 2, 2],
+        &[0, 1, 0, 1, 2, 1, 2],
+        &[2.0f64, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0],
+    )?;
 
     // Symbolic analysis once per sparsity pattern, numeric factorization repeatable with zero allocs.
-    let mut solver = SparseCholesky::<CudaRuntime, f64>::analyze(
-        &client, 3, &row_ptr, &col_ind, Ordering::Amd,
-    )?;
-    solver.factorize(&client, &a)?;
+    let mut solver = SparseCholesky::analyze_csr(&ctx, &a, Ordering::Amd)?;
+    solver.factorize(&ctx, &a)?;
 
-    let b = DeviceVec::<CudaRuntime, f64>::from_slice(&client, &[1.0, 0.0, 1.0]);
-    let mut x = DeviceVec::<CudaRuntime, f64>::zeros(&client, 3);
-    solver.solve(&client, &b, &mut x)?;
-    println!("x = {:?}", x.to_vec(&client)?); // [1.0, 1.0, 1.0]
+    let b = ctx.vec_from_slice(&[1.0f64, 0.0, 1.0]);
+    let mut x = ctx.zeros::<f64>(3);
+    solver.solve(&ctx, &b, &mut x)?;
+    println!("x = {:?}", x.to_vec(&ctx)?); // [1.0, 1.0, 1.0]
     Ok(())
 }
 ```

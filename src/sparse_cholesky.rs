@@ -32,10 +32,12 @@ use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv_submatrix;
 use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
 use crate::cholesky::{CholeskyStatus, POTRF_BLOCK_SIZE, potrf_cta_impl, potrf_submatrix};
-use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo};
+use crate::dense::{DenseMatrix, RawBuf};
+use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
+use crate::ordering::Ordering;
 use crate::stream::StreamPool;
-use crate::symbolic::{Ordering, SupernodeConfig, SymbolicCholesky};
+use crate::symbolic::{SupernodeConfig, SymbolicCholesky};
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
 /// Maximum supernode width handled by the fused shared-memory panel kernel (`32 * 33 * 8 = 8.4 KB`).
@@ -1694,6 +1696,7 @@ struct DeviceLevelSchedule {
 /// with zero workspace allocations or host synchronization) and triangular solves.
 pub struct SparseCholesky<R: Runtime, F: Float + CubeElement> {
     symbolic: SymbolicCholesky,
+    expected_pattern_id: Option<u64>,
     // Static device metadata
     snode_meta: Handle,
     snode_rows: Handle,
@@ -1738,6 +1741,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ) -> Result<Self> {
         let symbolic = SymbolicCholesky::analyze_with_config(n, row_ptr, col_ind, ordering, config)?;
         Ok(Self::from_symbolic(client, symbolic))
+    }
+
+    /// Run symbolic analysis directly from a device-resident [`CsrMatrix`] (reading only its
+    /// integer sparsity pattern `row_ptr` and `col_ind`, not its numeric values) and bind this
+    /// solver to `a`'s sparsity pattern identity.
+    ///
+    /// Supports mixed-precision patterns (`Src` may differ from `F`, e.g., analyzing an `f64`
+    /// matrix for an `f32` Cholesky factor).
+    pub fn analyze_csr<Src: Float + CubeElement>(
+        client: &ComputeClient<R>,
+        a: &CsrMatrix<R, Src>,
+        ordering: Ordering,
+    ) -> Result<Self> {
+        Self::analyze_csr_with_config(client, a, ordering, SupernodeConfig::default())
+    }
+
+    /// Same as [`Self::analyze_csr`] with an explicit [`SupernodeConfig`].
+    pub fn analyze_csr_with_config<Src: Float + CubeElement>(
+        client: &ComputeClient<R>,
+        a: &CsrMatrix<R, Src>,
+        ordering: Ordering,
+        config: SupernodeConfig,
+    ) -> Result<Self> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "SparseCholesky::analyze_csr (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
+        let mut solver =
+            Self::analyze_with_config(client, a.nrows(), &row_ptr, &col_ind, ordering, config)?;
+        solver.expected_pattern_id = Some(a.pattern_id());
+        Ok(solver)
     }
 
     /// Construct a GPU solver from a precomputed [`SymbolicCholesky`] plan.
@@ -2071,6 +2109,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         Self {
             symbolic,
+            expected_pattern_id: None,
             snode_meta,
             snode_rows,
             child_rel_maps,
@@ -2102,17 +2141,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         self.symbolic.dim()
     }
 
+    /// Returns `true` if numeric factors are currently populated and valid for [`Self::solve`].
+    #[inline]
+    pub fn is_factorized(&self) -> bool {
+        self.factorized
+    }
+
     /// Numeric sparse Cholesky factorization ($P A P^T = L L^T$) with **zero host synchronization**
     /// and **zero workspace allocations**.
     ///
-    /// Returns a reference to the device-resident [`CholeskyStatus`]; call
+    /// Returns an owned handle to the device-resident [`CholeskyStatus`]; call
     /// [`CholeskyStatus::check`] (or use [`SparseCholesky::factorize`]) to verify positive
     /// definiteness on the host.
     pub fn factorize_device_status(
         &mut self,
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
-    ) -> Result<&CholeskyStatus<R>> {
+    ) -> Result<CholeskyStatus<R>> {
         let n = self.symbolic.dim();
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2128,6 +2173,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 actual: a.nnz(),
             });
         }
+        if let Some(expected) = self.expected_pattern_id
+            && a.pattern_id() != expected
+        {
+            return Err(LibreSparseError::InvalidCsr(
+                "SparseCholesky::factorize: matrix sparsity pattern does not match the matrix passed to analyze_csr; update values via update_values() or re-run analyze_csr()"
+                    .into(),
+            ));
+        }
 
         // Reset device status to 0.
         unsafe {
@@ -2141,7 +2194,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         if n == 0 {
             self.factorized = true;
-            return Ok(&self.status);
+            return Ok(CholeskyStatus::from_handle(self.status.handle().clone()));
         }
 
         let l_len = self.symbolic.l_total_elems.max(1);
@@ -2603,19 +2656,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         }
 
         self.factorized = true;
-        Ok(&self.status)
+        Ok(CholeskyStatus::from_handle(self.status.handle().clone()))
     }
 
     /// Numeric sparse Cholesky factorization ($P A P^T = L L^T$) with host-side SPD check.
     ///
-    /// Returns [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot is encountered.
+    /// Returns [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot is encountered
+    /// (leaving the solver unfactorized so subsequent `solve()` calls return
+    /// [`LibreSparseError::NotFactorized`]).
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
     ) -> Result<()> {
-        self.factorize_device_status(client, a)?;
-        self.status.check(client)
+        self.factorized = false;
+        let status = self.factorize_device_status(client, a)?;
+        if let Err(err) = status.check(client) {
+            self.factorized = false;
+            return Err(err);
+        }
+        self.factorized = true;
+        Ok(())
     }
 
     /// Internal unified triangular solve on `nrhs` column-major right-hand sides.
@@ -2956,9 +3017,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         x: &mut DeviceVec<R, F>,
     ) -> Result<()> {
         if !self.factorized {
-            return Err(LibreSparseError::InvalidConfig(
-                "SparseCholesky::solve called before factorize".to_string(),
-            ));
+            return Err(LibreSparseError::NotFactorized("SparseCholesky"));
         }
         let n = self.symbolic.dim();
         if b.len() != n {
@@ -3026,9 +3085,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         x: &mut DenseMatrix<R, F>,
     ) -> Result<()> {
         if !self.factorized {
-            return Err(LibreSparseError::InvalidConfig(
-                "SparseCholesky::solve_mat called before factorize".to_string(),
-            ));
+            return Err(LibreSparseError::NotFactorized("SparseCholesky"));
         }
         let n = self.symbolic.dim();
         if b.nrows() != n {

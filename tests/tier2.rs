@@ -9,7 +9,7 @@
 
 use cubecl::prelude::*;
 use libresparse::{
-    DenseMatrix, DeviceVec, Diag, IdentityPreconditioner, LibreSparseError, PcgConfig, Side,
+    DenseMatrix, DeviceVec, Diag, IdentityPreconditioner, IterativeConfig, LibreSparseError, Side,
     Transpose, Uplo, gemm, gemv, geqrf, ormqr, ormqr_vec, pcg_solve, potrf, potrf_device_status,
     potrs, potrs_vec, qr_solve, qr_solve_mat, syrk, trsm, trsv,
 };
@@ -270,7 +270,7 @@ fn test_dense_container<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let bf: Vec<F> = b64.iter().map(|&v| F::from_f64_lossy(v)).collect();
     let b_dev = DeviceVec::from_slice(client, &bf);
     let mut x_dev = DeviceVec::zeros(client, n_spd);
-    let cfg = PcgConfig {
+    let cfg = IterativeConfig {
         max_iters: 200,
         rtol: if F::is_f64() { 1e-11 } else { 1e-5 },
         atol: 0.0,

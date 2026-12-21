@@ -18,7 +18,22 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::symbolic::amd_order_halo;
+const NONE: usize = usize::MAX;
+
+/// Fill-reducing permutation strategy for sparse direct symbolic analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ordering {
+    /// Identity permutation ($P = I$).
+    Natural,
+    /// Approximate Minimum Degree (AMD) fill-reducing ordering (Amestoy, Davis, Duff).
+    Amd,
+    /// Pure-Rust Multilevel Nested Dissection ordering (Heavy-Edge coarsening + FM refinement +
+    /// exact König vertex separator + AMD leaves), minimizing fill on 3D meshes and large graphs.
+    NestedDissection,
+    /// User-supplied permutation `perm` of `0..n` where ordered index `i` maps to original index
+    /// `perm[i]` (e.g., from external METIS / nested dissection / RCM).
+    Custom(Vec<usize>),
+}
 
 const ND_LEAF_THRESHOLD: usize = 128;
 const COARSE_STOP_SIZE: usize = 60;
@@ -1110,7 +1125,7 @@ fn nd_order_recursive(
 /// Halo-aware AMD leaf ordering).
 ///
 /// `adj` must be a symmetric undirected adjacency list without self-loops (the same format
-/// accepted by [`crate::symbolic::amd_order`]).
+/// accepted by [`amd_order`]).
 pub fn nested_dissection_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     if n == 0 {
         return Vec::new();
@@ -1120,5 +1135,324 @@ pub fn nested_dissection_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     let mut scratch_map = vec![usize::MAX; n];
     let mut perm = Vec::with_capacity(n);
     nd_order_recursive(adj, &all_nodes, &mut eliminated, &mut scratch_map, &mut perm);
+    perm
+}
+
+// ============================================================================
+// Approximate Minimum Degree (AMD) — Amestoy, Davis, Duff (1996/2004)
+// ============================================================================
+
+/// Compute an Approximate Minimum Degree (AMD) fill-reducing ordering for an undirected graph
+/// `adj` on `n` vertices.
+pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
+    amd_order_halo(n, n, adj)
+}
+
+/// Halo-aware Approximate Minimum Degree (HAMD / CAMD) ordering.
+///
+/// Orders vertices `0..n_active` while treating vertices `n_active..total_n` as fixed, uneliminated
+/// external halo vertices (e.g., ancestor separator nodes in Nested Dissection). Halo vertices
+/// contribute exact external degree and fill-in tracking without ever being eliminated themselves.
+pub(crate) fn amd_order_halo(n_active: usize, total_n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
+    if n_active <= 1 {
+        return (0..n_active).collect();
+    }
+    if n_active == 2 && total_n == 2 {
+        return vec![0, 1];
+    }
+    let n = total_n;
+    let num_halo = total_n - n_active;
+
+    let dense_thresh = if n_active <= 256 {
+        usize::MAX
+    } else {
+        ((10.0 * (n_active as f64).sqrt()) as usize)
+            .max(16)
+            .min(n_active)
+    };
+
+    let mut nv = vec![1usize; n];
+    let mut deg = vec![0usize; n];
+    let mut var_vars: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut var_elems: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut elem_vars: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut elem_alive = vec![false; n];
+    let mut is_eliminated = vec![false; n];
+
+    let mut absorbed_into = vec![NONE; n];
+    let mut absorbed_members: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    let mut head = vec![NONE; n + 1];
+    let mut next = vec![NONE; n];
+    let mut prev = vec![NONE; n];
+
+    let bucket_insert = |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
+        let d = d.min(n);
+        let h = head[d];
+        next[v] = h;
+        prev[v] = NONE;
+        if h != NONE {
+            prev[h] = v;
+        }
+        head[d] = v;
+    };
+
+    let bucket_remove = |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
+        let d = d.min(n);
+        let p = prev[v];
+        let nx = next[v];
+        if p != NONE {
+            next[p] = nx;
+        } else {
+            head[d] = nx;
+        }
+        if nx != NONE {
+            prev[nx] = p;
+        }
+        next[v] = NONE;
+        prev[v] = NONE;
+    };
+
+    let mut dense_nodes = Vec::new();
+    let mut is_dense = vec![false; n];
+    for i in 0..n_active {
+        if adj[i].len() >= dense_thresh {
+            is_dense[i] = true;
+            dense_nodes.push(i);
+        }
+    }
+
+    let mut remaining = 0usize;
+    let mut min_deg = n;
+    for i in 0..n_active {
+        if is_dense[i] {
+            var_vars.push(Vec::new());
+            is_eliminated[i] = true;
+            nv[i] = 0;
+        } else {
+            let nbrs: Vec<usize> = adj[i].iter().copied().filter(|&v| !is_dense[v]).collect();
+            let d = nbrs.len();
+            deg[i] = d;
+            var_vars.push(nbrs);
+            bucket_insert(i, d, &mut head, &mut next, &mut prev);
+            min_deg = min_deg.min(d);
+            remaining += 1;
+        }
+    }
+    for _ in n_active..n {
+        var_vars.push(Vec::new());
+    }
+
+    let mut perm = Vec::with_capacity(n_active);
+    let mut w = vec![0usize; n];
+    let mut w_mark = vec![0usize; n];
+    let mut mark_stamp = 1usize;
+    let mut in_pivot_elem = vec![0usize; n];
+    let mut pivot_stamp = 1usize;
+    let mut elem_size = vec![0usize; n];
+
+    let mut nel = 0usize;
+    let total_non_dense = remaining;
+
+    while nel < total_non_dense {
+        while min_deg <= n && head[min_deg] == NONE {
+            min_deg += 1;
+        }
+        if min_deg > n {
+            break;
+        }
+        let p = head[min_deg];
+        bucket_remove(p, deg[p], &mut head, &mut next, &mut prev);
+
+        let mut stack = vec![p];
+        while let Some(u) = stack.pop() {
+            perm.push(u);
+            nel += 1;
+            for &m in absorbed_members[u].iter().rev() {
+                stack.push(m);
+            }
+        }
+        is_eliminated[p] = true;
+
+        pivot_stamp += 1;
+        let pstamp = pivot_stamp;
+        in_pivot_elem[p] = pstamp;
+
+        let mut lp = Vec::<usize>::new();
+        let mut lp_size = 0usize;
+        let mut lp_has_active = false;
+
+        for &v in &var_vars[p] {
+            if !is_eliminated[v] && nv[v] > 0 && in_pivot_elem[v] != pstamp {
+                in_pivot_elem[v] = pstamp;
+                lp.push(v);
+                lp_size += nv[v];
+                if v < n_active {
+                    lp_has_active = true;
+                }
+            }
+        }
+        let p_elems = core::mem::take(&mut var_elems[p]);
+        for &e in &p_elems {
+            if !elem_alive[e] {
+                continue;
+            }
+            elem_alive[e] = false;
+            for &v in &elem_vars[e] {
+                if !is_eliminated[v] && nv[v] > 0 && in_pivot_elem[v] != pstamp {
+                    in_pivot_elem[v] = pstamp;
+                    lp.push(v);
+                    lp_size += nv[v];
+                    if v < n_active {
+                        lp_has_active = true;
+                    }
+                }
+            }
+            elem_vars[e].clear();
+        }
+        var_vars[p].clear();
+
+        if lp.is_empty() || !lp_has_active {
+            continue;
+        }
+
+        elem_alive[p] = true;
+        elem_size[p] = lp_size;
+
+        mark_stamp += 1;
+        let mstamp = mark_stamp;
+        for &i in &lp {
+            let nvi = nv[i];
+            var_elems[i].retain(|&e| elem_alive[e]);
+            for &e in &var_elems[i] {
+                if w_mark[e] != mstamp {
+                    w_mark[e] = mstamp;
+                    w[e] = elem_size[e];
+                }
+                w[e] = w[e].saturating_sub(nvi);
+            }
+        }
+
+        let mut hash_buckets: HashMap<usize, Vec<usize>> = HashMap::with_capacity(lp.len());
+        let rem_total = (total_non_dense - nel) + num_halo;
+
+        for &i in &lp {
+            if i >= n_active {
+                var_elems[i].retain(|&e| {
+                    if !elem_alive[e] {
+                        return false;
+                    }
+                    if w_mark[e] == mstamp && w[e] == 0 {
+                        elem_alive[e] = false;
+                        elem_vars[e].clear();
+                        return false;
+                    }
+                    true
+                });
+                var_elems[i].push(p);
+                continue;
+            }
+
+            bucket_remove(i, deg[i], &mut head, &mut next, &mut prev);
+
+            let mut ext_var_deg = 0usize;
+            var_vars[i].retain(|&v| {
+                if !is_eliminated[v] && nv[v] > 0 && in_pivot_elem[v] != pstamp {
+                    ext_var_deg += nv[v];
+                    true
+                } else {
+                    false
+                }
+            });
+
+            let mut ext_elem_deg = 0usize;
+            var_elems[i].retain(|&e| {
+                if !elem_alive[e] {
+                    return false;
+                }
+                if w_mark[e] == mstamp && w[e] == 0 {
+                    elem_alive[e] = false;
+                    elem_vars[e].clear();
+                    return false;
+                }
+                ext_elem_deg += if w_mark[e] == mstamp {
+                    w[e]
+                } else {
+                    elem_size[e]
+                };
+                true
+            });
+            var_elems[i].push(p);
+
+            let d_new = if var_elems[i].len() == 1 && var_vars[i].is_empty() {
+                lp_size - nv[i]
+            } else {
+                let d1 = deg[i] + lp_size - nv[i];
+                let d2 = ext_var_deg + ext_elem_deg + lp_size - nv[i];
+                d1.min(d2).min(rem_total.saturating_sub(nv[i]))
+            };
+            deg[i] = d_new;
+
+            let mut h = var_vars[i].len().wrapping_mul(31)
+                ^ var_elems[i].len().wrapping_mul(131);
+            for &v in &var_vars[i] {
+                h = h.wrapping_add(v.wrapping_mul(2654435761));
+            }
+            for &e in &var_elems[i] {
+                h = h.wrapping_add(e.wrapping_mul(2246822519));
+            }
+            hash_buckets.entry(h).or_default().push(i);
+        }
+
+        for group in hash_buckets.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            for idx_a in 0..group.len() {
+                let i = group[idx_a];
+                if nv[i] == 0 {
+                    continue;
+                }
+                var_vars[i].sort_unstable();
+                var_elems[i].sort_unstable();
+                for &j in &group[idx_a + 1..] {
+                    if nv[j] == 0 {
+                        continue;
+                    }
+                    if var_vars[i].len() != var_vars[j].len()
+                        || var_elems[i].len() != var_elems[j].len()
+                    {
+                        continue;
+                    }
+                    var_vars[j].sort_unstable();
+                    var_elems[j].sort_unstable();
+                    if var_vars[i] == var_vars[j] && var_elems[i] == var_elems[j] {
+                        nv[i] += nv[j];
+                        nv[j] = 0;
+                        absorbed_into[j] = i;
+                        absorbed_members[i].push(j);
+                        var_vars[j].clear();
+                        var_elems[j].clear();
+                        deg[i] = deg[i].saturating_sub(1);
+                    }
+                }
+            }
+        }
+
+        lp.retain(|&i| nv[i] > 0);
+        for &i in &lp {
+            if i < n_active {
+                let d = deg[i].min(rem_total.saturating_sub(nv[i]));
+                deg[i] = d;
+                bucket_insert(i, d, &mut head, &mut next, &mut prev);
+                min_deg = min_deg.min(d);
+            }
+        }
+        elem_vars[p] = lp;
+    }
+
+    perm.extend(dense_nodes);
+    debug_assert_eq!(perm.len(), n_active);
+    let _ = absorbed_into;
     perm
 }

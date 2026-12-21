@@ -10,7 +10,8 @@ use core::mem::size_of;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::dense::{DenseMatrix, Transpose};
+use crate::dense::DenseMatrix;
+use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
 use crate::radix_sort::{exclusive_scan_u32, grid_2d_for_blocks};
 use crate::spmv::csr_spmv;
@@ -397,6 +398,7 @@ pub struct CsrTransposePlan<R: Runtime> {
     src_nrows: usize,
     src_ncols: usize,
     nnz: usize,
+    src_pattern_id: u64,
     t_row_ptr: Handle,
     t_col_ind: Handle,
     perm: Handle,
@@ -409,7 +411,7 @@ impl<R: Runtime> CsrTransposePlan<R> {
     pub fn analyze<F: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
-    ) -> Self {
+    ) -> Result<Self> {
         let m = a.nrows();
         let n = a.ncols();
         let nnz = a.nnz();
@@ -419,15 +421,16 @@ impl<R: Runtime> CsrTransposePlan<R> {
             let t_row_ptr = client.create_from_slice(i32::as_bytes(&zeros));
             let t_col_ind = client.empty(size_of::<i32>());
             let perm = client.empty(size_of::<u32>());
-            return Self {
+            return Ok(Self {
                 src_nrows: m,
                 src_ncols: n,
                 nnz: 0,
+                src_pattern_id: a.pattern_id(),
                 t_row_ptr,
                 t_col_ind,
                 perm,
                 _marker: PhantomData,
-            };
+            });
         }
 
         let (t_row_ptr, t_col_ind, perm) = transpose_scatter_structure(client, a);
@@ -444,15 +447,16 @@ impl<R: Runtime> CsrTransposePlan<R> {
             );
         }
 
-        Self {
+        Ok(Self {
             src_nrows: m,
             src_ncols: n,
             nnz,
+            src_pattern_id: a.pattern_id(),
             t_row_ptr,
             t_col_ind,
             perm,
             _marker: PhantomData,
-        }
+        })
     }
 
     /// Number of rows in the transposed matrix (`src_ncols`).
@@ -495,9 +499,13 @@ impl<R: Runtime> CsrTransposePlan<R> {
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
     ) -> Result<CsrMatrix<R, F>> {
-        if a.nrows() != self.src_nrows || a.ncols() != self.src_ncols || a.nnz() != self.nnz {
+        if a.pattern_id() != self.src_pattern_id
+            || a.nrows() != self.src_nrows
+            || a.ncols() != self.src_ncols
+            || a.nnz() != self.nnz
+        {
             return Err(LibreSparseError::InvalidCsr(format!(
-                "CsrTransposePlan::transpose: matrix shape ({}, {}, nnz={}) does not match plan ({}, {}, nnz={})",
+                "CsrTransposePlan::transpose: matrix shape ({}, {}, nnz={}) or sparsity pattern does not match plan ({}, {}, nnz={})",
                 a.nrows(),
                 a.ncols(),
                 a.nnz(),
@@ -538,7 +546,11 @@ impl<R: Runtime> CsrTransposePlan<R> {
         a: &CsrMatrix<R, F>,
         a_t: &mut CsrMatrix<R, F>,
     ) -> Result<()> {
-        if a.nrows() != self.src_nrows || a.ncols() != self.src_ncols || a.nnz() != self.nnz {
+        if a.pattern_id() != self.src_pattern_id
+            || a.nrows() != self.src_nrows
+            || a.ncols() != self.src_ncols
+            || a.nnz() != self.nnz
+        {
             return Err(LibreSparseError::InvalidCsr(
                 "CsrTransposePlan::update_values: source matrix does not match plan".into(),
             ));
@@ -572,7 +584,7 @@ pub fn csr_transpose<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
 ) -> Result<CsrMatrix<R, F>> {
-    let plan = CsrTransposePlan::analyze(client, a);
+    let plan = CsrTransposePlan::analyze(client, a)?;
     plan.transpose(client, a)
 }
 

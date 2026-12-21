@@ -467,7 +467,7 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
         let mut times_reuse = Vec::with_capacity(11);
         for _ in 0..11 {
             let t0 = Instant::now();
-            plan.compute_values(client, &a, &a, &mut c_reuse).unwrap();
+            plan.update_values(client, &a, &a, &mut c_reuse).unwrap();
             sync_device(client);
             times_reuse.push(t0.elapsed().as_secs_f64());
         }

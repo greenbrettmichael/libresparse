@@ -14,13 +14,14 @@
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
 use cubecl::prelude::*;
+use libresparse::low_level::nested_dissection_order;
 use libresparse::{
     BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec, EigJob,
-    IdentityPreconditioner, Inertia, JacobiPreconditioner, LdltConfig, Ordering, PcgConfig,
+    IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig, Ordering,
     SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv, bsr_spmv_op,
     bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm, gesvd, getrf,
-    getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, nested_dissection_order,
-    pcg_solve, potrf_uplo, potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
+    getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve, potrf_uplo,
+    potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
 };
 
 trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -355,11 +356,11 @@ fn test_csr64<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     )
     .unwrap();
     let mut x_sol = DeviceVec::zeros(client, n);
-    let cfg = PcgConfig {
+    let cfg = IterativeConfig {
         max_iters: 500,
         rtol: if F::is_f64() { 1e-11 } else { 1e-5 },
         atol: 0.0,
-        ..PcgConfig::default()
+        ..IterativeConfig::default()
     };
     let rep = pcg_solve(client, &a64, &IdentityPreconditioner, &b_dev, &mut x_sol, &cfg).unwrap();
     assert!(rep.converged, "PCG on CsrMatrix64 did not converge: {rep:?}");
@@ -485,11 +486,11 @@ fn test_bsr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     )
     .unwrap();
     let mut x_sol = DeviceVec::zeros(client, n);
-    let cfg = PcgConfig {
+    let cfg = IterativeConfig {
         max_iters: 400,
         rtol: if F::is_f64() { 1e-11 } else { 1e-5 },
         atol: 0.0,
-        ..PcgConfig::default()
+        ..IterativeConfig::default()
     };
     let jac = JacobiPreconditioner::from_csr(client, &a_csr).unwrap();
     let rep = pcg_solve(client, &a_bsr, &jac, &b_dev, &mut x_sol, &cfg).unwrap();
@@ -588,7 +589,7 @@ fn test_spgemm_and_geam<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let sp_plan = CsrSpgemmPlan::analyze(client, &a_dev, &c_dev).unwrap();
     let mut prod_reuse = sp_plan.compute(client, &a_dev, &c_dev).unwrap();
     sp_plan
-        .compute_values(client, &a_dev, &c_dev, &mut prod_reuse)
+        .update_values(client, &a_dev, &c_dev, &mut prod_reuse)
         .unwrap();
 
     let x_n: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 800))).collect();
@@ -878,8 +879,13 @@ fn test_sparse_ldlt<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let bc_h = bc.to_vec(client).unwrap();
         b_mat_host[col * n_kkt..(col + 1) * n_kkt].copy_from_slice(&bc_h);
     }
+    let b_mat_dev = DenseMatrix::from_col_major(client, n_kkt, nrhs, &b_mat_host).unwrap();
+    let mut x_mat_out = DenseMatrix::zeros(client, n_kkt, nrhs);
+    ldlt_kkt.solve_mat(client, &b_mat_dev, &mut x_mat_out).unwrap();
+    assert!(rel_err(&x_mat_out.to_col_major_vec(client).unwrap(), &x_mat_true) < tol);
+
     let mut x_mat_dev = DenseMatrix::from_col_major(client, n_kkt, nrhs, &b_mat_host).unwrap();
-    ldlt_kkt.solve_mat(client, &mut x_mat_dev).unwrap();
+    ldlt_kkt.solve_mat_in_place(client, &mut x_mat_dev).unwrap();
     assert!(rel_err(&x_mat_dev.to_col_major_vec(client).unwrap(), &x_mat_true) < tol);
 
     // 6c. Strictly singular matrix: zero pivot detected without static_reg, regularized with static_reg

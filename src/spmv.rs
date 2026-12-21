@@ -7,7 +7,7 @@ use crate::blas1::{
     plane_reduce_params,
 };
 use crate::error::{LibreSparseError, Result};
-use crate::pcg::LinearOperator;
+use crate::traits::LinearOperator;
 use crate::types::{
     CsrMatrix, CsrMatrix64, DeviceScalar, DeviceVec, MAX_GRID_BLOCKS, WORKGROUP_SIZE,
     launch_config_1d, plane_reduction_dim,
@@ -468,6 +468,34 @@ pub fn csr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         );
     }
     Ok(())
+}
+
+impl<R: Runtime, F: Float + CubeElement> LinearOperator<R, F> for CsrMatrix<R, F> {
+    #[inline]
+    fn nrows(&self) -> usize {
+        CsrMatrix::nrows(self)
+    }
+
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        x: &DeviceVec<R, F>,
+        y: &mut DeviceVec<R, F>,
+    ) -> Result<()> {
+        if self.nrows() != self.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "LinearOperator::apply (CsrMatrix must be square)",
+                expected: self.nrows(),
+                actual: self.ncols(),
+            });
+        }
+        csr_spmv(client, F::new(1.0), self, x, F::new(0.0), y)
+    }
+
+    #[inline]
+    fn as_csr(&self) -> Option<&CsrMatrix<R, F>> {
+        Some(self)
+    }
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>

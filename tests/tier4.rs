@@ -19,12 +19,12 @@ use cubecl::prelude::*;
 use libresparse::{
     BatchedDenseMatrix, BlockJacobiPreconditioner, CsrMatrix, CsrTransposePair, CsrTransposePlan,
     DenseMatrix, DeviceScalar, DeviceVec, Diag, GmresConfig, Ic0Preconditioner,
-    IdentityPreconditioner, Ilu0Preconditioner, JacobiPreconditioner, KrylovConfig,
-    LibreSparseError, PcgConfig, Side, Transpose, Uplo, axpby, bicgstab_solve, cgnr_solve,
-    csr_add_diagonal, csr_row_norms_sq, csr_scale_cols, csr_spmm, csr_spmv_op, csr_transpose,
-    dense_add_diagonal, gemm_strided_batched, gmres_solve, minres_solve, nrm2, nrm2_into,
-    pcg_solve, potrf_strided_batched, potrs_strided_batched, potrs_vec_strided_batched,
-    syrk_strided_batched, trsm_strided_batched,
+    IdentityPreconditioner, Ilu0Preconditioner, IterativeConfig, JacobiPreconditioner,
+    LibreSparseError, Side, Transpose, Uplo, axpby, bicgstab_solve, cgnr_solve, csr_add_diagonal,
+    csr_row_norms_sq, csr_scale_cols, csr_spmm, csr_spmv_op, csr_transpose, dense_add_diagonal,
+    gemm_strided_batched, gmres_solve, minres_solve, nrm2, nrm2_into, pcg_solve,
+    potrf_strided_batched, potrs_strided_batched, potrs_vec_strided_batched, syrk_strided_batched,
+    trsm_strided_batched,
 };
 
 trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -275,7 +275,7 @@ fn run_tier4_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         );
 
         // Verify CsrTransposePlan::update_values with new numeric values
-        let plan = CsrTransposePlan::analyze(client, &a);
+        let plan = CsrTransposePlan::analyze(client, &a).unwrap();
         let mut a_t2 = plan.transpose(client, &a).unwrap();
         let vals2: Vec<F> = vals
             .iter()
@@ -607,7 +607,7 @@ fn run_tier4_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let err = potrf_strided_batched(client, &mut bad_d).unwrap_err();
         assert!(matches!(
             err,
-            LibreSparseError::NotPositiveDefinite { pivot: 2 }
+            LibreSparseError::BatchedNotPositiveDefinite { batch: 0, pivot: 2 }
         ));
     }
 
@@ -624,7 +624,7 @@ fn run_tier4_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let b_d = DeviceVec::from_slice(client, &b_h);
 
         let mut ic0 = Ic0Preconditioner::from_csr(client, &a).unwrap();
-        let cfg = PcgConfig {
+        let cfg = IterativeConfig {
             max_iters: 500,
             rtol: if F::is_f64() { 1e-10 } else { 1e-5 },
             atol: 0.0,
@@ -687,7 +687,7 @@ fn run_tier4_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
         // BiCGSTAB + ILU(0)
         let mut x_bi = DeviceVec::zeros(client, n);
-        let kcfg = KrylovConfig {
+        let kcfg = IterativeConfig {
             max_iters: 200,
             rtol: if F::is_f64() { 1e-10 } else { 1e-5 },
             atol: 0.0,
@@ -759,7 +759,7 @@ fn run_tier4_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             .collect();
         let b_d = DeviceVec::from_slice(client, &b_h);
         let mut x_d = DeviceVec::zeros(client, n);
-        let kcfg = KrylovConfig {
+        let kcfg = IterativeConfig {
             max_iters: 400,
             rtol: if F::is_f64() { 1e-10 } else { 1e-5 },
             atol: 0.0,

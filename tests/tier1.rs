@@ -8,10 +8,11 @@
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
 use cubecl::prelude::*;
+use libresparse::low_level::{compute_alpha, compute_beta, pcg_update_p, pcg_update_x_r};
 use libresparse::{
-    CsrMatrix, DeviceScalar, DeviceVec, IdentityPreconditioner, JacobiPreconditioner,
-    LibreSparseError, PcgConfig, axpy, axpy_device, compute_alpha, compute_beta, csr_spmv, dot,
-    iamax, inf_norm, pcg_solve, pcg_update_p, pcg_update_x_r, scal, scal_device,
+    CsrMatrix, DeviceScalar, DeviceVec, IdentityPreconditioner, IterativeConfig,
+    JacobiPreconditioner, LibreSparseError, axpy, axpy_device, csr_spmv, dot, iamax, inf_norm,
+    pcg_solve, scal, scal_device,
 };
 
 trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -567,7 +568,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let b_host: Vec<f64> = (0..n).map(|i| ((i + 1) as f64 * 0.07).sin() + 0.5).collect();
         let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
         let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&b_host));
-        let cfg = PcgConfig {
+        let cfg = IterativeConfig {
             max_iters: 1_000,
             rtol,
             atol: 0.0,
@@ -612,7 +613,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             .collect();
         let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
         let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&b_host));
-        let cfg = PcgConfig {
+        let cfg = IterativeConfig {
             max_iters: 1_500,
             rtol,
             atol: 0.0,
@@ -656,7 +657,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let b_host: Vec<f64> = (0..n).map(|i| 1.0 + (i % 7) as f64 * 0.2).collect();
         let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
         let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&b_host));
-        let cfg = PcgConfig {
+        let cfg = IterativeConfig {
             max_iters: 2_000,
             rtol,
             atol: 0.0,
@@ -685,7 +686,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
         // Non-convergence when max_iters is too small.
         let mut x_short = DeviceVec::<R, F>::zeros(client, n);
-        let short_cfg = PcgConfig {
+        let short_cfg = IterativeConfig {
             max_iters: 2,
             rtol: 1e-12,
             atol: 0.0,
@@ -770,7 +771,7 @@ fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     .unwrap();
     let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&[1.0, 1.0]));
     let mut x = DeviceVec::<R, F>::zeros(client, 2);
-    let cfg = PcgConfig {
+    let cfg = IterativeConfig {
         max_iters: 10,
         rtol: 1e-6,
         atol: 0.0,
@@ -781,8 +782,8 @@ fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         Err(LibreSparseError::NumericalBreakdown { .. })
     ));
 
-    // Invalid PcgConfig.
-    let bad_cfg = PcgConfig {
+    // Invalid IterativeConfig.
+    let bad_cfg = IterativeConfig {
         check_interval: 0,
         ..Default::default()
     };

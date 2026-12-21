@@ -330,6 +330,12 @@ impl<R: Runtime> CsrGeamPlan<R> {
                 actual: b.nrows(),
             });
         }
+        if !a.is_sorted() || !b.is_sorted() {
+            return Err(LibreSparseError::InvalidCsr(
+                "CsrGeamPlan::analyze requires strictly sorted CSR column indices within every row"
+                    .to_string(),
+            ));
+        }
         let m = a.nrows();
         let n = a.ncols();
         if m == 0 {
@@ -521,6 +527,11 @@ pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
             expected: a.nrows(),
             actual: b.nrows(),
         });
+    }
+    if !a.is_sorted() || !b.is_sorted() {
+        return Err(LibreSparseError::InvalidCsr(
+            "csr_geam requires strictly sorted CSR column indices within every row".to_string(),
+        ));
     }
     let m = a.nrows();
     let n = a.ncols();
@@ -1567,13 +1578,13 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
             self.c_col_ind.clone(),
             c_values,
         );
-        self.compute_values(client, a, b, &mut c)?;
+        self.update_values(client, a, b, &mut c)?;
         Ok(c)
     }
 
     /// Recompute numeric values of $C = A B$ in-place into an existing `c` created by
     /// [`Self::compute`] (zero host synchronization; zero allocations when no large rows exist).
-    pub fn compute_values<F: Float + CubeElement>(
+    pub fn update_values<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1587,7 +1598,7 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
             || c.nnz() != self.nnz_c
         {
             return Err(LibreSparseError::DimensionMismatch {
-                context: "CsrSpgemmPlan::compute_values",
+                context: "CsrSpgemmPlan::update_values",
                 expected: self.nnz_c,
                 actual: c.nnz(),
             });
@@ -1669,7 +1680,7 @@ pub fn csr_gram<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
 ) -> Result<CsrMatrix<R, F>> {
-    let t_plan = CsrTransposePlan::analyze(client, a);
+    let t_plan = CsrTransposePlan::analyze(client, a)?;
     let at = t_plan.transpose(client, a)?;
     csr_spgemm(client, &at, a)
 }

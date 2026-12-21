@@ -105,11 +105,11 @@ fn bench_radix_sort<R: Runtime>(label: &str, client: &ComputeClient<R>) {
     for &n in &[100_000usize, 1_000_000, 4_000_000] {
         let keys: Vec<u32> = (0..n).map(|i| splitmix64(i as u64) as u32).collect();
         let vals: Vec<u32> = (0..n).map(|i| i as u32).collect();
-        let k_h = client.create_from_slice(u32::as_bytes(&keys));
-        let v_h = client.create_from_slice(u32::as_bytes(&vals));
+        let k_d = DeviceVec::from_slice(client, &keys);
+        let v_d = DeviceVec::from_slice(client, &vals);
 
         for _ in 0..2 {
-            let _ = radix_sort_u32_pairs_device(client, &k_h, &v_h, n, 32);
+            let _ = radix_sort_u32_pairs_device(client, &k_d, &v_d, 32).unwrap();
         }
         sync_device(client);
 
@@ -118,7 +118,7 @@ fn bench_radix_sort<R: Runtime>(label: &str, client: &ComputeClient<R>) {
         for _ in 0..5 {
             let t0 = Instant::now();
             for _ in 0..inner {
-                let _ = radix_sort_u32_pairs_device(client, &k_h, &v_h, n, 32);
+                let _ = radix_sort_u32_pairs_device(client, &k_d, &v_d, 32).unwrap();
             }
             sync_device(client);
             samples.push(t0.elapsed().as_secs_f64() / inner as f64);
@@ -159,19 +159,19 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
             }
         }
         let nnz_coo = coo_r.len();
-        let r_h = client.create_from_slice(i32::as_bytes(&coo_r));
-        let c_h = client.create_from_slice(i32::as_bytes(&coo_c));
-        let v_h = client.create_from_slice(F::as_bytes(&coo_v));
+        let r_d = DeviceVec::from_slice(client, &coo_r);
+        let c_d = DeviceVec::from_slice(client, &coo_c);
+        let v_d = DeviceVec::from_slice(client, &coo_v);
 
         for _ in 0..2 {
-            let _ = coo_to_csr_device::<R, F>(client, n, n, nnz_coo, &r_h, &c_h, &v_h).unwrap();
+            let _ = coo_to_csr_device::<R, F>(client, n, n, &r_d, &c_d, &v_d).unwrap();
         }
         sync_device(client);
 
         let mut samples = Vec::with_capacity(5);
         for _ in 0..5 {
             let t0 = Instant::now();
-            let _ = coo_to_csr_device::<R, F>(client, n, n, nnz_coo, &r_h, &c_h, &v_h).unwrap();
+            let _ = coo_to_csr_device::<R, F>(client, n, n, &r_d, &c_d, &v_d).unwrap();
             sync_device(client);
             samples.push(t0.elapsed().as_secs_f64());
         }

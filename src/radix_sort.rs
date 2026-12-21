@@ -11,7 +11,7 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::error::{LibreSparseError, Result};
-use crate::types::{CsrMatrix, MAX_GRID_BLOCKS, launch_config_1d};
+use crate::types::{CsrMatrix, DeviceVec, MAX_GRID_BLOCKS, launch_config_1d};
 
 const RADIX_BLOCK: usize = 256;
 const RADIX_BUCKETS: usize = 16;
@@ -313,12 +313,8 @@ fn radix_scatter_kernel(
     }
 }
 
-/// Stable GPU 4-bit LSD radix sort of `n` `(u32 key, u32 value)` pairs over the lowest `num_bits`
-/// bits (rounded up to a multiple of 4, capped at 32).
-///
-/// Returns `(sorted_keys_handle, sorted_vals_handle)` as newly allocated device buffers (leaving
-/// inputs untouched).
-pub fn radix_sort_u32_pairs_device<R: Runtime>(
+/// Internal handle-level stable GPU 4-bit LSD radix sort of `n` `(u32 key, u32 value)` pairs.
+pub(crate) fn radix_sort_u32_pairs_handles<R: Runtime>(
     client: &ComputeClient<R>,
     keys_in: &Handle,
     vals_in: &Handle,
@@ -401,6 +397,29 @@ pub fn radix_sort_u32_pairs_device<R: Runtime>(
     }
 }
 
+/// Stable GPU 4-bit LSD radix sort of `(u32 key, u32 value)` device vectors over the lowest
+/// `num_bits` bits (rounded up to a multiple of 4, capped at 32).
+///
+/// Returns `(sorted_keys, sorted_vals)` as newly allocated [`DeviceVec`]s (leaving inputs
+/// untouched).
+pub fn radix_sort_u32_pairs_device<R: Runtime>(
+    client: &ComputeClient<R>,
+    keys_in: &DeviceVec<R, u32>,
+    vals_in: &DeviceVec<R, u32>,
+    num_bits: u32,
+) -> Result<(DeviceVec<R, u32>, DeviceVec<R, u32>)> {
+    if keys_in.len() != vals_in.len() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "radix_sort_u32_pairs_device",
+            expected: keys_in.len(),
+            actual: vals_in.len(),
+        });
+    }
+    let n = keys_in.len();
+    let (sk, sv) = radix_sort_u32_pairs_handles(client, keys_in.handle(), vals_in.handle(), n, num_bits);
+    Ok((DeviceVec::from_handle(sk, n), DeviceVec::from_handle(sv, n)))
+}
+
 /// Public host-slice convenience wrapper for portable GPU radix sort of `(u32 key, u32 value)`
 /// pairs (stable, ascending by key).
 pub fn radix_sort_u32_pairs<R: Runtime>(
@@ -419,20 +438,10 @@ pub fn radix_sort_u32_pairs<R: Runtime>(
     if n == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let k_handle = client.create_from_slice(u32::as_bytes(keys));
-    let v_handle = client.create_from_slice(u32::as_bytes(values));
-    let (sk, sv) = radix_sort_u32_pairs_device(client, &k_handle, &v_handle, n, 32);
-
-    let kb = client
-        .read_one(sk)
-        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
-    let vb = client
-        .read_one(sv)
-        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
-    Ok((
-        u32::from_bytes(&kb)[..n].to_vec(),
-        u32::from_bytes(&vb)[..n].to_vec(),
-    ))
+    let k_dev = DeviceVec::from_slice(client, keys);
+    let v_dev = DeviceVec::from_slice(client, values);
+    let (sk, sv) = radix_sort_u32_pairs_device(client, &k_dev, &v_dev, 32)?;
+    Ok((sk.to_vec(client)?, sv.to_vec(client)?))
 }
 
 // ============================================================================
@@ -617,7 +626,7 @@ pub(crate) fn bits_needed(max_exclusive: usize) -> u32 {
 }
 
 /// Assemble a sorted, duplicate-merged 0-based [`CsrMatrix`] directly on device from device-resident
-/// COO arrays `(rows, cols, values)` of length `nnz_coo`.
+/// COO vectors `(rows, cols, values)` of equal length.
 ///
 /// Entries are stably sorted lexicographically by `(row, col)` using two passes of our portable
 /// GPU 4-bit LSD radix sort (`col` then `row`), and duplicate `(row, col)` coordinates are summed
@@ -626,11 +635,19 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     nrows: usize,
     ncols: usize,
-    nnz_coo: usize,
-    rows: &Handle,
-    cols: &Handle,
-    values: &Handle,
+    rows: &DeviceVec<R, i32>,
+    cols: &DeviceVec<R, i32>,
+    values: &DeviceVec<R, F>,
 ) -> Result<CsrMatrix<R, F>> {
+    let nnz_coo = rows.len();
+    if cols.len() != nnz_coo || values.len() != nnz_coo {
+        return Err(LibreSparseError::InvalidCsr(format!(
+            "COO device vector lengths mismatch: rows={}, cols={}, values={}",
+            rows.len(),
+            cols.len(),
+            values.len()
+        )));
+    }
     if nnz_coo == 0 {
         let zeros = vec![0i32; nrows + 1];
         return CsrMatrix::from_host(client, nrows, ncols, &zeros, &[], &[]);
@@ -653,7 +670,7 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     // 2. Stable LSD radix sort by column index.
     let col_bits = bits_needed(ncols);
     let (_sorted_cols, perm1) =
-        radix_sort_u32_pairs_device(client, cols, &perm0, nnz_coo, col_bits);
+        radix_sort_u32_pairs_handles(client, cols.handle(), &perm0, nnz_coo, col_bits);
 
     // 3. Gather row indices in column-sorted order, then stably LSD radix sort by row index.
     let rows_by_col = client.empty(nnz_coo * size_of::<u32>());
@@ -662,7 +679,7 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(rows.clone(), nnz_coo),
+            rows.as_array_arg(),
             ArrayArg::from_raw_parts(perm1.clone(), nnz_coo),
             ArrayArg::from_raw_parts(rows_by_col.clone(), nnz_coo),
             nnz_coo as u32,
@@ -670,7 +687,7 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     }
     let row_bits = bits_needed(nrows);
     let (_sorted_rows, perm2) =
-        radix_sort_u32_pairs_device(client, &rows_by_col, &perm1, nnz_coo, row_bits);
+        radix_sort_u32_pairs_handles(client, &rows_by_col, &perm1, nnz_coo, row_bits);
 
     // 4. Gather sorted (row, col, val).
     let s_rows = client.empty(nnz_coo * size_of::<i32>());
@@ -681,9 +698,9 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(rows.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(cols.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(values.clone(), nnz_coo),
+            rows.as_array_arg(),
+            cols.as_array_arg(),
+            values.as_array_arg(),
             ArrayArg::from_raw_parts(perm2, nnz_coo),
             ArrayArg::from_raw_parts(s_rows.clone(), nnz_coo),
             ArrayArg::from_raw_parts(s_cols.clone(), nnz_coo),
@@ -817,8 +834,8 @@ pub fn coo_to_csr<R: Runtime, F: Float + CubeElement>(
         return CsrMatrix::from_host(client, nrows, ncols, &zeros, &[], &[]);
     }
 
-    let rows_h = client.create_from_slice(i32::as_bytes(rows));
-    let cols_h = client.create_from_slice(i32::as_bytes(cols));
-    let vals_h = client.create_from_slice(F::as_bytes(values));
-    coo_to_csr_device(client, nrows, ncols, nnz_coo, &rows_h, &cols_h, &vals_h)
+    let rows_dev = DeviceVec::from_slice(client, rows);
+    let cols_dev = DeviceVec::from_slice(client, cols);
+    let vals_dev = DeviceVec::from_slice(client, values);
+    coo_to_csr_device(client, nrows, ncols, &rows_dev, &cols_dev, &vals_dev)
 }

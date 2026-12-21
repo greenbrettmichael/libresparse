@@ -17,7 +17,7 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::cholesky::{POTRF_BLOCK_SIZE, potrf_cta_impl};
-use crate::dense::{Diag, Side, Transpose, Uplo};
+use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::types::{
     DeviceVec, MAX_GRID_BLOCKS, best_vector_size, launch_config_1d, plane_reduction_dim,
@@ -228,11 +228,6 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
     }
 
     #[inline]
-    pub fn handle(&self) -> &Handle {
-        &self.handle
-    }
-
-    #[inline]
     pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.total_storage().max(1)) }
     }
@@ -348,11 +343,6 @@ impl<R: Runtime> BatchedCholeskyStatus<R> {
         self.batch_count
     }
 
-    #[inline]
-    pub fn handle(&self) -> &Handle {
-        &self.handle
-    }
-
     /// Read all per-batch LAPACK `info` codes to host (`0` = SPD, `k > 0` = 1-based non-SPD pivot).
     pub fn to_host(&self, client: &ComputeClient<R>) -> Result<Vec<i32>> {
         if self.batch_count == 0 {
@@ -362,6 +352,21 @@ impl<R: Runtime> BatchedCholeskyStatus<R> {
             .read_one(self.handle.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
         Ok(i32::from_bytes(&bytes)[..self.batch_count].to_vec())
+    }
+
+    /// Read all per-batch status codes from device and return
+    /// [`LibreSparseError::BatchedNotPositiveDefinite`] for the first failing batch.
+    pub fn check(&self, client: &ComputeClient<R>) -> Result<()> {
+        let infos = self.to_host(client)?;
+        for (batch, info) in infos.into_iter().enumerate() {
+            if info > 0 {
+                return Err(LibreSparseError::BatchedNotPositiveDefinite {
+                    batch,
+                    pivot: info as usize,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1257,15 +1262,7 @@ pub fn potrf_strided_batched<R: Runtime, F: Float + CubeElement>(
     a: &mut BatchedDenseMatrix<R, F>,
 ) -> Result<()> {
     let status = potrf_strided_batched_device_status(client, a)?;
-    let infos = status.to_host(client)?;
-    for info in infos {
-        if info > 0 {
-            return Err(LibreSparseError::NotPositiveDefinite {
-                pivot: info as usize,
-            });
-        }
-    }
-    Ok(())
+    status.check(client)
 }
 
 // ============================================================================

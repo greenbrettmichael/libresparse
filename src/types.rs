@@ -2,10 +2,12 @@
 
 use core::marker::PhantomData;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
+use crate::descriptors::Uplo;
 use crate::error::{LibreSparseError, Result};
 
 /// Standard 1D workgroup size (power of two, valid on CUDA, Vulkan/WGPU, Metal, and CPU).
@@ -14,10 +16,56 @@ pub(crate) const WORKGROUP_SIZE: u32 = 256;
 /// Maximum 1D grid dimension per launch, safely below the WebGPU/Vulkan limit of 65,535.
 pub(crate) const MAX_GRID_BLOCKS: u32 = 32_768;
 
+const DEVICE_PATTERN_BIT: u64 = 1u64 << 63;
+
+static NEXT_PATTERN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn next_pattern_id() -> u64 {
+    DEVICE_PATTERN_BIT | NEXT_PATTERN_ID.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+/// Deterministic 63-bit content fingerprint (top bit 0) for a host-validated CSR sparsity pattern.
+///
+/// Two `CsrMatrix` instances uploaded from host with identical `(nrows, ncols, row_ptr, col_ind)`
+/// share the same `pattern_id`, allowing reuse of cached plans/factorizations across fresh uploads
+/// while rejecting mismatched sparsity patterns.
+#[inline]
+pub(crate) fn hash_csr_pattern(
+    nrows: usize,
+    ncols: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+) -> u64 {
+    // FNV-1a 64-bit over dimensions + row_ptr + col_ind, finalized with SplitMix64 avalanche.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |acc: &mut u64, val: u64| {
+        *acc ^= val;
+        *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, nrows as u64);
+    mix(&mut h, ncols as u64);
+    mix(&mut h, col_ind.len() as u64);
+    for &rp in row_ptr {
+        mix(&mut h, rp as u32 as u64);
+    }
+    for &ci in col_ind {
+        mix(&mut h, ci as u32 as u64);
+    }
+    // SplitMix64 finalizer for strong bit avalanche across single-entry changes.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let id = h & !DEVICE_PATTERN_BIT;
+    if id == 0 { 1 } else { id }
+}
+
 /// Choose the widest 128-bit-aligned CubeCL vectorization factor that evenly divides `n`.
 #[inline]
-pub(crate) fn best_vector_size<F: Float>(n: usize) -> VectorSize {
-    let elem = size_of::<F>();
+pub(crate) fn best_vector_size<T>(n: usize) -> VectorSize {
+    let elem = size_of::<T>();
     if elem <= 4 && n.is_multiple_of(4) {
         4
     } else if elem <= 8 && n.is_multiple_of(2) {
@@ -81,12 +129,12 @@ pub(crate) fn launch_config_1d(n: usize) -> (CubeCount, CubeDim) {
 }
 
 #[cube(launch_unchecked)]
-fn fill_kernel<F: Float + CubeElement, N: Size>(
-    out: &mut Array<Vector<F, N>>,
-    value: F,
+fn fill_kernel<T: Numeric + CubeElement, N: Size>(
+    out: &mut Array<Vector<T, N>>,
+    value: T,
     n_vecs: u32,
 ) {
-    let v = Vector::<F, N>::new(value);
+    let v = Vector::<T, N>::new(value);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n_vecs as usize;
@@ -97,9 +145,9 @@ fn fill_kernel<F: Float + CubeElement, N: Size>(
 }
 
 #[cube(launch_unchecked)]
-fn copy_kernel<F: Float, N: Size>(
-    src: &Array<Vector<F, N>>,
-    dst: &mut Array<Vector<F, N>>,
+fn copy_kernel<T: Numeric + CubeElement, N: Size>(
+    src: &Array<Vector<T, N>>,
+    dst: &mut Array<Vector<T, N>>,
     n_vecs: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -140,13 +188,13 @@ fn extract_diag_kernel<F: Float>(
 }
 
 /// Dense vector residing in device memory.
-pub struct DeviceVec<R: Runtime, F: Float> {
+pub struct DeviceVec<R: Runtime, T> {
     handle: Handle,
     len: usize,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<(R, T)>,
 }
 
-impl<R: Runtime, F: Float> DeviceVec<R, F> {
+impl<R: Runtime, T> DeviceVec<R, T> {
     /// Number of elements in the vector.
     #[inline]
     pub fn len(&self) -> usize {
@@ -161,26 +209,36 @@ impl<R: Runtime, F: Float> DeviceVec<R, F> {
 
     /// Underlying CubeCL buffer handle.
     #[inline]
-    pub fn handle(&self) -> &Handle {
+    pub(crate) fn handle(&self) -> &Handle {
         &self.handle
     }
 
     /// Construct a CubeCL [`ArrayArg`] referencing this vector's device buffer.
     #[inline]
-    pub fn as_array_arg(&self) -> ArrayArg<R> {
-        // SAFETY: `self.handle` was allocated with at least `self.len.max(1)` elements of `F`.
+    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
+        // SAFETY: `self.handle` was allocated with at least `self.len.max(1)` elements of `T`.
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.len.max(1)) }
+    }
+
+    /// Wrap an existing device handle as a `DeviceVec` of length `len` (zero allocation).
+    #[inline]
+    pub(crate) fn from_handle(handle: Handle, len: usize) -> Self {
+        Self {
+            handle,
+            len,
+            _marker: PhantomData,
+        }
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
+impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
     /// Allocate a device vector initialized from a host slice.
-    pub fn from_slice(client: &ComputeClient<R>, data: &[F]) -> Self {
+    pub fn from_slice(client: &ComputeClient<R>, data: &[T]) -> Self {
         let handle = if data.is_empty() {
             // Allocate a minimal 1-element buffer so backends like WGPU never receive 0-byte buffers.
-            client.empty(size_of::<F>())
+            client.empty(size_of::<T>())
         } else {
-            client.create_from_slice(F::as_bytes(data))
+            client.create_from_slice(T::as_bytes(data))
         };
         Self {
             handle,
@@ -192,7 +250,7 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
     /// Allocate an uninitialized device vector of length `len`.
     pub fn uninit(client: &ComputeClient<R>, len: usize) -> Self {
         let alloc_elems = len.max(1);
-        let handle = client.empty(alloc_elems * size_of::<F>());
+        let handle = client.empty(alloc_elems * size_of::<T>());
         Self {
             handle,
             len,
@@ -200,15 +258,36 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
         }
     }
 
+    /// Copy the device vector contents back to a host `Vec<T>`.
+    pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<T>> {
+        if self.len == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = client
+            .read_one(self.handle.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let slice = T::from_bytes(&bytes);
+        if slice.len() < self.len {
+            return Err(LibreSparseError::DeviceError(format!(
+                "short read: expected {} elements, got {}",
+                self.len,
+                slice.len()
+            )));
+        }
+        Ok(slice[..self.len].to_vec())
+    }
+}
+
+impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
     /// Allocate a device vector of length `len` filled with `value` directly on device.
-    pub fn fill(client: &ComputeClient<R>, len: usize, value: F) -> Self {
+    pub fn fill(client: &ComputeClient<R>, len: usize, value: T) -> Self {
         let vec = Self::uninit(client, len);
         if len > 0 {
-            let vec_size = best_vector_size::<F>(len);
+            let vec_size = best_vector_size::<T>(len);
             let n_vecs = len / vec_size;
             let (cube_count, cube_dim) = launch_config_1d(n_vecs);
             unsafe {
-                fill_kernel::launch_unchecked::<F, R>(
+                fill_kernel::launch_unchecked::<T, R>(
                     client,
                     cube_count,
                     cube_dim,
@@ -224,36 +303,7 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
 
     /// Allocate a zero-initialized device vector of length `len` directly on device.
     pub fn zeros(client: &ComputeClient<R>, len: usize) -> Self {
-        Self::fill(client, len, F::new(0.0))
-    }
-
-    /// Wrap an existing device handle as a `DeviceVec` of length `len` (zero allocation).
-    #[inline]
-    pub(crate) fn from_handle(handle: Handle, len: usize) -> Self {
-        Self {
-            handle,
-            len,
-            _marker: PhantomData,
-        }
-    }
-
-    /// Copy the device vector contents back to a host `Vec<F>`.
-    pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
-        if self.len == 0 {
-            return Ok(Vec::new());
-        }
-        let bytes = client
-            .read_one(self.handle.clone())
-            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
-        let slice = F::from_bytes(&bytes);
-        if slice.len() < self.len {
-            return Err(LibreSparseError::DeviceError(format!(
-                "short read: expected {} elements, got {}",
-                self.len,
-                slice.len()
-            )));
-        }
-        Ok(slice[..self.len].to_vec())
+        Self::fill(client, len, T::from_int(0))
     }
 
     /// Copy elements from `src` into `self` entirely on device (no host synchronization).
@@ -268,11 +318,11 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
         if self.len == 0 {
             return Ok(());
         }
-        let vec_size = best_vector_size::<F>(self.len);
+        let vec_size = best_vector_size::<T>(self.len);
         let n_vecs = self.len / vec_size;
         let (cube_count, cube_dim) = launch_config_1d(n_vecs);
         unsafe {
-            copy_kernel::launch_unchecked::<F, R>(
+            copy_kernel::launch_unchecked::<T, R>(
                 client,
                 cube_count,
                 cube_dim,
@@ -289,11 +339,11 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
     pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
         let out = Self::uninit(client, self.len);
         if self.len > 0 {
-            let vec_size = best_vector_size::<F>(self.len);
+            let vec_size = best_vector_size::<T>(self.len);
             let n_vecs = self.len / vec_size;
             let (cube_count, cube_dim) = launch_config_1d(n_vecs);
             unsafe {
-                copy_kernel::launch_unchecked::<F, R>(
+                copy_kernel::launch_unchecked::<T, R>(
                     client,
                     cube_count,
                     cube_dim,
@@ -320,13 +370,13 @@ pub struct DeviceScalar<R: Runtime, F: Float> {
 impl<R: Runtime, F: Float> DeviceScalar<R, F> {
     /// Underlying CubeCL buffer handle (length 1).
     #[inline]
-    pub fn handle(&self) -> &Handle {
+    pub(crate) fn handle(&self) -> &Handle {
         &self.handle
     }
 
     /// Construct a CubeCL [`ArrayArg`] of length 1 referencing this device scalar.
     #[inline]
-    pub fn as_array_arg(&self) -> ArrayArg<R> {
+    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
         // SAFETY: `self.handle` was allocated with exactly 1 element of `F`.
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), 1) }
     }
@@ -411,6 +461,8 @@ pub struct CsrMatrix<R: Runtime, F: Float> {
     nrows: usize,
     ncols: usize,
     nnz: usize,
+    pattern_id: u64,
+    is_sorted: bool,
     row_ptr: Handle,
     col_ind: Handle,
     values: Handle,
@@ -436,21 +488,33 @@ impl<R: Runtime, F: Float> CsrMatrix<R, F> {
         self.nnz
     }
 
+    /// Structural sparsity-pattern fingerprint preserved across numeric value updates and casts.
+    #[inline]
+    pub fn pattern_id(&self) -> u64 {
+        self.pattern_id
+    }
+
+    /// Returns `true` if every row's column indices are strictly ascending (sorted & duplicate-free).
+    #[inline]
+    pub fn is_sorted(&self) -> bool {
+        self.is_sorted
+    }
+
     /// Device handle for `row_ptr` (`i32`, length `nrows + 1`).
     #[inline]
-    pub fn row_ptr_handle(&self) -> &Handle {
+    pub(crate) fn row_ptr_handle(&self) -> &Handle {
         &self.row_ptr
     }
 
     /// Device handle for `col_ind` (`i32`, length `nnz`).
     #[inline]
-    pub fn col_ind_handle(&self) -> &Handle {
+    pub(crate) fn col_ind_handle(&self) -> &Handle {
         &self.col_ind
     }
 
     /// Device handle for `values` (`F`, length `nnz`).
     #[inline]
-    pub fn values_handle(&self) -> &Handle {
+    pub(crate) fn values_handle(&self) -> &Handle {
         &self.values
     }
 
@@ -469,7 +533,7 @@ impl<R: Runtime, F: Float> CsrMatrix<R, F> {
         unsafe { ArrayArg::from_raw_parts(self.values.clone(), self.nnz.max(1)) }
     }
 
-    /// Construct a `CsrMatrix` directly from validated device handles (used by GPU COO-to-CSR assembly).
+    /// Construct a `CsrMatrix` directly from validated device handles (used by GPU CSR assembly).
     #[inline]
     pub(crate) fn from_raw_parts_unchecked(
         nrows: usize,
@@ -483,11 +547,57 @@ impl<R: Runtime, F: Float> CsrMatrix<R, F> {
             nrows,
             ncols,
             nnz,
+            pattern_id: next_pattern_id(),
+            is_sorted: true,
             row_ptr,
             col_ind,
             values,
             _marker: PhantomData,
         }
+    }
+
+    /// Construct a `CsrMatrix` inheriting an existing `pattern_id` and `is_sorted` flag
+    /// (used by [`csr_cast_values`]).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_raw_parts_with_meta(
+        nrows: usize,
+        ncols: usize,
+        nnz: usize,
+        pattern_id: u64,
+        is_sorted: bool,
+        row_ptr: Handle,
+        col_ind: Handle,
+        values: Handle,
+    ) -> Self {
+        Self {
+            nrows,
+            ncols,
+            nnz,
+            pattern_id,
+            is_sorted,
+            row_ptr,
+            col_ind,
+            values,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Copy only the sparsity pattern `(row_ptr, col_ind)` back to host memory without transferring
+    /// numeric `values`.
+    pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>)> {
+        let rp_bytes = client
+            .read_one(self.row_ptr.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let row_ptr = i32::from_bytes(&rp_bytes)[..self.nrows + 1].to_vec();
+        if self.nnz == 0 {
+            return Ok((row_ptr, Vec::new()));
+        }
+        let ci_bytes = client
+            .read_one(self.col_ind.clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let col_ind = i32::from_bytes(&ci_bytes)[..self.nnz].to_vec();
+        Ok((row_ptr, col_ind))
     }
 }
 
@@ -546,11 +656,22 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
                 nnz
             )));
         }
-        for (k, &col) in col_ind.iter().enumerate() {
-            if col < 0 || (col as usize) >= ncols {
-                return Err(LibreSparseError::InvalidCsr(format!(
-                    "col_ind[{k}] = {col} is out of bounds for ncols = {ncols}"
-                )));
+        let mut is_sorted = true;
+        for row in 0..nrows {
+            let start = row_ptr[row] as usize;
+            let end = row_ptr[row + 1] as usize;
+            let mut prev = -1i32;
+            for (offset, &col) in col_ind[start..end].iter().enumerate() {
+                if col < 0 || (col as usize) >= ncols {
+                    let k = start + offset;
+                    return Err(LibreSparseError::InvalidCsr(format!(
+                        "col_ind[{k}] = {col} is out of bounds for ncols = {ncols}"
+                    )));
+                }
+                if col <= prev {
+                    is_sorted = false;
+                }
+                prev = col;
             }
         }
 
@@ -568,6 +689,8 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
             nrows,
             ncols,
             nnz,
+            pattern_id: hash_csr_pattern(nrows, ncols, row_ptr, col_ind),
+            is_sorted,
             row_ptr: row_ptr_handle,
             col_ind: col_ind_handle,
             values: values_handle,
@@ -607,20 +730,13 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
 
     /// Copy `(row_ptr, col_ind, values)` back to host memory.
     pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
-        let rp_bytes = client
-            .read_one(self.row_ptr.clone())
-            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
-        let row_ptr = i32::from_bytes(&rp_bytes)[..self.nrows + 1].to_vec();
+        let (row_ptr, col_ind) = self.pattern_to_host(client)?;
         if self.nnz == 0 {
-            return Ok((row_ptr, Vec::new(), Vec::new()));
+            return Ok((row_ptr, col_ind, Vec::new()));
         }
-        let ci_bytes = client
-            .read_one(self.col_ind.clone())
-            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
         let val_bytes = client
             .read_one(self.values.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
-        let col_ind = i32::from_bytes(&ci_bytes)[..self.nnz].to_vec();
         let values = F::from_bytes(&val_bytes)[..self.nnz].to_vec();
         Ok((row_ptr, col_ind, values))
     }
@@ -907,10 +1023,12 @@ pub fn csr_cast_values<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeEl
             );
         }
     }
-    CsrMatrix::from_raw_parts_unchecked(
+    CsrMatrix::from_raw_parts_with_meta(
         a.nrows(),
         a.ncols(),
         nnz,
+        a.pattern_id(),
+        a.is_sorted(),
         a.row_ptr_handle().clone(),
         a.col_ind_handle().clone(),
         dst_vals,
@@ -1036,24 +1154,6 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
         self.nnz
     }
 
-    /// Raw device handle for `row_ptr` (`(nrows + 1)` little-endian `i64` values).
-    #[inline]
-    pub fn row_ptr_handle(&self) -> &Handle {
-        &self.row_ptr
-    }
-
-    /// Raw device handle for `col_ind` (`nnz` little-endian `i64` values).
-    #[inline]
-    pub fn col_ind_handle(&self) -> &Handle {
-        &self.col_ind
-    }
-
-    /// Raw device handle for `values` (`nnz` values of type `F`).
-    #[inline]
-    pub fn values_handle(&self) -> &Handle {
-        &self.values
-    }
-
     #[inline]
     pub(crate) fn row_ptr_u32_arg(&self) -> ArrayArg<R> {
         unsafe { ArrayArg::from_raw_parts(self.row_ptr.clone(), (self.nrows + 1) * 2) }
@@ -1095,8 +1195,8 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
-    /// Expand a host triangular-only CSR representation (either [`crate::dense::Uplo::Upper`] or
-    /// [`crate::dense::Uplo::Lower`]) into a validated full symmetric [`CsrMatrix`] on device with
+    /// Expand a host triangular-only CSR representation (either [`Uplo::Upper`] or
+    /// [`Uplo::Lower`]) into a validated full symmetric [`CsrMatrix`] on device with
     /// sorted column indices.
     ///
     /// Entries outside the specified triangle are ignored; off-diagonal entries inside the
@@ -1104,7 +1204,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
     pub fn from_symmetric_triangle(
         client: &ComputeClient<R>,
         n: usize,
-        uplo: crate::dense::Uplo,
+        uplo: Uplo,
         row_ptr: &[i32],
         col_ind: &[i32],
         values: &[F],
@@ -1135,8 +1235,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
                     )));
                 }
                 let keep = match uplo {
-                    crate::dense::Uplo::Lower => j <= i,
-                    crate::dense::Uplo::Upper => j >= i,
+                    Uplo::Lower => j <= i,
+                    Uplo::Upper => j >= i,
                 };
                 if !keep {
                     continue;

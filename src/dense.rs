@@ -6,46 +6,8 @@ use core::mem::size_of;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::blas2::gemv;
 use crate::error::{LibreSparseError, Result};
-use crate::pcg::LinearOperator;
 use crate::types::{DeviceVec, WORKGROUP_SIZE, best_vector_size, launch_config_1d};
-
-/// Matrix transposition specifier (matching BLAS `CBLAS_TRANSPOSE` / `cublasOperation_t`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Transpose {
-    /// Use the matrix as-is ($A$).
-    NoTrans,
-    /// Use the transpose of the matrix ($A^T$).
-    Trans,
-}
-
-/// Triangular storage selector (matching BLAS `CBLAS_UPLO` / `cublasFillMode_t`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Uplo {
-    /// Lower triangle (`row >= col`).
-    Lower,
-    /// Upper triangle (`row <= col`).
-    Upper,
-}
-
-/// Diagonal type selector for triangular matrices (matching BLAS `CBLAS_DIAG`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Diag {
-    /// Use the explicitly stored diagonal entries of the matrix.
-    NonUnit,
-    /// Treat the diagonal entries as implicitly equal to `1.0` without reading them.
-    Unit,
-}
-
-/// Side selector for triangular solve `trsm` (matching BLAS `CBLAS_SIDE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Side {
-    /// Solve $\operatorname{op}(A)\, X = \alpha B$.
-    Left,
-    /// Solve $X\, \operatorname{op}(A) = \alpha B$.
-    Right,
-}
 
 #[cube(launch_unchecked)]
 fn dense_fill_kernel<F: Float + CubeElement, N: Size>(
@@ -260,15 +222,9 @@ impl<R: Runtime, F: Float> DenseMatrix<R, F> {
         self.ld.saturating_mul(self.ncols).max(1)
     }
 
-    /// Underlying CubeCL buffer handle.
-    #[inline]
-    pub fn handle(&self) -> &Handle {
-        &self.handle
-    }
-
     /// Construct a CubeCL [`ArrayArg`] referencing this matrix's full storage buffer.
     #[inline]
-    pub fn as_array_arg(&self) -> ArrayArg<R> {
+    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
         // SAFETY: `self.handle` was allocated with at least `self.storage_len()` elements of `F`.
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.storage_len()) }
     }
@@ -549,30 +505,6 @@ impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
             CubeCount::Static(blocks, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
         )
-    }
-}
-
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for DenseMatrix<R, F>
-{
-    fn nrows(&self) -> usize {
-        self.nrows
-    }
-
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
-        if self.nrows != self.ncols {
-            return Err(LibreSparseError::DimensionMismatch {
-                context: "DenseMatrix::apply (matrix must be square)",
-                expected: self.nrows,
-                actual: self.ncols,
-            });
-        }
-        gemv(client, Transpose::NoTrans, F::new(1.0), self, x, F::new(0.0), y)
     }
 }
 

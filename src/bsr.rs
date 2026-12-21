@@ -15,10 +15,10 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::blas1::plane_reduce_params;
-use crate::dense::Transpose;
+use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
-use crate::pcg::LinearOperator;
 use crate::spmm::CsrTransposePlan;
+use crate::traits::LinearOperator;
 use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
 
 /// GPU-resident Block-Sparse Row (BSR) matrix with fixed `block_size x block_size` row-major
@@ -185,18 +185,13 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
     }
 
     #[inline]
-    pub fn row_ptr_handle(&self) -> &Handle {
+    pub(crate) fn row_ptr_handle(&self) -> &Handle {
         &self.row_ptr
     }
 
     #[inline]
-    pub fn col_ind_handle(&self) -> &Handle {
+    pub(crate) fn col_ind_handle(&self) -> &Handle {
         &self.col_ind
-    }
-
-    #[inline]
-    pub fn values_handle(&self) -> &Handle {
-        &self.values
     }
 
     #[inline]
@@ -577,7 +572,7 @@ pub fn bsr_transpose<R: Runtime, F: Float + CubeElement>(
         a.col_ind_handle().clone(),
         dummy_vals,
     );
-    let plan = CsrTransposePlan::analyze(client, &block_csr);
+    let plan = CsrTransposePlan::analyze(client, &block_csr)?;
 
     let dst_vals = client.empty(a.nnz_stored().max(1) * size_of::<F>());
     if nnzb > 0 {

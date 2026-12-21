@@ -14,7 +14,8 @@ use cubecl::prelude::*;
 use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
 use crate::blas2::trsv_submatrix;
 use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
-use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo};
+use crate::dense::{DenseMatrix, RawBuf};
+use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::types::{DeviceVec, launch_config_1d};
 

@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Error type returned by `libresparse` operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum LibreSparseError {
     /// Vector or matrix dimensions do not match the operation's requirements.
     #[error("dimension mismatch in {context}: expected {expected}, got {actual}")]
@@ -25,7 +26,11 @@ pub enum LibreSparseError {
     #[error("empty input for {0}")]
     EmptyInput(&'static str),
 
-    /// Numerical breakdown (e.g. non-positive curvature, NaN/Inf, or zero diagonal).
+    /// Direct solver `solve` was invoked before a valid numeric factorization succeeded.
+    #[error("{0} called before a successful numeric factorization")]
+    NotFactorized(&'static str),
+
+    /// Numerical breakdown during iterative execution (e.g. non-positive curvature, NaN/Inf, or zero diagonal).
     #[error("numerical breakdown at iteration {iteration}: {reason}")]
     NumericalBreakdown { iteration: usize, reason: String },
 
@@ -44,6 +49,22 @@ pub enum LibreSparseError {
     #[error("matrix is not positive definite (leading minor of order {pivot} is not positive)")]
     NotPositiveDefinite {
         /// 1-based index of the first non-positive pivot (matching LAPACK `info > 0`).
+        pivot: usize,
+    },
+
+    /// One or more matrices in a batched Cholesky factorization are not positive definite.
+    #[error("batch matrix {batch} is not positive definite (leading minor of order {pivot} is not positive)")]
+    BatchedNotPositiveDefinite {
+        /// 0-based index of the first failing matrix in the batch.
+        batch: usize,
+        /// 1-based index of the first non-positive pivot (matching LAPACK `info > 0`).
+        pivot: usize,
+    },
+
+    /// Matrix is singular (e.g., exact zero pivot in LU factorization).
+    #[error("matrix is singular (zero pivot at 1-based column {pivot})")]
+    SingularMatrix {
+        /// 1-based index of the first zero pivot (matching LAPACK `info > 0`).
         pivot: usize,
     },
 

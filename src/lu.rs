@@ -14,7 +14,8 @@ use cubecl::server::Handle;
 use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv;
 use crate::blas3::{gemm_submatrix, trsm_submatrix};
-use crate::dense::{DenseMatrix, Diag, RawBuf, Side, Transpose, Uplo};
+use crate::dense::{DenseMatrix, RawBuf};
+use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::stream::StreamPool;
 use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
@@ -32,6 +33,7 @@ const PANEL_THREADS: usize = 256;
 ///
 /// - `0`: factorization succeeded ($U$ has all nonzero diagonal pivots).
 /// - `k > 0`: $U_{k-1, k-1}$ (1-based index `k`) is exactly zero (matrix is singular).
+#[derive(Debug)]
 pub struct LuStatus<R: Runtime> {
     handle: Handle,
     _marker: PhantomData<R>,
@@ -47,7 +49,7 @@ impl<R: Runtime> LuStatus<R> {
     }
 
     #[inline]
-    pub fn handle(&self) -> &Handle {
+    pub(crate) fn handle(&self) -> &Handle {
         &self.handle
     }
 
@@ -63,15 +65,14 @@ impl<R: Runtime> LuStatus<R> {
             .ok_or_else(|| LibreSparseError::DeviceError("short LuStatus read".to_string()))
     }
 
-    /// Read status from device and return [`LibreSparseError::NumericalBreakdown`] if singular.
+    /// Read status from device and return [`LibreSparseError::SingularMatrix`] if singular.
     pub fn check(&self, client: &ComputeClient<R>) -> Result<()> {
         let info = self.read_info(client)?;
         if info == 0 {
             Ok(())
         } else {
-            Err(LibreSparseError::NumericalBreakdown {
-                iteration: info as usize,
-                reason: format!("matrix is singular (zero U diagonal pivot at column {info})"),
+            Err(LibreSparseError::SingularMatrix {
+                pivot: info as usize,
             })
         }
     }
@@ -82,6 +83,7 @@ impl<R: Runtime> LuStatus<R> {
 ///
 /// Entry `ipiv[k]` (`0 <= k < min(m, n)`) stores the **0-based** row index swapped with row `k`
 /// at elimination step `k`.
+#[derive(Debug)]
 pub struct LuPivots<R: Runtime> {
     handle: Handle,
     len: usize,
@@ -100,7 +102,7 @@ impl<R: Runtime> LuPivots<R> {
     }
 
     #[inline]
-    pub fn handle(&self) -> &Handle {
+    pub(crate) fn handle(&self) -> &Handle {
         &self.handle
     }
 
