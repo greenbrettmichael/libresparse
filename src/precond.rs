@@ -13,10 +13,10 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::batched::{BatchedDenseMatrix, potrf_strided_batched};
-use crate::descriptors::{Diag, Uplo};
+use crate::descriptors::Uplo;
 use crate::error::{LibreSparseError, Result};
 use crate::spmm::CsrTransposePlan;
-use crate::sptrsv::{CsrTriangularAnalysis, csr_sptrsv, csr_sptrsv_inv_diag};
+use crate::sptrsv::{LevelPackedTriangular, gather_perm_vec};
 use crate::traits::Preconditioner;
 use crate::types::{
     CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d, max_fused_workgroup_size,
@@ -292,10 +292,12 @@ pub struct Ic0Preconditioner<R: Runtime, F: Float> {
     level_offsets_dev: Handle,
     num_levels: usize,
     groups: Vec<FactorWaveGroup>,
-    lower_analysis: CsrTriangularAnalysis<R>,
-    upper_analysis: CsrTriangularAnalysis<R>,
+    l_packed: LevelPackedTriangular<R, F>,
+    u_packed: LevelPackedTriangular<R, F>,
+    l_to_u: Handle,
     status: Handle,
-    scratch: Handle,
+    scratch_a: Handle,
+    scratch_b: Handle,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R, F> {
@@ -413,17 +415,42 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         let (num_levels, level_rows, level_offsets_dev, groups) =
             build_lower_wavefront_schedule(client, n, &l_row_ptr, &l_col_ind);
 
-        let lower_analysis =
-            CsrTriangularAnalysis::analyze(client, n, &l_row_ptr, &l_col_ind, Uplo::Lower)?;
+        let l_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+            client,
+            n,
+            &l_row_ptr,
+            &l_col_ind,
+            Uplo::Lower,
+            false,
+        );
 
         let l_transpose_plan = CsrTransposePlan::analyze(client, &l)?;
         let l_t = l_transpose_plan.transpose(client, &l)?;
         let (lt_rp, lt_ci) = l_t.pattern_to_host(client)?;
-        let upper_analysis =
-            CsrTriangularAnalysis::analyze(client, n, &lt_rp, &lt_ci, Uplo::Upper)?;
+        let u_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+            client,
+            n,
+            &lt_rp,
+            &lt_ci,
+            Uplo::Upper,
+            false,
+        );
+
+        let l_inv = l_packed.inv_perm_host();
+        let l_to_u_vec: Vec<u32> = u_packed
+            .perm_host()
+            .iter()
+            .map(|&orig| l_inv[orig as usize])
+            .collect();
+        let l_to_u = if n == 0 {
+            client.empty(size_of::<u32>())
+        } else {
+            client.create_from_slice(u32::as_bytes(&l_to_u_vec))
+        };
 
         let status = client.empty(size_of::<i32>());
-        let scratch = client.empty(n.max(1) * size_of::<F>());
+        let scratch_a = client.empty(n.max(1) * size_of::<F>());
+        let scratch_b = client.empty(n.max(1) * size_of::<F>());
 
         let mut precond = Self {
             n,
@@ -442,10 +469,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
             level_offsets_dev,
             num_levels,
             groups,
-            lower_analysis,
-            upper_analysis,
+            l_packed,
+            u_packed,
+            l_to_u,
             status,
-            scratch,
+            scratch_a,
+            scratch_b,
         };
         precond.refactorize(client, a)?;
         Ok(precond)
@@ -541,9 +570,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
             }
         }
 
-        // Update L^T values in a single coalesced gather kernel (zero allocations).
+        // Update L^T and level-packed coalesced factors on GPU (zero allocations).
         self.l_transpose_plan
             .update_values(client, &self.l, &mut self.l_t)?;
+        self.l_packed.update_values(
+            client,
+            self.l.values_handle(),
+            self.l.nnz(),
+            Some(&self.inv_diag),
+        );
+        self.u_packed.update_values(
+            client,
+            self.l_t.values_handle(),
+            self.l_t.nnz(),
+            Some(&self.inv_diag),
+        );
         Ok(())
     }
 
@@ -593,23 +634,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         r: &DeviceVec<R, F>,
         z: &mut DeviceVec<R, F>,
     ) -> Result<()> {
-        let mut tmp = DeviceVec::<R, F>::from_handle(self.scratch.clone(), self.n);
-        csr_sptrsv_inv_diag(
+        if self.n == 0 {
+            return Ok(());
+        }
+        gather_perm_vec::<R, F>(
             client,
-            &self.l,
-            &self.lower_analysis,
-            &self.inv_diag,
-            r,
-            &mut tmp,
-        )?;
-        csr_sptrsv_inv_diag(
+            r.handle(),
+            self.n,
+            self.l_packed.perm_dev(),
+            &self.scratch_a,
+            self.n,
+        );
+        self.l_packed
+            .solve_permuted(client, &self.scratch_a, &self.scratch_b);
+        gather_perm_vec::<R, F>(
             client,
-            &self.l_t,
-            &self.upper_analysis,
-            &self.inv_diag,
-            &tmp,
-            z,
-        )
+            &self.scratch_b,
+            self.n,
+            &self.l_to_u,
+            &self.scratch_a,
+            self.n,
+        );
+        self.u_packed
+            .solve_permuted(client, &self.scratch_a, &self.scratch_b);
+        gather_perm_vec::<R, F>(
+            client,
+            &self.scratch_b,
+            self.n,
+            self.u_packed.inv_perm_dev(),
+            z.handle(),
+            self.n,
+        );
+        Ok(())
     }
 }
 
@@ -748,10 +804,12 @@ pub struct Ilu0Preconditioner<R: Runtime, F: Float> {
     level_offsets_dev: Handle,
     num_levels: usize,
     groups: Vec<FactorWaveGroup>,
-    l_analysis: CsrTriangularAnalysis<R>,
-    u_analysis: CsrTriangularAnalysis<R>,
+    l_packed: LevelPackedTriangular<R, F>,
+    u_packed: LevelPackedTriangular<R, F>,
+    l_to_u: Handle,
     status: Handle,
-    scratch: Handle,
+    scratch_a: Handle,
+    scratch_b: Handle,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<R, F> {
@@ -879,13 +937,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
 
         let (num_levels, level_rows, level_offsets_dev, groups) =
             build_lower_wavefront_schedule(client, n, &lu_row_ptr, &lu_col_ind);
-        let l_analysis =
-            CsrTriangularAnalysis::analyze(client, n, &lu_row_ptr, &lu_col_ind, Uplo::Lower)?;
-        let u_analysis =
-            CsrTriangularAnalysis::analyze(client, n, &lu_row_ptr, &lu_col_ind, Uplo::Upper)?;
+        let l_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+            client,
+            n,
+            &lu_row_ptr,
+            &lu_col_ind,
+            Uplo::Lower,
+            true,
+        );
+        let u_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+            client,
+            n,
+            &lu_row_ptr,
+            &lu_col_ind,
+            Uplo::Upper,
+            false,
+        );
+
+        let l_inv = l_packed.inv_perm_host();
+        let l_to_u_vec: Vec<u32> = u_packed
+            .perm_host()
+            .iter()
+            .map(|&orig| l_inv[orig as usize])
+            .collect();
+        let l_to_u = if n == 0 {
+            client.empty(size_of::<u32>())
+        } else {
+            client.create_from_slice(u32::as_bytes(&l_to_u_vec))
+        };
 
         let status = client.empty(size_of::<i32>());
-        let scratch = client.empty(n.max(1) * size_of::<F>());
+        let scratch_a = client.empty(n.max(1) * size_of::<F>());
+        let scratch_b = client.empty(n.max(1) * size_of::<F>());
 
         let mut precond = Self {
             n,
@@ -904,10 +987,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
             level_offsets_dev,
             num_levels,
             groups,
-            l_analysis,
-            u_analysis,
+            l_packed,
+            u_packed,
+            l_to_u,
             status,
-            scratch,
+            scratch_a,
+            scratch_b,
         };
         precond.refactorize(client, a)?;
         Ok(precond)
@@ -1002,6 +1087,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
                 }
             }
         }
+        // Update level-packed coalesced L and U factors on GPU (zero allocations).
+        self.l_packed
+            .update_values(client, self.lu.values_handle(), self.lu.nnz(), None);
+        self.u_packed.update_values(
+            client,
+            self.lu.values_handle(),
+            self.lu.nnz(),
+            Some(&self.inv_diag),
+        );
         Ok(())
     }
 
@@ -1052,16 +1146,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         r: &DeviceVec<R, F>,
         z: &mut DeviceVec<R, F>,
     ) -> Result<()> {
-        let mut tmp = DeviceVec::<R, F>::from_handle(self.scratch.clone(), self.n);
-        csr_sptrsv(client, &self.lu, &self.l_analysis, Diag::Unit, r, &mut tmp)?;
-        csr_sptrsv_inv_diag(
+        if self.n == 0 {
+            return Ok(());
+        }
+        gather_perm_vec::<R, F>(
             client,
-            &self.lu,
-            &self.u_analysis,
-            &self.inv_diag,
-            &tmp,
-            z,
-        )
+            r.handle(),
+            self.n,
+            self.l_packed.perm_dev(),
+            &self.scratch_a,
+            self.n,
+        );
+        self.l_packed
+            .solve_permuted(client, &self.scratch_a, &self.scratch_b);
+        gather_perm_vec::<R, F>(
+            client,
+            &self.scratch_b,
+            self.n,
+            &self.l_to_u,
+            &self.scratch_a,
+            self.n,
+        );
+        self.u_packed
+            .solve_permuted(client, &self.scratch_a, &self.scratch_b);
+        gather_perm_vec::<R, F>(
+            client,
+            &self.scratch_b,
+            self.n,
+            self.u_packed.inv_perm_dev(),
+            z.handle(),
+            self.n,
+        );
+        Ok(())
     }
 }
 

@@ -60,222 +60,109 @@ pub struct QrPivotedSolveMatResult<R: Runtime, F: Float> {
 // GPU Kernels for Blocked Column-Pivoted QR
 // ============================================================================
 
-/// Compute exact partial column 2-norms `vn1[j] = vn2[j] = ||A[r_start..m, j]||_2` for columns
-/// `j in c_start..n`. Packed `meta_u32` layout: `[0..n] = jpvt`, `[n..2n] = flags`, `[2n] = any_flag`.
-/// If `only_flagged_u32 != 0`, exits immediately when `any_flag == 0` or `flags[j] == 0`.
-///
-/// Uses 4 storage buffers (`a`, `vn1`, `vn2`, `meta_u32`).
+/// Compute initial exact column 2-norms `vn1[j] = vn2[j] = ||A[0..m, j]||_2` for all `j in 0..n`.
+/// Uses 3 storage buffers (`a`, `vn1`, `vn2`).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn col_norms_range_kernel<F: Float + CubeElement>(
+fn col_norms_init_kernel<F: Float + CubeElement>(
     a: &Array<F>,
     vn1: &mut Array<F>,
     vn2: &mut Array<F>,
-    meta_u32: &mut Array<u32>,
     m_u32: u32,
     n_u32: u32,
     ld_u32: u32,
-    r_start_u32: u32,
-    c_start_u32: u32,
-    only_flagged_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
-    let n = n_u32 as usize;
-    if only_flagged_u32 != 0u32 && meta_u32[2usize * n] == 0u32 {
-        terminate!();
-    }
-    let col = c_start_u32 as usize + CUBE_POS_X as usize;
-    let flag_idx = n + col;
-    if only_flagged_u32 != 0u32 && meta_u32[flag_idx] == 0u32 {
-        terminate!();
-    }
-
     let tid = UNIT_POS_X as usize;
     let m = m_u32 as usize;
+    let n = n_u32 as usize;
     let ld = ld_u32 as usize;
-    let r_start = r_start_u32 as usize;
+    let grid_stride = CUBE_COUNT_X as usize;
 
     let mut s_buf = SharedMemory::<F>::new(block_size);
 
-    // Two-pass scaled norm to prevent overflow/underflow on extreme entries.
-    let col_base = col * ld;
-    let mut max_v = F::new(0.0);
-    let mut r = r_start + tid;
-    while r < m {
-        let av = F::abs(a[col_base + r]);
-        max_v = F::max(max_v, av);
-        r += block_size;
-    }
-    // Block max reduction via shared memory.
-    s_buf[tid] = max_v;
-    sync_cube();
-    #[unroll]
-    for step in 0..8usize {
-        let s = block_size >> (step + 1);
-        if comptime!(s > 0) {
-            if tid < s {
-                let lhs = s_buf[tid];
-                let rhs = s_buf[tid + s];
-                s_buf[tid] = F::max(lhs, rhs);
+    let mut col = CUBE_POS_X as usize;
+    while col < n {
+        let col_base = col * ld;
+        let mut max_v = F::new(0.0);
+        let mut r = tid;
+        while r < m {
+            max_v = F::max(max_v, F::abs(a[col_base + r]));
+            r += block_size;
+        }
+        let scale = if comptime!(use_plane && num_warps == 8) {
+            let wmax = plane_max(max_v);
+            let lane = tid & 31usize;
+            let warp = tid >> 5usize;
+            if lane == 0usize {
+                s_buf[warp] = wmax;
             }
             sync_cube();
-        }
-    }
-    let scale = s_buf[0usize];
-    if scale == F::new(0.0) {
-        if tid == 0usize {
-            vn1[col] = F::new(0.0);
-            vn2[col] = F::new(0.0);
-            meta_u32[flag_idx] = 0u32;
-        }
-        terminate!();
-    }
+            if warp == 0usize {
+                let v = if lane < 8usize {
+                    s_buf[lane]
+                } else {
+                    F::new(0.0)
+                };
+                let bmax = plane_max(v);
+                if lane == 0usize {
+                    s_buf[0usize] = bmax;
+                }
+            }
+            sync_cube();
+            s_buf[0usize]
+        } else {
+            s_buf[tid] = max_v;
+            sync_cube();
+            #[unroll]
+            for step in 0..8usize {
+                let s = block_size >> (step + 1);
+                if comptime!(s > 0) {
+                    if tid < s {
+                        let lhs = s_buf[tid];
+                        let rhs = s_buf[tid + s];
+                        s_buf[tid] = F::max(lhs, rhs);
+                    }
+                    sync_cube();
+                }
+            }
+            s_buf[0usize]
+        };
 
-    let inv_scale = F::new(1.0) / scale;
-    let mut sum_sq = F::new(0.0);
-    let mut r2 = r_start + tid;
-    while r2 < m {
-        let v = a[col_base + r2] * inv_scale;
-        sum_sq += v * v;
-        r2 += block_size;
-    }
-    let total_sq = block_reduce_sum::<F>(sum_sq, block_size, use_plane, num_warps);
-    if tid == 0usize {
-        let nrm = scale * F::sqrt(total_sq);
-        vn1[col] = nrm;
-        vn2[col] = nrm;
-        meta_u32[flag_idx] = 0u32;
+        if scale == F::new(0.0) {
+            if tid == 0usize {
+                vn1[col] = F::new(0.0);
+                vn2[col] = F::new(0.0);
+            }
+        } else {
+            let inv_scale = F::new(1.0) / scale;
+            let mut sum_sq = F::new(0.0);
+            let mut r2 = tid;
+            while r2 < m {
+                let v = a[col_base + r2] * inv_scale;
+                sum_sq += v * v;
+                r2 += block_size;
+            }
+            let total_sq = block_reduce_sum::<F>(sum_sq, block_size, use_plane, num_warps);
+            if tid == 0usize {
+                let nrm = scale * F::sqrt(total_sq);
+                vn1[col] = nrm;
+                vn2[col] = nrm;
+            }
+        }
+        sync_cube();
+        col += grid_stride;
     }
 }
 
-/// Recompute exact 2-norms for any trailing columns flagged during a panel step *without*
-/// breaking the panel or synchronizing with the host:
-/// `vn1[j] = vn2[j] = ||A[r_start..m, j] - sum_{p=0}^{c} A[r_start..m, j0+p] * F[j-j0, p]||_2`.
+/// Kernel 1 of 3 per column: single-CTA fused `argmax` + column swap + `F`-row swap + delayed
+/// panel column update + Householder reflector (row-indexed `aux_v[col..m]`, zero-padded at
+/// `aligned_start..col` so Kernel 2 `gemv_submatrix` executes 128-bit vectorized loads on 100% of
+/// columns).
 ///
-/// Exits on the very first instruction when `meta_u32[2*n] == 0` (the 99%+ common case).
-/// Uses 5 storage buffers (`a`, `f_mat`, `vn1`, `vn2`, `meta_u32`).
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn recompute_flagged_norms_in_panel_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    f_mat: &Array<F>,
-    vn1: &mut Array<F>,
-    vn2: &mut Array<F>,
-    meta_u32: &mut Array<u32>,
-    m_u32: u32,
-    n_u32: u32,
-    lda_u32: u32,
-    ldf_u32: u32,
-    j0_u32: u32,
-    c_u32: u32,
-    #[comptime] block_size: usize,
-    #[comptime] use_plane: bool,
-    #[comptime] num_warps: usize,
-) {
-    let n = n_u32 as usize;
-    if meta_u32[2usize * n] == 0u32 {
-        terminate!();
-    }
-    let j0 = j0_u32 as usize;
-    let c = c_u32 as usize;
-    let r_start = j0 + c + 1usize;
-    let col = r_start + CUBE_POS_X as usize;
-    let flag_idx = n + col;
-    if meta_u32[flag_idx] == 0u32 {
-        terminate!();
-    }
-
-    let tid = UNIT_POS_X as usize;
-    let m = m_u32 as usize;
-    if r_start >= m {
-        if tid == 0usize {
-            vn1[col] = F::new(0.0);
-            vn2[col] = F::new(0.0);
-            meta_u32[flag_idx] = 0u32;
-        }
-        terminate!();
-    }
-
-    let lda = lda_u32 as usize;
-    let ldf = ldf_u32 as usize;
-    let num_p = c + 1usize;
-    let f_row = col - j0;
-
-    let mut s_buf = SharedMemory::<F>::new(block_size);
-    let mut s_f = SharedMemory::<F>::new(GEQP3_NB);
-
-    if tid < num_p {
-        s_f[tid] = f_mat[f_row + tid * ldf];
-    }
-    sync_cube();
-
-    let col_base = col * lda;
-    let mut max_v = F::new(0.0);
-    let mut r = r_start + tid;
-    while r < m {
-        let mut val = a[col_base + r];
-        let mut p = 0usize;
-        while p < num_p {
-            val -= a[r + (j0 + p) * lda] * s_f[p];
-            p += 1usize;
-        }
-        max_v = F::max(max_v, F::abs(val));
-        r += block_size;
-    }
-
-    s_buf[tid] = max_v;
-    sync_cube();
-    #[unroll]
-    for step in 0..8usize {
-        let s = block_size >> (step + 1);
-        if comptime!(s > 0) {
-            if tid < s {
-                let lhs = s_buf[tid];
-                let rhs = s_buf[tid + s];
-                s_buf[tid] = F::max(lhs, rhs);
-            }
-            sync_cube();
-        }
-    }
-    let scale = s_buf[0usize];
-    if scale == F::new(0.0) {
-        if tid == 0usize {
-            vn1[col] = F::new(0.0);
-            vn2[col] = F::new(0.0);
-            meta_u32[flag_idx] = 0u32;
-        }
-        terminate!();
-    }
-
-    let inv_scale = F::new(1.0) / scale;
-    let mut sum_sq = F::new(0.0);
-    let mut r2 = r_start + tid;
-    while r2 < m {
-        let mut val = a[col_base + r2];
-        let mut p = 0usize;
-        while p < num_p {
-            val -= a[r2 + (j0 + p) * lda] * s_f[p];
-            p += 1usize;
-        }
-        let vs = val * inv_scale;
-        sum_sq += vs * vs;
-        r2 += block_size;
-    }
-    let total_sq = block_reduce_sum::<F>(sum_sq, block_size, use_plane, num_warps);
-    if tid == 0usize {
-        let nrm = scale * F::sqrt(total_sq);
-        vn1[col] = nrm;
-        vn2[col] = nrm;
-        meta_u32[flag_idx] = 0u32;
-    }
-}
-
-/// Single-CTA fused column step (`argmax` + column swap + `F`-row swap + delayed panel column
-/// update + Householder reflector + `any_flag` reset), cutting 5 kernel launches down to 1!
-///
-/// Uses 7 storage buffers (`a`, `f_mat`, `tau`, `aux_v`, `vn1`, `vn2`, `meta_u32`) and < 4 KB SMEM.
+/// Uses 7 storage buffers (`a`, `f_mat`, `tau`, `aux_v`, `vn1`, `vn2`, `jpvt_u32`) and < 4 KB SMEM.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
@@ -285,7 +172,7 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
     aux_v: &mut Array<F>,
     vn1: &mut Array<F>,
     vn2: &mut Array<F>,
-    meta_u32: &mut Array<u32>,
+    jpvt_u32: &mut Array<u32>,
     m_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -310,11 +197,7 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
     let mut s_f = SharedMemory::<F>::new(GEQP3_NB);
     let mut s_sc = SharedMemory::<F>::new(4usize);
 
-    if tid == 0usize {
-        meta_u32[2usize * n] = 0u32;
-    }
-
-    // 1. Argmax_{j in col..n} vn1[j].
+    // 1. Argmax_{j in col..n} vn1[j] (tie-break: smallest index j).
     let mut best_v = F::new(-1.0);
     let mut best_i = col as u32;
     let mut j = col + tid;
@@ -326,30 +209,78 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
         }
         j += block_size;
     }
-    s_buf[tid] = best_v;
-    s_idx[tid] = best_i;
-    sync_cube();
 
-    #[unroll]
-    for step in 0..8usize {
-        let s = block_size >> (step + 1);
-        if comptime!(s > 0) {
-            if tid < s {
-                let v1 = s_buf[tid];
-                let i1 = s_idx[tid];
-                let v2 = s_buf[tid + s];
-                let i2 = s_idx[tid + s];
-                if v2 > v1 || (v2 == v1 && i2 < i1) {
-                    s_buf[tid] = v2;
-                    s_idx[tid] = i2;
+    let pvt = if comptime!(use_plane && num_warps == 8) {
+        let lane = tid & 31usize;
+        let warp = tid >> 5usize;
+        #[unroll]
+        for shift in 0..5u32 {
+            let mask = 16u32 >> shift;
+            let ov = plane_shuffle_xor(best_v, mask);
+            let oi = plane_shuffle_xor(best_i, mask);
+            if ov > best_v || (ov == best_v && oi < best_i) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if lane == 0usize {
+            s_buf[warp] = best_v;
+            s_idx[warp] = best_i;
+        }
+        sync_cube();
+        if warp == 0usize {
+            let mut wv = if lane < 8usize {
+                s_buf[lane]
+            } else {
+                F::new(-1.0)
+            };
+            let mut wi = if lane < 8usize {
+                s_idx[lane]
+            } else {
+                s_idx[0usize]
+            };
+            #[unroll]
+            for shift in 0..3u32 {
+                let mask = 4u32 >> shift;
+                let ov = plane_shuffle_xor(wv, mask);
+                let oi = plane_shuffle_xor(wi, mask);
+                if ov > wv || (ov == wv && oi < wi) {
+                    wv = ov;
+                    wi = oi;
                 }
             }
-            sync_cube();
+            if lane == 0usize {
+                s_idx[0usize] = wi;
+            }
         }
-    }
-    let pvt = s_idx[0usize] as usize;
+        sync_cube();
+        s_idx[0usize] as usize
+    } else {
+        s_buf[tid] = best_v;
+        s_idx[tid] = best_i;
+        sync_cube();
 
-    // 2. Column swap (A, F[:, 0..c], vn1, vn2, jpvt, flags) if pvt != col.
+        #[unroll]
+        for step in 0..8usize {
+            let s = block_size >> (step + 1);
+            if comptime!(s > 0) {
+                if tid < s {
+                    let v1 = s_buf[tid];
+                    let i1 = s_idx[tid];
+                    let v2 = s_buf[tid + s];
+                    let i2 = s_idx[tid + s];
+                    if v2 > v1 || (v2 == v1 && i2 < i1) {
+                        s_buf[tid] = v2;
+                        s_idx[tid] = i2;
+                    }
+                }
+                sync_cube();
+            }
+        }
+        s_idx[0usize] as usize
+    };
+
+    // 2. Column swap (A, F[:, 0..c], vn1, vn2, jpvt) if pvt != col.
     let col_base = col * lda;
     if pvt != col {
         let pvt_base = pvt * lda;
@@ -379,17 +310,14 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
             let t2 = vn2[col];
             vn2[col] = vn2[pvt];
             vn2[pvt] = t2;
-            let tj = meta_u32[col];
-            meta_u32[col] = meta_u32[pvt];
-            meta_u32[pvt] = tj;
-            let tf = meta_u32[n + col];
-            meta_u32[n + col] = meta_u32[n + pvt];
-            meta_u32[n + pvt] = tf;
+            let tj = jpvt_u32[col];
+            jpvt_u32[col] = jpvt_u32[pvt];
+            jpvt_u32[pvt] = tj;
         }
         sync_cube();
     }
 
-    // 3. Apply delayed panel updates to pivot column A[col..m, col].
+    // 3. Apply delayed panel updates to pivot column A[col..m, col] (4x unrolled).
     let len = m - col;
     if c > 0usize {
         if tid < c {
@@ -401,8 +329,18 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
             let r = col + idx_u;
             let mut acc = F::new(0.0);
             let mut p = 0usize;
+            let mut a_off = r + j0 * lda;
+            while p + 4usize <= c {
+                acc += a[a_off] * s_f[p]
+                    + a[a_off + lda] * s_f[p + 1usize]
+                    + a[a_off + 2usize * lda] * s_f[p + 2usize]
+                    + a[a_off + 3usize * lda] * s_f[p + 3usize];
+                a_off += 4usize * lda;
+                p += 4usize;
+            }
             while p < c {
-                acc += a[r + (j0 + p) * lda] * s_f[p];
+                acc += a[a_off] * s_f[p];
+                a_off += lda;
                 p += 1usize;
             }
             a[col_base + r] -= acc;
@@ -411,12 +349,20 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
         sync_cube();
     }
 
-    // 4. Householder reflector for A[col..m, col].
+    // Zero-pad aux_v[aligned_start..col] so downstream 128-bit vectorized gemv_submatrix starts
+    // at a 16-byte aligned row offset on 100% of columns.
+    let aligned_start = col - (col & 3usize);
+    let pad = col - aligned_start;
+    if tid < pad {
+        aux_v[aligned_start + tid] = F::new(0.0);
+    }
+
+    // 4. Householder reflector for A[col..m, col], stored at row-indexed aux_v[col..m].
     if len <= 1usize {
         if tid == 0usize {
             tau[col] = F::new(0.0);
             if len == 1usize {
-                aux_v[0usize] = F::new(1.0);
+                aux_v[col] = F::new(1.0);
             }
         }
         terminate!();
@@ -428,29 +374,53 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
         max_v = F::max(max_v, F::abs(a[col_base + col + idx]));
         idx += block_size;
     }
-    s_buf[tid] = max_v;
-    sync_cube();
-    #[unroll]
-    for step in 0..8usize {
-        let s = block_size >> (step + 1);
-        if comptime!(s > 0) {
-            if tid < s {
-                let lhs = s_buf[tid];
-                let rhs = s_buf[tid + s];
-                s_buf[tid] = F::max(lhs, rhs);
-            }
-            sync_cube();
+    let scale = if comptime!(use_plane && num_warps == 8) {
+        let wmax = plane_max(max_v);
+        let lane = tid & 31usize;
+        let warp = tid >> 5usize;
+        if lane == 0usize {
+            s_buf[warp] = wmax;
         }
-    }
-    let scale = s_buf[0usize];
+        sync_cube();
+        if warp == 0usize {
+            let v = if lane < 8usize {
+                s_buf[lane]
+            } else {
+                F::new(0.0)
+            };
+            let bmax = plane_max(v);
+            if lane == 0usize {
+                s_buf[0usize] = bmax;
+            }
+        }
+        sync_cube();
+        s_buf[0usize]
+    } else {
+        s_buf[tid] = max_v;
+        sync_cube();
+        #[unroll]
+        for step in 0..8usize {
+            let s = block_size >> (step + 1);
+            if comptime!(s > 0) {
+                if tid < s {
+                    let lhs = s_buf[tid];
+                    let rhs = s_buf[tid + s];
+                    s_buf[tid] = F::max(lhs, rhs);
+                }
+                sync_cube();
+            }
+        }
+        s_buf[0usize]
+    };
+
     if scale == F::new(0.0) {
         if tid == 0usize {
             tau[col] = F::new(0.0);
-            aux_v[0usize] = F::new(1.0);
+            aux_v[col] = F::new(1.0);
         }
         let mut i2 = tid + 1usize;
         while i2 < len {
-            aux_v[i2] = F::new(0.0);
+            aux_v[col + i2] = F::new(0.0);
             i2 += block_size;
         }
         terminate!();
@@ -485,7 +455,7 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
             tau[col] = tau_val;
             s_sc[0usize] = v_scale;
         }
-        aux_v[0usize] = F::new(1.0);
+        aux_v[col] = F::new(1.0);
     }
     sync_cube();
 
@@ -498,20 +468,20 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
             a[col_base + col + idx3] * v_scale
         };
         a[col_base + col + idx3] = v_i;
-        aux_v[idx3] = v_i;
+        aux_v[col + idx3] = v_i;
         idx3 += block_size;
     }
 }
 
-/// Single-pass fused trailing update:
+/// Kernel 3 of 3 per column: single-pass fused trailing update after `gemv_submatrix`:
 /// - Reads `panel_y_dot[0..c]` from `F[0..c, c]` and `A[col, j0..col]` into SMEM once per CTA.
 /// - Subtracts `F[f_row, 0..c] * panel_y_dot[0..c]` from `F[f_row, c]` and scales by `tau[col]`.
 /// - Updates pivot row `A[col, j] -= F[f_row, c] + sum_{p=0}^{c-1} A[col, j0+p] * F[f_row, p]`
 ///   in the **same** read of `F[f_row, 0..c]`.
-/// - Performs Drmac–Bujanovic safe norm downdate on `vn1[j]`, writing `flags`/`any_flag` into
-///   `meta_u32`.
+/// - Performs Drmac–Bujanovic safe norm downdate on `vn1[j]`, with rare exact norm recomputation
+///   handled inline (eliminating Kernel 4 and all flag buffers).
 ///
-/// Uses 6 storage buffers (`a`, `f_mat`, `tau`, `vn1`, `vn2`, `meta_u32`) and 1 KB SMEM.
+/// Uses 5 storage buffers (`a`, `f_mat`, `tau`, `vn1`, `vn2`) and 1 KB SMEM.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
@@ -519,8 +489,8 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
     f_mat: &mut Array<F>,
     tau: &Array<F>,
     vn1: &mut Array<F>,
-    vn2: &Array<F>,
-    meta_u32: &mut Array<u32>,
+    vn2: &mut Array<F>,
+    m_u32: u32,
     n_u32: u32,
     lda_u32: u32,
     ldf_u32: u32,
@@ -529,6 +499,7 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
     tol3z: F,
 ) {
     let tid = UNIT_POS_X as usize;
+    let m = m_u32 as usize;
     let n = n_u32 as usize;
     let lda = lda_u32 as usize;
     let ldf = ldf_u32 as usize;
@@ -556,17 +527,36 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
         let mut f_sub = F::new(0.0);
         let mut a_sub = F::new(0.0);
         let mut p = 0usize;
+        let mut f_off = f_row;
+        while p + 4usize <= c {
+            let f0 = f_mat[f_off];
+            let f1 = f_mat[f_off + ldf];
+            let f2 = f_mat[f_off + 2usize * ldf];
+            let f3 = f_mat[f_off + 3usize * ldf];
+            f_sub += f0 * s_ydot[p]
+                + f1 * s_ydot[p + 1usize]
+                + f2 * s_ydot[p + 2usize]
+                + f3 * s_ydot[p + 3usize];
+            a_sub += f0 * s_arow[p]
+                + f1 * s_arow[p + 1usize]
+                + f2 * s_arow[p + 2usize]
+                + f3 * s_arow[p + 3usize];
+            f_off += 4usize * ldf;
+            p += 4usize;
+        }
         while p < c {
-            let fp = f_mat[f_row + p * ldf];
+            let fp = f_mat[f_off];
             f_sub += fp * s_ydot[p];
             a_sub += fp * s_arow[p];
+            f_off += ldf;
             p += 1usize;
         }
         let f_c = tau_c * (f_mat[f_row + c * ldf] - f_sub);
         f_mat[f_row + c * ldf] = f_c;
 
-        let r_val = a[col + j * lda] - (a_sub + f_c);
-        a[col + j * lda] = r_val;
+        let col_base = j * lda;
+        let r_val = a[col_base + col] - (a_sub + f_c);
+        a[col_base + col] = r_val;
 
         // Drmac–Bujanovic safe norm downdate (exact LAPACK dlaqps formula).
         let old_vn1 = vn1[j];
@@ -579,9 +569,48 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
             let ratio2 = old_vn1 / vn2[j];
             let temp2 = temp * (ratio2 * ratio2);
             if temp2 <= tol3z {
-                meta_u32[n + j] = 1u32;
-                meta_u32[2usize * n] = 1u32;
-                vn1[j] = F::new(0.0);
+                // Rare norm cancellation: recompute exact 2-norm of updated A[col+1..m, j] inline.
+                let r_start = col + 1usize;
+                if r_start >= m {
+                    vn1[j] = F::new(0.0);
+                    vn2[j] = F::new(0.0);
+                } else {
+                    let num_p = c + 1usize;
+                    let mut scale = F::new(0.0);
+                    let mut r = r_start;
+                    while r < m {
+                        let mut val = a[col_base + r];
+                        let mut q = 0usize;
+                        while q < num_p {
+                            val -= a[r + (j0 + q) * lda] * f_mat[f_row + q * ldf];
+                            q += 1usize;
+                        }
+                        scale = F::max(scale, F::abs(val));
+                        r += 1usize;
+                    }
+                    if scale == F::new(0.0) {
+                        vn1[j] = F::new(0.0);
+                        vn2[j] = F::new(0.0);
+                    } else {
+                        let inv_scale = F::new(1.0) / scale;
+                        let mut sum_sq = F::new(0.0);
+                        let mut r2 = r_start;
+                        while r2 < m {
+                            let mut val = a[col_base + r2];
+                            let mut q = 0usize;
+                            while q < num_p {
+                                val -= a[r2 + (j0 + q) * lda] * f_mat[f_row + q * ldf];
+                                q += 1usize;
+                            }
+                            let vs = val * inv_scale;
+                            sum_sq += vs * vs;
+                            r2 += 1usize;
+                        }
+                        let nrm = scale * F::sqrt(sum_sq);
+                        vn1[j] = nrm;
+                        vn2[j] = nrm;
+                    }
+                }
             } else {
                 vn1[j] = old_vn1 * F::sqrt(temp);
             }
@@ -695,13 +724,8 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let tau = DeviceVec::<R, F>::zeros(client, k);
     let vn1 = DeviceVec::<R, F>::zeros(client, n);
     let vn2 = DeviceVec::<R, F>::zeros(client, n);
-    // Packed u32 metadata: [0..n] = jpvt, [n..2n] = flags, [2n] = any_flag.
-    let meta_len = 2 * n + 1;
-    let mut meta_init = vec![0u32; meta_len];
-    for (j, slot) in meta_init[..n].iter_mut().enumerate() {
-        *slot = j as u32;
-    }
-    let meta_u32 = client.create_from_slice(u32::as_bytes(&meta_init));
+    let jpvt_init: Vec<u32> = (0..n as u32).collect();
+    let jpvt_u32 = client.create_from_slice(u32::as_bytes(&jpvt_init));
     let aux_v = DeviceVec::<R, F>::zeros(client, m);
     let f_mat = DenseMatrix::<R, F>::zeros(client, n, GEQP3_NB);
 
@@ -717,26 +741,26 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Initial exact column 2-norms for all n columns.
     unsafe {
-        col_norms_range_kernel::launch_unchecked::<F, R>(
+        col_norms_init_kernel::launch_unchecked::<F, R>(
             client,
-            CubeCount::Static(n as u32, 1, 1),
+            CubeCount::Static((n as u32).min(65_535), 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
             a.as_array_arg(),
             vn1.as_array_arg(),
             vn2.as_array_arg(),
-            ArrayArg::from_raw_parts(meta_u32.clone(), meta_len),
             m as u32,
             n as u32,
             lda as u32,
-            0u32,
-            0u32,
-            0u32,
             reduce_bs,
             use_plane,
             num_warps,
         );
     }
 
+    let vec_size = if size_of::<F>() == 4 { 4usize } else { 2usize };
+    let can_align = m.is_multiple_of(vec_size)
+        && lda.is_multiple_of(vec_size)
+        && a.raw_buf().len.is_multiple_of(vec_size);
     let panel_nb = if size_of::<F>() == 8 { 32 } else { GEQP3_NB };
     let ldf = f_mat.ld();
     let mut j0 = 0usize;
@@ -759,7 +783,7 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     aux_v.as_array_arg(),
                     vn1.as_array_arg(),
                     vn2.as_array_arg(),
-                    ArrayArg::from_raw_parts(meta_u32.clone(), meta_len),
+                    ArrayArg::from_raw_parts(jpvt_u32.clone(), n),
                     m as u32,
                     n as u32,
                     lda as u32,
@@ -774,27 +798,32 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
             let n_trail = n - (col + 1);
             if n_trail > 0 {
-                let m_sub = m - col;
-
-                // 2. Single combined GEMV: F[0..n_rem, c] = A[col..m, j0..n]^T * aux_v[0..m_sub].
+                // 2. Single 16-byte-aligned combined GEMV (100% 128-bit vectorized on aligned m/lda):
+                //    F[0..n_rem, c] = A[aligned_start..m, j0..n]^T * aux_v[aligned_start..m].
                 //    Rows 0..c hold panel_y_dot[0..c]; rows c+1..n_rem hold unscaled A_trail^T v.
+                let aligned_start = if can_align {
+                    col & !(vec_size - 1)
+                } else {
+                    col
+                };
                 gemv_submatrix(
                     client,
                     Transpose::Trans,
-                    m_sub,
+                    m - aligned_start,
                     n_rem,
                     F::new(1.0),
                     a.raw_buf(),
-                    col + j0 * lda,
+                    aligned_start + j0 * lda,
                     lda,
                     RawBuf::new(aux_v.handle(), aux_v.len()),
-                    0,
+                    aligned_start,
                     F::new(0.0),
                     f_mat.raw_buf(),
                     c * ldf,
                 );
 
-                // 3. Fused F panel subtraction + tau scaling + pivot row update + norm downdate.
+                // 3. Fused F panel subtraction + tau scaling + pivot row update + Drmac–Bujanovic
+                //    norm downdate (with rare exact norm recomputation handled inline).
                 let (cc_t, cd_t) = launch_config_1d(n_trail);
                 unsafe {
                     fused_f_row_norm_update_kernel::launch_unchecked::<F, R>(
@@ -806,7 +835,7 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         tau.as_array_arg(),
                         vn1.as_array_arg(),
                         vn2.as_array_arg(),
-                        ArrayArg::from_raw_parts(meta_u32.clone(), meta_len),
+                        m as u32,
                         n as u32,
                         lda as u32,
                         ldf as u32,
@@ -815,36 +844,10 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         tol3z,
                     );
                 }
-
-                // 4. Device-guarded norm recomputation for any cancelled trailing columns
-                //    (exits immediately when meta_u32[2*n] == 0, zero host sync).
-                if c + 1 < jb {
-                    unsafe {
-                        recompute_flagged_norms_in_panel_kernel::launch_unchecked::<F, R>(
-                            client,
-                            CubeCount::Static(n_trail as u32, 1, 1),
-                            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                            a.as_array_arg(),
-                            f_mat.as_array_arg(),
-                            vn1.as_array_arg(),
-                            vn2.as_array_arg(),
-                            ArrayArg::from_raw_parts(meta_u32.clone(), meta_len),
-                            m as u32,
-                            n as u32,
-                            lda as u32,
-                            ldf as u32,
-                            j0 as u32,
-                            c as u32,
-                            reduce_bs,
-                            use_plane,
-                            num_warps,
-                        );
-                    }
-                }
             }
         }
 
-        // 5. BLAS-3 trailing update:
+        // 4. BLAS-3 trailing update:
         //    A[j0+jb..m, j0+jb..n] -= A[j0+jb..m, j0..j0+jb] * F[jb..n_rem, 0..jb]^T
         let m_bot = m.saturating_sub(j0 + jb);
         let n_right = n.saturating_sub(j0 + jb);
@@ -868,39 +871,16 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 (j0 + jb) + (j0 + jb) * lda,
                 lda,
             );
-
-            // 6. Recompute exact column norms for any trailing columns flagged on the final panel
-            //    step (exits immediately on GPU when meta_u32[2*n] == 0).
-            unsafe {
-                col_norms_range_kernel::launch_unchecked::<F, R>(
-                    client,
-                    CubeCount::Static(n_right as u32, 1, 1),
-                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                    a.as_array_arg(),
-                    vn1.as_array_arg(),
-                    vn2.as_array_arg(),
-                    ArrayArg::from_raw_parts(meta_u32.clone(), meta_len),
-                    m as u32,
-                    n as u32,
-                    lda as u32,
-                    (j0 + jb) as u32,
-                    (j0 + jb) as u32,
-                    1u32,
-                    reduce_bs,
-                    use_plane,
-                    num_warps,
-                );
-            }
         }
 
         j0 += jb;
     }
 
-    // Single host readback of final column permutation `jpvt = meta_u32[0..n]`.
-    let meta_bytes = client
-        .read_one(meta_u32)
+    // Single host readback of final column permutation `jpvt`.
+    let jpvt_bytes = client
+        .read_one(jpvt_u32)
         .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
-    let jpvt: Vec<usize> = u32::from_bytes(&meta_bytes)[..n]
+    let jpvt: Vec<usize> = u32::from_bytes(&jpvt_bytes)[..n]
         .iter()
         .map(|&j| j as usize)
         .collect();

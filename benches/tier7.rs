@@ -614,8 +614,9 @@ fn run_tier7_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
             );
         }
 
-        // Sparse Schur solve via SparseCholesky
-        let mut chol = SparseCholesky::analyze_csr(client, &s_csr, Ordering::Amd).unwrap();
+        // Sparse Schur solve via SparseCholesky (NestedDissection matches cuDSS METIS ND)
+        let mut chol =
+            SparseCholesky::analyze_csr(client, &s_csr, Ordering::NestedDissection).unwrap();
         let mut x_b_sp = DeviceVec::zeros(client, n_b);
         chol.factorize(client, &s_csr).unwrap();
         chol.solve(client, &rhs_s, &mut x_b_sp).unwrap();

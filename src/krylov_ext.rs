@@ -16,7 +16,10 @@ use core::mem::size_of;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::blas1::{DotScratch, axpy, dot_into_with_scratch, scal};
+use crate::blas1::{
+    DotScratch, REDUCE_BLOCK_SIZE, axpy, block_reduce_sum, dot_into_with_scratch,
+    plane_reduce_params, scal,
+};
 use crate::blas2::gemv;
 use crate::dense::DenseMatrix;
 use crate::descriptors::Transpose;
@@ -94,24 +97,6 @@ fn scale_copy_1d_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Elementwise `y[i] = a * x[i] + b * y[i]`.
-#[cube(launch_unchecked)]
-fn axpby_1d_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    y: &mut Array<F>,
-    a: F,
-    b: F,
-    n_u32: u32,
-) {
-    let n = n_u32 as usize;
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    while i < n {
-        y[i] = a * x[i] + b * y[i];
-        i += stride;
-    }
-}
-
 /// Elementwise `y[i] = alpha * d[i] * x[i] + beta * y[i]` (diagonal damping operator `D * x`).
 #[cube(launch_unchecked)]
 fn diag_mul_axpby_kernel<F: Float + CubeElement>(
@@ -172,32 +157,6 @@ fn read_col_kernel<F: Float + CubeElement>(
     }
 }
 
-/// In-place `y[i] = x[i] + alpha * y[i]`.
-fn xpby<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-    beta: F,
-    y: &mut DeviceVec<R, F>,
-) {
-    let n = y.len();
-    if n == 0 {
-        return;
-    }
-    let (cc, cd) = launch_config_1d(n);
-    unsafe {
-        axpby_1d_kernel::launch_unchecked::<F, R>(
-            client,
-            cc,
-            cd,
-            x.as_array_arg(),
-            y.as_array_arg(),
-            F::new(1.0),
-            beta,
-            n as u32,
-        );
-    }
-}
-
 fn scale_copy<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     src: &DeviceVec<R, F>,
@@ -250,6 +209,445 @@ fn diag_mul_axpby<R: Runtime, F: Float + CubeElement>(
     }
 }
 
+const FUSED_NORM_MAX_BLOCKS: usize = 256;
+
+#[inline]
+fn fused_norm_blocks(n: usize) -> u32 {
+    n.div_ceil(REDUCE_BLOCK_SIZE as usize * 4)
+        .clamp(1, FUSED_NORM_MAX_BLOCKS) as u32
+}
+
+/// Pass-1 squared 2-norm into `partials[0..blocks]`.
+#[cube(launch_unchecked)]
+fn norm_sq_pass1_kernel<F: Float + CubeElement>(
+    x: &Array<F>,
+    partials: &mut Array<F>,
+    n_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let n = n_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let mut acc = F::new(0.0);
+    while i < n {
+        let v = x[i];
+        acc += v * v;
+        i += stride;
+    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0u32 {
+        partials[CUBE_POS_X as usize] = total;
+    }
+}
+
+/// Fused `y[i] = x[i] + beta * y[i]` + pass-1 squared 2-norm `||y||_2^2` into `partials`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn xpby_norm_sq_pass1_kernel<F: Float + CubeElement>(
+    x: &Array<F>,
+    y: &mut Array<F>,
+    partials: &mut Array<F>,
+    beta: F,
+    n_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let n = n_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let mut acc = F::new(0.0);
+    while i < n {
+        let v = x[i] + beta * y[i];
+        y[i] = v;
+        acc += v * v;
+        i += stride;
+    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0u32 {
+        partials[CUBE_POS_X as usize] = total;
+    }
+}
+
+/// Fused `y[i] = alpha * d[i] * x[i] + beta * y[i]` + pass-1 squared 2-norm `||y||_2^2`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn diag_axpby_norm_sq_pass1_kernel<F: Float + CubeElement>(
+    d: &Array<F>,
+    x: &Array<F>,
+    y: &mut Array<F>,
+    partials: &mut Array<F>,
+    alpha: F,
+    beta: F,
+    n_u32: u32,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let n = n_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let mut acc = F::new(0.0);
+    while i < n {
+        let v = if comptime!(beta_is_zero) {
+            alpha * d[i] * x[i]
+        } else {
+            alpha * d[i] * x[i] + beta * y[i]
+        };
+        y[i] = v;
+        acc += v * v;
+        i += stride;
+    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0u32 {
+        partials[CUBE_POS_X as usize] = total;
+    }
+}
+
+/// Single-CTA pass-2 reduction summing `pa[0..na] + pb[0..nb]` into `out[0]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn reduce_partials_sum2_kernel<F: Float + CubeElement>(
+    pa: &Array<F>,
+    pb: &Array<F>,
+    out: &mut Array<F>,
+    na_u32: u32,
+    nb_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let na = na_u32 as usize;
+    let nb = nb_u32 as usize;
+    let mut acc = F::new(0.0);
+    if tid < na {
+        acc += pa[tid];
+    }
+    if tid < nb {
+        acc += pb[tid];
+    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if tid == 0usize {
+        out[0usize] = total;
+    }
+}
+
+/// Single-CTA pass-2 reduction of up to 3 partial arrays into `out[0..3]` in one sync.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn reduce_partials_tri_kernel<F: Float + CubeElement>(
+    pa: &Array<F>,
+    pb: &Array<F>,
+    pc: &Array<F>,
+    out: &mut Array<F>,
+    na_u32: u32,
+    nb_u32: u32,
+    nc_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let sa = block_reduce_sum::<F>(
+        if tid < na_u32 as usize {
+            pa[tid]
+        } else {
+            F::new(0.0)
+        },
+        block_size,
+        use_plane,
+        num_warps,
+    );
+    let sb = block_reduce_sum::<F>(
+        if tid < nb_u32 as usize {
+            pb[tid]
+        } else {
+            F::new(0.0)
+        },
+        block_size,
+        use_plane,
+        num_warps,
+    );
+    let sc = block_reduce_sum::<F>(
+        if tid < nc_u32 as usize {
+            pc[tid]
+        } else {
+            F::new(0.0)
+        },
+        block_size,
+        use_plane,
+        num_warps,
+    );
+    if tid == 0usize {
+        out[0usize] = sa;
+        out[1usize] = sb;
+        out[2usize] = sc;
+    }
+}
+
+/// Scale `u[0..m] *= s` and `u_d[0..n] *= s` in a single kernel launch.
+#[cube(launch_unchecked)]
+fn dual_scal_kernel<F: Float + CubeElement>(
+    u: &mut Array<F>,
+    u_d: &mut Array<F>,
+    s: F,
+    m_u32: u32,
+    n_u32: u32,
+) {
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let lim = if m > n { m } else { n };
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while i < lim {
+        if i < m {
+            u[i] *= s;
+        }
+        if i < n {
+            u_d[i] *= s;
+        }
+        i += stride;
+    }
+}
+
+/// Fused damped `u = au + neg_alpha * u`, `u_d = d * v_in + neg_alpha * u_d`, and combined
+/// pass-1 squared 2-norm `||u||_2^2 + ||u_d||_2^2` (6 storage buffers, replaces 2 launches with 1).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn damped_u_update_norm_sq_pass1_kernel<F: Float + CubeElement>(
+    au: &Array<F>,
+    u: &mut Array<F>,
+    d: &Array<F>,
+    v_in: &Array<F>,
+    u_d: &mut Array<F>,
+    partials: &mut Array<F>,
+    neg_alpha: F,
+    m_u32: u32,
+    n_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let lim = if m > n { m } else { n };
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let mut acc = F::new(0.0);
+    while i < lim {
+        if i < m {
+            let ui = au[i] + neg_alpha * u[i];
+            u[i] = ui;
+            acc += ui * ui;
+        }
+        if i < n {
+            let udi = d[i] * v_in[i] + neg_alpha * u_d[i];
+            u_d[i] = udi;
+            acc += udi * udi;
+        }
+        i += stride;
+    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0u32 {
+        partials[CUBE_POS_X as usize] = total;
+    }
+}
+
+/// Fused damped gradient update: `g[i] = g[i] + d[i] * u_d[i] + beta_neg * v[i]`.
+#[cube(launch_unchecked)]
+fn damped_g_update_kernel<F: Float + CubeElement>(
+    g: &mut Array<F>,
+    d: &Array<F>,
+    u_d: &Array<F>,
+    v: &Array<F>,
+    beta_neg: F,
+    n_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while i < n {
+        g[i] = g[i] + d[i] * u_d[i] + beta_neg * v[i];
+        i += stride;
+    }
+}
+
+/// Fused gradient update + pass-1 `||g||_2^2` for identity-preconditioned LSQR/LSMR
+/// (5 storage buffers; eliminates `precond.apply` copy and separate `dot_pass1` launch):
+/// `g[i] = g[i] + (has_damp ? d[i]*u_d[i] : 0) + beta_neg * v[i]`, plus `sum(g[i]^2)`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn g_update_norm_sq_pass1_kernel<F: Float + CubeElement>(
+    g: &mut Array<F>,
+    d: &Array<F>,
+    u_d: &Array<F>,
+    v: &Array<F>,
+    partials: &mut Array<F>,
+    beta_neg: F,
+    n_u32: u32,
+    #[comptime] has_damp: bool,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let n = n_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let mut acc = F::new(0.0);
+    while i < n {
+        let gi = if comptime!(has_damp) {
+            g[i] + d[i] * u_d[i] + beta_neg * v[i]
+        } else {
+            g[i] + beta_neg * v[i]
+        };
+        g[i] = gi;
+        acc += gi * gi;
+        i += stride;
+    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0u32 {
+        partials[CUBE_POS_X as usize] = total;
+    }
+}
+
+/// Fused LSQR per-iteration update (replaces 4 launches with 1; 6 storage buffers):
+/// `v = inv_a * g`, `v_tilde = inv_a * z` (skipped when `is_identity`), `x += c_x * w`,
+/// `w = vt + c_w * w`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn lsqr_update_v_x_w_kernel<F: Float + CubeElement>(
+    g: &Array<F>,
+    z: &Array<F>,
+    v: &mut Array<F>,
+    v_tilde: &mut Array<F>,
+    x: &mut Array<F>,
+    w: &mut Array<F>,
+    inv_a: F,
+    c_x: F,
+    c_w: F,
+    n_u32: u32,
+    #[comptime] update_v: bool,
+    #[comptime] is_identity: bool,
+) {
+    let n = n_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while i < n {
+        let vt = if comptime!(update_v) {
+            let vi = inv_a * g[i];
+            v[i] = vi;
+            if comptime!(is_identity) {
+                vi
+            } else {
+                let vt_val = inv_a * z[i];
+                v_tilde[i] = vt_val;
+                vt_val
+            }
+        } else if comptime!(is_identity) {
+            v[i]
+        } else {
+            v_tilde[i]
+        };
+        let wi = w[i];
+        x[i] += c_x * wi;
+        w[i] = vt + c_w * wi;
+        i += stride;
+    }
+}
+
+/// Fused LSMR per-iteration update (replaces 5 launches with 1; 7 storage buffers):
+/// `v = inv_a * g`, `v_tilde = inv_a * z` (skipped when `is_identity`), `hbar = h + c_hbar * hbar`,
+/// `x += c_x * hbar`, `h = vt + c_h * h`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn lsmr_update_v_hbar_x_h_kernel<F: Float + CubeElement>(
+    g: &Array<F>,
+    z: &Array<F>,
+    v: &mut Array<F>,
+    v_tilde: &mut Array<F>,
+    h: &mut Array<F>,
+    hbar: &mut Array<F>,
+    x: &mut Array<F>,
+    inv_a: F,
+    c_hbar: F,
+    c_x: F,
+    c_h: F,
+    n_u32: u32,
+    #[comptime] update_v: bool,
+    #[comptime] is_identity: bool,
+) {
+    let n = n_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while i < n {
+        let vt = if comptime!(update_v) {
+            let vi = inv_a * g[i];
+            v[i] = vi;
+            if comptime!(is_identity) {
+                vi
+            } else {
+                let vt_val = inv_a * z[i];
+                v_tilde[i] = vt_val;
+                vt_val
+            }
+        } else if comptime!(is_identity) {
+            v[i]
+        } else {
+            v_tilde[i]
+        };
+        let hi = h[i];
+        let hbi = hi + c_hbar * hbar[i];
+        hbar[i] = hbi;
+        x[i] += c_x * hbi;
+        h[i] = vt + c_h * hi;
+        i += stride;
+    }
+}
+
+/// Fused `v = inv_a * g`, `v_tilde = inv_a * z` (skipped when `is_identity`), `dir = vt`.
+#[cube(launch_unchecked)]
+fn init_v_dir_kernel<F: Float + CubeElement>(
+    g: &Array<F>,
+    z: &Array<F>,
+    v: &mut Array<F>,
+    v_tilde: &mut Array<F>,
+    dir: &mut Array<F>,
+    inv_a: F,
+    n_u32: u32,
+    #[comptime] is_identity: bool,
+) {
+    let n = n_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while i < n {
+        let vi = inv_a * g[i];
+        v[i] = vi;
+        if comptime!(is_identity) {
+            dir[i] = vi;
+        } else {
+            let vt = inv_a * z[i];
+            v_tilde[i] = vt;
+            dir[i] = vt;
+        }
+        i += stride;
+    }
+}
+
+fn read_f64_tri<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    handle: &Handle,
+) -> Result<[f64; 3]> {
+    let bytes = client
+        .read_one(handle.clone())
+        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+    let vals = F::from_bytes(&bytes);
+    Ok([f_to_f64(vals[0]), f_to_f64(vals[1]), f_to_f64(vals[2])])
+}
+
 // ============================================================================
 // 1. Preconditioned LSQR (Paige & Saunders, 1982)
 // ============================================================================
@@ -263,9 +661,12 @@ fn diag_mul_axpby<R: Runtime, F: Float + CubeElement>(
 pub struct LsqrSolver<R: Runtime, F: Float> {
     nrows: usize,
     ncols: usize,
-    scratch_m: DotScratch<R, F>,
     scratch_n: DotScratch<R, F>,
     scalar_tmp: DeviceScalar<R, F>,
+    partials_a: DeviceVec<R, F>,
+    partials_b: DeviceVec<R, F>,
+    partials_c: DeviceVec<R, F>,
+    scalar_tri: Handle,
     u: DeviceVec<R, F>,       // m
     u_d: DeviceVec<R, F>,     // n (for optional diagonal damping D)
     au: DeviceVec<R, F>,      // m scratch
@@ -282,9 +683,12 @@ impl<R: Runtime, F: Float + CubeElement> LsqrSolver<R, F> {
         Self {
             nrows,
             ncols,
-            scratch_m: DotScratch::<R, F>::new(client, nrows.max(1)),
             scratch_n: DotScratch::<R, F>::new(client, ncols.max(1)),
             scalar_tmp: DeviceScalar::<R, F>::zero(client),
+            partials_a: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
+            partials_b: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
+            partials_c: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
+            scalar_tri: client.empty(3 * size_of::<F>()),
             u: DeviceVec::uninit(client, nrows),
             u_d: DeviceVec::uninit(client, ncols),
             au: DeviceVec::uninit(client, nrows),
@@ -367,97 +771,226 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             });
         }
 
-        let b_norm =
-            dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch_m)?.sqrt();
+        let block_size = REDUCE_BLOCK_SIZE as usize;
+        let (use_plane, num_warps) = plane_reduce_params(client);
+        let blocks_m = fused_norm_blocks(m);
+        let blocks_n = fused_norm_blocks(n);
+        let blocks_mn = fused_norm_blocks(m.max(n));
+        let (cc_n, cd_n) = launch_config_1d(n);
+        let (cc_mn, cd_mn) = launch_config_1d(m.max(n));
+        let is_identity = precond.is_identity();
+
+        // Single-sync setup: compute g = A^T b and (||b||^2, ||x_0||^2, ||A^T b||^2) in one readback.
         op.apply_transpose(client, b, &mut self.g)?;
-        let atb_norm = dot_f64_scratch(
-            client,
-            &self.g,
-            &self.g,
-            &mut self.scalar_tmp,
-            &mut self.scratch_n,
-        )?
-        .sqrt();
+        unsafe {
+            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(blocks_m, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                b.as_array_arg(),
+                self.partials_a.as_array_arg(),
+                m as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(blocks_n, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                x.as_array_arg(),
+                self.partials_b.as_array_arg(),
+                n as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(blocks_n, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                self.g.as_array_arg(),
+                self.partials_c.as_array_arg(),
+                n as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+            reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                self.partials_a.as_array_arg(),
+                self.partials_b.as_array_arg(),
+                self.partials_c.as_array_arg(),
+                ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                blocks_m,
+                blocks_n,
+                blocks_n,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+        }
+        let [b_sq, x0_sq, atb_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+        let b_norm = b_sq.sqrt();
+        let atb_norm = atb_sq.sqrt();
         let tol_r = config.atol.max(config.rtol * b_norm);
         let tol_n = config.atol.max(config.rtol * atb_norm);
 
-        // Initial augmented residual: u = b - A x_0, u_d = -D x_0.
-        op.apply(client, x, &mut self.au)?;
-        self.u.copy_from(client, b)?;
-        axpy(client, F::new(-1.0), &self.au, &mut self.u)?;
+        let (beta1, init_grad) = if x0_sq == 0.0 {
+            // Zero initial guess fast path: r_0 = b, u_d = 0, g = A^T b already computed!
+            if b_norm <= tol_r || atb_norm <= tol_n {
+                let rel = if atb_norm > 0.0 { 1.0 } else { 0.0 };
+                return Ok(SolveReport {
+                    converged: true,
+                    iterations: 0,
+                    residual_norm: atb_norm,
+                    initial_residual_norm: atb_norm,
+                    relative_residual: rel,
+                });
+            }
+            let inv_beta1 = f_from_f64::<F>(1.0 / b_norm);
+            scale_copy(client, b, inv_beta1, &mut self.u);
+            if diag_damp.is_some() {
+                zero_vec(client, &mut self.u_d);
+            }
+            if !is_identity {
+                scal(client, inv_beta1, &mut self.g)?;
+            }
+            (b_norm, atb_norm)
+        } else {
+            // Non-zero initial guess: u = b - A x_0, u_d = -D x_0, g = A^T u + D u_d (1 sync).
+            op.apply(client, x, &mut self.u)?;
+            unsafe {
+                xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(blocks_m, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    b.as_array_arg(),
+                    self.u.as_array_arg(),
+                    self.partials_a.as_array_arg(),
+                    F::new(-1.0),
+                    m as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+            op.apply_transpose(client, &self.u, &mut self.g)?;
+            let nb = if let Some(d) = diag_damp {
+                unsafe {
+                    diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_n, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        d.as_array_arg(),
+                        x.as_array_arg(),
+                        self.u_d.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        F::new(-1.0),
+                        F::new(0.0),
+                        n as u32,
+                        true,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
+                diag_mul_axpby(client, d, &self.u_d, F::new(1.0), F::new(1.0), &mut self.g);
+                blocks_n
+            } else {
+                0u32
+            };
+            unsafe {
+                norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(blocks_n, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    self.g.as_array_arg(),
+                    self.partials_c.as_array_arg(),
+                    n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+                reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    self.partials_a.as_array_arg(),
+                    self.partials_b.as_array_arg(),
+                    self.partials_c.as_array_arg(),
+                    ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                    blocks_m,
+                    nb,
+                    blocks_n,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+            let [u_sq, ud_sq, g_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+            let b1 = (u_sq + ud_sq).sqrt();
+            let ig = g_sq.sqrt();
+            if b1 <= tol_r || ig <= tol_n {
+                let rel = if atb_norm > 0.0 { ig / atb_norm } else { ig };
+                return Ok(SolveReport {
+                    converged: true,
+                    iterations: 0,
+                    residual_norm: ig,
+                    initial_residual_norm: ig,
+                    relative_residual: rel,
+                });
+            }
+            let inv_beta1 = f_from_f64::<F>(1.0 / b1);
+            if diag_damp.is_some() {
+                unsafe {
+                    dual_scal_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc_mn.clone(),
+                        cd_mn,
+                        self.u.as_array_arg(),
+                        self.u_d.as_array_arg(),
+                        inv_beta1,
+                        m as u32,
+                        n as u32,
+                    );
+                }
+            } else {
+                scal(client, inv_beta1, &mut self.u)?;
+            }
+            if !is_identity {
+                scal(client, inv_beta1, &mut self.g)?;
+            }
+            (b1, ig)
+        };
 
-        let mut beta_sq = dot_f64_scratch(
-            client,
-            &self.u,
-            &self.u,
-            &mut self.scalar_tmp,
-            &mut self.scratch_m,
-        )?;
-        if let Some(d) = diag_damp {
-            diag_mul_axpby(client, d, x, F::new(-1.0), F::new(0.0), &mut self.u_d);
-            beta_sq += dot_f64_scratch(
+        let (mut alpha, inv_v1_scale) = if is_identity {
+            // For M = I, g still holds unscaled (A^T r + D r_d) with norm init_grad, so
+            // alpha = ||g / beta1||_2 = init_grad / beta1 and v = g / init_grad (0 extra syncs!).
+            let a1 = init_grad / beta1;
+            (a1, 1.0 / init_grad)
+        } else {
+            precond.apply(client, &self.g, &mut self.z)?;
+            let alpha1_sq = dot_f64_scratch(
                 client,
-                &self.u_d,
-                &self.u_d,
+                &self.g,
+                &self.z,
                 &mut self.scalar_tmp,
                 &mut self.scratch_n,
             )?;
-        }
-        let beta1 = beta_sq.sqrt();
-
-        // Check initial normal residual as well.
-        op.apply_transpose(client, &self.u, &mut self.g)?;
-        if let Some(d) = diag_damp {
-            diag_mul_axpby(client, d, &self.u_d, F::new(1.0), F::new(1.0), &mut self.g);
-        }
-        let init_grad = dot_f64_scratch(
-            client,
-            &self.g,
-            &self.g,
-            &mut self.scalar_tmp,
-            &mut self.scratch_n,
-        )?
-        .sqrt();
-
-        if beta1 <= tol_r || init_grad <= tol_n {
-            let rel = if atb_norm > 0.0 {
-                init_grad / atb_norm
-            } else {
-                init_grad
-            };
-            return Ok(SolveReport {
-                converged: true,
-                iterations: 0,
-                residual_norm: init_grad,
-                initial_residual_norm: init_grad,
-                relative_residual: rel,
-            });
-        }
-
-        // Normalize u_1 = r_0 / beta_1.
-        let inv_beta1 = f_from_f64::<F>(1.0 / beta1);
-        scal(client, inv_beta1, &mut self.u)?;
-        if diag_damp.is_some() {
-            scal(client, inv_beta1, &mut self.u_d)?;
-        }
-        // g currently holds A^T r_0 + D r_{d,0} -> scale by 1/beta_1 to get A^T u_1 + D u_{d,1}.
-        scal(client, inv_beta1, &mut self.g)?;
-
-        precond.apply(client, &self.g, &mut self.z)?;
-        let alpha1_sq = dot_f64_scratch(
-            client,
-            &self.g,
-            &self.z,
-            &mut self.scalar_tmp,
-            &mut self.scratch_n,
-        )?;
-        if !alpha1_sq.is_finite() || alpha1_sq < 0.0 {
-            return Err(LibreSparseError::NumericalBreakdown {
-                iteration: 0,
-                reason: format!("LSQR preconditioner is not SPD (<g, M^-1 g> = {alpha1_sq:e})"),
-            });
-        }
-        let mut alpha = alpha1_sq.sqrt();
+            if !alpha1_sq.is_finite() || alpha1_sq < 0.0 {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: 0,
+                    reason: format!(
+                        "LSQR preconditioner is not SPD (<g, M^-1 g> = {alpha1_sq:e})"
+                    ),
+                });
+            }
+            let a1 = alpha1_sq.sqrt();
+            (a1, if a1 > 0.0 { 1.0 / a1 } else { 0.0 })
+        };
         if alpha == 0.0 {
             let rel = if atb_norm > 0.0 {
                 init_grad / atb_norm
@@ -473,66 +1006,180 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             });
         }
 
-        let inv_a1 = f_from_f64::<F>(1.0 / alpha);
-        scale_copy(client, &self.g, inv_a1, &mut self.v);
-        scale_copy(client, &self.z, inv_a1, &mut self.v_tilde);
-        self.w.copy_from(client, &self.v_tilde)?;
+        let inv_a1 = f_from_f64::<F>(inv_v1_scale);
+        unsafe {
+            init_v_dir_kernel::launch_unchecked::<F, R>(
+                client,
+                cc_n.clone(),
+                cd_n,
+                self.g.as_array_arg(),
+                self.z.as_array_arg(),
+                self.v.as_array_arg(),
+                self.v_tilde.as_array_arg(),
+                self.w.as_array_arg(),
+                inv_a1,
+                n as u32,
+                is_identity,
+            );
+        }
 
         let mut phibar = beta1;
         let mut rhobar = alpha;
         let mut last_grad = init_grad;
 
         for iter in 1..=config.max_iters {
-            // 1. u <- A v_tilde - alpha * u  (and u_d <- D v_tilde - alpha * u_d).
-            op.apply(client, &self.v_tilde, &mut self.au)?;
-            xpby(client, &self.au, f_from_f64::<F>(-alpha), &mut self.u);
-            let mut b_sq = dot_f64_scratch(
-                client,
-                &self.u,
-                &self.u,
-                &mut self.scalar_tmp,
-                &mut self.scratch_m,
-            )?;
+            // 1. Fused u <- A v_cur - alpha * u, u_d <- D v_cur - alpha * u_d + single-sync beta.
+            let v_cur = if is_identity { &self.v } else { &self.v_tilde };
+            op.apply(client, v_cur, &mut self.au)?;
+            let neg_alpha = f_from_f64::<F>(-alpha);
             if let Some(d) = diag_damp {
-                diag_mul_axpby(
-                    client,
-                    d,
-                    &self.v_tilde,
-                    F::new(1.0),
-                    f_from_f64::<F>(-alpha),
-                    &mut self.u_d,
-                );
-                b_sq += dot_f64_scratch(
-                    client,
-                    &self.u_d,
-                    &self.u_d,
-                    &mut self.scalar_tmp,
-                    &mut self.scratch_n,
-                )?;
+                unsafe {
+                    damped_u_update_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_mn, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.au.as_array_arg(),
+                        self.u.as_array_arg(),
+                        d.as_array_arg(),
+                        v_cur.as_array_arg(),
+                        self.u_d.as_array_arg(),
+                        self.partials_a.as_array_arg(),
+                        neg_alpha,
+                        m as u32,
+                        n as u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.partials_a.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        self.scalar_tmp.as_array_arg(),
+                        blocks_mn,
+                        0u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
+            } else {
+                unsafe {
+                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_m, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.au.as_array_arg(),
+                        self.u.as_array_arg(),
+                        self.partials_a.as_array_arg(),
+                        neg_alpha,
+                        m as u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.partials_a.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        self.scalar_tmp.as_array_arg(),
+                        blocks_m,
+                        0u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
             }
+            let b_sq = f_to_f64(self.scalar_tmp.to_host(client)?);
             let beta = b_sq.sqrt();
             if beta > 0.0 {
                 let inv_b = f_from_f64::<F>(1.0 / beta);
-                scal(client, inv_b, &mut self.u)?;
                 if diag_damp.is_some() {
-                    scal(client, inv_b, &mut self.u_d)?;
+                    unsafe {
+                        dual_scal_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc_mn.clone(),
+                            cd_mn,
+                            self.u.as_array_arg(),
+                            self.u_d.as_array_arg(),
+                            inv_b,
+                            m as u32,
+                            n as u32,
+                        );
+                    }
+                } else {
+                    scal(client, inv_b, &mut self.u)?;
                 }
             }
 
             // 2. g <- A^T u + D u_d - beta * v; z = M^{-1} g; alpha = sqrt(<g, z>).
             op.apply_transpose(client, &self.u, &mut self.g)?;
-            if let Some(d) = diag_damp {
-                diag_mul_axpby(client, d, &self.u_d, F::new(1.0), F::new(1.0), &mut self.g);
-            }
-            axpy(client, f_from_f64::<F>(-beta), &self.v, &mut self.g)?;
-            precond.apply(client, &self.g, &mut self.z)?;
-            let a_sq = dot_f64_scratch(
-                client,
-                &self.g,
-                &self.z,
-                &mut self.scalar_tmp,
-                &mut self.scratch_n,
-            )?;
+            let a_sq = if is_identity {
+                let d_arg = diag_damp.unwrap_or(&self.v);
+                unsafe {
+                    g_update_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_n, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.g.as_array_arg(),
+                        d_arg.as_array_arg(),
+                        self.u_d.as_array_arg(),
+                        self.v.as_array_arg(),
+                        self.partials_a.as_array_arg(),
+                        f_from_f64::<F>(-beta),
+                        n as u32,
+                        diag_damp.is_some(),
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.partials_a.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        self.scalar_tmp.as_array_arg(),
+                        blocks_n,
+                        0u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
+                f_to_f64(self.scalar_tmp.to_host(client)?)
+            } else {
+                if let Some(d) = diag_damp {
+                    unsafe {
+                        damped_g_update_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc_n.clone(),
+                            cd_n,
+                            self.g.as_array_arg(),
+                            d.as_array_arg(),
+                            self.u_d.as_array_arg(),
+                            self.v.as_array_arg(),
+                            f_from_f64::<F>(-beta),
+                            n as u32,
+                        );
+                    }
+                } else {
+                    axpy(client, f_from_f64::<F>(-beta), &self.v, &mut self.g)?;
+                }
+                precond.apply(client, &self.g, &mut self.z)?;
+                dot_f64_scratch(
+                    client,
+                    &self.g,
+                    &self.z,
+                    &mut self.scalar_tmp,
+                    &mut self.scratch_n,
+                )?
+            };
             if !a_sq.is_finite() || a_sq < 0.0 {
                 return Err(LibreSparseError::NumericalBreakdown {
                     iteration: iter,
@@ -540,15 +1187,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 });
             }
             alpha = a_sq.sqrt();
-            if alpha > 0.0 {
-                let inv_a = f_from_f64::<F>(1.0 / alpha);
-                scale_copy(client, &self.g, inv_a, &mut self.v);
-                scale_copy(client, &self.z, inv_a, &mut self.v_tilde);
-            }
 
             // 3. Givens plane rotation.
             let rho = rhobar.hypot(beta);
             if rho == 0.0 {
+                if alpha > 0.0 {
+                    let inv_a = f_from_f64::<F>(1.0 / alpha);
+                    scale_copy(client, &self.g, inv_a, &mut self.v);
+                    if !is_identity {
+                        scale_copy(client, &self.z, inv_a, &mut self.v_tilde);
+                    }
+                }
                 break;
             }
             let cs = rhobar / rho;
@@ -558,51 +1207,117 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             let phi = cs * phibar;
             phibar *= sn;
 
-            // 4. Update x and w.
-            axpy(client, f_from_f64::<F>(phi / rho), &self.w, x)?;
-            xpby(client, &self.v_tilde, f_from_f64::<F>(-theta / rho), &mut self.w);
+            // 4. Fused v, v_tilde, x, w update (1 kernel launch instead of 4!).
+            let inv_a = if alpha > 0.0 {
+                f_from_f64::<F>(1.0 / alpha)
+            } else {
+                F::new(0.0)
+            };
+            let c_x = f_from_f64::<F>(phi / rho);
+            let c_w = f_from_f64::<F>(-theta / rho);
+            unsafe {
+                lsqr_update_v_x_w_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.g.as_array_arg(),
+                    self.z.as_array_arg(),
+                    self.v.as_array_arg(),
+                    self.v_tilde.as_array_arg(),
+                    x.as_array_arg(),
+                    self.w.as_array_arg(),
+                    inv_a,
+                    c_x,
+                    c_w,
+                    n as u32,
+                    alpha > 0.0,
+                    is_identity,
+                );
+            }
 
             let est_r = phibar.abs();
             let est_n = (phibar * alpha * cs).abs();
             last_grad = est_n;
 
-            let check_due =
-                iter % config.check_interval == 0 || est_r <= tol_r || est_n <= tol_n || alpha == 0.0 || beta == 0.0;
+            let check_due = iter % config.check_interval == 0
+                || est_r <= tol_r
+                || est_n <= tol_n
+                || alpha == 0.0
+                || beta == 0.0;
             if check_due && (est_r <= tol_r || est_n <= tol_n || alpha == 0.0 || beta == 0.0) {
-                // Verify exact true residual and normal residual on GPU.
+                // Single-sync true residual and normal residual verification on GPU.
                 op.apply(client, x, &mut self.au)?;
-                let mut r_sq = 0.0f64;
-                // au <- b - A x
-                xpby(client, b, F::new(-1.0), &mut self.au);
-                r_sq += dot_f64_scratch(
-                    client,
-                    &self.au,
-                    &self.au,
-                    &mut self.scalar_tmp,
-                    &mut self.scratch_m,
-                )?;
-                op.apply_transpose(client, &self.au, &mut self.g)?;
-                if let Some(d) = diag_damp {
-                    // z = -D x, g += D * (-D x) = -D^2 x
-                    diag_mul_axpby(client, d, x, F::new(-1.0), F::new(0.0), &mut self.z);
-                    r_sq += dot_f64_scratch(
+                unsafe {
+                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
                         client,
-                        &self.z,
-                        &self.z,
-                        &mut self.scalar_tmp,
-                        &mut self.scratch_n,
-                    )?;
-                    diag_mul_axpby(client, d, &self.z, F::new(1.0), F::new(1.0), &mut self.g);
+                        CubeCount::Static(blocks_m, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        b.as_array_arg(),
+                        self.au.as_array_arg(),
+                        self.partials_a.as_array_arg(),
+                        F::new(-1.0),
+                        m as u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
                 }
-                let true_r = r_sq.sqrt();
-                let true_n = dot_f64_scratch(
-                    client,
-                    &self.g,
-                    &self.g,
-                    &mut self.scalar_tmp,
-                    &mut self.scratch_n,
-                )?
-                .sqrt();
+                op.apply_transpose(client, &self.au, &mut self.g)?;
+                let nb_v = if let Some(d) = diag_damp {
+                    unsafe {
+                        diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(blocks_n, 1, 1),
+                            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                            d.as_array_arg(),
+                            x.as_array_arg(),
+                            self.z.as_array_arg(),
+                            self.partials_b.as_array_arg(),
+                            F::new(-1.0),
+                            F::new(0.0),
+                            n as u32,
+                            true,
+                            block_size,
+                            use_plane,
+                            num_warps,
+                        );
+                    }
+                    diag_mul_axpby(client, d, &self.z, F::new(1.0), F::new(1.0), &mut self.g);
+                    blocks_n
+                } else {
+                    0u32
+                };
+                unsafe {
+                    norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_n, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.g.as_array_arg(),
+                        self.partials_c.as_array_arg(),
+                        n as u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                    reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.partials_a.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        self.partials_c.as_array_arg(),
+                        ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                        blocks_m,
+                        nb_v,
+                        blocks_n,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
+                let [au_sq, z_sq, g_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+                let true_r = (au_sq + z_sq).sqrt();
+                let true_n = g_sq.sqrt();
                 last_grad = true_n;
                 if true_r <= tol_r || true_n <= tol_n || alpha == 0.0 || beta == 0.0 {
                     let converged = true_r <= tol_r || true_n <= tol_n;
@@ -671,9 +1386,12 @@ where
 pub struct LsmrSolver<R: Runtime, F: Float> {
     nrows: usize,
     ncols: usize,
-    scratch_m: DotScratch<R, F>,
     scratch_n: DotScratch<R, F>,
     scalar_tmp: DeviceScalar<R, F>,
+    partials_a: DeviceVec<R, F>,
+    partials_b: DeviceVec<R, F>,
+    partials_c: DeviceVec<R, F>,
+    scalar_tri: Handle,
     u: DeviceVec<R, F>,
     u_d: DeviceVec<R, F>,
     au: DeviceVec<R, F>,
@@ -691,9 +1409,12 @@ impl<R: Runtime, F: Float + CubeElement> LsmrSolver<R, F> {
         Self {
             nrows,
             ncols,
-            scratch_m: DotScratch::<R, F>::new(client, nrows.max(1)),
             scratch_n: DotScratch::<R, F>::new(client, ncols.max(1)),
             scalar_tmp: DeviceScalar::<R, F>::zero(client),
+            partials_a: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
+            partials_b: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
+            partials_c: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
+            scalar_tri: client.empty(3 * size_of::<F>()),
             u: DeviceVec::uninit(client, nrows),
             u_d: DeviceVec::uninit(client, ncols),
             au: DeviceVec::uninit(client, nrows),
@@ -764,94 +1485,221 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             });
         }
 
-        let b_norm =
-            dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch_m)?.sqrt();
+        let block_size = REDUCE_BLOCK_SIZE as usize;
+        let (use_plane, num_warps) = plane_reduce_params(client);
+        let blocks_m = fused_norm_blocks(m);
+        let blocks_n = fused_norm_blocks(n);
+        let blocks_mn = fused_norm_blocks(m.max(n));
+        let (cc_n, cd_n) = launch_config_1d(n);
+        let (cc_mn, cd_mn) = launch_config_1d(m.max(n));
+        let is_identity = precond.is_identity();
+
         op.apply_transpose(client, b, &mut self.g)?;
-        let atb_norm = dot_f64_scratch(
-            client,
-            &self.g,
-            &self.g,
-            &mut self.scalar_tmp,
-            &mut self.scratch_n,
-        )?
-        .sqrt();
+        unsafe {
+            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(blocks_m, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                b.as_array_arg(),
+                self.partials_a.as_array_arg(),
+                m as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(blocks_n, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                x.as_array_arg(),
+                self.partials_b.as_array_arg(),
+                n as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(blocks_n, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                self.g.as_array_arg(),
+                self.partials_c.as_array_arg(),
+                n as u32,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+            reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                self.partials_a.as_array_arg(),
+                self.partials_b.as_array_arg(),
+                self.partials_c.as_array_arg(),
+                ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                blocks_m,
+                blocks_n,
+                blocks_n,
+                block_size,
+                use_plane,
+                num_warps,
+            );
+        }
+        let [b_sq, x0_sq, atb_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+        let b_norm = b_sq.sqrt();
+        let atb_norm = atb_sq.sqrt();
         let tol_r = config.atol.max(config.rtol * b_norm);
         let tol_n = config.atol.max(config.rtol * atb_norm);
 
-        // Initial augmented residual.
-        op.apply(client, x, &mut self.au)?;
-        self.u.copy_from(client, b)?;
-        axpy(client, F::new(-1.0), &self.au, &mut self.u)?;
+        let (beta1, init_grad) = if x0_sq == 0.0 {
+            if b_norm <= tol_r || atb_norm <= tol_n {
+                let rel = if atb_norm > 0.0 { 1.0 } else { 0.0 };
+                return Ok(SolveReport {
+                    converged: true,
+                    iterations: 0,
+                    residual_norm: atb_norm,
+                    initial_residual_norm: atb_norm,
+                    relative_residual: rel,
+                });
+            }
+            let inv_beta1 = f_from_f64::<F>(1.0 / b_norm);
+            scale_copy(client, b, inv_beta1, &mut self.u);
+            if diag_damp.is_some() {
+                zero_vec(client, &mut self.u_d);
+            }
+            if !is_identity {
+                scal(client, inv_beta1, &mut self.g)?;
+            }
+            (b_norm, atb_norm)
+        } else {
+            op.apply(client, x, &mut self.u)?;
+            unsafe {
+                xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(blocks_m, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    b.as_array_arg(),
+                    self.u.as_array_arg(),
+                    self.partials_a.as_array_arg(),
+                    F::new(-1.0),
+                    m as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+            op.apply_transpose(client, &self.u, &mut self.g)?;
+            let nb = if let Some(d) = diag_damp {
+                unsafe {
+                    diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_n, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        d.as_array_arg(),
+                        x.as_array_arg(),
+                        self.u_d.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        F::new(-1.0),
+                        F::new(0.0),
+                        n as u32,
+                        true,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
+                diag_mul_axpby(client, d, &self.u_d, F::new(1.0), F::new(1.0), &mut self.g);
+                blocks_n
+            } else {
+                0u32
+            };
+            unsafe {
+                norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(blocks_n, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    self.g.as_array_arg(),
+                    self.partials_c.as_array_arg(),
+                    n as u32,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+                reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    self.partials_a.as_array_arg(),
+                    self.partials_b.as_array_arg(),
+                    self.partials_c.as_array_arg(),
+                    ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                    blocks_m,
+                    nb,
+                    blocks_n,
+                    block_size,
+                    use_plane,
+                    num_warps,
+                );
+            }
+            let [u_sq, ud_sq, g_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+            let b1 = (u_sq + ud_sq).sqrt();
+            let ig = g_sq.sqrt();
+            if b1 <= tol_r || ig <= tol_n {
+                let rel = if atb_norm > 0.0 { ig / atb_norm } else { ig };
+                return Ok(SolveReport {
+                    converged: true,
+                    iterations: 0,
+                    residual_norm: ig,
+                    initial_residual_norm: ig,
+                    relative_residual: rel,
+                });
+            }
+            let inv_beta1 = f_from_f64::<F>(1.0 / b1);
+            if diag_damp.is_some() {
+                unsafe {
+                    dual_scal_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc_mn.clone(),
+                        cd_mn,
+                        self.u.as_array_arg(),
+                        self.u_d.as_array_arg(),
+                        inv_beta1,
+                        m as u32,
+                        n as u32,
+                    );
+                }
+            } else {
+                scal(client, inv_beta1, &mut self.u)?;
+            }
+            if !is_identity {
+                scal(client, inv_beta1, &mut self.g)?;
+            }
+            (b1, ig)
+        };
 
-        let mut beta_sq = dot_f64_scratch(
-            client,
-            &self.u,
-            &self.u,
-            &mut self.scalar_tmp,
-            &mut self.scratch_m,
-        )?;
-        if let Some(d) = diag_damp {
-            diag_mul_axpby(client, d, x, F::new(-1.0), F::new(0.0), &mut self.u_d);
-            beta_sq += dot_f64_scratch(
+        let (mut alpha, inv_v1_scale) = if is_identity {
+            let a1 = init_grad / beta1;
+            (a1, 1.0 / init_grad)
+        } else {
+            precond.apply(client, &self.g, &mut self.z)?;
+            let alpha1_sq = dot_f64_scratch(
                 client,
-                &self.u_d,
-                &self.u_d,
+                &self.g,
+                &self.z,
                 &mut self.scalar_tmp,
                 &mut self.scratch_n,
             )?;
-        }
-        let beta1 = beta_sq.sqrt();
-
-        op.apply_transpose(client, &self.u, &mut self.g)?;
-        if let Some(d) = diag_damp {
-            diag_mul_axpby(client, d, &self.u_d, F::new(1.0), F::new(1.0), &mut self.g);
-        }
-        let init_grad = dot_f64_scratch(
-            client,
-            &self.g,
-            &self.g,
-            &mut self.scalar_tmp,
-            &mut self.scratch_n,
-        )?
-        .sqrt();
-
-        if beta1 <= tol_r || init_grad <= tol_n {
-            let rel = if atb_norm > 0.0 {
-                init_grad / atb_norm
-            } else {
-                init_grad
-            };
-            return Ok(SolveReport {
-                converged: true,
-                iterations: 0,
-                residual_norm: init_grad,
-                initial_residual_norm: init_grad,
-                relative_residual: rel,
-            });
-        }
-
-        let inv_beta1 = f_from_f64::<F>(1.0 / beta1);
-        scal(client, inv_beta1, &mut self.u)?;
-        if diag_damp.is_some() {
-            scal(client, inv_beta1, &mut self.u_d)?;
-        }
-        scal(client, inv_beta1, &mut self.g)?;
-
-        precond.apply(client, &self.g, &mut self.z)?;
-        let alpha1_sq = dot_f64_scratch(
-            client,
-            &self.g,
-            &self.z,
-            &mut self.scalar_tmp,
-            &mut self.scratch_n,
-        )?;
-        if !alpha1_sq.is_finite() || alpha1_sq < 0.0 {
-            return Err(LibreSparseError::NumericalBreakdown {
-                iteration: 0,
-                reason: format!("LSMR preconditioner is not SPD (<g, M^-1 g> = {alpha1_sq:e})"),
-            });
-        }
-        let mut alpha = alpha1_sq.sqrt();
+            if !alpha1_sq.is_finite() || alpha1_sq < 0.0 {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: 0,
+                    reason: format!(
+                        "LSMR preconditioner is not SPD (<g, M^-1 g> = {alpha1_sq:e})"
+                    ),
+                });
+            }
+            let a1 = alpha1_sq.sqrt();
+            (a1, if a1 > 0.0 { 1.0 / a1 } else { 0.0 })
+        };
         if alpha == 0.0 {
             let rel = if atb_norm > 0.0 {
                 init_grad / atb_norm
@@ -867,10 +1715,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             });
         }
 
-        let inv_a1 = f_from_f64::<F>(1.0 / alpha);
-        scale_copy(client, &self.g, inv_a1, &mut self.v);
-        scale_copy(client, &self.z, inv_a1, &mut self.v_tilde);
-        self.h.copy_from(client, &self.v_tilde)?;
+        let inv_a1 = f_from_f64::<F>(inv_v1_scale);
+        unsafe {
+            init_v_dir_kernel::launch_unchecked::<F, R>(
+                client,
+                cc_n.clone(),
+                cd_n,
+                self.g.as_array_arg(),
+                self.z.as_array_arg(),
+                self.v.as_array_arg(),
+                self.v_tilde.as_array_arg(),
+                self.h.as_array_arg(),
+                inv_a1,
+                n as u32,
+                is_identity,
+            );
+        }
         zero_vec(client, &mut self.hbar);
 
         let mut alphabar = alpha;
@@ -882,55 +1742,157 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
         let mut last_grad = init_grad;
 
         for iter in 1..=config.max_iters {
-            // 1. Bidiagonalization step.
-            op.apply(client, &self.v_tilde, &mut self.au)?;
-            xpby(client, &self.au, f_from_f64::<F>(-alpha), &mut self.u);
-            let mut b_sq = dot_f64_scratch(
-                client,
-                &self.u,
-                &self.u,
-                &mut self.scalar_tmp,
-                &mut self.scratch_m,
-            )?;
+            // 1. Fused bidiagonalization step with single-sync beta.
+            let v_cur = if is_identity { &self.v } else { &self.v_tilde };
+            op.apply(client, v_cur, &mut self.au)?;
+            let neg_alpha = f_from_f64::<F>(-alpha);
             if let Some(d) = diag_damp {
-                diag_mul_axpby(
-                    client,
-                    d,
-                    &self.v_tilde,
-                    F::new(1.0),
-                    f_from_f64::<F>(-alpha),
-                    &mut self.u_d,
-                );
-                b_sq += dot_f64_scratch(
-                    client,
-                    &self.u_d,
-                    &self.u_d,
-                    &mut self.scalar_tmp,
-                    &mut self.scratch_n,
-                )?;
+                unsafe {
+                    damped_u_update_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_mn, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.au.as_array_arg(),
+                        self.u.as_array_arg(),
+                        d.as_array_arg(),
+                        v_cur.as_array_arg(),
+                        self.u_d.as_array_arg(),
+                        self.partials_a.as_array_arg(),
+                        neg_alpha,
+                        m as u32,
+                        n as u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.partials_a.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        self.scalar_tmp.as_array_arg(),
+                        blocks_mn,
+                        0u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
+            } else {
+                unsafe {
+                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_m, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.au.as_array_arg(),
+                        self.u.as_array_arg(),
+                        self.partials_a.as_array_arg(),
+                        neg_alpha,
+                        m as u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.partials_a.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        self.scalar_tmp.as_array_arg(),
+                        blocks_m,
+                        0u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
             }
+            let b_sq = f_to_f64(self.scalar_tmp.to_host(client)?);
             let beta = b_sq.sqrt();
             if beta > 0.0 {
                 let inv_b = f_from_f64::<F>(1.0 / beta);
-                scal(client, inv_b, &mut self.u)?;
                 if diag_damp.is_some() {
-                    scal(client, inv_b, &mut self.u_d)?;
+                    unsafe {
+                        dual_scal_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc_mn.clone(),
+                            cd_mn,
+                            self.u.as_array_arg(),
+                            self.u_d.as_array_arg(),
+                            inv_b,
+                            m as u32,
+                            n as u32,
+                        );
+                    }
+                } else {
+                    scal(client, inv_b, &mut self.u)?;
                 }
             }
 
             op.apply_transpose(client, &self.u, &mut self.g)?;
-            if let Some(d) = diag_damp {
-                diag_mul_axpby(client, d, &self.u_d, F::new(1.0), F::new(1.0), &mut self.g);
-            }
-            axpy(client, f_from_f64::<F>(-beta), &self.v, &mut self.g)?;
-            precond.apply(client, &self.g, &mut self.z)?;
-            let a_sq = dot_f64_scratch(
-                client,
-                &self.g,
-                &self.z,
-                &mut self.scalar_tmp,
-                &mut self.scratch_n,
-            )?;
+            let a_sq = if is_identity {
+                let d_arg = diag_damp.unwrap_or(&self.v);
+                unsafe {
+                    g_update_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_n, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.g.as_array_arg(),
+                        d_arg.as_array_arg(),
+                        self.u_d.as_array_arg(),
+                        self.v.as_array_arg(),
+                        self.partials_a.as_array_arg(),
+                        f_from_f64::<F>(-beta),
+                        n as u32,
+                        diag_damp.is_some(),
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.partials_a.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        self.scalar_tmp.as_array_arg(),
+                        blocks_n,
+                        0u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
+                f_to_f64(self.scalar_tmp.to_host(client)?)
+            } else {
+                if let Some(d) = diag_damp {
+                    unsafe {
+                        damped_g_update_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc_n.clone(),
+                            cd_n,
+                            self.g.as_array_arg(),
+                            d.as_array_arg(),
+                            self.u_d.as_array_arg(),
+                            self.v.as_array_arg(),
+                            f_from_f64::<F>(-beta),
+                            n as u32,
+                        );
+                    }
+                } else {
+                    axpy(client, f_from_f64::<F>(-beta), &self.v, &mut self.g)?;
+                }
+                precond.apply(client, &self.g, &mut self.z)?;
+                dot_f64_scratch(
+                    client,
+                    &self.g,
+                    &self.z,
+                    &mut self.scalar_tmp,
+                    &mut self.scratch_n,
+                )?
+            };
             if !a_sq.is_finite() || a_sq < 0.0 {
                 return Err(LibreSparseError::NumericalBreakdown {
                     iteration: iter,
@@ -938,16 +1900,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 });
             }
             alpha = a_sq.sqrt();
-            if alpha > 0.0 {
-                let inv_a = f_from_f64::<F>(1.0 / alpha);
-                scale_copy(client, &self.g, inv_a, &mut self.v);
-                scale_copy(client, &self.z, inv_a, &mut self.v_tilde);
-            }
 
             // 2. First plane rotation P_k (QR of B_k).
             let rho_old = rho;
             rho = alphabar.hypot(beta);
             if rho == 0.0 {
+                if alpha > 0.0 {
+                    let inv_a = f_from_f64::<F>(1.0 / alpha);
+                    scale_copy(client, &self.g, inv_a, &mut self.v);
+                    if !is_identity {
+                        scale_copy(client, &self.z, inv_a, &mut self.v_tilde);
+                    }
+                }
                 break;
             }
             let c = alphabar / rho;
@@ -961,6 +1925,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             let rhobar_tmp = cbar * rho;
             rhobar = rhobar_tmp.hypot(theta_new);
             if rhobar == 0.0 {
+                if alpha > 0.0 {
+                    let inv_a = f_from_f64::<F>(1.0 / alpha);
+                    scale_copy(client, &self.g, inv_a, &mut self.v);
+                    if !is_identity {
+                        scale_copy(client, &self.z, inv_a, &mut self.v_tilde);
+                    }
+                }
                 break;
             }
             cbar = rhobar_tmp / rhobar;
@@ -968,51 +1939,113 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             let zeta = cbar * zetabar;
             zetabar *= -sbar;
 
-            // 4. Update hbar, x, h.
-            let hbar_coeff = -(thetabar * rho) / (rho_old * rhobar_old);
-            xpby(client, &self.h, f_from_f64::<F>(hbar_coeff), &mut self.hbar);
-            axpy(client, f_from_f64::<F>(zeta / (rho * rhobar)), &self.hbar, x)?;
-            xpby(
-                client,
-                &self.v_tilde,
-                f_from_f64::<F>(-theta_new / rho),
-                &mut self.h,
-            );
+            // 4. Fused v, v_tilde, hbar, x, h update (1 kernel launch instead of 5!).
+            let inv_a = if alpha > 0.0 {
+                f_from_f64::<F>(1.0 / alpha)
+            } else {
+                F::new(0.0)
+            };
+            let c_hbar = f_from_f64::<F>(-(thetabar * rho) / (rho_old * rhobar_old));
+            let c_x = f_from_f64::<F>(zeta / (rho * rhobar));
+            let c_h = f_from_f64::<F>(-theta_new / rho);
+            unsafe {
+                lsmr_update_v_hbar_x_h_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.g.as_array_arg(),
+                    self.z.as_array_arg(),
+                    self.v.as_array_arg(),
+                    self.v_tilde.as_array_arg(),
+                    self.h.as_array_arg(),
+                    self.hbar.as_array_arg(),
+                    x.as_array_arg(),
+                    inv_a,
+                    c_hbar,
+                    c_x,
+                    c_h,
+                    n as u32,
+                    alpha > 0.0,
+                    is_identity,
+                );
+            }
 
             let est_n = zetabar.abs();
             last_grad = est_n;
 
             if est_n <= tol_n || alpha == 0.0 || beta == 0.0 {
                 op.apply(client, x, &mut self.au)?;
-                xpby(client, b, F::new(-1.0), &mut self.au);
-                let mut r_sq = dot_f64_scratch(
-                    client,
-                    &self.au,
-                    &self.au,
-                    &mut self.scalar_tmp,
-                    &mut self.scratch_m,
-                )?;
-                op.apply_transpose(client, &self.au, &mut self.g)?;
-                if let Some(d) = diag_damp {
-                    diag_mul_axpby(client, d, x, F::new(-1.0), F::new(0.0), &mut self.z);
-                    r_sq += dot_f64_scratch(
+                unsafe {
+                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
                         client,
-                        &self.z,
-                        &self.z,
-                        &mut self.scalar_tmp,
-                        &mut self.scratch_n,
-                    )?;
-                    diag_mul_axpby(client, d, &self.z, F::new(1.0), F::new(1.0), &mut self.g);
+                        CubeCount::Static(blocks_m, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        b.as_array_arg(),
+                        self.au.as_array_arg(),
+                        self.partials_a.as_array_arg(),
+                        F::new(-1.0),
+                        m as u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
                 }
-                let true_r = r_sq.sqrt();
-                let true_n = dot_f64_scratch(
-                    client,
-                    &self.g,
-                    &self.g,
-                    &mut self.scalar_tmp,
-                    &mut self.scratch_n,
-                )?
-                .sqrt();
+                op.apply_transpose(client, &self.au, &mut self.g)?;
+                let nb_v = if let Some(d) = diag_damp {
+                    unsafe {
+                        diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(blocks_n, 1, 1),
+                            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                            d.as_array_arg(),
+                            x.as_array_arg(),
+                            self.z.as_array_arg(),
+                            self.partials_b.as_array_arg(),
+                            F::new(-1.0),
+                            F::new(0.0),
+                            n as u32,
+                            true,
+                            block_size,
+                            use_plane,
+                            num_warps,
+                        );
+                    }
+                    diag_mul_axpby(client, d, &self.z, F::new(1.0), F::new(1.0), &mut self.g);
+                    blocks_n
+                } else {
+                    0u32
+                };
+                unsafe {
+                    norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(blocks_n, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.g.as_array_arg(),
+                        self.partials_c.as_array_arg(),
+                        n as u32,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                    reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        self.partials_a.as_array_arg(),
+                        self.partials_b.as_array_arg(),
+                        self.partials_c.as_array_arg(),
+                        ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                        blocks_m,
+                        nb_v,
+                        blocks_n,
+                        block_size,
+                        use_plane,
+                        num_warps,
+                    );
+                }
+                let [au_sq, z_sq, g_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+                let true_r = (au_sq + z_sq).sqrt();
+                let true_n = g_sq.sqrt();
                 last_grad = true_n;
                 if true_r <= tol_r || true_n <= tol_n || alpha == 0.0 || beta == 0.0 {
                     let converged = true_r <= tol_r || true_n <= tol_n;
