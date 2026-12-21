@@ -9,6 +9,10 @@ repository = "https://github.com/greenbrettmichael/libresparse"
 keywords = ["sparse", "linear-algebra", "gpu", "cubecl", "pcg"]
 categories = ["science", "mathematics", "algorithms"]
 
+[workspace]
+members = [".", "capi"]
+default-members = ["."]
+
 [features]
 default = []
 cuda = ["cubecl/cuda"]

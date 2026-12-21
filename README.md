@@ -252,6 +252,26 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `SparseLu` 3D `24³` fac / sol1 (`f64` / `f32`) | 10.81/0.87 ms (`f64`), 4.04/0.50 ms (`f32`) | 23.46/2.36 ms (`f64`), 18.14/2.01 ms (`f32`) | 32.44/4.90 ms (`f64`), 19.86/3.33 ms (`f32`) | — |
 | `SparseQr` 2D LS `80²` (`25K×6.4K`, ND) fac / ls1 | — *(no GPU cuDSS QR)* | **66.62 / 13.83 ms** (`f64`), **31.26 / 7.80 ms** (`f32`) | 71.36 / 18.93 ms (`f64`), 31.85 / 9.65 ms (`f32`) | — |
 
+## C / C++ Bindings (`libresparse-capi`)
+
+`capi/` provides a self-contained, panic-safe C99 / C++11 ABI (`liblibresparse.so` / `liblibresparse.a` + [`capi/include/libresparse.h`](capi/include/libresparse.h) + [`capi/CMakeLists.txt`](capi/CMakeLists.txt)) designed for native C/C++ libraries such as **Ceres Solver**, scientific codes, and FFI wrappers:
+
+- **Runtime backend & precision selection**: Compile with `--features "cuda,wgpu-spirv"` (or any single backend `cuda`, `wgpu`, `wgpu-spirv`) and pick `LS_BACKEND_AUTO`, `LS_BACKEND_CUDA`, `LS_BACKEND_WGPU_SPIRV`, or `LS_BACKEND_WGPU` and `LS_DTYPE_F32` / `LS_DTYPE_F64` at runtime.
+- **Full solver & algebra coverage**: BLAS L1/L2/L3, CSR sparse algebra (`spmv`, `spmm`, `transpose`, `geam`, `spgemm`, `gram`, COO assembly, symmetric-triangle upload, zero-alloc value updates), dense direct/eigen/SVD/strided-batched solvers (`potrf`/`potrs`, `geqrf`/`qr_solve`, `DenseLu`, `syevd`, `sygvd`, `gesvd`, batched LU/QR/Cholesky), sparse direct solvers (`SparseCholesky`, `SparseLdlt`, `SparseLu`, `SparseQr`), mixed-precision `f32`→`f64` iterative refinement, and Krylov solvers (`PCG`, `CGNR`, `BiCGSTAB`, `GMRES`, `MINRES`) with built-in preconditioners (`Jacobi`, `IC(0)`, `ILU(0)`, `BlockJacobi`) and zero-copy C callback linear operators/preconditioners.
+
+```bash
+# Build shared & static C libraries (CUDA + Vulkan/WGPU-SPIRV)
+cargo build --release -p libresparse-capi --features "cuda,wgpu-spirv"
+
+# Compile & run the strict C99 test suite and C++17 Ceres-style LM example via CMake
+cmake -S capi -B build-capi -DLIBRESPARSE_FEATURES="cuda,wgpu-spirv"
+cmake --build build-capi
+ctest --test-dir build-capi --output-on-failure
+./build-capi/ceres_style_lm
+```
+
+See [`capi/examples/ceres_style_lm.cpp`](capi/examples/ceres_style_lm.cpp) for a complete C++17 integration example covering `SPARSE_NORMAL_CHOLESKY`, `DENSE_QR`, damped `CGNR`, and matrix-free `ITERATIVE_SCHUR` callbacks.
+
 ## Running Tests & Benchmarks
 
 ```bash

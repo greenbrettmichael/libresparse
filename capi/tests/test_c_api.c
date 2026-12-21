@@ -1,0 +1,753 @@
+/*
+ * Comprehensive C99 end-to-end test suite for libresparse C ABI.
+ * Compile strictly with: gcc -std=c99 -Wall -Wextra -Werror -pedantic
+ */
+
+#include "libresparse.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK_OK(expr)                                                          \
+    do {                                                                        \
+        ls_status_t _st = (expr);                                               \
+        if (_st != LS_OK) {                                                     \
+            fprintf(stderr, "FAIL [%s:%d]: %s returned %s (%d): %s\n",          \
+                    __FILE__, __LINE__, #expr, ls_status_name(_st), (int)_st,   \
+                    ls_last_error_message());                                   \
+            exit(1);                                                            \
+        }                                                                       \
+    } while (0)
+
+#define CHECK_STATUS(expr, expected)                                            \
+    do {                                                                        \
+        ls_status_t _st = (expr);                                               \
+        if (_st != (expected)) {                                                \
+            fprintf(stderr, "FAIL [%s:%d]: %s returned %s (%d), expected %s (%d): %s\n", \
+                    __FILE__, __LINE__, #expr, ls_status_name(_st), (int)_st,   \
+                    ls_status_name((expected)), (int)(expected),                \
+                    ls_last_error_message());                                   \
+            exit(1);                                                            \
+        }                                                                       \
+    } while (0)
+
+#define CHECK_TRUE(cond)                                                        \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            fprintf(stderr, "FAIL [%s:%d]: assertion failed: %s\n",             \
+                    __FILE__, __LINE__, #cond);                                 \
+            exit(1);                                                            \
+        }                                                                       \
+    } while (0)
+
+#define CHECK_NEAR(a, b, tol)                                                   \
+    do {                                                                        \
+        double _a = (double)(a);                                                \
+        double _b = (double)(b);                                                \
+        if (fabs(_a - _b) > (tol)) {                                            \
+            fprintf(stderr, "FAIL [%s:%d]: |%g - %g| = %g > %g\n",              \
+                    __FILE__, __LINE__, _a, _b, fabs(_a - _b), (double)(tol));  \
+            exit(1);                                                            \
+        }                                                                       \
+    } while (0)
+
+/* ============================================================================
+ * Callback helpers for matrix-free iterative tests
+ * ============================================================================ */
+
+typedef struct {
+    const ls_csr_t* mat;
+    int             fail_on_call;
+    int             calls;
+} csr_cb_state_t;
+
+static ls_status_t csr_op_callback(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_vec_t*           y,
+    void*               user_data
+) {
+    csr_cb_state_t* st = (csr_cb_state_t*)user_data;
+    st->calls++;
+    if (st->fail_on_call) {
+        return LS_ERR_INVALID_ARG;
+    }
+    return ls_csr_spmv(ctx, LS_NO_TRANS, 1.0, st->mat, x, 0.0, y);
+}
+
+static ls_status_t csr_t_op_callback(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_vec_t*           y,
+    void*               user_data
+) {
+    csr_cb_state_t* st = (csr_cb_state_t*)user_data;
+    st->calls++;
+    return ls_csr_spmv(ctx, LS_TRANS, 1.0, st->mat, x, 0.0, y);
+}
+
+typedef struct {
+    const ls_precond_t* inner;
+    int                 calls;
+} precond_cb_state_t;
+
+static ls_status_t precond_callback(
+    const ls_context_t* ctx,
+    const ls_vec_t*     r,
+    ls_vec_t*           z,
+    void*               user_data
+) {
+    precond_cb_state_t* st = (precond_cb_state_t*)user_data;
+    st->calls++;
+    return ls_precond_apply(ctx, st->inner, r, z);
+}
+
+/* ============================================================================
+ * Test Groups (f64)
+ * ============================================================================ */
+
+static void test_errors_and_diagnostics(const ls_context_t* ctx) {
+    ls_vec_t* v32 = NULL;
+    ls_vec_t* v64 = NULL;
+    double out = 0.0;
+
+    /* Null-safe destructors */
+    ls_context_destroy(NULL);
+    ls_vec_destroy(NULL);
+    ls_dense_destroy(NULL);
+    ls_csr_destroy(NULL);
+    ls_batched_destroy(NULL);
+    ls_batched_lu_pivots_destroy(NULL);
+    ls_dense_lu_destroy(NULL);
+    ls_sparse_cholesky_destroy(NULL);
+    ls_sparse_ldlt_destroy(NULL);
+    ls_sparse_lu_destroy(NULL);
+    ls_sparse_qr_destroy(NULL);
+    ls_precond_destroy(NULL);
+    ls_csr_transpose_pair_destroy(NULL);
+
+    /* Null pointer & invalid enum checks */
+    CHECK_STATUS(ls_vec_create_zeros(NULL, LS_DTYPE_F32, 4, &v32), LS_ERR_NULL_POINTER);
+    CHECK_TRUE(strlen(ls_last_error_message()) > 0);
+    ls_clear_last_error();
+    CHECK_TRUE(strlen(ls_last_error_message()) == 0);
+
+    CHECK_STATUS(ls_vec_create_zeros(ctx, 99, 4, &v32), LS_ERR_INVALID_ARG);
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F32, 4, &v32));
+
+    if (ls_context_supports_f64(ctx)) {
+        CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 4, &v64));
+        CHECK_STATUS(ls_dot(ctx, v32, v64, &out), LS_ERR_DTYPE_MISMATCH);
+        ls_vec_destroy(v64);
+    } else {
+        CHECK_STATUS(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 4, &v64), LS_ERR_UNSUPPORTED_PRECISION);
+    }
+
+    ls_vec_destroy(v32);
+}
+
+static void test_blas_and_containers_f32(const ls_context_t* ctx) {
+    float xh[4] = {1.0f, -2.0f, 3.0f, -4.0f};
+    float yh[4] = {5.0f, 6.0f, 7.0f, 8.0f};
+    float outh[4] = {0};
+    ls_vec_t* x = NULL;
+    ls_vec_t* y = NULL;
+    double val = 0.0;
+    size_t idx = 0;
+
+    CHECK_OK(ls_vec_from_f32(ctx, xh, 4, &x));
+    CHECK_OK(ls_vec_from_f32(ctx, yh, 4, &y));
+    CHECK_TRUE(ls_vec_len(x) == 4);
+    CHECK_TRUE(ls_vec_dtype(x) == LS_DTYPE_F32);
+
+    CHECK_OK(ls_dot(ctx, x, y, &val));
+    CHECK_NEAR(val, 1.0*5.0 - 2.0*6.0 + 3.0*7.0 - 4.0*8.0, 1e-4);
+
+    CHECK_OK(ls_nrm2(ctx, x, &val));
+    CHECK_NEAR(val, sqrt(30.0), 1e-4);
+
+    CHECK_OK(ls_inf_norm(ctx, x, &val));
+    CHECK_NEAR(val, 4.0, 1e-4);
+
+    CHECK_OK(ls_iamax(ctx, x, &idx, &val));
+    CHECK_TRUE(idx == 3);
+    CHECK_NEAR(val, 4.0, 1e-4);
+
+    CHECK_OK(ls_axpy(ctx, 2.0, x, y));
+    CHECK_OK(ls_vec_to_f32(ctx, y, outh, 4));
+    CHECK_NEAR(outh[0], 7.0, 1e-4);
+    CHECK_NEAR(outh[1], 2.0, 1e-4);
+    CHECK_NEAR(outh[2], 13.0, 1e-4);
+    CHECK_NEAR(outh[3], 0.0, 1e-4);
+
+    CHECK_OK(ls_scal(ctx, 0.5, y));
+    CHECK_OK(ls_axpby(ctx, 1.0, x, 2.0, y));
+    CHECK_OK(ls_vec_to_f32(ctx, y, outh, 4));
+    CHECK_NEAR(outh[0], 8.0, 1e-4);
+
+    ls_vec_destroy(x);
+    ls_vec_destroy(y);
+}
+
+static void test_dense_blas_and_solvers_f64(const ls_context_t* ctx) {
+    /* 3x3 SPD matrix A = [[4,1,0],[1,4,1],[0,1,4]] (row-major == col-major) */
+    double a_host[9] = {
+        4.0, 1.0, 0.0,
+        1.0, 4.0, 1.0,
+        0.0, 1.0, 4.0
+    };
+    double b_host[3] = {5.0, 6.0, 5.0}; /* true x = [1, 1, 1] */
+    double x_host[3] = {0};
+
+    ls_dense_t* a = NULL;
+    ls_dense_t* a_copy = NULL;
+    ls_dense_t* c = NULL;
+    ls_vec_t* b = NULL;
+    ls_vec_t* x = NULL;
+
+    CHECK_OK(ls_dense_from_row_major_f64(ctx, 3, 3, a_host, &a));
+    CHECK_TRUE(ls_dense_nrows(a) == 3 && ls_dense_ncols(a) == 3);
+    CHECK_TRUE(ls_dense_dtype(a) == LS_DTYPE_F64);
+
+    CHECK_OK(ls_vec_from_f64(ctx, b_host, 3, &b));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 3, &x));
+
+    /* GEMV */
+    CHECK_OK(ls_gemv(ctx, LS_NO_TRANS, 1.0, a, b, 0.0, x));
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 3));
+    CHECK_NEAR(x_host[0], 26.0, 1e-10);
+    CHECK_NEAR(x_host[1], 34.0, 1e-10);
+    CHECK_NEAR(x_host[2], 26.0, 1e-10);
+
+    /* GEMM & SYRK */
+    CHECK_OK(ls_dense_create_zeros(ctx, LS_DTYPE_F64, 3, 3, &c));
+    CHECK_OK(ls_gemm(ctx, LS_NO_TRANS, LS_NO_TRANS, 1.0, a, a, 0.0, c));
+    double c_host[9] = {0};
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, c, c_host, 9));
+    CHECK_NEAR(c_host[0], 17.0, 1e-10);
+    CHECK_NEAR(c_host[4], 18.0, 1e-10);
+
+    CHECK_OK(ls_syrk(ctx, LS_LOWER, LS_NO_TRANS, 1.0, a, 0.0, c));
+
+    /* Dense Cholesky (Lower) + TRSV + TRSM */
+    CHECK_OK(ls_dense_create_zeros(ctx, LS_DTYPE_F64, 3, 3, &a_copy));
+    CHECK_OK(ls_dense_copy(ctx, a, a_copy));
+    CHECK_OK(ls_potrf(ctx, LS_LOWER, a_copy));
+    CHECK_OK(ls_vec_copy(ctx, b, x));
+    CHECK_OK(ls_potrs_vec(ctx, LS_LOWER, a_copy, x));
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 3));
+    CHECK_NEAR(x_host[0], 1.0, 1e-11);
+    CHECK_NEAR(x_host[1], 1.0, 1e-11);
+    CHECK_NEAR(x_host[2], 1.0, 1e-11);
+
+    /* Dense Cholesky (Upper) */
+    CHECK_OK(ls_dense_copy(ctx, a, a_copy));
+    CHECK_OK(ls_potrf(ctx, LS_UPPER, a_copy));
+    CHECK_OK(ls_vec_copy(ctx, b, x));
+    CHECK_OK(ls_potrs_vec(ctx, LS_UPPER, a_copy, x));
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 3));
+    CHECK_NEAR(x_host[0], 1.0, 1e-11);
+
+    /* Non-SPD error check */
+    double neg_host[4] = {-1.0, 0.0, 0.0, 1.0};
+    ls_dense_t* neg = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, neg_host, &neg));
+    CHECK_STATUS(ls_potrf(ctx, LS_LOWER, neg), LS_ERR_NOT_POSITIVE_DEFINITE);
+    ls_dense_destroy(neg);
+
+    /* Dense QR solve (overdetermined 4x2) */
+    double qr_a[8] = {
+        1.0, 1.0, 1.0, 1.0,
+        0.0, 1.0, 2.0, 3.0
+    };
+    double qr_b[4] = {1.0, 3.0, 5.0, 7.0}; /* exact: 1 + 2*t */
+    ls_dense_t* qm = NULL;
+    ls_vec_t* qb = NULL;
+    ls_vec_t* qx = NULL;
+    double qx_host[2] = {0};
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 4, 2, qr_a, &qm));
+    CHECK_OK(ls_vec_from_f64(ctx, qr_b, 4, &qb));
+    CHECK_OK(ls_qr_solve(ctx, qm, qb, &qx));
+    CHECK_OK(ls_vec_to_f64(ctx, qx, qx_host, 2));
+    CHECK_NEAR(qx_host[0], 1.0, 1e-11);
+    CHECK_NEAR(qx_host[1], 2.0, 1e-11);
+    ls_dense_destroy(qm);
+    ls_vec_destroy(qb);
+    ls_vec_destroy(qx);
+
+    /* Stateful DenseLu (unsymmetric + Trans) */
+    double u_host[9] = {
+        2.0, 1.0, 0.0,
+        3.0, 4.0, 1.0,
+        0.0, 2.0, 5.0
+    }; /* col-major: rows are [2,3,0], [1,4,2], [0,1,5] */
+    ls_dense_t* um = NULL;
+    ls_dense_lu_t* dlu = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 3, 3, u_host, &um));
+    CHECK_OK(ls_dense_lu_create(ctx, LS_DTYPE_F64, &dlu));
+    CHECK_TRUE(ls_dense_lu_is_factorized(dlu) == 0);
+    CHECK_STATUS(ls_dense_lu_solve(ctx, dlu, LS_NO_TRANS, b, x), LS_ERR_NOT_FACTORIZED);
+    CHECK_OK(ls_dense_lu_factorize(ctx, dlu, um));
+    CHECK_TRUE(ls_dense_lu_is_factorized(dlu) == 1);
+    CHECK_TRUE(ls_dense_lu_dim(dlu) == 3);
+    /* b = A*[1,1,1] = [5, 7, 6] */
+    double ub_host[3] = {5.0, 7.0, 6.0};
+    CHECK_OK(ls_vec_write_f64(ctx, b, ub_host, 3));
+    CHECK_OK(ls_dense_lu_solve(ctx, dlu, LS_NO_TRANS, b, x));
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 3));
+    CHECK_NEAR(x_host[0], 1.0, 1e-11);
+    CHECK_NEAR(x_host[1], 1.0, 1e-11);
+    CHECK_NEAR(x_host[2], 1.0, 1e-11);
+    ls_dense_lu_destroy(dlu);
+    ls_dense_destroy(um);
+
+    /* Symmetric eigensolver syevd + generalized sygvd + thin SVD gesvd */
+    ls_vec_t* evals = NULL;
+    ls_dense_t* evecs = NULL;
+    double ev_host[3] = {0};
+    CHECK_OK(ls_syevd(ctx, LS_EIG_VALUES_AND_VECTORS, LS_LOWER, a, &evals, &evecs));
+    CHECK_OK(ls_vec_to_f64(ctx, evals, ev_host, 3));
+    /* Eigenvalues of tridiag(1,4,1) are 4 - sqrt(2), 4, 4 + sqrt(2) */
+    CHECK_NEAR(ev_host[0], 4.0 - sqrt(2.0), 1e-10);
+    CHECK_NEAR(ev_host[1], 4.0, 1e-10);
+    CHECK_NEAR(ev_host[2], 4.0 + sqrt(2.0), 1e-10);
+    ls_vec_destroy(evals);
+    ls_dense_destroy(evecs);
+
+    /* sygvd: A*x = lambda * (2*I) * x -> eigenvalues halved */
+    double b2_host[9] = {2.0,0.0,0.0, 0.0,2.0,0.0, 0.0,0.0,2.0};
+    ls_dense_t* b2 = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 3, 3, b2_host, &b2));
+    CHECK_OK(ls_sygvd(ctx, LS_GEN_EIG_AX_LAMBDA_BX, LS_EIG_VALUES_ONLY, LS_LOWER, a, b2, &evals, NULL));
+    CHECK_OK(ls_vec_to_f64(ctx, evals, ev_host, 3));
+    CHECK_NEAR(ev_host[0], (4.0 - sqrt(2.0)) * 0.5, 1e-10);
+    CHECK_NEAR(ev_host[1], 2.0, 1e-10);
+    CHECK_NEAR(ev_host[2], (4.0 + sqrt(2.0)) * 0.5, 1e-10);
+    ls_vec_destroy(evals);
+    ls_dense_destroy(b2);
+
+    /* gesvd */
+    ls_vec_t* sv = NULL;
+    ls_dense_t* su = NULL;
+    ls_dense_t* svt = NULL;
+    CHECK_OK(ls_gesvd(ctx, LS_SVD_THIN_VECTORS, a, &sv, &su, &svt));
+    CHECK_OK(ls_vec_to_f64(ctx, sv, ev_host, 3));
+    CHECK_NEAR(ev_host[0], 4.0 + sqrt(2.0), 1e-10);
+    CHECK_NEAR(ev_host[1], 4.0, 1e-10);
+    CHECK_NEAR(ev_host[2], 4.0 - sqrt(2.0), 1e-10);
+    ls_vec_destroy(sv);
+    ls_dense_destroy(su);
+    ls_dense_destroy(svt);
+
+    /* Mixed-precision dense Cholesky refinement */
+    CHECK_OK(ls_vec_write_f64(ctx, b, b_host, 3));
+    ls_refinement_report_t mp_rep;
+    CHECK_OK(ls_mixed_precision_dense_cholesky_solve(ctx, a, b, x, NULL, &mp_rep));
+    CHECK_TRUE(mp_rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 3));
+    CHECK_NEAR(x_host[0], 1.0, 1e-11);
+    CHECK_NEAR(x_host[1], 1.0, 1e-11);
+    CHECK_NEAR(x_host[2], 1.0, 1e-11);
+
+    ls_dense_destroy(a);
+    ls_dense_destroy(a_copy);
+    ls_dense_destroy(c);
+    ls_vec_destroy(b);
+    ls_vec_destroy(x);
+}
+
+static void test_batched_solvers_f64(const ls_context_t* ctx) {
+    /* 2 batches of 2x2 matrices */
+    double a_data[8] = {
+        4.0, 1.0, 1.0, 3.0,   /* batch 0: [[4,1],[1,3]] */
+        5.0, 2.0, 2.0, 6.0    /* batch 1: [[5,2],[2,6]] */
+    };
+    double b_data[4] = {
+        5.0, 4.0,             /* batch 0 rhs -> x = [1, 1] */
+        7.0, 8.0              /* batch 1 rhs -> x = [1, 1] */
+    };
+    double out[4] = {0};
+
+    ls_batched_t* ba = NULL;
+    ls_batched_t* bb = NULL;
+    CHECK_OK(ls_batched_from_col_major_f64(ctx, 2, 2, 2, a_data, &ba));
+    CHECK_OK(ls_batched_from_col_major_f64(ctx, 2, 2, 1, b_data, &bb));
+    CHECK_TRUE(ls_batched_batch_count(ba) == 2);
+    CHECK_TRUE(ls_batched_nrows(ba) == 2 && ls_batched_ncols(ba) == 2);
+
+    /* Batched Cholesky */
+    CHECK_OK(ls_potrf_strided_batched(ctx, ba));
+    CHECK_OK(ls_potrs_strided_batched(ctx, ba, bb));
+    CHECK_OK(ls_batched_to_col_major_f64(ctx, bb, out, 4));
+    for (int i = 0; i < 4; ++i) {
+        CHECK_NEAR(out[i], 1.0, 1e-11);
+    }
+    ls_batched_destroy(ba);
+    ls_batched_destroy(bb);
+
+    /* Batched LU */
+    CHECK_OK(ls_batched_from_col_major_f64(ctx, 2, 2, 2, a_data, &ba));
+    CHECK_OK(ls_batched_from_col_major_f64(ctx, 2, 2, 1, b_data, &bb));
+    ls_batched_lu_pivots_t* piv = NULL;
+    CHECK_OK(ls_getrf_strided_batched(ctx, ba, &piv));
+    CHECK_OK(ls_getrs_strided_batched(ctx, LS_NO_TRANS, ba, piv, bb));
+    CHECK_OK(ls_batched_to_col_major_f64(ctx, bb, out, 4));
+    for (int i = 0; i < 4; ++i) {
+        CHECK_NEAR(out[i], 1.0, 1e-11);
+    }
+    ls_batched_lu_pivots_destroy(piv);
+    ls_batched_destroy(ba);
+    ls_batched_destroy(bb);
+
+    /* Batched QR solve */
+    CHECK_OK(ls_batched_from_col_major_f64(ctx, 2, 2, 2, a_data, &ba));
+    CHECK_OK(ls_batched_from_col_major_f64(ctx, 2, 2, 1, b_data, &bb));
+    ls_batched_t* bx = NULL;
+    CHECK_OK(ls_qr_solve_strided_batched(ctx, ba, bb, &bx));
+    CHECK_OK(ls_batched_to_col_major_f64(ctx, bx, out, 4));
+    for (int i = 0; i < 4; ++i) {
+        CHECK_NEAR(out[i], 1.0, 1e-11);
+    }
+    ls_batched_destroy(ba);
+    ls_batched_destroy(bb);
+    ls_batched_destroy(bx);
+}
+
+static void test_sparse_direct_and_refinement_f64(const ls_context_t* ctx) {
+    /* 4x4 SPD tridiagonal built from UPPER triangle only (Ceres-style normal equations) */
+    const int32_t tri_rp[5] = {0, 2, 4, 6, 7};
+    const int32_t tri_ci[7] = {0, 1,  1, 2,  2, 3,  3};
+    const double  tri_v[7]  = {4.0, -1.0,  4.0, -1.0,  4.0, -1.0,  4.0};
+
+    ls_csr_t* a = NULL;
+    CHECK_OK(ls_csr_from_symmetric_triangle_f64(ctx, 4, LS_UPPER, tri_rp, tri_ci, tri_v, 7, &a));
+    CHECK_TRUE(ls_csr_nrows(a) == 4 && ls_csr_ncols(a) == 4 && ls_csr_nnz(a) == 10);
+
+    /* b = A * [1, 2, 3, 4] = [2, 4, 6, 13] */
+    double b_host[4] = {2.0, 4.0, 6.0, 13.0};
+    double x_host[4] = {0};
+    ls_vec_t* b = NULL;
+    ls_vec_t* x = NULL;
+    CHECK_OK(ls_vec_from_f64(ctx, b_host, 4, &b));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 4, &x));
+
+    /* SparseCholesky: analyze_csr -> factorize -> solve -> add_diagonal -> refactorize -> solve */
+    ls_sparse_cholesky_t* chol = NULL;
+    CHECK_OK(ls_sparse_cholesky_analyze_csr(ctx, LS_DTYPE_F64, a, LS_ORDERING_AMD, &chol));
+    CHECK_TRUE(ls_sparse_cholesky_dim(chol) == 4);
+    CHECK_TRUE(ls_sparse_cholesky_dtype(chol) == LS_DTYPE_F64);
+    CHECK_TRUE(ls_sparse_cholesky_is_factorized(chol) == 0);
+    CHECK_STATUS(ls_sparse_cholesky_solve(ctx, chol, b, x), LS_ERR_NOT_FACTORIZED);
+
+    CHECK_OK(ls_sparse_cholesky_factorize(ctx, chol, a));
+    CHECK_TRUE(ls_sparse_cholesky_is_factorized(chol) == 1);
+    CHECK_TRUE(ls_sparse_cholesky_nnz_l(chol) >= 4);
+    CHECK_OK(ls_sparse_cholesky_solve(ctx, chol, b, x));
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-11);
+    CHECK_NEAR(x_host[1], 2.0, 1e-11);
+    CHECK_NEAR(x_host[2], 3.0, 1e-11);
+    CHECK_NEAR(x_host[3], 4.0, 1e-11);
+
+    /* Mixed-precision sparse Cholesky: analyze f64 CSR into f32 solver, solve + refine to f64 */
+    ls_sparse_cholesky_t* chol_f32 = NULL;
+    ls_refinement_report_t mp_rep;
+    CHECK_OK(ls_sparse_cholesky_analyze_csr(ctx, LS_DTYPE_F32, a, LS_ORDERING_AMD, &chol_f32));
+    CHECK_OK(ls_mixed_precision_sparse_cholesky_solve(ctx, a, chol_f32, b, x, NULL, &mp_rep));
+    CHECK_TRUE(mp_rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-11);
+    CHECK_NEAR(x_host[3], 4.0, 1e-11);
+
+    /* Reuse f32 factor with a new RHS via refine */
+    double b2_host[4] = {3.0, 2.0, 2.0, 3.0}; /* A * [1, 1, 1, 1] */
+    CHECK_OK(ls_vec_write_f64(ctx, b, b2_host, 4));
+    CHECK_OK(ls_mixed_precision_sparse_cholesky_refine(ctx, a, chol_f32, b, x, NULL, &mp_rep));
+    CHECK_TRUE(mp_rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-11);
+    CHECK_NEAR(x_host[2], 1.0, 1e-11);
+    ls_sparse_cholesky_destroy(chol_f32);
+
+    /* SparseLdlt on symmetric indefinite KKT matrix [[2,0,1],[0,2,1],[1,1,0]] */
+    const int32_t kkt_rp[4] = {0, 2, 4, 6};
+    const int32_t kkt_ci[6] = {0, 2,  1, 2,  0, 1};
+    const double  kkt_v[6]  = {2.0, 1.0,  2.0, 1.0,  1.0, 1.0};
+    ls_csr_t* kkt = NULL;
+    ls_sparse_ldlt_t* ldlt = NULL;
+    ls_inertia_t inertia = {0, 0, 0};
+    CHECK_OK(ls_csr_from_host_f64(ctx, 3, 3, kkt_rp, kkt_ci, kkt_v, 6, &kkt));
+    CHECK_OK(ls_sparse_ldlt_analyze_csr(ctx, LS_DTYPE_F64, kkt, LS_ORDERING_AMD, NULL, &ldlt));
+    CHECK_OK(ls_sparse_ldlt_factorize(ctx, ldlt, kkt, &inertia));
+    CHECK_TRUE(inertia.positive == 2 && inertia.negative == 1 && inertia.zero == 0);
+    double kb_host[3] = {3.0, 3.0, 2.0}; /* KKT * [1, 1, 1] */
+    double kx_host[3] = {0};
+    ls_vec_t* kb = NULL;
+    ls_vec_t* kx = NULL;
+    CHECK_OK(ls_vec_from_f64(ctx, kb_host, 3, &kb));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 3, &kx));
+    CHECK_OK(ls_sparse_ldlt_solve(ctx, ldlt, kb, kx));
+    CHECK_OK(ls_vec_to_f64(ctx, kx, kx_host, 3));
+    CHECK_NEAR(kx_host[0], 1.0, 1e-10);
+    CHECK_NEAR(kx_host[1], 1.0, 1e-10);
+    CHECK_NEAR(kx_host[2], 1.0, 1e-10);
+    ls_sparse_ldlt_destroy(ldlt);
+    ls_csr_destroy(kkt);
+    ls_vec_destroy(kb);
+    ls_vec_destroy(kx);
+
+    /* SparseLu on unsymmetric matrix [[3,1,0],[2,4,1],[0,3,5]] */
+    const int32_t lu_rp[4] = {0, 2, 5, 7};
+    const int32_t lu_ci[7] = {0, 1,  0, 1, 2,  1, 2};
+    const double  lu_v[7]  = {3.0, 1.0,  2.0, 4.0, 1.0,  3.0, 5.0};
+    ls_csr_t* lum = NULL;
+    ls_sparse_lu_t* splu = NULL;
+    CHECK_OK(ls_csr_from_host_f64(ctx, 3, 3, lu_rp, lu_ci, lu_v, 7, &lum));
+    ls_sparse_lu_config_t lucfg = ls_sparse_lu_config_default();
+    CHECK_OK(ls_sparse_lu_analyze_csr(ctx, lum, &lucfg, &splu));
+    CHECK_OK(ls_sparse_lu_factorize(ctx, splu, lum));
+    CHECK_TRUE(ls_sparse_lu_is_factorized(splu) == 1 && ls_sparse_lu_dim(splu) == 3);
+    /* A * [1, 2, 3] = [5, 13, 21] */
+    double lub_host[3] = {5.0, 13.0, 21.0};
+    double lux_host[3] = {0};
+    ls_vec_t* lub = NULL;
+    ls_vec_t* lux = NULL;
+    CHECK_OK(ls_vec_from_f64(ctx, lub_host, 3, &lub));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 3, &lux));
+    CHECK_OK(ls_sparse_lu_solve(ctx, splu, LS_NO_TRANS, lub, lux));
+    CHECK_OK(ls_vec_to_f64(ctx, lux, lux_host, 3));
+    CHECK_NEAR(lux_host[0], 1.0, 1e-10);
+    CHECK_NEAR(lux_host[1], 2.0, 1e-10);
+    CHECK_NEAR(lux_host[2], 3.0, 1e-10);
+    /* Transpose solve: A^T * [1, 1, 1] = [5, 8, 6] */
+    double lubt_host[3] = {5.0, 8.0, 6.0};
+    CHECK_OK(ls_vec_write_f64(ctx, lub, lubt_host, 3));
+    CHECK_OK(ls_sparse_lu_solve(ctx, splu, LS_TRANS, lub, lux));
+    CHECK_OK(ls_vec_to_f64(ctx, lux, lux_host, 3));
+    CHECK_NEAR(lux_host[0], 1.0, 1e-10);
+    CHECK_NEAR(lux_host[1], 1.0, 1e-10);
+    CHECK_NEAR(lux_host[2], 1.0, 1e-10);
+    ls_sparse_lu_destroy(splu);
+    ls_csr_destroy(lum);
+    ls_vec_destroy(lub);
+    ls_vec_destroy(lux);
+
+    /* SparseQr on overdetermined 4x2 least-squares system */
+    const int32_t qr_rp[5] = {0, 1, 3, 5, 7};
+    const int32_t qr_ci[7] = {0,  0, 1,  0, 1,  0, 1};
+    const double  qr_v[7]  = {1.0,  1.0, 1.0,  1.0, 2.0,  1.0, 3.0};
+    ls_csr_t* qrm = NULL;
+    ls_sparse_qr_t* spqr = NULL;
+    CHECK_OK(ls_csr_from_host_f64(ctx, 4, 2, qr_rp, qr_ci, qr_v, 7, &qrm));
+    CHECK_OK(ls_sparse_qr_analyze_csr(ctx, qrm, LS_ORDERING_COLAMD, &spqr));
+    CHECK_OK(ls_sparse_qr_factorize(ctx, spqr, qrm));
+    CHECK_TRUE(ls_sparse_qr_nrows(spqr) == 4 && ls_sparse_qr_ncols(spqr) == 2);
+    double qrb_host[4] = {1.0, 3.0, 5.0, 7.0};
+    double qrx_host[2] = {0};
+    ls_vec_t* qrb = NULL;
+    ls_vec_t* qrx = NULL;
+    CHECK_OK(ls_vec_from_f64(ctx, qrb_host, 4, &qrb));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 2, &qrx));
+    CHECK_OK(ls_sparse_qr_solve_ls(ctx, spqr, qrb, qrx));
+    CHECK_OK(ls_vec_to_f64(ctx, qrx, qrx_host, 2));
+    CHECK_NEAR(qrx_host[0], 1.0, 1e-10);
+    CHECK_NEAR(qrx_host[1], 2.0, 1e-10);
+    ls_sparse_qr_destroy(spqr);
+    ls_csr_destroy(qrm);
+    ls_vec_destroy(qrb);
+    ls_vec_destroy(qrx);
+
+    /* Sparse algebra: transpose, geam, spgemm, gram, COO w/ duplicates */
+    ls_csr_t* at = NULL;
+    ls_csr_t* sum = NULL;
+    ls_csr_t* prod = NULL;
+    ls_csr_t* gram = NULL;
+    CHECK_OK(ls_csr_transpose(ctx, a, &at));
+    CHECK_OK(ls_csr_geam(ctx, 1.0, a, 1.0, at, &sum));
+    CHECK_OK(ls_csr_spgemm(ctx, a, at, &prod));
+    CHECK_OK(ls_csr_gram(ctx, a, &gram));
+    CHECK_TRUE(ls_csr_nrows(gram) == 4 && ls_csr_ncols(gram) == 4);
+    ls_csr_destroy(at);
+    ls_csr_destroy(sum);
+    ls_csr_destroy(prod);
+    ls_csr_destroy(gram);
+
+    /* COO duplicate summation test */
+    const int32_t coo_r[3] = {0, 0, 1};
+    const int32_t coo_c[3] = {0, 0, 1};
+    const double  coo_v[3] = {1.5, 2.5, 3.0};
+    ls_csr_t* coo = NULL;
+    CHECK_OK(ls_csr_from_coo_f64(ctx, 2, 2, coo_r, coo_c, coo_v, 3, &coo));
+    CHECK_TRUE(ls_csr_nnz(coo) == 2);
+    ls_vec_t* diag = NULL;
+    double diag_host[2] = {0};
+    CHECK_OK(ls_csr_extract_diagonal(ctx, coo, &diag));
+    CHECK_OK(ls_vec_to_f64(ctx, diag, diag_host, 2));
+    CHECK_NEAR(diag_host[0], 4.0, 1e-12);
+    CHECK_NEAR(diag_host[1], 3.0, 1e-12);
+    ls_vec_destroy(diag);
+    ls_csr_destroy(coo);
+
+    ls_sparse_cholesky_destroy(chol);
+    ls_csr_destroy(a);
+    ls_vec_destroy(b);
+    ls_vec_destroy(x);
+}
+
+static void test_iterative_and_callbacks_f64(const ls_context_t* ctx) {
+    /* 4x4 SPD tridiagonal */
+    const int32_t rp[5] = {0, 2, 5, 8, 10};
+    const int32_t ci[10] = {0,1, 0,1,2, 1,2,3, 2,3};
+    const double  v[10]  = {4.0,-1.0, -1.0,4.0,-1.0, -1.0,4.0,-1.0, -1.0,4.0};
+    double b_host[4] = {2.0, 4.0, 6.0, 13.0}; /* x = [1, 2, 3, 4] */
+    double x_host[4] = {0};
+
+    ls_csr_t* a = NULL;
+    ls_vec_t* b = NULL;
+    ls_vec_t* x = NULL;
+    ls_precond_t* jac = NULL;
+    ls_precond_t* ic0 = NULL;
+    ls_precond_t* ilu0 = NULL;
+    ls_precond_t* bj = NULL;
+    ls_precond_t* cb_p = NULL;
+    ls_solve_report_t rep;
+
+    CHECK_OK(ls_csr_from_host_f64(ctx, 4, 4, rp, ci, v, 10, &a));
+    CHECK_OK(ls_vec_from_f64(ctx, b_host, 4, &b));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 4, &x));
+
+    CHECK_OK(ls_precond_jacobi_from_csr(ctx, a, &jac));
+    CHECK_OK(ls_precond_ic0_from_csr(ctx, a, &ic0));
+    CHECK_OK(ls_precond_ilu0_from_csr(ctx, a, &ilu0));
+    CHECK_OK(ls_precond_block_jacobi_from_csr(ctx, a, 2, &bj));
+    CHECK_OK(ls_precond_refactorize(ctx, ic0, a));
+    CHECK_OK(ls_precond_refactorize(ctx, ilu0, a));
+    CHECK_OK(ls_precond_refactorize(ctx, bj, a));
+
+    /* PCG with IC(0) */
+    CHECK_OK(ls_pcg_solve(ctx, a, ic0, b, x, NULL, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-8);
+    CHECK_NEAR(x_host[3], 4.0, 1e-8);
+
+    /* PCG with matrix-free C callback operator AND C callback preconditioner */
+    csr_cb_state_t op_st = { a, 0, 0 };
+    precond_cb_state_t p_st = { jac, 0 };
+    CHECK_OK(ls_precond_from_callback(ctx, LS_DTYPE_F64, precond_callback, &p_st, &cb_p));
+    double zeros[4] = {0, 0, 0, 0};
+    CHECK_OK(ls_vec_write_f64(ctx, x, zeros, 4));
+    CHECK_OK(ls_pcg_solve_callback(ctx, LS_DTYPE_F64, 4, csr_op_callback, &op_st, cb_p, b, x, NULL, &rep));
+    CHECK_TRUE(rep.converged != 0 && op_st.calls > 0 && p_st.calls > 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-8);
+    CHECK_NEAR(x_host[3], 4.0, 1e-8);
+
+    /* Callback failure propagation check -> LS_ERR_CALLBACK_FAILED */
+    op_st.fail_on_call = 1;
+    CHECK_OK(ls_vec_write_f64(ctx, x, zeros, 4));
+    CHECK_STATUS(
+        ls_pcg_solve_callback(ctx, LS_DTYPE_F64, 4, csr_op_callback, &op_st, NULL, b, x, NULL, &rep),
+        LS_ERR_CALLBACK_FAILED
+    );
+    op_st.fail_on_call = 0;
+
+    /* BiCGSTAB with ILU(0) */
+    CHECK_OK(ls_vec_write_f64(ctx, x, zeros, 4));
+    CHECK_OK(ls_bicgstab_solve(ctx, a, ilu0, b, x, NULL, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-8);
+
+    /* GMRES with BlockJacobi */
+    ls_gmres_config_t gcfg = ls_gmres_config_default();
+    gcfg.restart = 4;
+    CHECK_OK(ls_vec_write_f64(ctx, x, zeros, 4));
+    CHECK_OK(ls_gmres_solve(ctx, a, bj, b, x, &gcfg, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[3], 4.0, 1e-8);
+
+    /* MINRES with Jacobi */
+    CHECK_OK(ls_vec_write_f64(ctx, x, zeros, 4));
+    CHECK_OK(ls_minres_solve(ctx, a, jac, b, x, NULL, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[2], 3.0, 1e-8);
+
+    /* CGNR via CsrTransposePair + diagonal damping */
+    ls_csr_transpose_pair_t* pair = NULL;
+    CHECK_OK(ls_csr_transpose_pair_from_csr(ctx, a, &pair));
+    CHECK_OK(ls_vec_write_f64(ctx, x, zeros, 4));
+    CHECK_OK(ls_cgnr_solve(ctx, pair, NULL, NULL, b, x, NULL, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-7);
+    CHECK_NEAR(x_host[3], 4.0, 1e-7);
+
+    /* CGNR via rectangular C callbacks */
+    CHECK_OK(ls_vec_write_f64(ctx, x, zeros, 4));
+    CHECK_OK(ls_cgnr_solve_callback(
+        ctx, LS_DTYPE_F64, 4, 4, csr_op_callback, csr_t_op_callback, &op_st,
+        NULL, NULL, b, x, NULL, &rep
+    ));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-7);
+
+    ls_csr_transpose_pair_destroy(pair);
+    ls_precond_destroy(jac);
+    ls_precond_destroy(ic0);
+    ls_precond_destroy(ilu0);
+    ls_precond_destroy(bj);
+    ls_precond_destroy(cb_p);
+    ls_csr_destroy(a);
+    ls_vec_destroy(b);
+    ls_vec_destroy(x);
+}
+
+static void run_suite_for_backend(ls_backend_t backend, const char* name) {
+    ls_context_t* ctx = NULL;
+    printf("Testing backend: %s ...\n", name);
+    CHECK_OK(ls_context_create(backend, 0, &ctx));
+    CHECK_OK(ls_context_sync(ctx));
+    CHECK_OK(ls_context_flush(ctx));
+
+    test_errors_and_diagnostics(ctx);
+    test_blas_and_containers_f32(ctx);
+
+    if (ls_context_supports_f64(ctx)) {
+        test_dense_blas_and_solvers_f64(ctx);
+        test_batched_solvers_f64(ctx);
+        test_sparse_direct_and_refinement_f64(ctx);
+        test_iterative_and_callbacks_f64(ctx);
+    }
+
+    CHECK_OK(ls_context_memory_cleanup(ctx));
+    ls_context_destroy(ctx);
+    printf("PASS backend: %s\n", name);
+}
+
+int main(void) {
+    printf("libresparse C API v%s (%u.%u.%u)\n",
+           ls_version(), ls_version_major(), ls_version_minor(), ls_version_patch());
+
+    int tested = 0;
+    if (ls_backend_is_available(LS_BACKEND_CUDA)) {
+        run_suite_for_backend(LS_BACKEND_CUDA, "CUDA");
+        tested++;
+    }
+    if (ls_backend_is_available(LS_BACKEND_WGPU_SPIRV)) {
+        run_suite_for_backend(LS_BACKEND_WGPU_SPIRV, "WGPU-SPIRV");
+        tested++;
+    } else if (ls_backend_is_available(LS_BACKEND_WGPU)) {
+        run_suite_for_backend(LS_BACKEND_WGPU, "WGPU (WGSL f32)");
+        tested++;
+    }
+
+    CHECK_TRUE(tested > 0);
+    printf("All C99 API tests PASSED across %d backend(s).\n", tested);
+    return 0;
+}

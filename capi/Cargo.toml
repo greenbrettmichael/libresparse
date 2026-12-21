@@ -1,0 +1,21 @@
+[package]
+name = "libresparse-capi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "C/C++ ABI bindings for libresparse (portable GPU dense and sparse linear solvers)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/greenbrettmichael/libresparse"
+
+[lib]
+name = "libresparse"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+cuda = ["libresparse_core/cuda"]
+wgpu = ["libresparse_core/wgpu"]
+wgpu-spirv = ["wgpu", "libresparse_core/wgpu-spirv"]
+
+[dependencies]
+libresparse_core = { package = "libresparse", path = ".." }
