@@ -30,6 +30,10 @@ pub enum Ordering {
     /// Pure-Rust Multilevel Nested Dissection ordering (Heavy-Edge coarsening + FM refinement +
     /// exact König vertex separator + AMD leaves), minimizing fill on 3D meshes and large graphs.
     NestedDissection,
+    /// Column Approximate Minimum Degree (COLAMD) ordering on $A^T A$ without forming $A^T A$
+    /// (Davis–Gilbert–Larimore–Ng), ideal for nonsymmetric sparse LU and sparse QR.
+    /// For symmetric Cholesky / $L D L^T$, falls back to [`Ordering::Amd`].
+    Colamd,
     /// User-supplied permutation `perm` of `0..n` where ordered index `i` maps to original index
     /// `perm[i]` (e.g., from external METIS / nested dissection / RCM).
     Custom(Vec<usize>),
@@ -1455,4 +1459,475 @@ pub(crate) fn amd_order_halo(n_active: usize, total_n: usize, adj: &[Vec<usize>]
     debug_assert_eq!(perm.len(), n_active);
     let _ = absorbed_into;
     perm
+}
+
+/// Pure-Rust Column Approximate Minimum Degree (COLAMD) ordering on a rectangular `nrows × ncols`
+/// 0-based CSR pattern without forming $A^T A$.
+///
+/// Treats each non-dense row of $A$ as an initial quotient-graph element over its column indices,
+/// defers dense columns, applies exact element absorption and hash-based supercolumn merging, and
+/// returns a permutation `perm` of `0..ncols` where ordered column `j` maps to original column
+/// `perm[j]`.
+pub fn colamd_order(nrows: usize, ncols: usize, row_ptr: &[i32], col_ind: &[i32]) -> Vec<usize> {
+    if ncols <= 2 || nrows == 0 {
+        return (0..ncols).collect();
+    }
+
+    // Standard COLAMD dense-row and dense-column thresholds.
+    let dense_row_thresh = ((10.0 * (ncols as f64).sqrt()) as usize).max(16);
+    let dense_col_thresh = ((10.0 * (nrows.max(ncols) as f64).sqrt()) as usize).max(16);
+
+    // 1. Collect deduplicated column sets per row (initial elements) and column incidence counts.
+    let mut col_row_counts = vec![0usize; ncols];
+    let mut raw_rows: Vec<Vec<usize>> = Vec::new();
+    let mut mark = vec![0usize; ncols];
+    let mut stamp = 0usize;
+
+    for r in 0..nrows {
+        let start = row_ptr[r] as usize;
+        let end = row_ptr[r + 1] as usize;
+        if end <= start {
+            continue;
+        }
+        stamp += 1;
+        let mut cols = Vec::with_capacity(end - start);
+        for &c_i32 in &col_ind[start..end] {
+            let c = c_i32 as usize;
+            if c < ncols && mark[c] != stamp {
+                mark[c] = stamp;
+                cols.push(c);
+            }
+        }
+        if cols.len() <= 1 || cols.len() > dense_row_thresh {
+            continue;
+        }
+        for &c in &cols {
+            col_row_counts[c] += 1;
+        }
+        raw_rows.push(cols);
+    }
+
+    // 2. Defer dense columns to the end of the ordering.
+    let mut is_dense_col = vec![false; ncols];
+    let mut dense_cols = Vec::new();
+    for c in 0..ncols {
+        if col_row_counts[c] > dense_col_thresh {
+            is_dense_col[c] = true;
+            dense_cols.push(c);
+        }
+    }
+
+    // 3. Build initial quotient graph: variables = non-dense columns, elements = initial rows
+    //    plus pivot elements created during elimination (indexed `num_init_elems..`).
+    let mut elem_vars: Vec<Vec<usize>> = Vec::with_capacity(raw_rows.len() + ncols);
+    let mut elem_alive: Vec<bool> = Vec::with_capacity(raw_rows.len() + ncols);
+    let mut elem_size: Vec<usize> = Vec::with_capacity(raw_rows.len() + ncols);
+    let mut var_elems: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+
+    for mut cols in raw_rows {
+        cols.retain(|&c| !is_dense_col[c]);
+        if cols.len() < 2 {
+            continue;
+        }
+        let eid = elem_vars.len();
+        let sz = cols.len();
+        for &c in &cols {
+            var_elems[c].push(eid);
+        }
+        elem_vars.push(cols);
+        elem_alive.push(true);
+        elem_size.push(sz);
+    }
+
+    // Pre-reserve space for at most `ncols` pivot elements.
+    let total_non_dense = ncols - dense_cols.len();
+    let mut nv = vec![1usize; ncols];
+    let mut is_eliminated = vec![false; ncols];
+    let mut absorbed_members: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+
+    // Degree buckets (`0..ncols`).
+    let mut deg = vec![0usize; ncols];
+    let mut head = vec![NONE; ncols + 1];
+    let mut next = vec![NONE; ncols];
+    let mut prev = vec![NONE; ncols];
+
+    let bucket_insert = |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
+        let d = d.min(ncols);
+        let h = head[d];
+        next[v] = h;
+        prev[v] = NONE;
+        if h != NONE {
+            prev[h] = v;
+        }
+        head[d] = v;
+    };
+
+    let bucket_remove = |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
+        let d = d.min(ncols);
+        let p = prev[v];
+        let nx = next[v];
+        if p != NONE {
+            next[p] = nx;
+        } else {
+            head[d] = nx;
+        }
+        if nx != NONE {
+            prev[nx] = p;
+        }
+        next[v] = NONE;
+        prev[v] = NONE;
+    };
+
+    let mut min_deg = ncols;
+    for c in 0..ncols {
+        if is_dense_col[c] {
+            is_eliminated[c] = true;
+            nv[c] = 0;
+            continue;
+        }
+        let mut d = 0usize;
+        for &e in &var_elems[c] {
+            d += elem_size[e].saturating_sub(1);
+        }
+        d = d.min(total_non_dense.saturating_sub(1));
+        deg[c] = d;
+        bucket_insert(c, d, &mut head, &mut next, &mut prev);
+        min_deg = min_deg.min(d);
+    }
+
+    let mut in_pivot_elem = vec![0usize; ncols];
+    let mut pstamp = 0usize;
+    let mut w: Vec<usize> = vec![0; elem_vars.len() + ncols];
+    let mut w_mark: Vec<usize> = vec![0; elem_vars.len() + ncols];
+    let mut mstamp = 0usize;
+
+    let mut perm = Vec::with_capacity(ncols);
+    let mut nel = 0usize;
+
+    while nel < total_non_dense {
+        while min_deg <= ncols && head[min_deg] == NONE {
+            min_deg += 1;
+        }
+        if min_deg > ncols {
+            break;
+        }
+        let p = head[min_deg];
+        bucket_remove(p, min_deg, &mut head, &mut next, &mut prev);
+
+        let nvp = nv[p];
+        is_eliminated[p] = true;
+
+        // Emit principal column and any absorbed supercolumns (iterative DFS).
+        let mut stack = vec![p];
+        while let Some(node) = stack.pop() {
+            perm.push(node);
+            for &m in absorbed_members[node].iter().rev() {
+                stack.push(m);
+            }
+        }
+        nel += nvp;
+        if nel >= total_non_dense {
+            break;
+        }
+
+        // Form new pivot element `peid` = union of live columns in all elements incident to `p`.
+        pstamp += 1;
+        let mut lp: Vec<usize> = Vec::new();
+        let mut lp_size = 0usize;
+
+        let p_elems = std::mem::take(&mut var_elems[p]);
+        for e in p_elems {
+            if !elem_alive[e] {
+                continue;
+            }
+            elem_alive[e] = false;
+            let ev = std::mem::take(&mut elem_vars[e]);
+            for u in ev {
+                if !is_eliminated[u] && nv[u] > 0 && in_pivot_elem[u] != pstamp {
+                    in_pivot_elem[u] = pstamp;
+                    lp.push(u);
+                    lp_size += nv[u];
+                }
+            }
+        }
+
+        let peid = elem_vars.len();
+        elem_vars.push(Vec::new());
+        elem_alive.push(true);
+        elem_size.push(lp_size);
+        if peid >= w.len() {
+            w.resize(peid + 1, 0);
+            w_mark.resize(peid + 1, 0);
+        }
+
+        // External element size scan (`w[e] = |L_e \ L_p|`).
+        mstamp += 1;
+        for &i in &lp {
+            let nvi = nv[i];
+            for &e in &var_elems[i] {
+                if !elem_alive[e] {
+                    continue;
+                }
+                if w_mark[e] != mstamp {
+                    w_mark[e] = mstamp;
+                    w[e] = elem_size[e];
+                }
+                w[e] = w[e].saturating_sub(nvi);
+            }
+        }
+
+        let mut hash_buckets: HashMap<usize, Vec<usize>> = HashMap::with_capacity(lp.len());
+        let rem_total = total_non_dense - nel;
+
+        for &i in &lp {
+            bucket_remove(i, deg[i], &mut head, &mut next, &mut prev);
+
+            let mut ext_elem_deg = 0usize;
+            var_elems[i].retain(|&e| {
+                if !elem_alive[e] {
+                    return false;
+                }
+                if w_mark[e] == mstamp && w[e] == 0 {
+                    elem_alive[e] = false;
+                    elem_vars[e].clear();
+                    return false;
+                }
+                ext_elem_deg += if w_mark[e] == mstamp {
+                    w[e]
+                } else {
+                    elem_size[e]
+                };
+                true
+            });
+            var_elems[i].push(peid);
+
+            let d_new = if var_elems[i].len() == 1 {
+                lp_size.saturating_sub(nv[i])
+            } else {
+                let d1 = deg[i] + lp_size.saturating_sub(nv[i]);
+                let d2 = ext_elem_deg + lp_size.saturating_sub(nv[i]);
+                d1.min(d2).min(rem_total.saturating_sub(nv[i]))
+            };
+            deg[i] = d_new;
+
+            let mut h = var_elems[i].len().wrapping_mul(131);
+            for &e in &var_elems[i] {
+                h = h.wrapping_add(e.wrapping_mul(2246822519));
+            }
+            hash_buckets.entry(h).or_default().push(i);
+        }
+
+        // Supercolumn absorption for columns with identical element lists.
+        for group in hash_buckets.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            for idx_a in 0..group.len() {
+                let i = group[idx_a];
+                if nv[i] == 0 {
+                    continue;
+                }
+                var_elems[i].sort_unstable();
+                for &j in &group[idx_a + 1..] {
+                    if nv[j] == 0 || var_elems[i].len() != var_elems[j].len() {
+                        continue;
+                    }
+                    var_elems[j].sort_unstable();
+                    if var_elems[i] == var_elems[j] {
+                        nv[i] += nv[j];
+                        nv[j] = 0;
+                        absorbed_members[i].push(j);
+                        var_elems[j].clear();
+                        deg[i] = deg[i].saturating_sub(1);
+                    }
+                }
+            }
+        }
+
+        lp.retain(|&i| nv[i] > 0);
+        for &i in &lp {
+            let d = deg[i].min(rem_total.saturating_sub(nv[i]));
+            deg[i] = d;
+            bucket_insert(i, d, &mut head, &mut next, &mut prev);
+            min_deg = min_deg.min(d);
+        }
+        elem_vars[peid] = lp;
+    }
+
+    perm.extend(dense_cols);
+    debug_assert_eq!(perm.len(), ncols);
+    perm
+}
+
+/// Diagonal-first Hopcroft–Karp maximum-cardinality bipartite matching on a square `n × n` CSR
+/// pattern.
+///
+/// Returns `(row_perm, matched_count)` where row `i` of `Q_r * A` comes from original row
+/// `row_perm[i]`, guaranteeing a structurally nonzero diagonal whenever `matched_count == n`.
+/// If `A` already has a full structural diagonal, finishes in $O(n + \text{nnz})$ and returns
+/// the identity permutation `0..n`.
+pub(crate) fn maximum_matching_row_perm(
+    n: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+) -> (Vec<usize>, usize) {
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+
+    // match_col[c] = matched original row r (or NONE); match_row[r] = matched col c (or NONE).
+    let mut match_row = vec![NONE; n];
+    let mut match_col = vec![NONE; n];
+    let mut matched = 0usize;
+
+    // Pass 1: greedily lock existing diagonal entries first so diagonally populated matrices
+    // keep the identity permutation with zero perturbation.
+    for r in 0..n {
+        let start = row_ptr[r] as usize;
+        let end = row_ptr[r + 1] as usize;
+        for &c_i32 in &col_ind[start..end] {
+            let c = c_i32 as usize;
+            if c == r && match_row[r] == NONE && match_col[c] == NONE {
+                match_row[r] = c;
+                match_col[c] = r;
+                matched += 1;
+                break;
+            }
+        }
+    }
+    if matched == n {
+        return ((0..n).collect(), n);
+    }
+
+    // Pass 2: greedy off-diagonal warm start for remaining unmatched rows.
+    for r in 0..n {
+        if match_row[r] != NONE {
+            continue;
+        }
+        let start = row_ptr[r] as usize;
+        let end = row_ptr[r + 1] as usize;
+        for &c_i32 in &col_ind[start..end] {
+            let c = c_i32 as usize;
+            if c < n && match_col[c] == NONE {
+                match_row[r] = c;
+                match_col[c] = r;
+                matched += 1;
+                break;
+            }
+        }
+    }
+
+    // Pass 3: Hopcroft–Karp shortest-augmenting-path phases until maximum matching is reached.
+    let mut dist = vec![0usize; n];
+    let mut queue = VecDeque::with_capacity(n);
+    let mut iter_ptr = vec![0usize; n];
+
+    while matched < n {
+        // BFS from all unmatched rows.
+        queue.clear();
+        let mut found_aug = false;
+        for r in 0..n {
+            if match_row[r] == NONE {
+                dist[r] = 0;
+                queue.push_back(r);
+            } else {
+                dist[r] = NONE;
+            }
+        }
+        while let Some(r) = queue.pop_front() {
+            let start = row_ptr[r] as usize;
+            let end = row_ptr[r + 1] as usize;
+            for &c_i32 in &col_ind[start..end] {
+                let c = c_i32 as usize;
+                if c >= n {
+                    continue;
+                }
+                let r_next = match_col[c];
+                if r_next == NONE {
+                    found_aug = true;
+                } else if dist[r_next] == NONE {
+                    dist[r_next] = dist[r] + 1;
+                    queue.push_back(r_next);
+                }
+            }
+        }
+        if !found_aug {
+            break;
+        }
+
+        // Iterative DFS to find vertex-disjoint augmenting paths.
+        for r in 0..n {
+            iter_ptr[r] = row_ptr[r] as usize;
+        }
+        let mut added = 0usize;
+        for start_r in 0..n {
+            if match_row[start_r] != NONE {
+                continue;
+            }
+            // Stack holds (row, chosen_col_leading_out).
+            let mut stack: Vec<(usize, usize)> = vec![(start_r, NONE)];
+            let mut augmented = false;
+            while let Some((r, _)) = stack.last().copied() {
+                let end = row_ptr[r + 1] as usize;
+                let mut advanced = false;
+                while iter_ptr[r] < end {
+                    let c = col_ind[iter_ptr[r]] as usize;
+                    iter_ptr[r] += 1;
+                    if c >= n {
+                        continue;
+                    }
+                    let r_next = match_col[c];
+                    if r_next == NONE {
+                        // Augment along stack!
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = c;
+                        }
+                        for &(sr, sc) in &stack {
+                            match_row[sr] = sc;
+                            match_col[sc] = sr;
+                        }
+                        augmented = true;
+                        advanced = true;
+                        break;
+                    } else if dist[r_next] == dist[r] + 1 {
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = c;
+                        }
+                        stack.push((r_next, NONE));
+                        advanced = true;
+                        break;
+                    }
+                }
+                if augmented {
+                    break;
+                }
+                if !advanced {
+                    dist[r] = NONE;
+                    stack.pop();
+                }
+            }
+            if augmented {
+                added += 1;
+            }
+        }
+        if added == 0 {
+            break;
+        }
+        matched += added;
+    }
+
+    // Build `row_perm[col] = matched_orig_row`, filling any unmatched slots in order.
+    let mut unmatched_rows: Vec<usize> = (0..n).filter(|&r| match_row[r] == NONE).collect();
+    let mut u_idx = 0usize;
+    let mut row_perm = vec![0usize; n];
+    for c in 0..n {
+        if match_col[c] != NONE {
+            row_perm[c] = match_col[c];
+        } else {
+            row_perm[c] = unmatched_rows[u_idx];
+            u_idx += 1;
+        }
+    }
+    let _ = &mut unmatched_rows;
+    (row_perm, matched)
 }

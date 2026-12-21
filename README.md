@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tier 1, Tier 2, Tier 3, Tier 4 & Tier 5 Complete
+## Current Status: Tiers 1–6 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Ergonomic context & device containers**: `GpuContext<R>` (`Backend`, `Scalar`, `prelude::*`, `sync`, `flush`, `memory_cleanup`, `csr_from_host_usize`), `DeviceVec<R, T>` (`write_slice`), `DeviceScalar<R, F>` (`write_value`), and validated 0-based `CsrMatrix<R, F>` (`from_host_usize`, GPU `sort_indices`).
@@ -42,7 +42,13 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Dense Symmetric Eigensolver & Thin SVD**: Blocked GPU Householder tridiagonalization (`sytrd`) + persistent-pool bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with GPU-resident root assembly and compact-WY back-transformation (`syevd`), plus blocked GPU bidiagonalization (`gebrd`) + Chan's R-SVD (`gesvd`, **1.17×–1.72× faster than `cuSOLVER` in `f64`**).
 - **Ecosystem I/O & Interoperability**: Always-available pure-Rust Matrix Market (`.mtx`) loader (`{CsrMatrix,DenseMatrix}::from_matrix_market_{str,reader,file}`), plus optional zero-friction adapters for `nalgebra`, `sprs`, and `faer`.
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all five tiers.
+### Tier 6 — Generalized Eigen, Batched LU/QR, Sparse Direct Unsymmetric LU & Multifrontal QR
+- **Generalized Symmetric-Definite Eigensolver (`sygvd`)**: Supports all three standard formulations (`GenEigType::{AxLambdaBx, ABxLambdaX, BAxLambdaX}`) and `Uplo::{Lower, Upper}` via `potrf_uplo` + congruence `trsm` + `syevd` + eigenvector back-transformation (**1.00× parity with `cuSOLVER` at `f64 n=512`**).
+- **Strided-Batched Dense LU & QR**: `getrf_strided_batched` / `getrf_strided_batched_device_status` (`BatchedLuPivots`, `BatchedLuStatus`), `getrs_strided_batched`, `getrs_vec_strided_batched`, `geqrf_strided_batched`, `ormqr_strided_batched`, and `qr_solve_strided_batched` — combining register-resident tiny-block kernels with cooperative SMEM kernels up to `64×64` (**up to 4.3× faster `getrf` and 2.5× faster `getrs` than `cuBLAS`**, and **1.01×–1.18× faster `geqrf` than `cuBLAS`**).
+- **Sparse Direct Unsymmetric LU (`SparseLu`)**: Multifrontal supernodal LU (`SymbolicLu`, `SparseLuConfig`, `Ordering::Colamd`, Hopcroft–Karp diagonal matching, `analyze_csr`, `factorize`, `factorize_device_status`, `solve`, `solve_op`, `solve_mat`, `solve_mat_op`, implementing `DirectSolver`) with supernode partial pivoting, optional diagonal perturbation, zero float atomics, and zero-allocation refactorization/solve.
+- **Sparse Direct Multifrontal Householder QR (`SparseQr`)**: Column-elimination-tree multifrontal QR (`SymbolicQr`, `analyze_csr`, `factorize`, `solve_least_squares`, `solve_least_squares_mat`, `solve`, `solve_mat`, implementing `DirectSolver`) for overdetermined least-squares and rank-deficient sparse systems on CUDA, Vulkan/SPIR-V, and WebGPU/WGSL.
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all six tiers.
 
 ## Feature Flags
 
@@ -232,6 +238,19 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `getrf` / `getrs` (`f64`, 1024, `nrhs=32`) | 5.19 ms / 2.20 ms | 6.91 ms / **0.57 ms** | 7.32 ms / **1.11 ms** | 0.75× / **3.85×** |
 | `syevd` (`f64`, `n=256` / `n=1024`) | 6.13 ms / 30.82 ms | **6.10 ms** / 64.70 ms | 7.16 ms / 58.48 ms | **1.00×** / 0.48× |
 | `gesvd` (`f64`, `512×512` / `2048×256`) | 76.56 ms / 31.25 ms | **44.47 ms / 26.73 ms** | **44.46 ms / 26.48 ms** | **1.72× / 1.17×** |
+
+### Tier 6 (`cuSOLVER sygvd` + `cuBLAS Batched LU/QR` + `cuDSS General LU` + Sparse Multifrontal QR)
+
+| Workload | Native cuBLAS / cuSOLVER / cuDSS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `sygvd` (`f64`, `n=512` / `n=1024`) | 20.84 ms / 42.43 ms | **20.73 ms** / 63.96 ms | 23.61 ms / 66.69 ms | **1.01×** / 0.66× |
+| `getrf` / `getrs` batched (`f64`, `65K × 6×6`) | 0.157 / 0.283 ms | 0.188 / **0.115 ms** | 0.280 / **0.198 ms** | 0.84× / **2.46×** |
+| `getrf` / `getrs` batched (`f64`, `16K × 16×16`) | 0.352 / 0.534 ms | 0.453 / **0.269 ms** | 0.599 / **0.398 ms** | 0.78× / **1.99×** |
+| `getrf` batched (`f64`, `512 × 64×64`) | 1.765 ms (50.7 GF/s) | **0.407 ms (219.6 GF/s)** | **0.541 ms (165.3 GF/s)** | **4.34×** |
+| `geqrf` batched (`f64`, `4K × 32×16` / `512 × 64×32`) | 0.697 / 0.693 ms | **0.639 / 0.598 ms** | 0.827 / **0.651 ms** | **1.09× / 1.16×** |
+| `geqrf` batched (`f32`, `4K × 32×16`) | 0.219 ms | **0.176 ms (317 GF/s)** | 0.222 ms (252 GF/s) | **1.24×** |
+| `SparseLu` 3D `24³` fac / sol1 (`f64` / `f32`) | 10.81/0.87 ms (`f64`), 4.04/0.50 ms (`f32`) | 23.46/2.36 ms (`f64`), 18.14/2.01 ms (`f32`) | 32.44/4.90 ms (`f64`), 19.86/3.33 ms (`f32`) | — |
+| `SparseQr` 2D LS `80²` (`25K×6.4K`, ND) fac / ls1 | — *(no GPU cuDSS QR)* | **66.62 / 13.83 ms** (`f64`), **31.26 / 7.80 ms** (`f32`) | 71.36 / 18.93 ms (`f64`), 31.85 / 9.65 ms (`f32`) | — |
 
 ## Running Tests & Benchmarks
 

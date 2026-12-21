@@ -358,6 +358,12 @@ impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
         }
     }
 
+    /// Borrow the underlying device buffer handle.
+    #[inline]
+    pub(crate) fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
     /// Allocate a tightly packed matrix filled with `value` directly on device.
     pub fn fill(client: &ComputeClient<R>, nrows: usize, ncols: usize, value: F) -> Self {
         let mat = Self::uninit(client, nrows, ncols);

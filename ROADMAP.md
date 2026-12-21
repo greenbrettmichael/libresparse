@@ -1,6 +1,6 @@
 # libresparse Roadmap
 
-`libresparse` is structured into five progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing, bundle adjustment, and nonlinear least-squares solvers.
+`libresparse` is structured into six progressive tiers designed to replace vendor-locked CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`, and `CUB`) for GPU-accelerated scientific computing, bundle adjustment, and nonlinear least-squares solvers.
 
 ---
 
@@ -114,3 +114,21 @@ Completes full drop-in coverage across dense/sparse direct linear algebra, block
 - **Dense Symmetric Eigensolver & Dense Thin SVD (`src/eigen.rs`, `src/svd.rs`)**
   - `syevd` (`EigJob`, `EigenResult`): GPU blocked Householder tridiagonalization (`sytrd`) with fused panel updates and rank-2k GEMM, persistent-pool bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with Gu–Eisenstat secular solver and GPU-resident root assembly, and GPU compact-WY back-transformation (`ormtr`).
   - `gesvd` (`SvdJob`, `SvdResult`): GPU blocked Householder bidiagonalization (`gebrd`) with Chan's R-SVD for tall/wide matrices, Jordan–Wielandt `stedc` bidiagonal SVD, and GPU compact-WY orthogonal back-transformation (`ormbr`).
+
+---
+
+## Tier 6 — Generalized Eigen, Batched LU/QR, Sparse Direct Unsymmetric LU & Multifrontal QR [Implemented]
+
+Completes full direct-solver coverage across generalized symmetric-definite eigensystems, strided-batched LU & QR factorizations, general nonsymmetric sparse direct LU, and rank-revealing / overdetermined sparse multifrontal QR:
+
+- **Dense Generalized Symmetric-Definite Eigensolver (`src/eigen.rs`)**
+  - `sygvd` (`GenEigType::{AxLambdaBx, ABxLambdaX, BAxLambdaX}`): Cholesky reduction of $B = L L^T$ (or $U^T U$) via `potrf_uplo`, two-sided congruence reduction to standard symmetric form via `trsm`, `syevd` eigendecomposition, and eigenvector back-transformation matching LAPACK `dsygvd`/`ssygvd` and `cusolverDn{D,S}sygvd` conventions.
+- **Strided-Batched Dense LU & QR (`src/batched.rs`)**
+  - Strided-batched LU with partial pivoting: `getrf_strided_batched`, zero-sync `getrf_strided_batched_device_status` (`BatchedLuPivots`, `BatchedLuStatus`), `getrs_strided_batched` (`NoTrans`/`Trans`, arbitrary `nrhs`), and `getrs_vec_strided_batched`, combining register-resident warp/single-thread kernels for small blocks (`n <= 16`) with bank-conflict-free cooperative shared-memory kernels for `n <= 64` and blocked GPU fallback for arbitrary `n`.
+  - Strided-batched Householder QR: `geqrf_strided_batched`, `ormqr_strided_batched` (`Left`/`Right`, `NoTrans`/`Trans`), and `qr_solve_strided_batched` (square and overdetermined least-squares), with cooperative shared-memory kernels for small/medium fronts and portable GPU fallback for arbitrary `(m, n)`.
+- **Sparse Direct Unsymmetric Multifrontal LU (`src/sparse_lu.rs`, `src/ordering.rs`, `src/symbolic.rs`)**
+  - `Ordering::Colamd` (`low_level::colamd_order`) column approximate minimum degree ordering + Hopcroft–Karp maximum-cardinality bipartite diagonal matching (`maximum_matching_row_perm`).
+  - `SymbolicLu` & `SparseLu<R, F>` (`SparseLuConfig`, `analyze`, `analyze_csr`, `analyze_with_config`, `analyze_csr_with_config`, `from_symbolic`, `factorize`, `factorize_device_status`, `solve`, `solve_op`, `solve_mat`, `solve_mat_op`, implementing `DirectSolver`) with static-envelope multifrontal supernodal LU ($P Q_r A P^T = \tilde{L}\tilde{U}$), partial pivoting inside every supernode diagonal block, optional diagonal pivot perturbation, zero float atomics, zero workspace allocations on refactorization/solve, and hybrid batched SMEM + Tier-2 BLAS-3/TRSV execution across `StreamPool`.
+- **Sparse Direct Multifrontal Householder QR (`src/sparse_qr.rs`, `src/symbolic.rs`)**
+  - `SymbolicQr` & `SparseQr<R, F>` (`analyze`, `analyze_csr`, `from_symbolic`, `factorize`, `solve_least_squares`, `solve_least_squares_mat`, `solve`, `solve_mat`, implementing `DirectSolver` for square systems) computing $Q R = A P$ via column elimination trees ($A^T A$ symbolic structure with `Ordering::Colamd` / `Ordering::NestedDissection` / `Ordering::Amd`), conflict-free frontal extend-add assembly, hybrid batched SMEM + Tier-2 blocked Householder `geqrf`/`ormqr` frontal factorization, and GPU triangular back-substitution.
+

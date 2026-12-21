@@ -39,16 +39,20 @@
 //!   [`pcg_solve`], [`cgnr_solve`], [`bicgstab_solve`], [`gmres_solve`], [`minres_solve`],
 //!   [`IdentityPreconditioner`], [`JacobiPreconditioner`], [`Ic0Preconditioner`],
 //!   [`Ilu0Preconditioner`], [`BlockJacobiPreconditioner`], [`CsrTransposePair`].
-//! - **Dense Direct Solvers, Eigensolver, SVD & Strided-Batched**:
+//! - **Dense Direct Solvers, Eigensolvers, SVD & Strided-Batched**:
 //!   [`DirectSolver`], [`DenseCholesky`], [`DenseLu`],
 //!   [`potrf`], [`potrs`], [`potrs_vec`], [`potrf_uplo`], [`potrs_uplo`], [`potrs_vec_uplo`],
 //!   [`geqrf`], [`ormqr`], [`ormqr_vec`], [`qr_solve`], [`qr_solve_mat`],
 //!   [`getrf`], [`getrs`], [`getrs_vec`], [`lu_solve`], [`lu_solve_mat`],
-//!   [`syevd`], [`gesvd`], [`gemm_strided_batched`], [`syrk_strided_batched`],
+//!   [`syevd`], [`sygvd`], [`GenEigType`], [`gesvd`],
+//!   [`gemm_strided_batched`], [`syrk_strided_batched`],
 //!   [`potrf_strided_batched`], [`trsm_strided_batched`], [`potrs_strided_batched`],
-//!   [`potrs_vec_strided_batched`].
+//!   [`potrs_vec_strided_batched`], [`getrf_strided_batched`], [`getrs_strided_batched`],
+//!   [`getrs_vec_strided_batched`], [`geqrf_strided_batched`], [`ormqr_strided_batched`],
+//!   [`qr_solve_strided_batched`].
 //! - **Sparse Direct Solvers & Mixed-Precision Refinement**:
 //!   [`Ordering`], [`SparseCholesky`], [`SparseLdlt`], [`LdltConfig`], [`Inertia`],
+//!   [`SparseLu`], [`SparseLuConfig`], [`SymbolicLu`], [`SparseQr`], [`SymbolicQr`],
 //!   [`RefinementConfig`], [`RefinementReport`],
 //!   [`mixed_precision_dense_cholesky_solve`], [`mixed_precision_sparse_cholesky_solve`],
 //!   [`mixed_precision_sparse_cholesky_refine`].
@@ -77,6 +81,8 @@ mod radix_sort;
 mod refinement;
 mod sparse_cholesky;
 mod sparse_ldlt;
+mod sparse_lu;
+mod sparse_qr;
 mod spgemm;
 mod spmm;
 mod spmv;
@@ -111,8 +117,11 @@ pub use types::{
 pub use dense::{DenseMatrix, DenseView, DenseViewMut, cast_dense, dense_add_diagonal};
 pub use bsr::{BsrMatrix, bsr_spmv, bsr_spmv_op, bsr_transpose};
 pub use batched::{
-    BatchedCholeskyStatus, BatchedDenseMatrix, gemm_strided_batched, potrf_strided_batched,
-    potrf_strided_batched_device_status, potrs_strided_batched, potrs_vec_strided_batched,
+    BatchedCholeskyStatus, BatchedDenseMatrix, BatchedLuPivots, BatchedLuStatus,
+    gemm_strided_batched, geqrf_strided_batched, getrf_strided_batched,
+    getrf_strided_batched_device_status, getrs_strided_batched, getrs_vec_strided_batched,
+    ormqr_strided_batched, potrf_strided_batched, potrf_strided_batched_device_status,
+    potrs_strided_batched, potrs_vec_strided_batched, qr_solve_strided_batched,
     syrk_strided_batched, trsm_strided_batched,
 };
 
@@ -134,13 +143,13 @@ pub use spmv::{csr_spmv, csr_spmv_i64};
 pub use sptrsv::{CsrTriangularAnalysis, csr_sptrsv};
 
 // ----------------------------------------------------------------------------
-// Dense Direct Solvers, Eigensolver & SVD
+// Dense Direct Solvers, Eigensolvers & SVD
 // ----------------------------------------------------------------------------
 pub use cholesky::{
     CholeskyStatus, DenseCholesky, potrf, potrf_device_status, potrf_uplo,
     potrf_uplo_device_status, potrs, potrs_uplo, potrs_vec, potrs_vec_uplo,
 };
-pub use eigen::{EigJob, EigenResult, syevd};
+pub use eigen::{EigJob, EigenResult, GenEigType, syevd, sygvd};
 pub use lu::{
     DenseLu, LuPivots, LuStatus, getrf, getrf_device_status, getrs, getrs_vec, lu_solve,
     lu_solve_mat,
@@ -171,6 +180,8 @@ pub use refinement::{
 };
 pub use sparse_cholesky::SparseCholesky;
 pub use sparse_ldlt::{Inertia, LdltConfig, LdltInertiaStatus, SparseLdlt};
+pub use sparse_lu::{SparseLu, SparseLuConfig, SymbolicLu};
+pub use sparse_qr::{SparseQr, SymbolicQr};
 pub use symbolic::{SupernodeConfig, SymbolicCholesky};
 
 // ----------------------------------------------------------------------------
@@ -188,12 +199,13 @@ pub mod prelude {
     pub use crate::{
         BiCgStabSolver, BlockJacobiPreconditioner, BsrMatrix, CgnrSolver, CsrMatrix,
         CsrTransposePair, DenseCholesky, DenseLu, DenseMatrix, DenseView, DenseViewMut,
-        DeviceScalar, DeviceVec, Diag, DirectSolver, GmresConfig, GmresSolver, Ic0Preconditioner,
-        IdentityPreconditioner, Ilu0Preconditioner, Inertia, IterativeConfig, JacobiPreconditioner,
-        LdltConfig, LibreSparseError, LinearOperator, MatrixMarketSymmetry, MinresSolver, Ordering,
-        PcgSolver, Preconditioner, RectangularOperator, RefinementConfig, RefinementReport, Result,
-        Side, SolveReport, SparseCholesky, SparseLdlt, Transpose, Uplo, bicgstab_solve, cgnr_solve,
-        gemm_view, gmres_solve, minres_solve, pcg_solve, syrk_view, trsm_view,
+        DeviceScalar, DeviceVec, Diag, DirectSolver, GenEigType, GmresConfig, GmresSolver,
+        Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner, Inertia, IterativeConfig,
+        JacobiPreconditioner, LdltConfig, LibreSparseError, LinearOperator, MatrixMarketSymmetry,
+        MinresSolver, Ordering, PcgSolver, Preconditioner, RectangularOperator, RefinementConfig,
+        RefinementReport, Result, Side, SolveReport, SparseCholesky, SparseLdlt, SparseLu,
+        SparseLuConfig, SparseQr, SymbolicLu, SymbolicQr, Transpose, Uplo, bicgstab_solve,
+        cgnr_solve, gemm_view, gmres_solve, minres_solve, pcg_solve, sygvd, syrk_view, trsm_view,
     };
 }
 
@@ -204,7 +216,7 @@ pub mod low_level {
         DotScratch, add_diag_sq_mul, compute_alpha, compute_beta, dot_into_with_scratch,
         hadamard_mul, pcg_update_p, pcg_update_x_r,
     };
-    pub use crate::ordering::{amd_order, nested_dissection_order};
+    pub use crate::ordering::{amd_order, colamd_order, nested_dissection_order};
     pub use crate::stream::{StreamPool, multi_stream_supported};
     pub use crate::symbolic::{
         SupernodeConfig, SymbolicCholesky, column_counts, elimination_tree, postorder_etree,

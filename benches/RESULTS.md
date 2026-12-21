@@ -689,10 +689,75 @@ Head-to-head large-scale comparison of `libresparse` ([scale.rs](scale.rs)) vs n
 
 ---
 
+# Tier 6 Benchmarks (`sygvd`, Strided-Batched LU & QR, `SparseLu` vs `cuDSS`, `SparseQr`)
+
+All Tier 6 workloads compare `libresparse` (CUDA, Vulkan WGPU-SPIRV, and WebGPU/WGSL) against native NVIDIA **CUDA 12.8** (`cuSOLVER` `sygvd`, `cuBLAS` `getrfBatched`/`getrsBatched`/`geqrfBatched`, and **`cuDSS 0.7.0`** `CUDSS_MTYPE_GENERAL`) on the same RTX 4090 Laptop GPU (`benches/tier6.rs` & `benches/tier6_cuda_baseline.cpp`). Note: `cuDSS` does not provide a sparse direct QR factorization, so `SparseQr` is reported across all three `libresparse` GPU backends.
+
+## Generalized Symmetric-Definite Eigensolver (`sygvd`, `Ax = λBx`, `ValuesAndVectors`, `Lower`)
+
+| Precision | Dimension `n` | Native `cuSOLVER` (`sygvd`) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `512` | 20.84 ms | **20.73 ms** | 23.61 ms | — | **1.01×** |
+| `f64` | `1024` | 42.43 ms | 63.96 ms | 66.69 ms | — | 0.66× |
+| `f32` | `512` | 3.83 ms | 11.20 ms | 13.31 ms | 13.81 ms | 0.34× |
+| `f32` | `1024` | 9.60 ms | 25.64 ms | 28.96 ms | 31.67 ms | 0.37× |
+
+## Strided-Batched Dense LU (`getrf_strided_batched` / `getrs_strided_batched`)
+
+| Precision | Batch × Shape (`nrhs`) | Native `cuBLAS` (`getrf` / `getrs`) | `libresparse` CUDA (`getrf` / `getrs`) | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native (`getrf` / `getrs`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `65,536 × 6×6` (`nrhs=1`) | 0.157 / 0.283 ms | 0.188 (50.1 GF/s) / **0.115 ms** | 0.280 / **0.198 ms** | — | 0.84× / **2.46×** |
+| `f64` | `16,384 × 16×16` (`nrhs=4`) | 0.352 / 0.534 ms | 0.453 (98.7 GF/s) / **0.269 ms** | 0.599 / **0.398 ms** | — | 0.78× / **1.99×** |
+| `f64` | `4,096 × 32×32` (`nrhs=4`) | 0.519 / 0.535 ms | 0.792 (113.0 GF/s) / **0.489 ms** | 0.928 / 0.582 ms | — | 0.66× / **1.09×** |
+| `f64` | `512 × 64×64` (`nrhs=4`) | 1.765 (50.7 GF/s) / 0.209 ms | **0.407 ms (219.6 GF/s)** / 0.605 ms | **0.541 ms** / 0.711 ms | — | **4.34×** / 0.35× |
+| `f32` | `65,536 × 6×6` (`nrhs=1`) | 0.056 / 0.045 ms | 0.069 (136.3 GF/s) / 0.050 ms | 0.100 / 0.076 ms | 0.114 / 0.092 ms | 0.81× / 0.90× |
+| `f32` | `16,384 × 16×16` (`nrhs=4`) | 0.116 / 0.184 ms | 0.121 (368.3 GF/s) / **0.105 ms** | 0.143 / **0.115 ms** | 0.170 / **0.146 ms** | 0.96× / **1.75×** |
+| `f32` | `4,096 × 32×32` (`nrhs=4`) | 0.151 / 0.092 ms | 0.194 (460.5 GF/s) / 0.198 ms | 0.199 / 0.166 ms | 0.264 / 0.250 ms | 0.78× / 0.46× |
+| `f32` | `512 × 64×64` (`nrhs=4`) | 0.125 / 0.056 ms | 0.393 (227.7 GF/s) / 0.805 ms | 0.472 / 0.882 ms | 0.493 / 0.963 ms | 0.32× / 0.07× |
+
+## Strided-Batched Dense QR (`geqrf_strided_batched` / `qr_solve_strided_batched`)
+
+| Precision | Batch × Shape | Native `cuBLAS` (`geqrf`) | `libresparse` CUDA (`geqrf` / `qr_solve`) | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native (`geqrf`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f64` | `16,384 × 16×8` | 0.420 ms | 0.421 ms (66.4 GF/s) / 0.514 ms | 0.576 / 0.728 ms | — | **1.00×** |
+| `f64` | `4,096 × 32×16` | 0.697 ms | **0.639 ms (87.5 GF/s)** / 0.923 ms | 0.827 / 1.150 ms | — | **1.09×** |
+| `f64` | `512 × 64×32` | 0.693 ms | **0.598 ms (93.5 GF/s)** / 1.686 ms | **0.651** / 1.796 ms | — | **1.16×** |
+| `f32` | `16,384 × 16×8` | 0.102 ms | **0.099 ms (281.3 GF/s)** / 0.185 ms | 0.149 / 0.253 ms | 0.146 / 0.255 ms | **1.03×** |
+| `f32` | `4,096 × 32×16` | 0.219 ms | **0.176 ms (317.0 GF/s)** / 0.536 ms | 0.222 / 0.614 ms | 0.238 / 0.657 ms | **1.24×** |
+| `f32` | `512 × 64×32` | 0.335 ms | 0.602 ms (92.9 GF/s) / 2.063 ms | 0.681 / 2.173 ms | 0.709 / 2.221 ms | 0.56× |
+
+## Sparse Direct Unsymmetric LU (`SparseLu` vs `cuDSS 0.7.0` `CUDSS_MTYPE_GENERAL`)
+
+Unsymmetric convection-diffusion matrices on 2D & 3D grids ordered with `Ordering::NestedDissection` (`sym` = symbolic analysis, `fac` = numeric factorization, `sol1`/`sol4` = single/4-RHS solves). Dispatching large supernode solves (`ncols > 32`) through Tier-2 `trsv_submatrix`/`trsm_submatrix` + `laswp` accelerated `SparseLu` solve by **3.0×–10.2×** over the initial single-thread diagonal solve.
+
+| Precision | Matrix (`n`, `nnz(L+U)`) | Native `cuDSS` (`fac` / `sol1` / `sol4`) | `libresparse` CUDA (`fac` / `sol1` / `sol4`) | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `f64` | 2D `128²` (`16.4K`, `1.25M`) | 1.32 / 0.42 / 0.59 ms *(sym 53.7 ms)* | 10.93 / 2.12 / 2.56 ms *(sym 146.3 ms)* | 13.81 / 2.13 / 2.35 ms | — |
+| `f64` | 2D `256²` (`65.5K`, `5.69M`) | 4.59 / 0.96 / 1.61 ms *(sym 201.9 ms)* | 28.40 / 4.79 / 5.77 ms *(sym 606.5 ms)* | 57.23 / 9.00 / 7.72 ms | — |
+| `f64` | 3D `24³` (`13.8K`, `4.10M`) | 10.81 / 0.87 / 1.17 ms *(sym 81.8 ms)* | 23.46 / 2.36 / 2.95 ms *(sym 178.9 ms)* | 32.44 / 4.90 / 4.72 ms | — |
+| `f32` | 2D `128²` (`16.4K`, `1.25M`) | 0.80 / 0.25 / 0.38 ms | 6.77 / 1.47 / 1.76 ms | 11.08 / 2.04 / 2.26 ms | 11.92 / 2.18 / 2.48 ms |
+| `f32` | 2D `256²` (`65.5K`, `5.69M`) | 2.54 / 0.56 / 1.06 ms | 21.84 / 4.21 / 4.89 ms | 30.19 / 4.81 / 5.35 ms | 36.70 / 6.12 / 5.90 ms |
+| `f32` | 3D `24³` (`13.8K`, `4.10M`) | 4.04 / 0.50 / 0.69 ms | 18.14 / 2.01 / 2.38 ms | 19.86 / 3.33 / 3.25 ms | 20.40 / 3.41 / 3.17 ms |
+
+## Sparse Direct Multifrontal Householder QR (`SparseQr`)
+
+Overdetermined 2D finite-difference least-squares problems (`m × n` with `m ≈ 4n`; `sym` = symbolic analysis, `fac` = numeric QR factorization, `ls1`/`ls4` = single/4-RHS least-squares solve):
+
+| Precision | Problem (`m × n`, Ordering, `nnz(R)`) | `libresparse` CUDA (`sym` / `fac` / `ls1` / `ls4`) | `libresparse` WGPU-SPIRV (`fac` / `ls1` / `ls4`) | `libresparse` WGPU (WGSL) (`fac` / `ls1` / `ls4`) |
+| --- | --- | ---: | ---: | ---: |
+| `f64` | 2D LS `48²` (`9,025 × 2,304`, COLAMD, `47.7K`) | 5.3 / **20.55 / 5.54 / 5.55 ms** | 22.39 / 7.50 / 5.79 ms | — |
+| `f64` | 2D LS `48²` (`9,025 × 2,304`, ND, `49.1K`) | 16.2 / **21.00 / 5.21 / 5.11 ms** | 22.81 / 6.25 / 5.33 ms | — |
+| `f64` | 2D LS `80²` (`25,281 × 6,400`, ND, `170.4K`) | 56.1 / **66.62 / 13.83 / 13.79 ms** | 71.36 / 18.93 / 13.45 ms | — |
+| `f32` | 2D LS `48²` (`9,025 × 2,304`, COLAMD, `47.7K`) | 5.3 / **9.52 / 3.18 / 3.33 ms** | 10.09 / 4.48 / 4.39 ms | 11.08 / 4.59 / 4.69 ms |
+| `f32` | 2D LS `48²` (`9,025 × 2,304`, ND, `49.1K`) | 16.9 / **10.09 / 2.91 / 2.98 ms** | 10.58 / 3.62 / 3.64 ms | 11.68 / 4.22 / 4.32 ms |
+| `f32` | 2D LS `80²` (`25,281 × 6,400`, ND, `170.4K`) | 56.6 / **31.26 / 7.80 / 7.98 ms** | 31.85 / 9.65 / 9.55 ms | 35.46 / 10.93 / 11.12 ms |
+
+---
+
 ## Reproducing
 
 ```bash
-# libresparse Tier 1–5 & Scaled-Up benchmarks
+# libresparse Tier 1–6 & Scaled-Up benchmarks
 cargo bench --bench tier1 --features cuda
 cargo bench --bench tier1 --features wgpu-spirv
 cargo bench --bench tier1 --features wgpu
@@ -712,6 +777,10 @@ cargo bench --bench tier4 --features wgpu
 cargo bench --bench tier5 --features cuda
 cargo bench --bench tier5 --features wgpu-spirv
 cargo bench --bench tier5 --features wgpu
+
+cargo bench --bench tier6 --features cuda
+cargo bench --bench tier6 --features wgpu-spirv
+cargo bench --bench tier6 --features wgpu
 
 cargo bench --bench scale --features cuda
 cargo bench --bench scale --features wgpu-spirv
@@ -747,6 +816,13 @@ g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -I/usr/local/include \
   benches/tier5_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver -lcudss \
   -o target/tier5_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier5_cuda_baseline
+
+# Native NVIDIA cuBLAS + cuSOLVER + cuDSS 0.7.0 Tier 6 baseline
+g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -I/usr/local/include \
+  -L"$CUDA_PATH/lib64" -L/usr/local/lib \
+  benches/tier6_cuda_baseline.cpp -lcudart -lcublas -lcusolver -lcudss \
+  -o target/tier6_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier6_cuda_baseline
 
 # Native NVIDIA CUDA 12.8 + cuDSS 0.7.0 Scaled-Up baseline
 g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/local/include \

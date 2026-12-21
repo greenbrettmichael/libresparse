@@ -170,7 +170,7 @@ impl SymbolicCholesky {
         // 2. Compute fill-reducing ordering.
         let perm_initial = match ordering {
             Ordering::Natural => (0..n).collect(),
-            Ordering::Amd => amd_order(n, &adj),
+            Ordering::Amd | Ordering::Colamd => amd_order(n, &adj),
             Ordering::NestedDissection => crate::ordering::nested_dissection_order(n, &adj),
             Ordering::Custom(p) => {
                 validate_permutation(n, &p)?;
@@ -521,47 +521,56 @@ impl SymbolicCholesky {
 // Validation & Graph Helpers
 // ============================================================================
 
-fn validate_csr_pattern(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> Result<()> {
-    if row_ptr.len() != n + 1 {
+pub(crate) fn validate_csr_pattern(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> Result<()> {
+    validate_rect_csr_pattern(n, n, row_ptr, col_ind)
+}
+
+pub(crate) fn validate_rect_csr_pattern(
+    nrows: usize,
+    ncols: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+) -> Result<()> {
+    if row_ptr.len() != nrows + 1 {
         return Err(LibreSparseError::InvalidCsr(format!(
-            "SymbolicCholesky: row_ptr length {} != n + 1 ({})",
+            "Symbolic analysis: row_ptr length {} != nrows + 1 ({})",
             row_ptr.len(),
-            n + 1
+            nrows + 1
         )));
     }
     if row_ptr[0] != 0 {
         return Err(LibreSparseError::InvalidCsr(format!(
-            "SymbolicCholesky: row_ptr[0] must be 0, got {}",
+            "Symbolic analysis: row_ptr[0] must be 0, got {}",
             row_ptr[0]
         )));
     }
-    for i in 0..n {
+    for i in 0..nrows {
         if row_ptr[i + 1] < row_ptr[i] {
             return Err(LibreSparseError::InvalidCsr(format!(
-                "SymbolicCholesky: row_ptr not non-decreasing at row {}",
+                "Symbolic analysis: row_ptr not non-decreasing at row {}",
                 i
             )));
         }
     }
-    let nnz = row_ptr[n] as usize;
+    let nnz = row_ptr[nrows] as usize;
     if col_ind.len() != nnz {
         return Err(LibreSparseError::InvalidCsr(format!(
-            "SymbolicCholesky: col_ind length {} != row_ptr[n] ({})",
+            "Symbolic analysis: col_ind length {} != row_ptr[nrows] ({})",
             col_ind.len(),
             nnz
         )));
     }
     for (k, &c) in col_ind.iter().enumerate() {
-        if c < 0 || (c as usize) >= n {
+        if c < 0 || (c as usize) >= ncols {
             return Err(LibreSparseError::InvalidCsr(format!(
-                "SymbolicCholesky: col_ind[{k}] = {c} out of bounds for n = {n}"
+                "Symbolic analysis: col_ind[{k}] = {c} out of bounds for ncols = {ncols}"
             )));
         }
     }
     Ok(())
 }
 
-fn validate_permutation(n: usize, perm: &[usize]) -> Result<()> {
+pub(crate) fn validate_permutation(n: usize, perm: &[usize]) -> Result<()> {
     if perm.len() != n {
         return Err(LibreSparseError::DimensionMismatch {
             context: "Ordering::Custom permutation length",
@@ -581,7 +590,7 @@ fn validate_permutation(n: usize, perm: &[usize]) -> Result<()> {
     Ok(())
 }
 
-fn invert_permutation(perm: &[usize]) -> Vec<usize> {
+pub(crate) fn invert_permutation(perm: &[usize]) -> Vec<usize> {
     let mut inv = vec![0usize; perm.len()];
     for (new_idx, &old_idx) in perm.iter().enumerate() {
         inv[old_idx] = new_idx;
@@ -589,7 +598,7 @@ fn invert_permutation(perm: &[usize]) -> Vec<usize> {
     inv
 }
 
-fn build_symmetric_adjacency(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> Vec<Vec<usize>> {
+pub(crate) fn build_symmetric_adjacency(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> Vec<Vec<usize>> {
     let mut adj = vec![Vec::<usize>::new(); n];
     for i in 0..n {
         let start = row_ptr[i] as usize;

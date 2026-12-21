@@ -14,9 +14,10 @@ use cubecl::server::Handle;
 
 use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
 use crate::blas2::gemv_submatrix;
-use crate::blas3::gemm_submatrix;
+use crate::blas3::{gemm, gemm_submatrix, trsm};
+use crate::cholesky::potrf_uplo;
 use crate::dense::{DenseMatrix, RawBuf};
-use crate::descriptors::{Transpose, Uplo};
+use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::qr::ormqr_submatrix;
 use crate::types::{DeviceVec, launch_config_1d};
@@ -3468,4 +3469,361 @@ pub fn syevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         eigenvalues,
         eigenvectors,
     })
+}
+
+/// Problem form for the generalized symmetric-definite eigensolver [`sygvd`]
+/// (matching LAPACK `ITYPE` / `CUSOLVER_EIG_TYPE_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GenEigType {
+    /// Standard generalized pencil $A X = B X \Lambda$ with $B$-orthonormal eigenvectors
+    /// ($X^T B X = I$), matching `ITYPE = 1`.
+    AxEqLambdaBx,
+    /// Product pencil $A B X = X \Lambda$ with $B$-orthonormal eigenvectors ($X^T B X = I$),
+    /// matching `ITYPE = 2`.
+    AbxEqLambdaX,
+    /// Reverse product pencil $B A X = X \Lambda$ with $B^{-1}$-orthonormal eigenvectors
+    /// ($X^T B^{-1} X = I$), matching `ITYPE = 3`.
+    BaxEqLambdaX,
+}
+
+/// Extract triangle `uplo` of `src` (`n x n`, leading dimension `ld_src`) into dense `n x n`
+/// column-major `dst` (`ld_dst = n`), zeroing the strict opposite triangle.
+#[cube(launch_unchecked)]
+fn copy_triangle_zero_other_kernel<F: Float>(
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    n_u32: u32,
+    ld_src_u32: u32,
+    #[comptime] is_lower: bool,
+) {
+    let n = n_u32 as usize;
+    let ld_src = ld_src_u32 as usize;
+    let total = n * n;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % n;
+        let c = idx / n;
+        let keep = if comptime!(is_lower) { r >= c } else { r <= c };
+        dst[r + c * n] = if keep {
+            src[r + c * ld_src]
+        } else {
+            F::new(0.0)
+        };
+        idx += stride;
+    }
+}
+
+/// Symmetrize `mat` (`n x n`, `ld = n`) into `dst` (`n x n`, `ld = n`) as `0.5 * (mat + mat^T)` so
+/// tiny floating-point asymmetry after two-sided triangular reduction does not bias `syevd`.
+#[cube(launch_unchecked)]
+fn symmetrize_average_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, n_u32: u32) {
+    let n = n_u32 as usize;
+    let total = n * n;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let half = F::new(0.5);
+    while idx < total {
+        let r = idx % n;
+        let c = idx / n;
+        dst[r + c * n] = half * (src[r + c * n] + src[c + r * n]);
+        idx += stride;
+    }
+}
+
+/// Generalized symmetric-definite eigensolver (`sygvd`): computes all eigenvalues and optionally
+/// eigenvectors of a real symmetric-definite generalized eigenproblem involving symmetric $A$ and
+/// symmetric positive-definite $B$:
+///
+/// - [`GenEigType::AxEqLambdaBx`]: $A X = B X \Lambda$, normalized so $X^T B X = I$.
+/// - [`GenEigType::AbxEqLambdaX`]: $A B X = X \Lambda$, normalized so $X^T B X = I$.
+/// - [`GenEigType::BaxEqLambdaX`]: $B A X = X \Lambda$, normalized so $X^T B^{-1} X = I$.
+///
+/// Reads only the triangle specified by `uplo` (`Uplo::Lower` or `Uplo::Upper`) of both `a` and
+/// `b`. Returns [`LibreSparseError::NotPositiveDefinite`] if $B$ is not positive definite.
+///
+/// # Algorithm
+/// 1. GPU Cholesky factorization `potrf_uplo` of $B$ ($B = L L^T$ or $B = U^T U$).
+/// 2. GPU BLAS-3 two-sided triangular reduction to standard symmetric form $C Y = Y \Lambda$
+///    (`trsm` for `ITYPE = 1`; masked triangular `gemm` for `ITYPE = 2, 3`) followed by exact
+///    symmetrization $C \leftarrow \frac{1}{2}(C + C^T)$.
+/// 3. Standard symmetric eigendecomposition via [`syevd`].
+/// 4. GPU eigenvector back-transformation (`trsm` for `ITYPE = 1, 2`; `gemm` for `ITYPE = 3`).
+pub fn sygvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    itype: GenEigType,
+    job: EigJob,
+    uplo: Uplo,
+    a: &DenseMatrix<R, F>,
+    b: &DenseMatrix<R, F>,
+) -> Result<EigenResult<R, F>> {
+    let n = a.nrows();
+    if a.ncols() != n {
+        return Err(LibreSparseError::InvalidMatrix(format!(
+            "sygvd requires square matrix A, got {}x{}",
+            a.nrows(),
+            a.ncols()
+        )));
+    }
+    if b.nrows() != n || b.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "sygvd: matrix B must match square matrix A dimensions",
+            expected: n,
+            actual: if b.nrows() != n { b.nrows() } else { b.ncols() },
+        });
+    }
+    if n == 0 {
+        return Ok(EigenResult {
+            eigenvalues: DeviceVec::zeros(client, 0),
+            eigenvectors: match job {
+                EigJob::ValuesOnly => None,
+                EigJob::ValuesAndVectors => Some(DenseMatrix::zeros(client, 0, 0)),
+            },
+        });
+    }
+    if n == 1 {
+        let a_host = a.to_col_major_vec(client)?;
+        let b_host = b.to_col_major_vec(client)?;
+        let a0 = num_traits::ToPrimitive::to_f64(&a_host[0]).unwrap();
+        let b0 = num_traits::ToPrimitive::to_f64(&b_host[0]).unwrap();
+        if b0 <= 0.0 || b0.is_nan() {
+            return Err(LibreSparseError::NotPositiveDefinite { pivot: 1 });
+        }
+        let sqrt_b = b0.sqrt();
+        let (lam, x0) = match itype {
+            GenEigType::AxEqLambdaBx => (a0 / b0, 1.0 / sqrt_b),
+            GenEigType::AbxEqLambdaX => (a0 * b0, 1.0 / sqrt_b),
+            GenEigType::BaxEqLambdaX => (a0 * b0, sqrt_b),
+        };
+        let lam_f: F = num_traits::NumCast::from(lam).unwrap();
+        let x0_f: F = num_traits::NumCast::from(x0).unwrap();
+        let eigenvalues = DeviceVec::from_slice(client, &[lam_f]);
+        let eigenvectors = match job {
+            EigJob::ValuesOnly => None,
+            EigJob::ValuesAndVectors => Some(DenseMatrix::from_col_major(client, 1, 1, &[x0_f])?),
+        };
+        return Ok(EigenResult {
+            eigenvalues,
+            eigenvectors,
+        });
+    }
+
+    // 1. Cholesky factorize B: B = L L^T (Lower) or B = U^T U (Upper).
+    let mut b_fac = b.clone_device(client);
+    potrf_uplo(client, uplo, &mut b_fac)?;
+
+    // 2. Build full symmetric copy of A from triangle `uplo`.
+    let mut c_mat = DenseMatrix::<R, F>::uninit(client, n, n);
+    let total = n * n;
+    let (cc, cd) = launch_config_1d(total);
+    let is_lower = uplo == Uplo::Lower;
+    unsafe {
+        symmetrize_copy_kernel::launch_unchecked::<F, R>(
+            client,
+            cc.clone(),
+            cd,
+            a.as_array_arg(),
+            c_mat.as_array_arg(),
+            n as u32,
+            a.ld() as u32,
+            n as u32,
+            is_lower,
+        );
+    }
+
+    // Optional masked triangular factor (L or U) needed for ITYPE = 2, 3.
+    let mut tri_factor: Option<DenseMatrix<R, F>> = None;
+
+    match itype {
+        GenEigType::AxEqLambdaBx => {
+            if is_lower {
+                // C = L^{-1} A L^{-T}
+                trsm(
+                    client,
+                    Side::Left,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    Diag::NonUnit,
+                    F::new(1.0),
+                    &b_fac,
+                    &mut c_mat,
+                )?;
+                trsm(
+                    client,
+                    Side::Right,
+                    Uplo::Lower,
+                    Transpose::Trans,
+                    Diag::NonUnit,
+                    F::new(1.0),
+                    &b_fac,
+                    &mut c_mat,
+                )?;
+            } else {
+                // C = U^{-T} A U^{-1}
+                trsm(
+                    client,
+                    Side::Left,
+                    Uplo::Upper,
+                    Transpose::Trans,
+                    Diag::NonUnit,
+                    F::new(1.0),
+                    &b_fac,
+                    &mut c_mat,
+                )?;
+                trsm(
+                    client,
+                    Side::Right,
+                    Uplo::Upper,
+                    Transpose::NoTrans,
+                    Diag::NonUnit,
+                    F::new(1.0),
+                    &b_fac,
+                    &mut c_mat,
+                )?;
+            }
+        }
+        GenEigType::AbxEqLambdaX | GenEigType::BaxEqLambdaX => {
+            let tri = DenseMatrix::<R, F>::uninit(client, n, n);
+            unsafe {
+                copy_triangle_zero_other_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc.clone(),
+                    cd,
+                    b_fac.as_array_arg(),
+                    tri.as_array_arg(),
+                    n as u32,
+                    b_fac.ld() as u32,
+                    is_lower,
+                );
+            }
+            let mut tmp = DenseMatrix::<R, F>::uninit(client, n, n);
+            if is_lower {
+                // C = L^T A L
+                gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    F::new(1.0),
+                    &c_mat,
+                    &tri,
+                    F::new(0.0),
+                    &mut tmp,
+                )?;
+                gemm(
+                    client,
+                    Transpose::Trans,
+                    Transpose::NoTrans,
+                    F::new(1.0),
+                    &tri,
+                    &tmp,
+                    F::new(0.0),
+                    &mut c_mat,
+                )?;
+            } else {
+                // C = U A U^T
+                gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::Trans,
+                    F::new(1.0),
+                    &c_mat,
+                    &tri,
+                    F::new(0.0),
+                    &mut tmp,
+                )?;
+                gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    F::new(1.0),
+                    &tri,
+                    &tmp,
+                    F::new(0.0),
+                    &mut c_mat,
+                )?;
+            }
+            tri_factor = Some(tri);
+        }
+    }
+
+    // Symmetrize C <- 0.5 * (C + C^T) to eliminate floating-point asymmetry.
+    let c_sym = DenseMatrix::<R, F>::uninit(client, n, n);
+    unsafe {
+        symmetrize_average_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            c_mat.as_array_arg(),
+            c_sym.as_array_arg(),
+            n as u32,
+        );
+    }
+
+    // 3. Solve standard symmetric eigensystem C Y = Y Lambda.
+    let mut res = syevd(client, job, uplo, &c_sym)?;
+
+    // 4. Back-transform eigenvectors if requested.
+    if let Some(ref mut vecs) = res.eigenvectors {
+        match itype {
+            GenEigType::AxEqLambdaBx | GenEigType::AbxEqLambdaX => {
+                if is_lower {
+                    // X = L^{-T} Y
+                    trsm(
+                        client,
+                        Side::Left,
+                        Uplo::Lower,
+                        Transpose::Trans,
+                        Diag::NonUnit,
+                        F::new(1.0),
+                        &b_fac,
+                        vecs,
+                    )?;
+                } else {
+                    // X = U^{-1} Y
+                    trsm(
+                        client,
+                        Side::Left,
+                        Uplo::Upper,
+                        Transpose::NoTrans,
+                        Diag::NonUnit,
+                        F::new(1.0),
+                        &b_fac,
+                        vecs,
+                    )?;
+                }
+            }
+            GenEigType::BaxEqLambdaX => {
+                let tri = tri_factor.as_ref().expect("tri_factor built for ITYPE=3");
+                let mut x_out = DenseMatrix::<R, F>::uninit(client, n, n);
+                if is_lower {
+                    // X = L Y
+                    gemm(
+                        client,
+                        Transpose::NoTrans,
+                        Transpose::NoTrans,
+                        F::new(1.0),
+                        tri,
+                        vecs,
+                        F::new(0.0),
+                        &mut x_out,
+                    )?;
+                } else {
+                    // X = U^T Y
+                    gemm(
+                        client,
+                        Transpose::Trans,
+                        Transpose::NoTrans,
+                        F::new(1.0),
+                        tri,
+                        vecs,
+                        F::new(0.0),
+                        &mut x_out,
+                    )?;
+                }
+                *vecs = x_out;
+            }
+        }
+    }
+
+    Ok(res)
 }

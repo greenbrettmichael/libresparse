@@ -49,6 +49,14 @@ impl<R: Runtime> LuStatus<R> {
     }
 
     #[inline]
+    pub(crate) fn from_handle(handle: Handle) -> Self {
+        Self {
+            handle,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
     pub(crate) fn handle(&self) -> &Handle {
         &self.handle
     }
