@@ -225,6 +225,10 @@ impl SymbolicQr {
                 let adj = build_ata_adjacency(nrows, ncols, row_ptr, col_ind);
                 nested_dissection_order(ncols, &adj)
             }
+            Ordering::Rcm => {
+                let adj = build_ata_adjacency(nrows, ncols, row_ptr, col_ind);
+                crate::ordering::rcm_order(ncols, &adj)
+            }
             Ordering::Custom(p) => {
                 validate_permutation(ncols, &p)?;
                 p

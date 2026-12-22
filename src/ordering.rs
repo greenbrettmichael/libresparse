@@ -34,8 +34,12 @@ pub enum Ordering {
     /// (Davis–Gilbert–Larimore–Ng), ideal for nonsymmetric sparse LU and sparse QR.
     /// For symmetric Cholesky / $L D L^T$, falls back to [`Ordering::Amd`].
     Colamd,
+    /// Reverse Cuthill–McKee (RCM) bandwidth- and profile-reducing ordering (George–Liu
+    /// pseudo-peripheral root per connected component + degree-sorted BFS reversed).
+    /// Improves cache locality in SpMV/SpTRSV and reduces fill/levels in incomplete factorizations.
+    Rcm,
     /// User-supplied permutation `perm` of `0..n` where ordered index `i` maps to original index
-    /// `perm[i]` (e.g., from external METIS / nested dissection / RCM).
+    /// `perm[i]` (e.g., from external METIS / nested dissection / multicolor ordering).
     Custom(Vec<usize>),
 }
 
@@ -1931,3 +1935,411 @@ pub(crate) fn maximum_matching_row_perm(
     let _ = &mut unmatched_rows;
     (row_perm, matched)
 }
+
+// ============================================================================
+// Reverse Cuthill–McKee (RCM) Bandwidth/Profile Ordering & CSR Permutation
+// ============================================================================
+
+/// Build a symmetric, deduplicated, self-loop-free undirected adjacency list from a square CSR
+/// pattern `(n, row_ptr, col_ind)`.
+pub(crate) fn symmetric_adj_from_csr(
+    n: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+) -> Vec<Vec<usize>> {
+    let mut adj = vec![Vec::<usize>::new(); n];
+    for r in 0..n {
+        let start = row_ptr[r] as usize;
+        let end = row_ptr[r + 1] as usize;
+        for &c_i32 in &col_ind[start..end] {
+            let c = c_i32 as usize;
+            if c < n && c != r {
+                adj[r].push(c);
+                adj[c].push(r);
+            }
+        }
+    }
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+    adj
+}
+
+/// George–Liu pseudo-peripheral root finder on a connected component of an unweighted undirected
+/// graph.
+///
+/// Starting from `seed`, builds BFS level structures and repeatedly moves to a minimum-degree
+/// vertex in the deepest level until the eccentricity (level depth) stops strictly increasing.
+fn george_liu_pseudo_peripheral(
+    adj: &[Vec<usize>],
+    seed: usize,
+    visited_stamp: &mut [u32],
+    stamp: &mut u32,
+    queue: &mut VecDeque<(usize, usize)>,
+) -> usize {
+    let mut root = seed;
+    let mut best_depth = 0usize;
+    let mut last_level: Vec<usize> = Vec::new();
+
+    for _iter in 0..16 {
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            visited_stamp.fill(0);
+            *stamp = 1;
+        }
+        let s = *stamp;
+        queue.clear();
+        last_level.clear();
+        visited_stamp[root] = s;
+        queue.push_back((root, 0));
+        let mut max_depth = 0usize;
+
+        while let Some((u, d)) = queue.pop_front() {
+            if d > max_depth {
+                max_depth = d;
+                last_level.clear();
+            }
+            if d == max_depth {
+                last_level.push(u);
+            }
+            for &v in &adj[u] {
+                if visited_stamp[v] != s {
+                    visited_stamp[v] = s;
+                    queue.push_back((v, d + 1));
+                }
+            }
+        }
+
+        if max_depth <= best_depth && best_depth > 0 {
+            break;
+        }
+        best_depth = max_depth;
+
+        // Pick minimum-degree vertex in the deepest BFS level (deterministic tie-break by index).
+        if let Some(&next_root) = last_level
+            .iter()
+            .min_by_key(|&&u| (adj[u].len(), u))
+        {
+            if next_root == root {
+                break;
+            }
+            root = next_root;
+        } else {
+            break;
+        }
+    }
+    root
+}
+
+/// Compute a Reverse Cuthill–McKee (`RCM`) bandwidth- and profile-reducing permutation on an
+/// undirected adjacency graph `adj` (`0..n`, no self-loops).
+///
+/// Returns `perm` where ordered index `i` maps to original vertex `perm[i]`. Handles disconnected
+/// graphs by ordering each connected component independently with a George–Liu pseudo-peripheral
+/// root, sorting BFS neighbors by ascending degree, and reversing each component's traversal.
+pub fn rcm_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
+    if n <= 1 {
+        return (0..n).collect();
+    }
+
+    let mut ordered = vec![false; n];
+    let mut visited_stamp = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut gl_queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(n.min(1024));
+    let mut bfs_queue: VecDeque<usize> = VecDeque::with_capacity(n.min(1024));
+    let mut perm = Vec::with_capacity(n);
+    let mut comp = Vec::new();
+    let mut nbr_buf = Vec::new();
+
+    // Process unvisited components starting from lowest-degree unvisited seed (deterministic).
+    let mut seeds: Vec<usize> = (0..n).collect();
+    seeds.sort_unstable_by_key(|&u| (adj[u].len(), u));
+
+    for seed in seeds {
+        if ordered[seed] {
+            continue;
+        }
+        let root = if adj[seed].is_empty() {
+            seed
+        } else {
+            george_liu_pseudo_peripheral(adj, seed, &mut visited_stamp, &mut stamp, &mut gl_queue)
+        };
+
+        comp.clear();
+        bfs_queue.clear();
+        ordered[root] = true;
+        bfs_queue.push_back(root);
+
+        while let Some(u) = bfs_queue.pop_front() {
+            comp.push(u);
+            nbr_buf.clear();
+            for &v in &adj[u] {
+                if !ordered[v] {
+                    nbr_buf.push(v);
+                }
+            }
+            nbr_buf.sort_unstable_by_key(|&v| (adj[v].len(), v));
+            for &v in &nbr_buf {
+                if !ordered[v] {
+                    ordered[v] = true;
+                    bfs_queue.push_back(v);
+                }
+            }
+        }
+
+        // Reverse Cuthill–McKee: reverse the component order to shrink lower-triangular profile.
+        comp.reverse();
+        perm.extend_from_slice(&comp);
+    }
+
+    perm
+}
+
+/// Compute a Reverse Cuthill–McKee (`RCM`) permutation directly from a square 0-based CSR pattern
+/// `(n, row_ptr, col_ind)` (symmetrizing $A + A^T$ automatically).
+pub fn rcm_order_csr(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> crate::error::Result<Vec<usize>> {
+    crate::symbolic::validate_csr_pattern(n, row_ptr, col_ind)?;
+    let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
+    Ok(rcm_order(n, &adj))
+}
+
+/// Compute `(bandwidth, profile)` of a square CSR matrix pattern under an optional symmetric
+/// permutation `perm` (`ordered_idx -> orig_idx`).
+///
+/// - **Bandwidth**: $\max_{(i, j) \in S(P A P^T)} |i - j|$.
+/// - **Profile (envelope)**: $\sum_{i=0}^{n-1} \left(i - \min_{j \le i,\, (i,j) \in S(P A P^T)} j\right)$,
+///   using the symmetrized pattern $S(P (A + A^T) P^T)$.
+pub fn csr_bandwidth_and_profile(
+    n: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    perm: Option<&[usize]>,
+) -> (usize, usize) {
+    if n == 0 {
+        return (0, 0);
+    }
+    let inv: Vec<usize> = if let Some(p) = perm {
+        let mut inv = vec![0usize; n];
+        for (new_i, &old_i) in p.iter().enumerate() {
+            inv[old_i] = new_i;
+        }
+        inv
+    } else {
+        (0..n).collect()
+    };
+
+    let mut min_col = vec![0usize; n];
+    for (i, mc) in min_col.iter_mut().enumerate() {
+        *mc = i;
+    }
+    let mut max_bw = 0usize;
+    for orig_r in 0..n {
+        let r = inv[orig_r];
+        let start = row_ptr[orig_r] as usize;
+        let end = row_ptr[orig_r + 1] as usize;
+        for &orig_c_i32 in &col_ind[start..end] {
+            let orig_c = orig_c_i32 as usize;
+            if orig_c >= n {
+                continue;
+            }
+            let c = inv[orig_c];
+            let d = r.abs_diff(c);
+            if d > max_bw {
+                max_bw = d;
+            }
+            let hi = r.max(c);
+            let lo = r.min(c);
+            if lo < min_col[hi] {
+                min_col[hi] = lo;
+            }
+        }
+    }
+    let profile: usize = min_col
+        .iter()
+        .enumerate()
+        .map(|(i, &lo)| i - lo)
+        .sum();
+    (max_bw, profile)
+}
+
+/// Resolve any [`Ordering`] into a concrete permutation vector `perm` (`new_idx -> orig_idx`) for
+/// a square CSR pattern `(n, row_ptr, col_ind)`.
+pub(crate) fn resolve_square_ordering(
+    n: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    ordering: &Ordering,
+) -> crate::error::Result<Vec<usize>> {
+    match ordering {
+        Ordering::Natural => Ok((0..n).collect()),
+        Ordering::Amd => {
+            let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
+            Ok(amd_order(n, &adj))
+        }
+        Ordering::NestedDissection => {
+            let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
+            Ok(nested_dissection_order(n, &adj))
+        }
+        Ordering::Colamd => Ok(colamd_order(n, n, row_ptr, col_ind)),
+        Ordering::Rcm => {
+            let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
+            Ok(rcm_order(n, &adj))
+        }
+        Ordering::Custom(p) => {
+            crate::symbolic::validate_permutation(n, p)?;
+            Ok(p.clone())
+        }
+    }
+}
+
+/// Compute a GPU parallel multi-color permutation ordering from a square
+/// [`CsrMatrix`](crate::types::CsrMatrix) using
+/// deterministic GPU Jones–Plassmann + First-Fit graph coloring
+/// ([`gpu_graph_coloring`](crate::gpu_graph_coloring)).
+///
+/// Grouping vertices by independent color class (`0..num_colors`) collapses the triangular DAG
+/// depth of $L$ and $U$ in $P A P^T$ to at most `num_colors` (e.g., 2–4 wavefront levels on
+/// structured 2D/3D grids), enabling massive GPU parallelism in triangular solves and incomplete
+/// factorizations.
+///
+/// Returns `(perm, coloring)` where `perm[new_idx] = orig_idx` can be passed directly to
+/// [`Ordering::Custom`] or [`csr_permute_symmetric`].
+pub fn multicolor_order<R: cubecl::prelude::Runtime, F: cubecl::prelude::Float + cubecl::prelude::CubeElement>(
+    client: &cubecl::prelude::ComputeClient<R>,
+    a: &crate::types::CsrMatrix<R, F>,
+) -> crate::error::Result<(Vec<usize>, crate::smoothers::GraphColoring<R>)> {
+    let coloring = crate::smoothers::gpu_graph_coloring(client, a)?;
+    let perm = coloring.ordering();
+    Ok((perm, coloring))
+}
+
+mod permute_kernel {
+    use cubecl::prelude::*;
+
+    #[cube(launch_unchecked)]
+    pub(super) fn permute_gather_values_kernel<F: Float>(
+        src_vals: &Array<F>,
+        src_map: &Array<i32>,
+        dst_vals: &mut Array<F>,
+        nnz_u32: u32,
+    ) {
+        let mut k = ABSOLUTE_POS;
+        let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+        let nnz = nnz_u32 as usize;
+        while k < nnz {
+            let s = src_map[k] as usize;
+            dst_vals[k] = src_vals[s];
+            k += stride;
+        }
+    }
+}
+use permute_kernel::permute_gather_values_kernel;
+
+/// Build the permuted sorted CSR pattern `(new_row_ptr, new_col_ind, src_map)` for $B = P_r A P_c^T$
+/// where `row_perm[new_r] = orig_r` and `col_perm[new_c] = orig_c`.
+pub(crate) fn build_permuted_csr_pattern(
+    nrows: usize,
+    ncols: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    row_perm: &[usize],
+    col_perm: &[usize],
+) -> crate::error::Result<(Vec<i32>, Vec<i32>, Vec<i32>)> {
+    crate::symbolic::validate_permutation(nrows, row_perm)?;
+    crate::symbolic::validate_permutation(ncols, col_perm)?;
+    let inv_col = crate::symbolic::invert_permutation(col_perm);
+    let nnz = row_ptr[nrows] as usize;
+    let mut new_row_ptr = Vec::with_capacity(nrows + 1);
+    let mut new_col_ind = Vec::with_capacity(nnz);
+    let mut src_map = Vec::with_capacity(nnz);
+    let mut entries: Vec<(i32, i32)> = Vec::new();
+    new_row_ptr.push(0i32);
+
+    for &orig_r in row_perm {
+        let start = row_ptr[orig_r] as usize;
+        let end = row_ptr[orig_r + 1] as usize;
+        entries.clear();
+        for (k, &orig_c) in col_ind.iter().enumerate().take(end).skip(start) {
+            let new_c = inv_col[orig_c as usize] as i32;
+            entries.push((new_c, k as i32));
+        }
+        entries.sort_unstable_by_key(|&(c, _)| c);
+        for &(c, src_k) in &entries {
+            new_col_ind.push(c);
+            src_map.push(src_k);
+        }
+        new_row_ptr.push(new_col_ind.len() as i32);
+    }
+
+    Ok((new_row_ptr, new_col_ind, src_map))
+}
+
+/// Permute a device [`CsrMatrix`](crate::CsrMatrix) to $B = P_r A P_c^T$ with sorted column
+/// indices per row, gathering numeric values on the GPU in a single kernel launch.
+///
+/// Row `i` of the output comes from original row `row_perm[i]`, and column `j` comes from original
+/// column `col_perm[j]`.
+pub fn csr_permute<
+    R: cubecl::prelude::Runtime,
+    F: cubecl::prelude::Float + cubecl::prelude::CubeElement,
+>(
+    client: &cubecl::prelude::ComputeClient<R>,
+    a: &crate::types::CsrMatrix<R, F>,
+    row_perm: &[usize],
+    col_perm: &[usize],
+) -> crate::error::Result<crate::types::CsrMatrix<R, F>> {
+    use cubecl::prelude::*;
+    let nrows = a.nrows();
+    let ncols = a.ncols();
+    let (rp, ci) = a.pattern_to_host(client)?;
+    let (new_rp, new_ci, src_map) =
+        build_permuted_csr_pattern(nrows, ncols, &rp, &ci, row_perm, col_perm)?;
+    let nnz = new_ci.len();
+    let rp_h = client.create_from_slice(i32::as_bytes(&new_rp));
+    let ci_h = if nnz == 0 {
+        client.empty(core::mem::size_of::<i32>())
+    } else {
+        client.create_from_slice(i32::as_bytes(&new_ci))
+    };
+    let val_h = client.empty(nnz.max(1) * core::mem::size_of::<F>());
+    if nnz > 0 {
+        let map_h = client.create_from_slice(i32::as_bytes(&src_map));
+        let (cc, cd) = crate::types::launch_config_1d(nnz);
+        unsafe {
+            permute_gather_values_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                a.values_arg(),
+                ArrayArg::from_raw_parts(map_h, nnz),
+                ArrayArg::from_raw_parts(val_h.clone(), nnz),
+                nnz as u32,
+            );
+        }
+    }
+    Ok(crate::types::CsrMatrix::from_raw_parts_unchecked(
+        nrows, ncols, nnz, rp_h, ci_h, val_h,
+    ))
+}
+
+/// Symmetrically permute a square device [`CsrMatrix`](crate::CsrMatrix) to $B = P A P^T$
+/// (where `perm[new_idx] = orig_idx`), gathering numeric values on the GPU.
+pub fn csr_permute_symmetric<
+    R: cubecl::prelude::Runtime,
+    F: cubecl::prelude::Float + cubecl::prelude::CubeElement,
+>(
+    client: &cubecl::prelude::ComputeClient<R>,
+    a: &crate::types::CsrMatrix<R, F>,
+    perm: &[usize],
+) -> crate::error::Result<crate::types::CsrMatrix<R, F>> {
+    if a.nrows() != a.ncols() {
+        return Err(crate::error::LibreSparseError::DimensionMismatch {
+            context: "csr_permute_symmetric (matrix must be square)",
+            expected: a.nrows(),
+            actual: a.ncols(),
+        });
+    }
+    csr_permute(client, a, perm, perm)
+}
+

@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tiers 1–9 Complete
+## Current Status: Tiers 1–10 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Ergonomic context & device containers**: `GpuContext<R>` (`Backend`, `Scalar`, `prelude::*`, `sync`, `flush`, `memory_cleanup`, `csr_from_host_usize`), `DeviceVec<R, T>` (`write_slice`), `DeviceScalar<R, F>` (`write_value`), and validated 0-based `CsrMatrix<R, F>` (`from_host_usize`, GPU `sort_indices`).
@@ -65,7 +65,14 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Shift-and-Invert Spectral Transformation**: Interior eigenpair solvers (`ShiftInvertSymOperator` / `shift_invert_sym_eig` via `SparseLdlt` with exact Sylvester `Inertia`, and `ShiftInvertNonSymOperator` / `shift_invert_nonsym_eig` via `SparseLu`) beating `cuDSS 0.7.0` factorization by **1.78×–2.34×** and end-to-end interior solve by **1.17×–1.60×** across `2D 128²`, `2D 256²`, and `3D 24³`.
 - **Randomized & Truncated SVD (HMT)**: GPU `rsvd_csr`, `rsvd_csr_pair`, `rsvd_dense`, and matrix-free `rsvd_operator` using pure-`u32` GPU Gaussian sketching, BLAS-3 power iteration, Cholesky-QR2 orthonormalization (with Householder fallback), and `f64` small-core Jacobi SVD — beating native `cuSPARSE+cuSOLVER` sparse `rSVD` (`100K×40K`) by **2.93×–3.36× (`f64`) / 2.10×–2.11× (`f32`)** (**1.74×–1.76× faster even on WGSL**) and beating full `cuSOLVER gesvd` by **102×–142× (`f64`)**.
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all nine implemented tiers and planned future tiers.
+### Tier 10 — Sparse Robustness, Equilibration & Asynchronous GPU Preconditioners
+- **Bandwidth & Parallel Coloring Orderings**: George–Liu Reverse Cuthill–McKee (`Ordering::Rcm`, `rcm_order`, `rcm_order_csr`, `csr_bandwidth_and_profile`, reducing scrambled `2D 256²` bandwidth by **254×** and `3D 48³` by **63×**), GPU `multicolor_order`, and GPU `csr_permute` / `csr_permute_symmetric`.
+- **MC64 Weighted Bipartite Matching & GPU Equilibration**: Duff–Koster `mc64_matching` / `mc64_matching_csr` and GPU iterative Ruiz ($\ell_\infty$/$\ell_2$) & Sinkhorn ($\ell_1$) `equilibrate_csr` (`2.86 ms` `f64` / `1.38 ms` `f32` on `2D 512²` / `262K` rows), wired into `SparseLu` and `SparseLdlt` (preserving exact Sylvester `Inertia`) — beating `cuDSS 0.7.0` end-to-end by **1.56×–1.68×** on zero-diagonal ill-scaled `2D 128²` and **1.93×–2.31×** with **5.2×–11.6× tighter residuals** on ill-scaled indefinite `KKT-96²`.
+- **Chow–Patel Asynchronous GPU `ParIC(0)` & `ParILU(0)`**: Zero-wavefront GPU fixed-point `ParIc0Preconditioner` and `ParIlu0Preconditioner` with zero-alloc `refactorize`, optional multicolor ordering, and pure-SpMV `JacobiIter` apply — **8.1×–13.1× faster refactorization** than `cuSPARSE csric02`/`csrilu02` and **39.1× (`f64`) / 18.7× (`f32`) faster `PCG` solve** on `2D 256²`.
+- **Fill-Level & Dual-Threshold Incomplete Factorizations**: Exact Saad symbolic `IC(k)` (`IckPreconditioner`) and `ILU(k)` (`IlukPreconditioner`) with exact wavefront OR async Chow–Patel GPU refactorization (`0.192 ms` `f64` / `0.136 ms` `f32` for `ILU(1)`), plus dual-threshold `IlutPreconditioner` (`ILUT(p, τ)`) cutting `2D 256²` convection-diffusion GMRES iterations by **7.1×** (`163 → 23`).
+- **Sparse Approximate Inverse Preconditioners (`SPAI` & `SAINV`/`AINV`)**: GPU-native Left-SPAI (`SpaiPreconditioner` via $H = A A^T$ + warp-parallel SMEM batched Cholesky, `12–13 µs` single-SpMV apply, zero-alloc `refactorize`, plus `PowerOfA` and Grote–Huckle `Adaptive`) and Benzi–Cullum–Tůma breakdown-free SPD `SAINV` / nonsymmetric `AINV` (`AinvPreconditioner`, 2-SpMV/SpMM apply) — beating `cuSPARSE IC(0)-PCG` by **44.1× (`f64`) / 29.6× (`f32`)** and `cuSPARSE ILU(0)-GMRES` by **11.7× (`f64`) / 11.0× (`f32`)** on `2D 256²`.
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all ten implemented tiers and planned future tiers.
 
 ## Feature Flags
 
@@ -314,6 +321,23 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `ShiftInv-Sym` `3D 24³` (`f64` fac+eig / `f32` fac+eig) | 91.6+44.6 / 84.4+27.3 ms (`cuDSS`) | **45.2+71.4** / **38.0+50.7 ms** | **51.8+96.3** / **41.3+121.8 ms** (`WGSL: 42.0+120.2`) | **1.17× / 1.26×** (**2.03×–2.22×** fac) |
 | `rsvd_csr` `100K×40K` (`k=32, q=2`, `f64` / `f32`) | 65.64 / 21.75 ms (`cuSPARSE+cuSOLVER`) | **19.54 / 10.37 ms** | **24.95 / 10.98 ms** (`WGSL: 12.53 ms`) | **3.36× / 2.10×** |
 | `rsvd_dense` `4096×2048` (`k=32, q=2`, `f64` / `f32`) | 14.83 / 3.68 ms *(full `gesvd`: 1,397 / 326 ms)* | **13.65 ms (310 GF/s)** / 7.28 ms | 15.86 / 9.66 ms (`WGSL: 11.47 ms`) | **1.09×** (`f64`, **102×** vs full `gesvd`) |
+
+### Tier 10 Scaled (ParIC/ParILU, IC(k)/ILU(k)/ILUT, SPAI/AINV, MC64 & Equilibrated Direct Solves vs CUDA 12.8)
+
+| Workload | Native cuSPARSE / cuDSS 0.7.0 | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `ParIc0` refac `2D 256²` (`f64` / `f32`) | 1.945 / 1.024 ms (`csric02`) | **0.169 / 0.078 ms** | **0.302 / 0.176 ms** (`WGSL: 0.202 ms`) | **11.5× / 13.1×** |
+| `ParIc0(jac4)` PCG `2D 256²` (`f64` / `f32`) | 583.9 / 155.3 ms (`csric02+SpSV`) | **14.94 / 8.30 ms** | **33.84 / 18.88 ms** (`WGSL: 19.34 ms`) | **39.1× / 18.7×** |
+| `SPAI(A)` PCG `2D 256²` (`f64` / `f32`) | 583.9 / 155.3 ms (`csric02+SpSV`) | **13.25 / 6.76 ms** (`12–13 µs` apply) | **28.25 / 15.33 ms** (`WGSL: 16.86 ms`) | **44.1× / 23.0×** |
+| `SAINV` PCG `2D 256²` (`f64` / `f32`) | 583.9 / 155.3 ms (`csric02+SpSV`) | **19.94 / 5.25 ms** (`210/130 it`) | **24.84 / 10.49 ms** (`WGSL: 10.64 ms`) | **29.3× / 29.6×** |
+| `SPAI(A)` / `SAINV` PCG `3D 48³` (`f64` / `f32`) | 31.89 / 10.12 ms (`csric02+SpSV`) | **4.64 / 1.84 ms** | **6.86 / 3.97 ms** (`WGSL: 4.09 ms`) | **6.88× / 5.49×** |
+| `ParIlu0` refac `2D 256²` (`f64` / `f32`) | 1.225 / 1.097 ms (`csrilu02`) | **0.152 / 0.104 ms** | **0.304 / 0.307 ms** (`WGSL: 0.274 ms`) | **8.06× / 10.5×** |
+| `ILU(1)` async refac / GMRES `2D 256²` (`f64`) | 1.225 / 438.2 ms (`csrilu02`) | **0.192 / 68.99 ms** (`65 it`) | **0.381 / 101.65 ms** | **6.38× / 6.35×** |
+| `AINV` GMRES(30) `2D 256²` (`f64` / `f32`) | 438.2 / 114.1 ms (`csrilu02+SpSV`) | **37.50 / 10.41 ms** | **71.39 / 29.98 ms** (`WGSL: 32.41 ms`) | **11.7× / 11.0×** |
+| `AINV` GMRES(30) `3D 40³` (`f64` / `f32`) | 38.07 / 13.77 ms (`csrilu02+SpSV`) | **10.10 / 3.44 ms** | **26.10 / 10.98 ms** (`WGSL: 8.88 ms`) | **3.77× / 4.01×** |
+| `SparseLu(Mc64Ruiz)` `ZeroDiag 128²` (`f64` / `f32`) | 54.81 / 53.11 ms (`cuDSS 0.7.0`) | **35.11 / 31.54 ms** (`1.2e-16` / `6.6e-8`) | **36.62 / 36.21 ms** (`WGSL: 33.10 ms`) | **1.56× / 1.68×** |
+| `SparseLdlt(RuizInf)` `KKT-96²` (`f64` / `f32`) | 46.01 / 45.48 ms (`cuDSS`, `3.5e-11` / `1.8e-2`) | **23.89 / 19.73 ms** (`3.0e-12` / `3.4e-3`) | **36.40 / 23.86 ms** (`WGSL: 21.44 ms`) | **1.93× / 2.31×** |
+| GPU `RuizInf` equilibration `2D 512²` (`262K`) | — | **2.86 ms** (`f64`) / **1.38 ms** (`f32`) | 7.16 / 3.87 ms (`WGSL: 2.71 ms`) | — |
 
 ## C / C++ Bindings (`libresparse-capi`)
 

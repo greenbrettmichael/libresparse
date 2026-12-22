@@ -1005,6 +1005,11 @@ impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
         &self.inv_perm_dev
     }
 
+    #[inline]
+    pub(crate) fn num_levels(&self) -> usize {
+        self.num_levels
+    }
+
     /// Update packed values (and optionally reciprocal diagonal) on GPU from `src_vals`
     /// without host roundtrips or allocations.
     pub(crate) fn update_values(

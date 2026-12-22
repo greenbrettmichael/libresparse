@@ -718,6 +718,20 @@ impl<R: Runtime> GraphColoring<R> {
         &self.colors
     }
 
+    /// Return a permutation `perm` (`perm[new_idx] = orig_idx`) grouping vertices by independent
+    /// color class `0..num_colors` (ascending vertex index within each color).
+    pub fn ordering(&self) -> Vec<usize> {
+        let mut perm = vec![0usize; self.n];
+        let mut cursor = self.color_offsets[..self.num_colors].to_vec();
+        for (v, &c) in self.colors.iter().enumerate() {
+            let ci = c as usize;
+            let pos = cursor[ci];
+            perm[pos] = v;
+            cursor[ci] += 1;
+        }
+        perm
+    }
+
     /// Prefix offsets into the packed color row array (`len == num_colors + 1`).
     #[inline]
     pub fn color_offsets(&self) -> &[usize] {

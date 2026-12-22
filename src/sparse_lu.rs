@@ -29,6 +29,10 @@ use crate::blas2::trsv_submatrix;
 use crate::blas3::{gemm_submatrix, trsm_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
+use crate::equilibration::{
+    EquilibrationConfig, EquilibrationMethod, Mc64Result, equilibrate_csr, mc64_matching,
+    mc64_matching_csr, scale_csr_values_into_handle, scale_raw_mat_rows,
+};
 use crate::error::{LibreSparseError, Result};
 use crate::lu::LuStatus;
 use crate::ordering::{Ordering, colamd_order, maximum_matching_row_perm};
@@ -73,18 +77,28 @@ pub struct SparseLuConfig {
     /// Fill-reducing permutation strategy (default: [`Ordering::Amd`]).
     ///
     /// Supports [`Ordering::Amd`], [`Ordering::NestedDissection`], [`Ordering::Colamd`],
-    /// [`Ordering::Natural`], and [`Ordering::Custom`].
+    /// [`Ordering::Rcm`], [`Ordering::Natural`], and [`Ordering::Custom`].
     pub ordering: Ordering,
     /// Relaxed supernode amalgamation settings.
     pub supernode_config: SupernodeConfig,
     /// Apply diagonal-first Hopcroft–Karp maximum-cardinality bipartite matching $Q_r$ before
     /// symbolic analysis to guarantee a structurally nonzero diagonal (default: `true`).
+    /// Overridden by weighted MC64 matching when `equilibration` is [`EquilibrationMethod::Mc64`]
+    /// or [`EquilibrationMethod::Mc64Ruiz`].
     pub use_matching: bool,
     /// Optional SuperLU_DIST / cuDSS-style static pivot perturbation relative to
     /// $\max_{i,j} |A_{ij}|$. When `0.0` (default), exact zero pivots are flagged as
     /// [`LibreSparseError::SingularMatrix`]. When `> 0.0` (e.g. `1e-12`), pivots with
     /// $|u_{kk}| < \epsilon \max |A|$ are shifted to $\pm \epsilon \max |A|$.
     pub pivot_perturbation: f64,
+    /// Optional static equilibration & weighted MC64 matching strategy (default:
+    /// [`EquilibrationMethod::None`]).
+    ///
+    /// When set to [`EquilibrationMethod::Mc64`] or [`EquilibrationMethod::Mc64Ruiz`],
+    /// [`SparseLu::analyze_csr_with_config`] uses Duff–Koster maximum-product weighted bipartite
+    /// matching for $Q_r$ and automatically scales/unscales during [`SparseLu::factorize`] and
+    /// [`SparseLu::solve`].
+    pub equilibration: EquilibrationMethod,
 }
 
 impl Default for SparseLuConfig {
@@ -94,6 +108,7 @@ impl Default for SparseLuConfig {
             supernode_config: SupernodeConfig::default(),
             use_matching: true,
             pivot_perturbation: 0.0,
+            equilibration: EquilibrationMethod::None,
         }
     }
 }
@@ -145,6 +160,46 @@ impl SymbolicLu {
         config: &SparseLuConfig,
     ) -> Result<Self> {
         validate_csr_pattern(n, row_ptr, col_ind)?;
+        let (q_row, matched_count) = if n == 0 {
+            (Vec::new(), 0)
+        } else if config.use_matching {
+            maximum_matching_row_perm(n, row_ptr, col_ind)
+        } else {
+            ((0..n).collect(), n)
+        };
+        Self::analyze_with_row_perm(n, row_ptr, col_ind, q_row, matched_count, config)
+    }
+
+    /// Run symbolic analysis using HSL MC64 maximum-product weighted bipartite matching on the
+    /// numeric values `(n, row_ptr, col_ind, values)` to determine the row permutation $Q_r$.
+    pub fn analyze_mc64(
+        n: usize,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        values: &[f64],
+        config: &SparseLuConfig,
+    ) -> Result<(Self, Mc64Result)> {
+        let mc = mc64_matching(n, row_ptr, col_ind, values)?;
+        let sym = Self::analyze_with_row_perm(
+            n,
+            row_ptr,
+            col_ind,
+            mc.row_perm.clone(),
+            mc.matched_count,
+            config,
+        )?;
+        Ok((sym, mc))
+    }
+
+    pub(crate) fn analyze_with_row_perm(
+        n: usize,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        q_row: Vec<usize>,
+        matched_count: usize,
+        config: &SparseLuConfig,
+    ) -> Result<Self> {
+        validate_csr_pattern(n, row_ptr, col_ind)?;
         if n == 0 {
             let sym = SymbolicCholesky::analyze_with_config(
                 0,
@@ -168,14 +223,7 @@ impl SymbolicLu {
                 matched_count: 0,
             });
         }
-
-        // 1. Optional maximum-cardinality bipartite matching Q_r so Q_r * A has a zero-free
-        //    diagonal whenever A is structurally nonsingular.
-        let (q_row, matched_count) = if config.use_matching {
-            maximum_matching_row_perm(n, row_ptr, col_ind)
-        } else {
-            ((0..n).collect(), n)
-        };
+        validate_permutation(n, &q_row)?;
 
         // Build permuted pattern M = Q_r * A (row i of M is original row q_row[i]).
         let nnz = row_ptr[n] as usize;
@@ -1299,8 +1347,16 @@ struct LuLevelDev {
 pub struct SparseLu<R: Runtime, F: Float> {
     symbolic: SymbolicLu,
     pivot_perturbation: f64,
+    equilibration: EquilibrationMethod,
     pattern_id: Option<u64>,
     factorized: bool,
+
+    // Optional GPU equilibration state (allocated lazily only when equilibration != None).
+    eq_row_scale: Option<DeviceVec<R, F>>,
+    eq_col_scale: Option<DeviceVec<R, F>>,
+    eq_scaled_vals: Option<Handle>,
+    eq_rhs_work: Option<Handle>,
+    eq_rhs_cap: usize,
 
     // Numeric factor & workspace buffers (allocated once).
     l_values: Handle,
@@ -1360,6 +1416,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
     }
 
     /// Perform symbolic analysis on a device [`CsrMatrix`] with full [`SparseLuConfig`] control.
+    ///
+    /// When `config.equilibration` is [`EquilibrationMethod::Mc64`] or
+    /// [`EquilibrationMethod::Mc64Ruiz`], runs Duff–Koster MC64 maximum-product weighted bipartite
+    /// matching on `a` to select the row permutation $Q_r$ before fill-reducing ordering.
     pub fn analyze_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1372,8 +1432,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
                 a.ncols()
             )));
         }
-        let (row_ptr, col_ind) = a.pattern_to_host(client)?;
-        let mut solver = Self::analyze_with_config(client, a.nrows(), &row_ptr, &col_ind, config)?;
+        let mut solver = if matches!(
+            config.equilibration,
+            EquilibrationMethod::Mc64 | EquilibrationMethod::Mc64Ruiz
+        ) {
+            let (row_ptr, col_ind) = a.pattern_to_host(client)?;
+            let mc = mc64_matching_csr(client, a)?;
+            let symbolic = SymbolicLu::analyze_with_row_perm(
+                a.nrows(),
+                &row_ptr,
+                &col_ind,
+                mc.row_perm,
+                mc.matched_count,
+                config,
+            )?;
+            Self::from_symbolic_with_options(
+                client,
+                symbolic,
+                config.pivot_perturbation,
+                config.equilibration,
+            )
+        } else {
+            let (row_ptr, col_ind) = a.pattern_to_host(client)?;
+            Self::analyze_with_config(client, a.nrows(), &row_ptr, &col_ind, config)?
+        };
         solver.pattern_id = Some(a.pattern_id());
         Ok(solver)
     }
@@ -1387,22 +1469,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         config: &SparseLuConfig,
     ) -> Result<Self> {
         let symbolic = SymbolicLu::analyze_with_config(n, row_ptr, col_ind, config)?;
-        Ok(Self::from_symbolic_with_perturbation(
+        Ok(Self::from_symbolic_with_options(
             client,
             symbolic,
             config.pivot_perturbation,
+            config.equilibration,
         ))
     }
 
     /// Upload a precomputed [`SymbolicLu`] plan to the GPU and allocate numeric workspaces.
     pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicLu) -> Self {
-        Self::from_symbolic_with_perturbation(client, symbolic, 0.0)
+        Self::from_symbolic_with_options(client, symbolic, 0.0, EquilibrationMethod::None)
     }
 
-    fn from_symbolic_with_perturbation(
+    fn from_symbolic_with_options(
         client: &ComputeClient<R>,
         symbolic: SymbolicLu,
         pivot_perturbation: f64,
+        equilibration: EquilibrationMethod,
     ) -> Self {
         let n = symbolic.dim();
         let sym = &symbolic.sym;
@@ -1542,8 +1626,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         Self {
             symbolic,
             pivot_perturbation,
+            equilibration,
             pattern_id: None,
             factorized: false,
+            eq_row_scale: None,
+            eq_col_scale: None,
+            eq_scaled_vals: None,
+            eq_rhs_work: None,
+            eq_rhs_cap: 0,
             l_values,
             u_values,
             cb_workspace,
@@ -1830,8 +1920,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             return Ok(LuStatus::from_handle(self.status_buf.clone()));
         }
 
+        // Optional static equilibration (MC64 / Ruiz / Sinkhorn): compute/update scaling factors
+        // and scale A into `eq_scaled_vals` on GPU before scattering into L/U panels.
+        let scatter_vals_handle: Handle = if self.equilibration != EquilibrationMethod::None {
+            let eq = equilibrate_csr(
+                client,
+                a,
+                &EquilibrationConfig {
+                    method: self.equilibration,
+                    symmetric: false,
+                    ..Default::default()
+                },
+            )?;
+            let nnz = a.nnz().max(1);
+            let dst = self
+                .eq_scaled_vals
+                .get_or_insert_with(|| client.empty(nnz * size_of::<F>()))
+                .clone();
+            scale_csr_values_into_handle(client, a, &eq.row_scale, &eq.col_scale, &dst);
+            self.eq_row_scale = Some(eq.row_scale);
+            self.eq_col_scale = Some(eq.col_scale);
+            dst
+        } else {
+            self.eq_row_scale = None;
+            self.eq_col_scale = None;
+            a.values_handle().clone()
+        };
+
         let pivot_eps: F = if self.pivot_perturbation > 0.0 {
-            let vals_vec = DeviceVec::<R, F>::from_handle(a.values_handle().clone(), a.nnz());
+            let vals_vec = DeviceVec::<R, F>::from_handle(scatter_vals_handle.clone(), a.nnz());
             let max_a = inf_norm(client, &vals_vec)?.to_host(client)?;
             let max_a_f64 = num_traits::ToPrimitive::to_f64(&max_a).unwrap_or(1.0);
             num_traits::NumCast::from(self.pivot_perturbation * max_a_f64.max(1.0)).unwrap()
@@ -1879,7 +1996,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             }
         }
 
-        // Scatter A entries into L and U panels (zero atomics).
+        // Scatter A (or equilibrated D_r * A * D_c) entries into L and U panels (zero atomics).
         let n_l = self.symbolic.a_to_l_src.len();
         if n_l > 0 {
             let (cc, cd) = launch_config_1d(n_l);
@@ -1888,7 +2005,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
                     client,
                     cc,
                     cd,
-                    a.values_arg(),
+                    ArrayArg::from_raw_parts(scatter_vals_handle.clone(), a.nnz().max(1)),
                     ArrayArg::from_raw_parts(self.a_to_l_src_dev.clone(), n_l),
                     ArrayArg::from_raw_parts(self.a_to_l_dst_dev.clone(), n_l),
                     ArrayArg::from_raw_parts(self.l_values.clone(), l_len.max(1)),
@@ -1904,7 +2021,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
                     client,
                     cc,
                     cd,
-                    a.values_arg(),
+                    ArrayArg::from_raw_parts(scatter_vals_handle, a.nnz().max(1)),
                     ArrayArg::from_raw_parts(self.a_to_u_src_dev.clone(), n_u),
                     ArrayArg::from_raw_parts(self.a_to_u_dst_dev.clone(), n_u),
                     ArrayArg::from_raw_parts(self.u_values.clone(), u_len.max(1)),
@@ -2111,7 +2228,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             &self.col_perm_dev
         };
 
-        // 1. Permute RHS into contiguous n x nrhs workspace `y_work`.
+        // 1. Optional RHS equilibration scaling + permute into contiguous n x nrhs `y_work`.
+        let (eff_b_handle, eff_ldb) = if let (Some(dr), Some(dc)) =
+            (self.eq_row_scale.as_ref(), self.eq_col_scale.as_ref())
+        {
+            if self.eq_rhs_work.is_none() || self.eq_rhs_cap < y_len {
+                self.eq_rhs_work = Some(client.empty(y_len.max(1) * size_of::<F>()));
+                self.eq_rhs_cap = y_len;
+            }
+            let rhs_buf = self.eq_rhs_work.as_ref().unwrap().clone();
+            let rhs_factors = if is_trans { dc } else { dr };
+            scale_raw_mat_rows(client, rhs_factors, b_handle, ldb, &rhs_buf, n, n, nrhs);
+            (rhs_buf, n)
+        } else {
+            (b_handle.clone(), ldb)
+        };
         {
             let (cc, cd) = launch_config_1d(y_len);
             unsafe {
@@ -2119,11 +2250,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(b_handle.clone(), (ldb * nrhs).max(1)),
+                    ArrayArg::from_raw_parts(eff_b_handle, (eff_ldb * nrhs).max(1)),
                     ArrayArg::from_raw_parts(rhs_perm.clone(), n),
                     ArrayArg::from_raw_parts(self.y_work.clone(), y_len),
                     n as u32,
-                    ldb as u32,
+                    eff_ldb as u32,
                     nrhs as u32,
                 );
             }
@@ -2429,7 +2560,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             }
         }
 
-        // 4. Unpermute solution into X.
+        // 4. Unpermute solution into X and optionally unscale by D_c (or D_r for Trans).
         {
             let (cc, cd) = launch_config_1d(y_len);
             unsafe {
@@ -2445,6 +2576,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
                     nrhs as u32,
                 );
             }
+        }
+        if let (Some(dr), Some(dc)) = (self.eq_row_scale.as_ref(), self.eq_col_scale.as_ref()) {
+            let sol_factors = if is_trans { dr } else { dc };
+            scale_raw_mat_rows(client, sol_factors, x_handle, ldx, x_handle, ldx, n, nrhs);
         }
 
         Ok(())

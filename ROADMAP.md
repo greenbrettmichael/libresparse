@@ -212,19 +212,28 @@ Extends spectral and low-rank decompositions from dense matrices to large-scale 
 
 ---
 
-## Tier 10 — Sparse Robustness, Equilibration & Asynchronous GPU Preconditioners [Planned]
+## Tier 10 — Sparse Robustness, Equilibration & Asynchronous GPU Preconditioners [Implemented]
 
-Hardens sparse direct and preconditioned iterative solvers on ill-conditioned, poorly scaled, and high-frequency refactorization workloads (circuit simulation, CFD, interior-point KKT systems):
+Hardens sparse direct and preconditioned iterative solvers on ill-conditioned, poorly scaled, zero-diagonal, and high-frequency refactorization workloads (circuit simulation, CFD, interior-point KKT systems) across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`):
 
-- **MC64 Weighted Bipartite Matching & Static Equilibration**
-  - Maximum-product diagonal matching with row/column Ruiz / Sinkhorn / MC64 scaling to drastically improve pivot quality and reduce dynamic pivoting overhead in `SparseLu` and `SparseLdlt`.
-- **ParILU / ParIC (Chow–Patel Iterative Incomplete Factorization)**
-  - Asynchronous fixed-point GPU `ILU(0)` / `IC(0)` setup eliminating serial wavefront bottlenecks when preconditioners must be rebuilt every nonlinear iteration.
-- **Fill-Level / Threshold Incomplete Factorizations & Approximate Inverses**
-  - `ILU(k)` / `IC(k)` and dual-threshold `ILUT` for harder indefinite / convection-dominated matrices.
-  - Sparse Approximate Inverse (`SPAI` / `AINV`) replacing triangular `SpTRSV` applies with pure `SpMV` kernels for high GPU scalability.
-- **Bandwidth & Parallel Coloring Orderings**
-  - Reverse Cuthill–McKee (`RCM`) bandwidth reduction and GPU parallel graph multi-coloring (Luby / Jones–Plassmann) supporting colored smoothers and parallel triangular approximations.
+- **Bandwidth & Parallel Coloring Orderings (`src/ordering.rs`, `src/smoothers.rs`)**
+  - `Ordering::Rcm`, `rcm_order`, `rcm_order_csr`, and `csr_bandwidth_and_profile`: George–Liu pseudo-peripheral root finder + Reverse Cuthill–McKee traversal reducing randomly scrambled `2D 256²` bandwidth by **254.4×** (`65,135 → 256`, `127.6×` profile) and `3D 48³` bandwidth by **63.1×** (`110,489 → 1,752`, `32.2×` profile).
+  - `multicolor_order` (`GraphColoring::ordering`), GPU `csr_permute`, and GPU `csr_permute_symmetric` (pure-`u32`, zero atomics), wired across `SymbolicCholesky`, `SparseLdlt`, `SparseLu`, `SparseQr`, and `capi` (`LS_ORDERING_RCM = 4`).
+- **MC64 Weighted Bipartite Matching & GPU Equilibration (`src/equilibration.rs`, `src/sparse_lu.rs`, `src/sparse_ldlt.rs`)**
+  - `mc64_matching` / `mc64_matching_csr` (`Mc64Result`): Duff–Koster `MC64` Option-5 shortest-augmenting-path maximum-product bipartite matching with dual variables ($|e^{u_i} a_{i,\sigma(i)} e^{v_{\sigma(i)}}| = 1$, off-diagonals $\le 1$).
+  - `equilibrate_csr` (`EquilibrationMethod::{None, RuizInf, RuizL2, SinkhornL1, Mc64, Mc64Ruiz}`, `EquilibrationConfig`, `EquilibrationResult`): 100% GPU iterative Ruiz ($\ell_\infty$/$\ell_2$) and Sinkhorn ($\ell_1$) equilibration (`2.86 ms` `f64` / `1.38 ms` `f32` on `2D 512²` / `262K` rows, `1.31M` nnz, 7 iters to `0.0002` imbalance), with symmetric $D_s A D_s$ preservation for SPD/indefinite systems.
+  - Integrated into `SparseLu` (`SparseLuConfig::equilibration`, fusing MC64 row permutation $Q_r$ + GPU scaling in `factorize`/`solve`/`solve_op`/`solve_mat`/`solve_mat_op`) and `SparseLdlt` (`LdltConfig::equilibration`, preserving exact Sylvester `Inertia`): beats `cuDSS 0.7.0` end-to-end by **1.56× (`f64`) / 1.68× (`f32`)** on zero-diagonal ill-scaled `2D 128²` (`10^10` span) and by **1.93× (`f64`) / 2.31× (`f32`)** with **5.2×–11.6× tighter residuals** on ill-scaled indefinite `KKT-96²`.
+- **Chow–Patel Asynchronous Fixed-Point GPU Incomplete Factorizations (`src/par_ilu.rs`)**
+  - `ParIc0Preconditioner<R, F>` and `ParIlu0Preconditioner<R, F>` (`ParIluConfig`, `ParIluApplyMode::{ExactSpTrsv, JacobiIter { sweeps }}`, `nonlinear_residual`): zero-wavefront GPU fixed-point `ParIC(0)` / `ParILU(0)` sweeps with zero-alloc `refactorize`, optional `Ordering` (including `multicolor_order` fused into `LevelPackedTriangular`), and pure-SpMV `JacobiIter` triangular apply.
+  - Achieves **11.0×–13.1× faster `IC(0)` refactorization** (`0.169 ms` `f64` / `0.078 ms` `f32` vs `1.945 / 1.024 ms`) and **8.06×–10.5× faster `ILU(0)` refactorization** (`0.152 ms` `f64` / `0.104 ms` `f32` vs `1.225 / 1.097 ms`) than `cuSPARSE csric02`/`csrilu02` on `2D 256²`; with `JacobiIter(4)` apply, beats `cuSPARSE IC(0)-PCG` solve by **39.1× (`f64`) / 18.7× (`f32`)** (`14.94 / 8.30 ms` vs `583.9 / 155.3 ms`).
+- **Fill-Level & Threshold Incomplete Factorizations (`src/ilu_fill.rs`)**
+  - `IckPreconditioner<R, F>` (`IckConfig`) and `IlukPreconditioner<R, F>` (`IlukConfig`): exact Saad symbolic `IC(k)` / `ILU(k)` fill-level analysis paired with either exact GPU wavefront factorization OR `use_par_factor: true` Chow–Patel async factorization (`0.192 ms` `f64` / `0.136 ms` `f32` `ILU(1)` refactorize — **14.4×–17.1× faster** than exact wavefront `ILU(1)` and **6.38×–8.07× faster** than `cuSPARSE ILU(0)`), zero-alloc `refactorize`, and fused permutation `LevelPackedTriangular` apply.
+  - `IlutPreconditioner<R, F>` (`IlutConfig`): Saad dual-threshold `ILUT(p, τ)` in `f64` with $O(\text{nnz})$ sparse accumulator, optional `Ordering` and `EquilibrationMethod` (fusing MC64 $Q_r$ + symmetric $P$), cutting `2D 256²` convection-diffusion GMRES iterations by **7.1×** (`163 → 23` in `f64`, `80 → 16` in `f32`).
+- **Sparse Approximate Inverse Preconditioners (`src/spai.rs`)**
+  - `SpaiPreconditioner<R, F>` (`SpaiConfig`, `SpaiPattern::{SparsityOfA, PowerOfA(p), Adaptive { max_nnz_per_row, residual_tol }}`): GPU-native Left-SPAI via `CsrTransposePlan` + `CsrSpgemmPlan` ($H = A A^T$) + warp-parallel SMEM batched Cholesky (`s ≤ 36`, automatic `f64` Householder QR fallback for hub rows), zero-alloc GPU `refactorize`, and single-`csr_spmv` `apply` / single-`csr_spmm` `apply_mat` (`12–13 µs` per apply on `2D 256²`, beating `cuSPARSE IC(0)-PCG` by **44.1× `f64` / 27.1× `f32`** and `cuSPARSE ILU(0)-GMRES` by **8.53× `f64` / 4.51× `f32`**).
+  - `AinvPreconditioner<R, F>` (`AinvConfig`): Benzi–Cullum–Tůma breakdown-free stabilized SPD `SAINV` ($M = Z D^{-1} Z^T$, $d_j = z_j^T A z_j > 0$, works in `PCG` and block `LOBPCG`) and nonsymmetric `AINV` ($M = Z D^{-1} W^T$) applying in 2 `csr_spmv` / `csr_spmm` launches (`29.3×–29.6×` faster SPD `PCG` and `11.0×–11.7×` faster nonsymmetric `GMRES` than `cuSPARSE` on `2D 256²`).
+- **Verification & Scaled Benchmarks (`tests/tier10.rs`, `benches/tier10.rs`, `benches/tier10_cuda_baseline.cpp`)**
+  - Full 3-backend integration test coverage (25/25 passing across CUDA `f32`/`f64`, WGPU-SPIRV `f32`/`f64`, and WGPU-WGSL `f32`), plus scaled head-to-head benchmarks against native CUDA 12.8 (`cuSPARSE csric02`/`csrilu02` + `SpSV` and `cuDSS 0.7.0`).
 
 ---
 

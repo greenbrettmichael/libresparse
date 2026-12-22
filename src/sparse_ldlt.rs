@@ -25,6 +25,10 @@ use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv_submatrix;
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Transpose, Uplo};
+use crate::equilibration::{
+    EquilibrationConfig, EquilibrationMethod, equilibrate_csr, scale_csr_values_into_handle,
+    scale_vec_with_device_factors,
+};
 use crate::error::{LibreSparseError, Result};
 use crate::ordering::Ordering;
 use crate::stream::StreamPool;
@@ -83,6 +87,10 @@ pub struct LdltConfig {
     pub static_reg: f64,
     /// Supernode amalgamation parameters for symbolic analysis.
     pub supernode: SupernodeConfig,
+    /// Optional symmetric equilibration ($D_s A D_s$) applied before factorization and undone
+    /// automatically during solve (default: [`EquilibrationMethod::None`]). Preserves symmetry
+    /// and exact Sylvester [`Inertia`].
+    pub equilibration: EquilibrationMethod,
 }
 
 impl Default for LdltConfig {
@@ -92,6 +100,7 @@ impl Default for LdltConfig {
             zero_pivot_tol: 1e-13,
             static_reg: 0.0,
             supernode: SupernodeConfig::default(),
+            equilibration: EquilibrationMethod::None,
         }
     }
 }
@@ -3642,6 +3651,8 @@ pub struct SparseLdlt<R: Runtime, F: Float + CubeElement> {
     status: LdltInertiaStatus<R>,
     last_inertia: Inertia,
     factorized: bool,
+    eq_scale: Option<DeviceVec<R, F>>,
+    eq_scaled_vals: Option<Handle>,
     _marker: PhantomData<(R, F)>,
 }
 
@@ -4099,6 +4110,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             status,
             last_inertia: Inertia::default(),
             factorized: false,
+            eq_scale: None,
+            eq_scaled_vals: None,
             _marker: PhantomData,
         }
     }
@@ -4202,6 +4215,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 );
             }
         }
+        let scatter_vals: Handle = if self.config.equilibration != EquilibrationMethod::None {
+            let eq = equilibrate_csr(
+                client,
+                a,
+                &EquilibrationConfig {
+                    method: self.config.equilibration,
+                    symmetric: true,
+                    ..Default::default()
+                },
+            )?;
+            let nnz = a.nnz().max(1);
+            let dst = self
+                .eq_scaled_vals
+                .get_or_insert_with(|| client.empty(nnz * size_of::<F>()))
+                .clone();
+            scale_csr_values_into_handle(client, a, &eq.row_scale, &eq.row_scale, &dst);
+            self.eq_scale = Some(eq.row_scale);
+            dst
+        } else {
+            self.eq_scale = None;
+            a.values_handle().clone()
+        };
+
         if self.a_to_l_count > 0 {
             let (cc, cd) = launch_config_1d(self.a_to_l_count);
             unsafe {
@@ -4209,7 +4245,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(a.values_handle().clone(), a.nnz().max(1)),
+                    ArrayArg::from_raw_parts(scatter_vals, a.nnz().max(1)),
                     ArrayArg::from_raw_parts(self.a_to_l_src.clone(), self.a_to_l_count),
                     ArrayArg::from_raw_parts(self.a_to_l_dst.clone(), self.a_to_l_count),
                     l_buf.as_arg(),
@@ -4761,13 +4797,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         let z_raw = RawBuf::new(&self.z_buf, n);
         let w_raw = RawBuf::new(&self.w_buf, n);
 
-        // 1. Permute y_work <- P * b.
+        // 1. Optional symmetric equilibration D_s * b, then permute y_work <- P * (D_s * b).
+        let rhs_handle = if let Some(ref ds) = self.eq_scale {
+            let mut z_vec = DeviceVec::<R, F>::from_handle(self.z_buf.clone(), n);
+            scale_vec_with_device_factors(client, ds, b, &mut z_vec)?;
+            self.z_buf.clone()
+        } else {
+            b.handle().clone()
+        };
         unsafe {
             permute_vec_kernel::launch_unchecked::<F, R>(
                 client,
                 cc_n.clone(),
                 cd_n,
-                b.as_array_arg(),
+                ArrayArg::from_raw_parts(rhs_handle, n),
                 ArrayArg::from_raw_parts(self.perm_dev.clone(), n),
                 ArrayArg::from_raw_parts(self.y_work.clone(), n),
                 n as u32,
@@ -4987,6 +5030,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 x.as_array_arg(),
                 n as u32,
             );
+        }
+        if let Some(ref ds) = self.eq_scale {
+            let x_ro = DeviceVec::<R, F>::from_handle(x.handle().clone(), n);
+            scale_vec_with_device_factors(client, ds, &x_ro, x)?;
         }
 
         Ok(())

@@ -70,3 +70,7 @@ harness = false
 [[bench]]
 name = "tier9"
 harness = false
+
+[[bench]]
+name = "tier10"
+harness = false

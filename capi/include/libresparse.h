@@ -121,6 +121,7 @@ typedef int32_t ls_ordering_t;
 #define LS_ORDERING_NATURAL            ((ls_ordering_t)1)
 #define LS_ORDERING_NESTED_DISSECTION  ((ls_ordering_t)2)
 #define LS_ORDERING_COLAMD             ((ls_ordering_t)3)
+#define LS_ORDERING_RCM                ((ls_ordering_t)4)
 
 typedef int32_t ls_eig_job_t;
 #define LS_EIG_VALUES_ONLY         ((ls_eig_job_t)0)

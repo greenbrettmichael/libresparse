@@ -56,6 +56,7 @@ pub const LS_ORDERING_AMD: LsOrdering = 0;
 pub const LS_ORDERING_NATURAL: LsOrdering = 1;
 pub const LS_ORDERING_NESTED_DISSECTION: LsOrdering = 2;
 pub const LS_ORDERING_COLAMD: LsOrdering = 3;
+pub const LS_ORDERING_RCM: LsOrdering = 4;
 
 pub type LsEigJob = i32;
 pub const LS_EIG_VALUES_ONLY: LsEigJob = 0;
@@ -108,6 +109,7 @@ pub fn parse_ordering(v: LsOrdering) -> FfiResult<Ordering> {
         LS_ORDERING_NATURAL => Ok(Ordering::Natural),
         LS_ORDERING_NESTED_DISSECTION => Ok(Ordering::NestedDissection),
         LS_ORDERING_COLAMD => Ok(Ordering::Colamd),
+        LS_ORDERING_RCM => Ok(Ordering::Rcm),
         _ => Err(FfiError::invalid(format!("invalid ls_ordering_t value: {v}"))),
     }
 }
@@ -384,6 +386,7 @@ pub extern "C" fn ls_sparse_lu_config_default() -> LsSparseLuConfig {
         Ordering::Natural => LS_ORDERING_NATURAL,
         Ordering::NestedDissection => LS_ORDERING_NESTED_DISSECTION,
         Ordering::Colamd => LS_ORDERING_COLAMD,
+        Ordering::Rcm => LS_ORDERING_RCM,
         _ => LS_ORDERING_COLAMD,
     };
     LsSparseLuConfig {
