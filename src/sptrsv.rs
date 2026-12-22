@@ -23,7 +23,7 @@ use crate::types::{
 const FUSED_LEVEL_MAX_WIDTH: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
-enum WavefrontGroup {
+pub(crate) enum WavefrontGroup {
     Fused {
         lvl_start: usize,
         lvl_end: usize,
@@ -37,14 +37,14 @@ enum WavefrontGroup {
 
 /// Precomputed DAG wavefront schedule for GPU CSR sparse triangular solve.
 pub struct CsrTriangularAnalysis<R: Runtime> {
-    n: usize,
-    uplo: Uplo,
-    sorted: bool,
-    num_levels: usize,
-    expected_pattern_id: Option<u64>,
-    level_rows: Handle,
-    level_offsets_dev: Handle,
-    groups: Vec<WavefrontGroup>,
+    pub(crate) n: usize,
+    pub(crate) uplo: Uplo,
+    pub(crate) sorted: bool,
+    pub(crate) num_levels: usize,
+    pub(crate) expected_pattern_id: Option<u64>,
+    pub(crate) level_rows: Handle,
+    pub(crate) level_offsets_dev: Handle,
+    pub(crate) groups: Vec<WavefrontGroup>,
     _marker: PhantomData<R>,
 }
 

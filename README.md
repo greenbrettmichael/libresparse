@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tiers 1–11 Complete
+## Current Status: Tiers 1–12 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Ergonomic context & device containers**: `GpuContext<R>` (`Backend`, `Scalar`, `prelude::*`, `sync`, `flush`, `memory_cleanup`, `csr_from_host_usize`), `DeviceVec<R, T>` (`write_slice`), `DeviceScalar<R, F>` (`write_value`), and validated 0-based `CsrMatrix<R, F>` (`from_host_usize`, GPU `sort_indices`).
@@ -78,7 +78,12 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Low-Rank Cholesky & QR Updates/Downdates**: Fused register-resident GPU rank-1 / rank-$k$ Cholesky updates and hyperbolic downdates (`cholupdate`, `cholupdate_rank_k`, `Uplo::{Lower, Upper}`, **2.90× faster than full `potrf`** at `n = 2048` `f64`), plus GPU Givens QR updates (`qrupdate_rank1`, `qr_insert_col`, `qr_delete_col`, `qr_append_row`, `qr_delete_row`, **8.67× faster rank-1 update** and **33.2× faster column insert** than full `geqrf` at `n = 2048` `f64`).
 - **Variable-Size Batched BLAS/LAPACK & Strided-Batched Spectral Solvers**: Heterogeneous `VariableBatchedMatrix` with cached zero-upload tile/tier schedules (`gemm`/`trsm`/`potrf`/`potrs`/`getrf`/`getrs`/`geqrf`/`ormqr`/`qr_solve_vbatched`, beating CUDA 12.8 on **all 10/10 tested `1,000 × 4..64` benchmarks**: **2.15× `gemm` / 1.52× `trsm` / 1.44× `potrf` / 2.81× `getrf` / 4.19× `geqrf` `f64`** and **1.76× `gemm` / 1.20× `trsm` / 1.91× `potrf` / 1.20× `getrf` / 2.97× `geqrf` `f32`**), plus 2D-CTA Brent–Luk SMEM Jacobi `syevd_strided_batched` and `gesvd_strided_batched` beating `cuSOLVER gesvdjBatched` on **7/8 tested `(3×3..32×32)` configs by 1.12×–233×** and `cuSOLVER syevjBatched` by **1.40×–19.4×** on `3×3` and `8×8`.
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all eleven implemented tiers and planned future tiers.
+### Tier 12 — Complex Arithmetic (`Complex<f32>` / `Complex<f64>`)
+- **Split-SoA Complex Containers, BLAS L1–L3 & Sparse Algebra**: `Complex<F>`, `ComplexOp`, `ComplexSymmetry`, `ComplexDeviceVec`, `ComplexDenseMatrix`, `ComplexCsrMatrix`, `ComplexLinearOperator`, `ComplexPreconditioner`, `ComplexDirectSolver`, BLAS L1–L3 (`zdotc`, `zdotu`, `znrm2`, `zscal`, `zdscal`, `zaxpy`, `zaxpby`, `zconj`, `ziamax`, fused `zgemv`, `ztrsv`, 3M Gauss `zgemm`, `zherk`, `zsyrk`, recursive SMEM `ztrsm`), and sparse algebra (`zcsr_spmv`, `zcsr_spmv_op`, `zcsr_spmm`, SMEM ring-buffer `zcsr_sptrsv`) — beating native CUDA 12.8 across **all 7 `f64` benchmarks**: `zgemm 2048²` (**1.42×**, `915.0 GF/s`; **1.43×** on SPIR-V; `23.05 TF/s` CUDA / `23.60 TF/s` SPIR-V / `19.01 TF/s` WGSL in `f32`), `zherk` (**1.23× / 1.13×**), `ztrsm 1024²` (**1.07×**, `551.3 GF/s`), `zcsr_spmv` (**1.38×**, `414.3 GB/s`), and `zcsr_spmm` (**2.65×** CUDA / **2.00×** SPIR-V).
+- **Complex Dense Direct & Spectral Solvers**: Two-level macro-blocked zero-sync `zpotrf`/`zpotrs`/`ComplexDenseCholesky` and `zgetrf`/`zgetrs`/`zlu_solve`/`ComplexDenseLu`, 8-warp compact-WY `zgeqrf`/`zunmqr`/`zqr_solve`/`ComplexDenseQr`, Hermitian eigensolver `zheevd`, generalized Hermitian-definite `zhegvd`, and complex thin/full SVD `zgesvd` (**1.36× faster in `f64` and 1.02× faster in `f32` than `cuSOLVER Zgesvd`** at `n = 512`; **1.34× faster even on Vulkan SPIR-V**).
+- **Complex Sparse Direct & Complex Krylov Solvers**: Level-batched SMEM `ComplexSparseCholesky` ($L L^H$), `ComplexSparseLdlt` in both `Hermitian` ($L D L^H$ with real `Inertia`) and `Symmetric` ($L D L^T$ for Helmholtz/EM) modes, level-batched SMEM `ComplexSparseLu` (`NoTrans`/`Trans`/`ConjTrans`) and `ComplexSparseQr` (square & overdetermined), GPU preconditioners (`ComplexIdentity`, `ComplexJacobi`, SMEM ring-buffer `ComplexIc0`/`ComplexIlu0`), and complex Krylov solvers (zero-sync GPU-resident `zpcg_solve` & `zcocg_solve`, BLAS-2 CGS2 `zgmres_solve`, `zbicgstab_solve`, `zminres_solve`, and `zcsym_solve`).
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all twelve implemented tiers and planned future tiers.
 
 ## Feature Flags
 
@@ -362,6 +367,21 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `syevd` / `gesvd` batched `10K×3×3` (`f64`) | 1.320 / 20.468 ms (`syevj`/`gesvdj`) | **0.068 / 0.088 ms** | **0.144 / 0.166 ms** | **19.4× / 232.6×** |
 | `syevd` / `gesvd` batched `4K×8×8` (`f64` / `f32`) | 2.33 / 18.04 (`f64`), 0.17 / 2.62 (`f32`) | **1.17 / 1.62** (`f64`), **0.12 / 0.14** (`f32`) | **2.08 / 2.42** (`f64`), 0.18 / **0.22** (`f32`) | **1.98× / 11.1×** (`f64`), **1.40× / 18.2×** (`f32`) |
 | `gesvd` batched `1K×16×16` (`f64` / `f32`) | 11.28 / 1.00 ms (`gesvdj`) | **6.71 / 0.39 ms** | **6.96 / 0.47 ms** (`WGSL: 0.34 ms`) | **1.68× / 2.56×** (`WGSL: 2.98×`) |
+
+### Tier 12 (Complex BLAS-3, Sparse Algebra, Spectral, Sparse Direct & Krylov vs CUDA 12.8)
+
+| Workload | Native cuBLAS / cuSPARSE / cuSOLVER | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `zgemm` `2048×2048` (`f64`) | 106.87 ms (643.0 GF/s) | **75.11 ms (915.0 GF/s)** | **74.78 ms (919.0 GF/s)** | **1.42×** (SPIR-V **1.43×**) |
+| `cgemm` `1024²` / `2048²` (`f32`) | 0.35 / 2.74 ms (`25.08 TF/s`) | **0.37 / 3.30 ms** (`23.05 / 20.85 TF/s`) | 0.66 / **2.91 ms** (`23.60 TF/s`, `WGSL: 19.01 TF/s`) | **0.94×** / 0.83× (SPIR-V **0.94×**) |
+| `zherk` `1024²` / `2048²` (`f64`) | 10.58 / 55.94 ms | **8.61 / 49.62 ms** (`692.5 GF/s`) | **9.78 / 50.28 ms** (`683.4 GF/s`) | **1.23× / 1.13×** |
+| `ztrsm` `1024×1024` (`f64`) | 8.35 ms (514.5 GF/s) | **7.79 ms (551.3 GF/s)** | 8.76 ms (490.6 GF/s) | **1.07×** |
+| `zcsr_spmv` `256²` (`f64` / `f32`) | 0.029 / 0.015 ms | **0.021 / 0.015 ms** (`414.3 / 360.6 GB/s`) | 0.068 / 0.059 ms (`WGSL: 0.062 ms`) | **1.38× / 1.00×** |
+| `zcsr_spmm` `256² × 16` (`f64`) | 0.344 ms | **0.130 ms** | **0.172 ms** | **2.65×** (SPIR-V **2.00×**) |
+| `zgesvd` `512×512` (`f64` / `f32`) | 121.96 / 39.51 ms (`Zgesvd`/`Cgesvd`) | **89.53 / 38.80 ms** | **91.16** / 57.27 ms (`WGSL: 59.83 ms`) | **1.36× / 1.02×** (SPIR-V **1.34×**) |
+| `ComplexSparseCholesky` / `Lu` (`100²`, `f64`/`f32`) | — | **8.07/3.57** & **13.94/6.58 ms** (fac) | 9.96/4.23 & 14.74/6.39 ms (`WGSL: 4.39 / 7.24 ms`) | — |
+| `zpcg`+Jacobi / `zbicgstab`+ILU0 (`100²`, `f64`/`f32`) | — | **1.71/1.03** & **3.21/1.48 ms** | 4.51/2.85 & 5.19/2.67 ms (`WGSL: 2.58 / 2.70 ms`) | — |
+| `zcocg`+Jacobi / `zcsym` (`64²` Helmholtz, `f64`/`f32`) | — | **3.88/2.65** & **16.27/10.01 ms** | 8.77/6.52 & 52.51/33.66 ms (`WGSL: 6.47 / 34.16 ms`) | — |
 
 ## C / C++ Bindings (`libresparse-capi`)
 

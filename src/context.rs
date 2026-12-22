@@ -4,6 +4,7 @@ use core::ops::Deref;
 
 use cubecl::prelude::*;
 
+use crate::complex::{Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec};
 use crate::dense::DenseMatrix;
 use crate::descriptors::Uplo;
 use crate::error::{LibreSparseError, Result};
@@ -165,6 +166,55 @@ impl<R: Runtime> GpuContext<R> {
         values: &[F],
     ) -> Result<CsrMatrix<R, F>> {
         coo_to_csr(&self.client, nrows, ncols, rows, cols, values)
+    }
+
+    /// Upload a host slice of [`Complex<F>`] into a [`ComplexDeviceVec<R, F>`].
+    #[inline]
+    pub fn complex_vec_from_slice<F: Scalar>(
+        &self,
+        data: &[Complex<F>],
+    ) -> ComplexDeviceVec<R, F> {
+        ComplexDeviceVec::from_slice(&self.client, data)
+    }
+
+    /// Allocate a zero-initialized [`ComplexDeviceVec<R, F>`] of length `len`.
+    #[inline]
+    pub fn complex_zeros<F: Scalar>(&self, len: usize) -> ComplexDeviceVec<R, F> {
+        ComplexDeviceVec::zeros(&self.client, len)
+    }
+
+    /// Upload a column-major host slice of [`Complex<F>`] into a [`ComplexDenseMatrix<R, F>`].
+    #[inline]
+    pub fn complex_dense_from_col_major<F: Scalar>(
+        &self,
+        nrows: usize,
+        ncols: usize,
+        data: &[Complex<F>],
+    ) -> Result<ComplexDenseMatrix<R, F>> {
+        ComplexDenseMatrix::from_col_major(&self.client, nrows, ncols, data)
+    }
+
+    /// Allocate a zero-initialized [`ComplexDenseMatrix<R, F>`].
+    #[inline]
+    pub fn complex_dense_zeros<F: Scalar>(
+        &self,
+        nrows: usize,
+        ncols: usize,
+    ) -> ComplexDenseMatrix<R, F> {
+        ComplexDenseMatrix::zeros(&self.client, nrows, ncols)
+    }
+
+    /// Validate and upload a host 0-based complex CSR matrix into a [`ComplexCsrMatrix<R, F>`].
+    #[inline]
+    pub fn complex_csr_from_host<F: Scalar>(
+        &self,
+        nrows: usize,
+        ncols: usize,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        values: &[Complex<F>],
+    ) -> Result<ComplexCsrMatrix<R, F>> {
+        ComplexCsrMatrix::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
     /// Block the host thread until all previously submitted GPU work on this context has completed.

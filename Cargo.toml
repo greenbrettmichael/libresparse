@@ -83,3 +83,7 @@ harness = false
 name = "scale_tier7_11"
 harness = false
 
+[[bench]]
+name = "tier12"
+harness = false
+

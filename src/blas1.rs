@@ -1103,7 +1103,7 @@ pub(crate) fn finish_reduce_sum<R: Runtime, F: Float + CubeElement>(
 
 /// Complete two parallel multi-stage sum reductions from `scratch.buf_a` and `scratch.rr_buf_a`
 /// in fused dual-reduction launches.
-fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
+pub(crate) fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     mut cur_n: usize,
     out_a: &mut DeviceScalar<R, F>,

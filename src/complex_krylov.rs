@@ -1,0 +1,2643 @@
+//! Complex preconditioners and Krylov iterative linear solvers:
+//! - Preconditioners: [`ComplexIdentityPreconditioner`], [`ComplexJacobiPreconditioner`],
+//!   [`ComplexIc0Preconditioner`] (Hermitian $L L^H$), [`ComplexIlu0Preconditioner`] ($L U$)
+//! - Hermitian Positive Definite: [`ComplexPcgSolver`] / [`zpcg_solve`]
+//! - General Non-Hermitian: [`ComplexGmresSolver`] / [`zgmres_solve`],
+//!   [`ComplexBiCgStabSolver`] / [`zbicgstab_solve`]
+//! - Hermitian Indefinite: [`ComplexMinresSolver`] / [`zminres_solve`]
+//! - Complex-Symmetric ($A = A^T \ne A^H$, Helmholtz/EM/RF): [`ComplexCocgSolver`] /
+//!   [`zcocg_solve`], [`ComplexCsymSolver`] / [`zcsym_solve`]
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+
+use crate::complex::{
+    Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, ComplexDotScratch,
+    ComplexLevelPackedTriangular, ComplexLinearOperator, ComplexOp, ComplexPreconditioner, zaxpby,
+    zaxpy, zconj, zdot_into_with_scratch, zdot_with_scratch, zdscal, zgemv_submatrix,
+    znrm2_sq_into_with_scratch, znrm2_with_scratch,
+};
+use crate::descriptors::{Diag, Uplo};
+use crate::error::{LibreSparseError, Result};
+use crate::krylov::GmresConfig;
+use crate::pcg::{IterativeConfig, SolveReport};
+use crate::spectral_common::f64_to_scalar;
+use crate::types::{DeviceScalar, launch_config_1d};
+
+// ============================================================================
+// Fused Complex Krylov Helper Kernels (WGSL-portable, zero aliasing)
+// ============================================================================
+
+#[cube(launch_unchecked)]
+fn zero_u32_flag_kernel(flag: &mut Array<u32>) {
+    if ABSOLUTE_POS == 0 {
+        flag[0] = 0u32;
+    }
+}
+
+#[cube]
+fn zdiv_re<F: Float>(ar: F, ai: F, br: F, bi: F) -> F {
+    let ab = F::abs(br);
+    let bb = F::abs(bi);
+    if ab >= bb {
+        let r = bi / br;
+        let d = br + bi * r;
+        (ar + ai * r) / d
+    } else {
+        let r = br / bi;
+        let d = bi + br * r;
+        (ar * r + ai) / d
+    }
+}
+
+#[cube]
+fn zdiv_im<F: Float>(ar: F, ai: F, br: F, bi: F) -> F {
+    let ab = F::abs(br);
+    let bb = F::abs(bi);
+    if ab >= bb {
+        let r = bi / br;
+        let d = br + bi * r;
+        (ai - ar * r) / d
+    } else {
+        let r = br / bi;
+        let d = bi + br * r;
+        (ai * r - ar) / d
+    }
+}
+
+/// Fused zero-sync Complex PCG step: `alpha = rho / pq`, `x += alpha * p`, `r -= alpha * q`.
+/// Sets `breakdown_flag[0] = 1` and `alpha = 0` if `pq <= 0` or non-finite.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zpcg_update_x_r_kernel<F: Float>(
+    rho_re: &Array<F>,
+    pq_re: &Array<F>,
+    breakdown_flag: &mut Array<u32>,
+    p_re: &Array<F>,
+    p_im: &Array<F>,
+    q_re: &Array<F>,
+    q_im: &Array<F>,
+    x_re: &mut Array<F>,
+    x_im: &mut Array<F>,
+    r_re: &mut Array<F>,
+    r_im: &mut Array<F>,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let pq = pq_re[0];
+        let rho = rho_re[0];
+        let zero = F::new(0.0);
+        let alpha = if pq > zero && rho > zero {
+            rho / pq
+        } else {
+            if i == 0 {
+                breakdown_flag[0] = 1u32;
+            }
+            zero
+        };
+        x_re[i] = x_re[i] + alpha * p_re[i];
+        x_im[i] = x_im[i] + alpha * p_im[i];
+        r_re[i] = r_re[i] - alpha * q_re[i];
+        r_im[i] = r_im[i] - alpha * q_im[i];
+    }
+}
+
+/// Fused zero-sync Complex PCG direction update: `beta = rho_new / rho`, `p = z + beta * p`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zpcg_update_p_kernel<F: Float>(
+    rho_new_re: &Array<F>,
+    rho_re: &Array<F>,
+    breakdown_flag: &mut Array<u32>,
+    z_re: &Array<F>,
+    z_im: &Array<F>,
+    p_re: &mut Array<F>,
+    p_im: &mut Array<F>,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let rn = rho_new_re[0];
+        let ro = rho_re[0];
+        let zero = F::new(0.0);
+        let beta = if rn > zero && ro > zero {
+            rn / ro
+        } else {
+            if i == 0 {
+                breakdown_flag[0] = 2u32;
+            }
+            zero
+        };
+        p_re[i] = z_re[i] + beta * p_re[i];
+        p_im[i] = z_im[i] + beta * p_im[i];
+    }
+}
+
+/// Fused zero-sync COCG step: complex `alpha = rho / pq`, `x += alpha * p`, `r -= alpha * q`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zcocg_update_x_r_kernel<F: Float>(
+    rho_re: &Array<F>,
+    rho_im: &Array<F>,
+    pq_re: &Array<F>,
+    pq_im: &Array<F>,
+    breakdown_flag: &mut Array<u32>,
+    p_re: &Array<F>,
+    p_im: &Array<F>,
+    q_re: &Array<F>,
+    q_im: &Array<F>,
+    x_re: &mut Array<F>,
+    x_im: &mut Array<F>,
+    r_re: &mut Array<F>,
+    r_im: &mut Array<F>,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let rr = rho_re[0];
+        let ri = rho_im[0];
+        let pr = pq_re[0];
+        let pi = pq_im[0];
+        let zero = F::new(0.0);
+        let mut ar = zero;
+        let mut ai = zero;
+        if pr != zero || pi != zero {
+            ar = zdiv_re::<F>(rr, ri, pr, pi);
+            ai = zdiv_im::<F>(rr, ri, pr, pi);
+        } else if i == 0 {
+            breakdown_flag[0] = 1u32;
+        }
+        let px_r = p_re[i];
+        let px_i = p_im[i];
+        let qx_r = q_re[i];
+        let qx_i = q_im[i];
+        x_re[i] = x_re[i] + (ar * px_r - ai * px_i);
+        x_im[i] = x_im[i] + (ar * px_i + ai * px_r);
+        r_re[i] = r_re[i] - (ar * qx_r - ai * qx_i);
+        r_im[i] = r_im[i] - (ar * qx_i + ai * qx_r);
+    }
+}
+
+/// Fused zero-sync COCG direction update: complex `beta = rho_new / rho`, `p = z + beta * p`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zcocg_update_p_kernel<F: Float>(
+    rho_new_re: &Array<F>,
+    rho_new_im: &Array<F>,
+    rho_re: &Array<F>,
+    rho_im: &Array<F>,
+    breakdown_flag: &mut Array<u32>,
+    z_re: &Array<F>,
+    z_im: &Array<F>,
+    p_re: &mut Array<F>,
+    p_im: &mut Array<F>,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let nr = rho_new_re[0];
+        let ni = rho_new_im[0];
+        let or = rho_re[0];
+        let oi = rho_im[0];
+        let zero = F::new(0.0);
+        let mut br = zero;
+        let mut bi = zero;
+        if (or != zero || oi != zero) && (nr != zero || ni != zero) {
+            br = zdiv_re::<F>(nr, ni, or, oi);
+            bi = zdiv_im::<F>(nr, ni, or, oi);
+        } else if i == 0 {
+            breakdown_flag[0] = 2u32;
+        }
+        let px_r = p_re[i];
+        let px_i = p_im[i];
+        p_re[i] = z_re[i] + (br * px_r - bi * px_i);
+        p_im[i] = z_im[i] + (br * px_i + bi * px_r);
+    }
+}
+
+/// Fused scale-and-dual-copy for GMRES Arnoldi normalization:
+/// `dst_vec[i] = scale * src[i]` AND `dst_mat[col_off + i] = scale * src[i]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zcopy_scale_vec_and_col_kernel<F: Float + CubeElement>(
+    src_re: &Array<F>,
+    src_im: &Array<F>,
+    dst_vec_re: &mut Array<F>,
+    dst_vec_im: &mut Array<F>,
+    dst_mat_re: &mut Array<F>,
+    dst_mat_im: &mut Array<F>,
+    scale: F,
+    col_off_u32: u32,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let vr = src_re[i] * scale;
+        let vi = src_im[i] * scale;
+        dst_vec_re[i] = vr;
+        dst_vec_im[i] = vi;
+        let dst = col_off_u32 as usize + i;
+        dst_mat_re[dst] = vr;
+        dst_mat_im[dst] = vi;
+    }
+}
+
+/// Fused BiCGSTAB `p = r + beta * (p - omega * v)`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zbicgstab_update_p_kernel<F: Float + CubeElement>(
+    r_re: &Array<F>,
+    r_im: &Array<F>,
+    v_re: &Array<F>,
+    v_im: &Array<F>,
+    p_re: &mut Array<F>,
+    p_im: &mut Array<F>,
+    beta_re: F,
+    beta_im: F,
+    omega_re: F,
+    omega_im: F,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let vr = v_re[i];
+        let vi = v_im[i];
+        let tr = p_re[i] - (omega_re * vr - omega_im * vi);
+        let ti = p_im[i] - (omega_re * vi + omega_im * vr);
+        p_re[i] = r_re[i] + (beta_re * tr - beta_im * ti);
+        p_im[i] = r_im[i] + (beta_re * ti + beta_im * tr);
+    }
+}
+
+/// Fused BiCGSTAB `s = r - alpha * v`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zbicgstab_form_s_kernel<F: Float + CubeElement>(
+    r_re: &Array<F>,
+    r_im: &Array<F>,
+    v_re: &Array<F>,
+    v_im: &Array<F>,
+    s_re: &mut Array<F>,
+    s_im: &mut Array<F>,
+    alpha_re: F,
+    alpha_im: F,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let vr = v_re[i];
+        let vi = v_im[i];
+        s_re[i] = r_re[i] - (alpha_re * vr - alpha_im * vi);
+        s_im[i] = r_im[i] - (alpha_re * vi + alpha_im * vr);
+    }
+}
+
+/// Fused BiCGSTAB `x += alpha * p_hat + omega * s_hat` and `r = s - omega * t`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zbicgstab_update_x_r_kernel<F: Float + CubeElement>(
+    p_hat_re: &Array<F>,
+    p_hat_im: &Array<F>,
+    s_hat_re: &Array<F>,
+    s_hat_im: &Array<F>,
+    s_re: &Array<F>,
+    s_im: &Array<F>,
+    t_re: &Array<F>,
+    t_im: &Array<F>,
+    x_re: &mut Array<F>,
+    x_im: &mut Array<F>,
+    r_re: &mut Array<F>,
+    r_im: &mut Array<F>,
+    alpha_re: F,
+    alpha_im: F,
+    omega_re: F,
+    omega_im: F,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let phr = p_hat_re[i];
+        let phi = p_hat_im[i];
+        let shr = s_hat_re[i];
+        let shi = s_hat_im[i];
+        x_re[i] =
+            x_re[i] + (alpha_re * phr - alpha_im * phi) + (omega_re * shr - omega_im * shi);
+        x_im[i] =
+            x_im[i] + (alpha_re * phi + alpha_im * phr) + (omega_re * shi + omega_im * shr);
+        let tr = t_re[i];
+        let ti = t_im[i];
+        r_re[i] = s_re[i] - (omega_re * tr - omega_im * ti);
+        r_im[i] = s_im[i] - (omega_re * ti + omega_im * tr);
+    }
+}
+
+/// Fused MINRES direction & solution update (real scalars):
+/// `w_curr = (z_curr - delta2 * w_prev - eps * w_prev2) * inv_gamma2`, `x += phi * w_curr`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zminres_update_w_x_kernel<F: Float + CubeElement>(
+    z_re: &Array<F>,
+    z_im: &Array<F>,
+    wp_re: &Array<F>,
+    wp_im: &Array<F>,
+    wp2_re: &Array<F>,
+    wp2_im: &Array<F>,
+    wc_re: &mut Array<F>,
+    wc_im: &mut Array<F>,
+    x_re: &mut Array<F>,
+    x_im: &mut Array<F>,
+    delta2: F,
+    eps: F,
+    inv_gamma2: F,
+    phi: F,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let wr = (z_re[i] - delta2 * wp_re[i] - eps * wp2_re[i]) * inv_gamma2;
+        let wi = (z_im[i] - delta2 * wp_im[i] - eps * wp2_im[i]) * inv_gamma2;
+        wc_re[i] = wr;
+        wc_im[i] = wi;
+        x_re[i] = x_re[i] + phi * wr;
+        x_im[i] = x_im[i] + phi * wi;
+    }
+}
+
+/// Fused CSYM direction & solution update (complex scalars):
+/// `d_curr = (q_conj - delta2 * d_prev - eps * d_prev2) * inv_gamma2`, `x += phi * d_curr`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zcsym_update_d_x_kernel<F: Float + CubeElement>(
+    qc_re: &Array<F>,
+    qc_im: &Array<F>,
+    dp_re: &Array<F>,
+    dp_im: &Array<F>,
+    dp2_re: &Array<F>,
+    dp2_im: &Array<F>,
+    dc_re: &mut Array<F>,
+    dc_im: &mut Array<F>,
+    x_re: &mut Array<F>,
+    x_im: &mut Array<F>,
+    d2_re: F,
+    d2_im: F,
+    eps_re: F,
+    eps_im: F,
+    ig_re: F,
+    ig_im: F,
+    phi_re: F,
+    phi_im: F,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let dpr = dp_re[i];
+        let dpi = dp_im[i];
+        let dp2r = dp2_re[i];
+        let dp2i = dp2_im[i];
+        let tr = qc_re[i] - (d2_re * dpr - d2_im * dpi) - (eps_re * dp2r - eps_im * dp2i);
+        let ti = qc_im[i] - (d2_re * dpi + d2_im * dpr) - (eps_re * dp2i + eps_im * dp2r);
+        let dr = ig_re * tr - ig_im * ti;
+        let di = ig_re * ti + ig_im * tr;
+        dc_re[i] = dr;
+        dc_im[i] = di;
+        x_re[i] = x_re[i] + (phi_re * dr - phi_im * di);
+        x_im[i] = x_im[i] + (phi_re * di + phi_im * dr);
+    }
+}
+
+// ============================================================================
+// Complex Preconditioners: Identity, Jacobi, IC(0), ILU(0)
+// ============================================================================
+
+/// Identity complex preconditioner ($M = I$): copies `r` into `z`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ComplexIdentityPreconditioner;
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<R, F>
+    for ComplexIdentityPreconditioner
+{
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        r: &ComplexDeviceVec<R, F>,
+        z: &mut ComplexDeviceVec<R, F>,
+    ) -> Result<()> {
+        z.copy_from(client, r)
+    }
+}
+
+#[cube(launch_unchecked)]
+fn complex_jacobi_apply_kernel<F: Float>(
+    inv_re: &Array<F>,
+    inv_im: &Array<F>,
+    r_re: &Array<F>,
+    r_im: &Array<F>,
+    z_re: &mut Array<F>,
+    z_im: &mut Array<F>,
+    n_u32: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i < n_u32 as usize {
+        let dr = inv_re[i];
+        let di = inv_im[i];
+        let rr = r_re[i];
+        let ri = r_im[i];
+        z_re[i] = dr * rr - di * ri;
+        z_im[i] = dr * ri + di * rr;
+    }
+}
+
+/// Complex diagonal (Jacobi) preconditioner ($M = \operatorname{diag}(A)$).
+pub struct ComplexJacobiPreconditioner<R: Runtime, F: Float> {
+    inv_diag: ComplexDeviceVec<R, F>,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexJacobiPreconditioner<R, F> {
+    /// Extract the complex diagonal of a square [`ComplexCsrMatrix`] and precompute $1 / a_{ii}$.
+    ///
+    /// Zero diagonal entries fall back to `1 + 0i` to avoid NaN/Inf.
+    pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "ComplexJacobiPreconditioner::from_csr (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        let n = a.nrows();
+        let (rp, ci, vals) = a.to_host(client)?;
+        let mut inv = vec![Complex::one(); n];
+        for r in 0..n {
+            for k in rp[r] as usize..rp[r + 1] as usize {
+                if ci[k] as usize == r {
+                    let d = vals[k];
+                    if d.norm_sqr() > F::zero() {
+                        inv[r] = d.inv();
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(Self {
+            inv_diag: ComplexDeviceVec::from_slice(client, &inv),
+        })
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<R, F>
+    for ComplexJacobiPreconditioner<R, F>
+{
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        r: &ComplexDeviceVec<R, F>,
+        z: &mut ComplexDeviceVec<R, F>,
+    ) -> Result<()> {
+        let n = self.inv_diag.len();
+        if r.len() != n || z.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "ComplexJacobiPreconditioner::apply",
+                expected: n,
+                actual: r.len(),
+            });
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let (cc, cd) = launch_config_1d(n);
+        unsafe {
+            complex_jacobi_apply_kernel::launch_unchecked::<F, R>(
+                client,
+                cc,
+                cd,
+                self.inv_diag.re.as_array_arg(),
+                self.inv_diag.im.as_array_arg(),
+                r.re.as_array_arg(),
+                r.im.as_array_arg(),
+                z.re.as_array_arg(),
+                z.im.as_array_arg(),
+                n as u32,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Hermitian zero-fill Incomplete Cholesky preconditioner ($M = L L^H$) with level-packed
+/// circular SMEM ring-buffer GPU triangular solves (zero per-call allocations).
+pub struct ComplexIc0Preconditioner<R: Runtime, F: Float> {
+    l_packed: ComplexLevelPackedTriangular<R, F>,
+    lh_packed: ComplexLevelPackedTriangular<R, F>,
+    l_to_lh: Handle,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Preconditioner<R, F> {
+    /// Build a Hermitian IC(0) preconditioner ($M = L L^H$) from a Hermitian SPD [`ComplexCsrMatrix`].
+    pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "ComplexIc0Preconditioner::from_csr (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        let n = a.nrows();
+        let (rp, ci, vals) = a.to_host(client)?;
+
+        // Extract sorted lower-triangle CSR (col <= row) for L.
+        let mut l_rp = Vec::with_capacity(n + 1);
+        let mut l_ci = Vec::new();
+        let mut l_val = Vec::new();
+        l_rp.push(0i32);
+        for r in 0..n {
+            let mut row_entries: Vec<(usize, Complex<f64>)> = Vec::new();
+            for k in rp[r] as usize..rp[r + 1] as usize {
+                let c = ci[k] as usize;
+                if c <= r {
+                    row_entries.push((c, vals[k].to_c64()));
+                }
+            }
+            row_entries.sort_unstable_by_key(|&(c, _)| c);
+            let mut has_diag = false;
+            for (c, v) in row_entries {
+                if c == r {
+                    has_diag = true;
+                    l_ci.push(c as i32);
+                    l_val.push(Complex::from_real(v.re));
+                } else {
+                    l_ci.push(c as i32);
+                    l_val.push(v);
+                }
+            }
+            if !has_diag {
+                l_ci.push(r as i32);
+                l_val.push(Complex::one());
+            }
+            l_rp.push(l_ci.len() as i32);
+        }
+
+        // Row-by-row Hermitian IC(0): L[i, k] = (A[i, k] - sum_{j<k} L[i, j] conj(L[k, j])) / L[k, k].
+        let mut diag_val = vec![1.0f64; n];
+        for i in 0..n {
+            let s_i = l_rp[i] as usize;
+            let e_i = l_rp[i + 1] as usize;
+            for p_ik in s_i..e_i {
+                let k = l_ci[p_ik] as usize;
+                let mut sum = l_val[p_ik];
+                let s_k = l_rp[k] as usize;
+                let e_k = l_rp[k + 1] as usize;
+                let mut pi = s_i;
+                let mut pk = s_k;
+                while pi < p_ik && pk < e_k {
+                    let ci_j = l_ci[pi] as usize;
+                    let ck_j = l_ci[pk] as usize;
+                    if ci_j >= k || ck_j >= k {
+                        break;
+                    }
+                    if ci_j == ck_j {
+                        sum -= l_val[pi] * l_val[pk].conj();
+                        pi += 1;
+                        pk += 1;
+                    } else if ci_j < ck_j {
+                        pi += 1;
+                    } else {
+                        pk += 1;
+                    }
+                }
+                if k < i {
+                    l_val[p_ik] = sum / diag_val[k];
+                } else {
+                    let d = if sum.re > 1e-14 {
+                        sum.re.sqrt()
+                    } else {
+                        sum.re.abs().max(1e-6).sqrt()
+                    };
+                    diag_val[i] = d;
+                    l_val[p_ik] = Complex::from_real(d);
+                }
+            }
+        }
+
+        // Build conjugate transpose L^H on host in O(nnz) (columns naturally sorted ascending).
+        let nnz_l = l_ci.len();
+        let mut lh_counts = vec![0usize; n];
+        for &c in &l_ci {
+            lh_counts[c as usize] += 1;
+        }
+        let mut lh_rp = Vec::with_capacity(n + 1);
+        lh_rp.push(0i32);
+        for &cnt in &lh_counts {
+            lh_rp.push(lh_rp.last().copied().unwrap() + cnt as i32);
+        }
+        let mut lh_cursor: Vec<usize> = lh_rp[..n].iter().map(|&x| x as usize).collect();
+        let mut lh_ci = vec![0i32; nnz_l];
+        let mut lh_val = vec![Complex::<f64>::zero(); nnz_l];
+        for r in 0..n {
+            for k in l_rp[r] as usize..l_rp[r + 1] as usize {
+                let c = l_ci[k] as usize;
+                let dst = lh_cursor[c];
+                lh_cursor[c] += 1;
+                lh_ci[dst] = r as i32;
+                lh_val[dst] = l_val[k].conj();
+            }
+        }
+
+        let l_packed = ComplexLevelPackedTriangular::<R, F>::from_host_csr(
+            client,
+            n,
+            &l_rp,
+            &l_ci,
+            &l_val,
+            Uplo::Lower,
+            Diag::NonUnit,
+        )?;
+        let lh_packed = ComplexLevelPackedTriangular::<R, F>::from_host_csr(
+            client,
+            n,
+            &lh_rp,
+            &lh_ci,
+            &lh_val,
+            Uplo::Upper,
+            Diag::NonUnit,
+        )?;
+        let l_to_lh =
+            ComplexLevelPackedTriangular::<R, F>::build_composed_perm(client, &l_packed, &lh_packed);
+
+        Ok(Self {
+            l_packed,
+            lh_packed,
+            l_to_lh,
+        })
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<R, F>
+    for ComplexIc0Preconditioner<R, F>
+{
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        r: &ComplexDeviceVec<R, F>,
+        z: &mut ComplexDeviceVec<R, F>,
+    ) -> Result<()> {
+        let n = self.l_packed.dim();
+        if r.len() != n || z.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "ComplexIc0Preconditioner::apply",
+                expected: n,
+                actual: r.len(),
+            });
+        }
+        ComplexLevelPackedTriangular::solve_pair(
+            &self.l_packed,
+            &self.lh_packed,
+            &self.l_to_lh,
+            client,
+            r,
+            z,
+        );
+        Ok(())
+    }
+}
+
+/// Complex zero-fill Incomplete LU preconditioner ($M = L U$) with level-packed
+/// circular SMEM ring-buffer GPU triangular solves (zero per-call allocations).
+pub struct ComplexIlu0Preconditioner<R: Runtime, F: Float> {
+    l_packed: ComplexLevelPackedTriangular<R, F>,
+    u_packed: ComplexLevelPackedTriangular<R, F>,
+    l_to_u: Handle,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIlu0Preconditioner<R, F> {
+    /// Build a complex ILU(0) preconditioner ($M = L U$) from a square [`ComplexCsrMatrix`].
+    pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
+        if a.nrows() != a.ncols() {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "ComplexIlu0Preconditioner::from_csr (matrix must be square)",
+                expected: a.nrows(),
+                actual: a.ncols(),
+            });
+        }
+        let n = a.nrows();
+        let (rp, ci, vals) = a.to_host(client)?;
+
+        // Sort columns within each row and ensure diagonal exists.
+        let mut lu_rp = Vec::with_capacity(n + 1);
+        let mut lu_ci = Vec::with_capacity(ci.len() + n);
+        let mut lu_val = Vec::with_capacity(ci.len() + n);
+        let mut diag_pos = vec![0usize; n];
+        lu_rp.push(0i32);
+
+        for r in 0..n {
+            let mut row_entries: Vec<(usize, Complex<f64>)> = Vec::new();
+            let mut has_diag = false;
+            for k in rp[r] as usize..rp[r + 1] as usize {
+                let c = ci[k] as usize;
+                if c == r {
+                    has_diag = true;
+                }
+                row_entries.push((c, vals[k].to_c64()));
+            }
+            if !has_diag {
+                row_entries.push((r, Complex::one()));
+            }
+            row_entries.sort_unstable_by_key(|&(c, _)| c);
+            for (c, v) in row_entries {
+                if c == r {
+                    diag_pos[r] = lu_ci.len();
+                }
+                lu_ci.push(c as i32);
+                lu_val.push(v);
+            }
+            lu_rp.push(lu_ci.len() as i32);
+        }
+
+        // Standard IKJ zero-fill complex ILU(0).
+        let mut col_lookup = vec![usize::MAX; n];
+        for i in 0..n {
+            let s_i = lu_rp[i] as usize;
+            let e_i = lu_rp[i + 1] as usize;
+            for p in s_i..e_i {
+                col_lookup[lu_ci[p] as usize] = p;
+            }
+            for p_ik in s_i..diag_pos[i] {
+                let k = lu_ci[p_ik] as usize;
+                let u_kk = lu_val[diag_pos[k]];
+                let inv_u = if u_kk.norm() > 1e-14 {
+                    u_kk.inv()
+                } else {
+                    Complex::from_real(1e6)
+                };
+                let l_ik = lu_val[p_ik] * inv_u;
+                lu_val[p_ik] = l_ik;
+
+                let e_k = lu_rp[k + 1] as usize;
+                for p_kj in (diag_pos[k] + 1)..e_k {
+                    let j = lu_ci[p_kj] as usize;
+                    let p_ij = col_lookup[j];
+                    if p_ij != usize::MAX {
+                        let u_kj = lu_val[p_kj];
+                        lu_val[p_ij] -= l_ik * u_kj;
+                    }
+                }
+            }
+            if lu_val[diag_pos[i]].norm() <= 1e-14 {
+                lu_val[diag_pos[i]] = Complex::from_real(1e-6);
+            }
+            for p in s_i..e_i {
+                col_lookup[lu_ci[p] as usize] = usize::MAX;
+            }
+        }
+
+        let l_packed = ComplexLevelPackedTriangular::<R, F>::from_host_csr(
+            client,
+            n,
+            &lu_rp,
+            &lu_ci,
+            &lu_val,
+            Uplo::Lower,
+            Diag::Unit,
+        )?;
+        let u_packed = ComplexLevelPackedTriangular::<R, F>::from_host_csr(
+            client,
+            n,
+            &lu_rp,
+            &lu_ci,
+            &lu_val,
+            Uplo::Upper,
+            Diag::NonUnit,
+        )?;
+        let l_to_u =
+            ComplexLevelPackedTriangular::<R, F>::build_composed_perm(client, &l_packed, &u_packed);
+
+        Ok(Self {
+            l_packed,
+            u_packed,
+            l_to_u,
+        })
+    }
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<R, F>
+    for ComplexIlu0Preconditioner<R, F>
+{
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        r: &ComplexDeviceVec<R, F>,
+        z: &mut ComplexDeviceVec<R, F>,
+    ) -> Result<()> {
+        let n = self.l_packed.dim();
+        if r.len() != n || z.len() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "ComplexIlu0Preconditioner::apply",
+                expected: n,
+                actual: r.len(),
+            });
+        }
+        ComplexLevelPackedTriangular::solve_pair(
+            &self.l_packed,
+            &self.u_packed,
+            &self.l_to_u,
+            client,
+            r,
+            z,
+        );
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Helper: Compute Initial Residual & Stopping Threshold
+// ============================================================================
+
+fn check_dims<R, F, Op>(
+    op: &Op,
+    b: &ComplexDeviceVec<R, F>,
+    x: &ComplexDeviceVec<R, F>,
+    ctx: &'static str,
+) -> Result<usize>
+where
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+    Op: ComplexLinearOperator<R, F> + ?Sized,
+{
+    let n = op.nrows();
+    if b.len() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: ctx,
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    if x.len() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: ctx,
+            expected: n,
+            actual: x.len(),
+        });
+    }
+    Ok(n)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_initial_residual<R, F, Op>(
+    client: &ComputeClient<R>,
+    op: &Op,
+    b: &ComplexDeviceVec<R, F>,
+    x: &ComplexDeviceVec<R, F>,
+    r: &mut ComplexDeviceVec<R, F>,
+    bb_sq: &mut DeviceScalar<R, F>,
+    rr_sq: &mut DeviceScalar<R, F>,
+    scratch: &mut ComplexDotScratch<R, F>,
+) -> Result<(f64, f64)>
+where
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+    Op: ComplexLinearOperator<R, F> + ?Sized,
+{
+    znrm2_sq_into_with_scratch(client, b, bb_sq, &mut scratch.dot_scratch);
+    op.apply(client, x, r)?;
+    // r <- b - A x
+    zaxpby(client, Complex::one(), b, Complex::from_real(-F::one()), r)?;
+    znrm2_sq_into_with_scratch(client, r, rr_sq, &mut scratch.dot_scratch);
+    let reads = client.read(vec![bb_sq.handle().clone(), rr_sq.handle().clone()]);
+    let bb = F::from_bytes(&reads[0])
+        .first()
+        .and_then(|v| v.to_f64())
+        .unwrap_or(0.0);
+    let rr = F::from_bytes(&reads[1])
+        .first()
+        .and_then(|v| v.to_f64())
+        .unwrap_or(0.0);
+    Ok((bb.max(0.0).sqrt(), rr.max(0.0).sqrt()))
+}
+
+fn make_report(
+    converged: bool,
+    iterations: usize,
+    r_norm: f64,
+    r0_norm: f64,
+    b_norm: f64,
+) -> SolveReport {
+    let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+    SolveReport {
+        converged,
+        iterations,
+        residual_norm: r_norm,
+        initial_residual_norm: r0_norm,
+        relative_residual: rel,
+    }
+}
+
+// ============================================================================
+// 1. Complex PCG (Hermitian Positive Definite: A = A^H > 0, zero-sync loop)
+// ============================================================================
+
+/// Workspace-reusable GPU-resident Complex Preconditioned Conjugate Gradient solver for Hermitian
+/// Positive Definite systems ($A = A^H \succ 0$).
+///
+/// Runs zero-sync device-resident iterations between `config.check_interval` convergence checks.
+pub struct ComplexPcgSolver<R: Runtime, F: Float> {
+    r: ComplexDeviceVec<R, F>,
+    z: ComplexDeviceVec<R, F>,
+    p: ComplexDeviceVec<R, F>,
+    q: ComplexDeviceVec<R, F>,
+    scratch: ComplexDotScratch<R, F>,
+    rho_re: DeviceScalar<R, F>,
+    rho_im: DeviceScalar<R, F>,
+    rho_new_re: DeviceScalar<R, F>,
+    rho_new_im: DeviceScalar<R, F>,
+    pq_re: DeviceScalar<R, F>,
+    pq_im: DeviceScalar<R, F>,
+    bb_sq: DeviceScalar<R, F>,
+    rr_sq: DeviceScalar<R, F>,
+    breakdown_flag: Handle,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R, F> {
+    /// Pre-allocate GPU working vectors, reduction scratch, and device scalars for dimension `n`.
+    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+        Self {
+            r: ComplexDeviceVec::uninit(client, n),
+            z: ComplexDeviceVec::uninit(client, n),
+            p: ComplexDeviceVec::uninit(client, n),
+            q: ComplexDeviceVec::uninit(client, n),
+            scratch: ComplexDotScratch::new(client, n),
+            rho_re: DeviceScalar::uninit(client),
+            rho_im: DeviceScalar::uninit(client),
+            rho_new_re: DeviceScalar::uninit(client),
+            rho_new_im: DeviceScalar::uninit(client),
+            pq_re: DeviceScalar::uninit(client),
+            pq_im: DeviceScalar::uninit(client),
+            bb_sq: DeviceScalar::uninit(client),
+            rr_sq: DeviceScalar::uninit(client),
+            breakdown_flag: client.create_from_slice(u32::as_bytes(&[0u32])),
+        }
+    }
+
+    /// Solve $A x = b$ using initial guess `x`, updating `x` in-place.
+    pub fn solve<Op, P>(
+        &mut self,
+        client: &ComputeClient<R>,
+        op: &Op,
+        precond: &P,
+        b: &ComplexDeviceVec<R, F>,
+        x: &mut ComplexDeviceVec<R, F>,
+        config: &IterativeConfig,
+    ) -> Result<SolveReport>
+    where
+        Op: ComplexLinearOperator<R, F> + ?Sized,
+        P: ComplexPreconditioner<R, F> + ?Sized,
+    {
+        config.validate()?;
+        let n = check_dims(op, b, x, "ComplexPcgSolver::solve")?;
+        if n == 0 {
+            return Ok(make_report(true, 0, 0.0, 0.0, 0.0));
+        }
+        if self.r.len() != n {
+            *self = Self::new(client, n);
+        }
+
+        let (b_norm, r0_norm) = compute_initial_residual(
+            client,
+            op,
+            b,
+            x,
+            &mut self.r,
+            &mut self.bb_sq,
+            &mut self.rr_sq,
+            &mut self.scratch,
+        )?;
+        let tol = config.atol.max(config.rtol * b_norm);
+        if r0_norm <= tol || config.max_iters == 0 {
+            return Ok(make_report(r0_norm <= tol, 0, r0_norm, r0_norm, b_norm));
+        }
+
+        precond.apply(client, &self.r, &mut self.z)?;
+        self.p.copy_from(client, &self.z)?;
+        zdot_into_with_scratch(
+            client,
+            &self.r,
+            &self.z,
+            true,
+            &mut self.rho_re,
+            &mut self.rho_im,
+            &mut self.scratch.dot_scratch,
+        )?;
+        let rho0 = self.rho_re.to_host(client)?.to_f64().unwrap_or(0.0);
+        if !rho0.is_finite() || rho0 <= 0.0 {
+            return Err(LibreSparseError::NumericalBreakdown {
+                iteration: 0,
+                reason: format!("Complex PCG non-positive initial r^H z = {rho0:e}"),
+            });
+        }
+
+        unsafe {
+            zero_u32_flag_kernel::launch_unchecked::<R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(1),
+                ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+            );
+        }
+
+        let (cc_n, cd_n) = launch_config_1d(n);
+        let mut r_norm = r0_norm;
+        for iter in 1..=config.max_iters {
+            op.apply(client, &self.p, &mut self.q)?;
+            zdot_into_with_scratch(
+                client,
+                &self.p,
+                &self.q,
+                true,
+                &mut self.pq_re,
+                &mut self.pq_im,
+                &mut self.scratch.dot_scratch,
+            )?;
+
+            unsafe {
+                zpcg_update_x_r_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.rho_re.as_array_arg(),
+                    self.pq_re.as_array_arg(),
+                    ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                    self.p.re.as_array_arg(),
+                    self.p.im.as_array_arg(),
+                    self.q.re.as_array_arg(),
+                    self.q.im.as_array_arg(),
+                    x.re.as_array_arg(),
+                    x.im.as_array_arg(),
+                    self.r.re.as_array_arg(),
+                    self.r.im.as_array_arg(),
+                    n as u32,
+                );
+            }
+
+            let should_check = iter % config.check_interval == 0 || iter == config.max_iters;
+            if should_check {
+                znrm2_sq_into_with_scratch(
+                    client,
+                    &self.r,
+                    &mut self.rr_sq,
+                    &mut self.scratch.dot_scratch,
+                );
+                let reads = client.read(vec![
+                    self.rr_sq.handle().clone(),
+                    self.breakdown_flag.clone(),
+                ]);
+                let rr_val = F::from_bytes(&reads[0])
+                    .first()
+                    .and_then(|v| v.to_f64())
+                    .unwrap_or(f64::NAN);
+                let flag = *u32::from_bytes(&reads[1]).first().unwrap_or(&0);
+                if !rr_val.is_finite() || rr_val < 0.0 {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: "Complex PCG residual norm became non-finite".to_string(),
+                    });
+                }
+                r_norm = rr_val.sqrt();
+                if r_norm <= tol {
+                    return Ok(make_report(true, iter, r_norm, r0_norm, b_norm));
+                }
+                if flag != 0 {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: if flag == 1 {
+                            "Complex PCG non-positive curvature p^H A p <= 0".to_string()
+                        } else {
+                            "Complex PCG non-positive r^H z <= 0".to_string()
+                        },
+                    });
+                }
+                if iter == config.max_iters {
+                    break;
+                }
+            }
+
+            precond.apply(client, &self.r, &mut self.z)?;
+            zdot_into_with_scratch(
+                client,
+                &self.r,
+                &self.z,
+                true,
+                &mut self.rho_new_re,
+                &mut self.rho_new_im,
+                &mut self.scratch.dot_scratch,
+            )?;
+
+            unsafe {
+                zpcg_update_p_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.rho_new_re.as_array_arg(),
+                    self.rho_re.as_array_arg(),
+                    ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                    self.z.re.as_array_arg(),
+                    self.z.im.as_array_arg(),
+                    self.p.re.as_array_arg(),
+                    self.p.im.as_array_arg(),
+                    n as u32,
+                );
+            }
+            core::mem::swap(&mut self.rho_re, &mut self.rho_new_re);
+        }
+
+        Ok(make_report(false, config.max_iters, r_norm, r0_norm, b_norm))
+    }
+}
+
+/// One-shot Complex Preconditioned Conjugate Gradient solve (`zpcg_solve`) for Hermitian Positive
+/// Definite systems ($A = A^H \succ 0$).
+pub fn zpcg_solve<R, F, Op, P>(
+    client: &ComputeClient<R>,
+    op: &Op,
+    precond: &P,
+    b: &ComplexDeviceVec<R, F>,
+    x: &mut ComplexDeviceVec<R, F>,
+    config: &IterativeConfig,
+) -> Result<SolveReport>
+where
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+    Op: ComplexLinearOperator<R, F> + ?Sized,
+    P: ComplexPreconditioner<R, F> + ?Sized,
+{
+    let mut solver = ComplexPcgSolver::new(client, op.nrows());
+    solver.solve(client, op, precond, b, x, config)
+}
+
+// ============================================================================
+// 2. Complex Restarted GMRES(m) (CGS2 via BLAS-2 zgemv, 1 sync / Arnoldi step)
+// ============================================================================
+
+/// Compute unitary complex Givens rotation `G = [[c, s], [-conj(s), c]]` (`c >= 0` real)
+/// such that `G * [a; b] = [r; 0]`.
+#[inline]
+fn complex_givens(a: Complex<f64>, b: Complex<f64>) -> (f64, Complex<f64>, Complex<f64>) {
+    let abs_b = b.norm();
+    if abs_b == 0.0 {
+        return (1.0, Complex::zero(), a);
+    }
+    let abs_a = a.norm();
+    if abs_a == 0.0 {
+        return (0.0, b.conj() / abs_b, Complex::from_real(abs_b));
+    }
+    let nu = abs_a.hypot(abs_b);
+    let c = abs_a / nu;
+    let sign_a = a / abs_a;
+    let s = sign_a * (b.conj() / nu);
+    let r = sign_a * nu;
+    (c, s, r)
+}
+
+/// Workspace-reusable right-preconditioned complex restarted GMRES($m$) solver using
+/// contiguous column-major Arnoldi basis and two-pass BLAS-2 CGS2 orthogonalization.
+pub struct ComplexGmresSolver<R: Runtime, F: Float> {
+    n: usize,
+    restart: usize,
+    v: ComplexDenseMatrix<R, F>,
+    vj: ComplexDeviceVec<R, F>,
+    w: ComplexDeviceVec<R, F>,
+    z: ComplexDeviceVec<R, F>,
+    r: ComplexDeviceVec<R, F>,
+    h_dev: ComplexDeviceVec<R, F>,
+    dh_dev: ComplexDeviceVec<R, F>,
+    bb_sq: DeviceScalar<R, F>,
+    rr_sq: DeviceScalar<R, F>,
+    scratch: ComplexDotScratch<R, F>,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<R, F> {
+    /// Allocate workspace for dimension `n` and Krylov restart dimension `restart`.
+    pub fn new(client: &ComputeClient<R>, n: usize, restart: usize) -> Self {
+        let m = restart.max(1);
+        Self {
+            n,
+            restart: m,
+            v: ComplexDenseMatrix::uninit(client, n.max(1), m + 1),
+            vj: ComplexDeviceVec::uninit(client, n),
+            w: ComplexDeviceVec::uninit(client, n),
+            z: ComplexDeviceVec::uninit(client, n),
+            r: ComplexDeviceVec::uninit(client, n),
+            h_dev: ComplexDeviceVec::uninit(client, m + 1),
+            dh_dev: ComplexDeviceVec::uninit(client, m + 1),
+            bb_sq: DeviceScalar::uninit(client),
+            rr_sq: DeviceScalar::uninit(client),
+            scratch: ComplexDotScratch::new(client, n),
+        }
+    }
+
+    /// Solve general complex $A x = b$ with right preconditioning $M^{-1}$.
+    pub fn solve<Op, P>(
+        &mut self,
+        client: &ComputeClient<R>,
+        op: &Op,
+        precond: &P,
+        b: &ComplexDeviceVec<R, F>,
+        x: &mut ComplexDeviceVec<R, F>,
+        config: &GmresConfig,
+    ) -> Result<SolveReport>
+    where
+        Op: ComplexLinearOperator<R, F> + ?Sized,
+        P: ComplexPreconditioner<R, F> + ?Sized,
+    {
+        let n = check_dims(op, b, x, "ComplexGmresSolver::solve")?;
+        if n == 0 {
+            return Ok(make_report(true, 0, 0.0, 0.0, 0.0));
+        }
+        let m = config.restart.max(1);
+        if self.n != n || self.restart < m {
+            *self = Self::new(client, n, m);
+        }
+
+        let (b_norm, r0_norm) = compute_initial_residual(
+            client,
+            op,
+            b,
+            x,
+            &mut self.r,
+            &mut self.bb_sq,
+            &mut self.rr_sq,
+            &mut self.scratch,
+        )?;
+        let tol = config.atol.max(config.rtol * b_norm);
+        if r0_norm <= tol || config.max_iters == 0 {
+            return Ok(make_report(r0_norm <= tol, 0, r0_norm, r0_norm, b_norm));
+        }
+
+        let mut total_iters = 0usize;
+        let mut r_norm = r0_norm;
+        let mut h = vec![Complex::<f64>::zero(); (m + 1) * m];
+        let mut cs = vec![0.0f64; m];
+        let mut sn = vec![Complex::<f64>::zero(); m];
+        let mut g = vec![Complex::<f64>::zero(); m + 1];
+
+        let (cc_n, cd_n) = launch_config_1d(n);
+        let c_one = Complex::<F>::one();
+        let c_neg_one = Complex::<F>::from_real(-F::one());
+        let c_zero = Complex::<F>::zero();
+        let v_ld = self.v.ld();
+
+        while total_iters < config.max_iters {
+            // Start restart cycle: v[:, 0] = vj = r / ||r||_2 in 1 fused launch.
+            let inv_r0 = f64_to_scalar::<F>(1.0 / r_norm);
+            {
+                let (v_re, v_im) = self.v.raw_bufs();
+                unsafe {
+                    zcopy_scale_vec_and_col_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc_n.clone(),
+                        cd_n,
+                        self.r.re.as_array_arg(),
+                        self.r.im.as_array_arg(),
+                        self.vj.re.as_array_arg(),
+                        self.vj.im.as_array_arg(),
+                        v_re.as_arg(),
+                        v_im.as_arg(),
+                        inv_r0,
+                        0u32,
+                        n as u32,
+                    );
+                }
+            }
+            h.fill(Complex::zero());
+            g.fill(Complex::zero());
+            g[0] = Complex::from_real(r_norm);
+
+            let mut k_done = 0usize;
+            for j in 0..m {
+                if total_iters >= config.max_iters {
+                    break;
+                }
+                total_iters += 1;
+                k_done = j + 1;
+
+                // Right-preconditioned Arnoldi step: w = A (M^{-1} v_j)
+                precond.apply(client, &self.vj, &mut self.z)?;
+                op.apply(client, &self.z, &mut self.w)?;
+
+                // Two-pass Classical Gram-Schmidt (CGS2) via BLAS-2 zgemv:
+                // 4 coalesced launches + 1 single GPU->CPU readback per Arnoldi step.
+                {
+                    let (v_re, v_im) = self.v.raw_bufs();
+                    let (w_re, w_im) = self.w.raw_bufs();
+                    let (h_re, h_im) = self.h_dev.raw_bufs();
+                    let (dh_re, dh_im) = self.dh_dev.raw_bufs();
+
+                    // Pass 1: h_dev = V[:, 0..=j]^H w; w -= V[:, 0..=j] * h_dev
+                    zgemv_submatrix(
+                        client,
+                        ComplexOp::ConjTrans,
+                        n,
+                        k_done,
+                        c_one,
+                        v_re,
+                        v_im,
+                        0,
+                        v_ld,
+                        w_re,
+                        w_im,
+                        0,
+                        c_zero,
+                        h_re,
+                        h_im,
+                        0,
+                    );
+                    zgemv_submatrix(
+                        client,
+                        ComplexOp::NoTrans,
+                        n,
+                        k_done,
+                        c_neg_one,
+                        v_re,
+                        v_im,
+                        0,
+                        v_ld,
+                        h_re,
+                        h_im,
+                        0,
+                        c_one,
+                        w_re,
+                        w_im,
+                        0,
+                    );
+
+                    // Pass 2 (reorthogonalization): dh_dev = V[:, 0..=j]^H w; w -= V[:, 0..=j] * dh_dev
+                    zgemv_submatrix(
+                        client,
+                        ComplexOp::ConjTrans,
+                        n,
+                        k_done,
+                        c_one,
+                        v_re,
+                        v_im,
+                        0,
+                        v_ld,
+                        w_re,
+                        w_im,
+                        0,
+                        c_zero,
+                        dh_re,
+                        dh_im,
+                        0,
+                    );
+                    zgemv_submatrix(
+                        client,
+                        ComplexOp::NoTrans,
+                        n,
+                        k_done,
+                        c_neg_one,
+                        v_re,
+                        v_im,
+                        0,
+                        v_ld,
+                        dh_re,
+                        dh_im,
+                        0,
+                        c_one,
+                        w_re,
+                        w_im,
+                        0,
+                    );
+                }
+
+                znrm2_sq_into_with_scratch(
+                    client,
+                    &self.w,
+                    &mut self.rr_sq,
+                    &mut self.scratch.dot_scratch,
+                );
+
+                // Single batched GPU->CPU sync for h_dev, dh_dev, and ||w||^2.
+                let reads = client.read(vec![
+                    self.h_dev.re.handle().clone(),
+                    self.h_dev.im.handle().clone(),
+                    self.dh_dev.re.handle().clone(),
+                    self.dh_dev.im.handle().clone(),
+                    self.rr_sq.handle().clone(),
+                ]);
+                let h_re_host = F::from_bytes(&reads[0]);
+                let h_im_host = F::from_bytes(&reads[1]);
+                let dh_re_host = F::from_bytes(&reads[2]);
+                let dh_im_host = F::from_bytes(&reads[3]);
+                for i in 0..k_done {
+                    let re = h_re_host[i].to_f64().unwrap_or(0.0)
+                        + dh_re_host[i].to_f64().unwrap_or(0.0);
+                    let im = h_im_host[i].to_f64().unwrap_or(0.0)
+                        + dh_im_host[i].to_f64().unwrap_or(0.0);
+                    h[i + j * (m + 1)] = Complex::new(re, im);
+                }
+                let w_sq = F::from_bytes(&reads[4])
+                    .first()
+                    .and_then(|v| v.to_f64())
+                    .unwrap_or(0.0);
+                let h_next = w_sq.max(0.0).sqrt();
+                h[(j + 1) + j * (m + 1)] = Complex::from_real(h_next);
+
+                if h_next > 0.0 {
+                    let inv_h = f64_to_scalar::<F>(1.0 / h_next);
+                    let (v_re, v_im) = self.v.raw_bufs();
+                    unsafe {
+                        zcopy_scale_vec_and_col_kernel::launch_unchecked::<F, R>(
+                            client,
+                            cc_n.clone(),
+                            cd_n,
+                            self.w.re.as_array_arg(),
+                            self.w.im.as_array_arg(),
+                            self.vj.re.as_array_arg(),
+                            self.vj.im.as_array_arg(),
+                            v_re.as_arg(),
+                            v_im.as_arg(),
+                            inv_h,
+                            ((j + 1) * v_ld) as u32,
+                            n as u32,
+                        );
+                    }
+                }
+
+                // Apply previous Givens rotations to column j of H.
+                for i in 0..j {
+                    let hi = h[i + j * (m + 1)];
+                    let hi1 = h[(i + 1) + j * (m + 1)];
+                    h[i + j * (m + 1)] = hi * cs[i] + sn[i] * hi1;
+                    h[(i + 1) + j * (m + 1)] = -sn[i].conj() * hi + hi1 * cs[i];
+                }
+
+                // Compute new Givens rotation for (j, j+1).
+                let (c, s, r_jj) = complex_givens(h[j + j * (m + 1)], h[(j + 1) + j * (m + 1)]);
+                cs[j] = c;
+                sn[j] = s;
+                h[j + j * (m + 1)] = r_jj;
+                h[(j + 1) + j * (m + 1)] = Complex::zero();
+
+                let gj = g[j];
+                g[j] = gj * c;
+                g[j + 1] = -s.conj() * gj;
+
+                r_norm = g[j + 1].norm();
+                if r_norm <= tol || h_next == 0.0 {
+                    break;
+                }
+            }
+
+            // Back-substitute upper triangular H[0..k_done, 0..k_done] * y = g[0..k_done].
+            let mut y = vec![Complex::<f64>::zero(); k_done];
+            for i in (0..k_done).rev() {
+                let mut sum = g[i];
+                for col in (i + 1)..k_done {
+                    sum -= h[i + col * (m + 1)] * y[col];
+                }
+                let diag = h[i + i * (m + 1)];
+                if diag.norm() == 0.0 {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: total_iters,
+                        reason: "Complex GMRES zero Hessenberg diagonal".to_string(),
+                    });
+                }
+                y[i] = sum / diag;
+            }
+
+            // Form w = V[:, 0..k_done] * y in 1 zgemv launch, then dx = M^{-1} w, x += dx.
+            let y_f: Vec<Complex<F>> = y.iter().map(|&v| Complex::from_c64(v)).collect();
+            let y_dev = ComplexDeviceVec::from_slice(client, &y_f);
+            {
+                let (v_re, v_im) = self.v.raw_bufs();
+                let (y_re, y_im) = y_dev.raw_bufs();
+                let (w_re, w_im) = self.w.raw_bufs();
+                zgemv_submatrix(
+                    client,
+                    ComplexOp::NoTrans,
+                    n,
+                    k_done,
+                    c_one,
+                    v_re,
+                    v_im,
+                    0,
+                    v_ld,
+                    y_re,
+                    y_im,
+                    0,
+                    c_zero,
+                    w_re,
+                    w_im,
+                    0,
+                );
+            }
+            precond.apply(client, &self.w, &mut self.z)?;
+            zaxpy(client, Complex::one(), &self.z, x)?;
+
+            // Recompute true residual r = b - A x.
+            op.apply(client, x, &mut self.r)?;
+            zaxpby(
+                client,
+                Complex::one(),
+                b,
+                Complex::from_real(-F::one()),
+                &mut self.r,
+            )?;
+            r_norm = znrm2_with_scratch(client, &self.r, &mut self.scratch)?
+                .to_f64()
+                .unwrap_or(f64::NAN);
+            if !r_norm.is_finite() {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: total_iters,
+                    reason: "Complex GMRES residual became non-finite".to_string(),
+                });
+            }
+            if r_norm <= tol {
+                return Ok(make_report(true, total_iters, r_norm, r0_norm, b_norm));
+            }
+        }
+
+        Ok(make_report(false, total_iters, r_norm, r0_norm, b_norm))
+    }
+}
+
+/// One-shot right-preconditioned Complex Restarted GMRES($m$) solve (`zgmres_solve`).
+pub fn zgmres_solve<R, F, Op, P>(
+    client: &ComputeClient<R>,
+    op: &Op,
+    precond: &P,
+    b: &ComplexDeviceVec<R, F>,
+    x: &mut ComplexDeviceVec<R, F>,
+    config: &GmresConfig,
+) -> Result<SolveReport>
+where
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+    Op: ComplexLinearOperator<R, F> + ?Sized,
+    P: ComplexPreconditioner<R, F> + ?Sized,
+{
+    let mut solver = ComplexGmresSolver::new(client, op.nrows(), config.restart);
+    solver.solve(client, op, precond, b, x, config)
+}
+
+// ============================================================================
+// 3. Complex BiCGSTAB (General Non-Hermitian Complex)
+// ============================================================================
+
+/// Workspace-reusable right-preconditioned Complex BiCGSTAB solver with fused vector kernels,
+/// reusable reduction scratch, and batched dot-product readbacks.
+pub struct ComplexBiCgStabSolver<R: Runtime, F: Float> {
+    r: ComplexDeviceVec<R, F>,
+    r_hat: ComplexDeviceVec<R, F>,
+    p: ComplexDeviceVec<R, F>,
+    p_hat: ComplexDeviceVec<R, F>,
+    v: ComplexDeviceVec<R, F>,
+    s: ComplexDeviceVec<R, F>,
+    s_hat: ComplexDeviceVec<R, F>,
+    t: ComplexDeviceVec<R, F>,
+    scratch: ComplexDotScratch<R, F>,
+    bb_sq: DeviceScalar<R, F>,
+    rr_sq: DeviceScalar<R, F>,
+    ts_re: DeviceScalar<R, F>,
+    ts_im: DeviceScalar<R, F>,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolver<R, F> {
+    /// Allocate workspace for dimension `n`.
+    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+        Self {
+            r: ComplexDeviceVec::uninit(client, n),
+            r_hat: ComplexDeviceVec::uninit(client, n),
+            p: ComplexDeviceVec::uninit(client, n),
+            p_hat: ComplexDeviceVec::uninit(client, n),
+            v: ComplexDeviceVec::uninit(client, n),
+            s: ComplexDeviceVec::uninit(client, n),
+            s_hat: ComplexDeviceVec::uninit(client, n),
+            t: ComplexDeviceVec::uninit(client, n),
+            scratch: ComplexDotScratch::new(client, n),
+            bb_sq: DeviceScalar::uninit(client),
+            rr_sq: DeviceScalar::uninit(client),
+            ts_re: DeviceScalar::uninit(client),
+            ts_im: DeviceScalar::uninit(client),
+        }
+    }
+
+    /// Solve general complex $A x = b$ with right preconditioning $M^{-1}$.
+    pub fn solve<Op, P>(
+        &mut self,
+        client: &ComputeClient<R>,
+        op: &Op,
+        precond: &P,
+        b: &ComplexDeviceVec<R, F>,
+        x: &mut ComplexDeviceVec<R, F>,
+        config: &IterativeConfig,
+    ) -> Result<SolveReport>
+    where
+        Op: ComplexLinearOperator<R, F> + ?Sized,
+        P: ComplexPreconditioner<R, F> + ?Sized,
+    {
+        config.validate()?;
+        let n = check_dims(op, b, x, "ComplexBiCgStabSolver::solve")?;
+        if n == 0 {
+            return Ok(make_report(true, 0, 0.0, 0.0, 0.0));
+        }
+        if self.r.len() != n {
+            *self = Self::new(client, n);
+        }
+
+        let (b_norm, r0_norm) = compute_initial_residual(
+            client,
+            op,
+            b,
+            x,
+            &mut self.r,
+            &mut self.bb_sq,
+            &mut self.rr_sq,
+            &mut self.scratch,
+        )?;
+        let tol = config.atol.max(config.rtol * b_norm);
+        if r0_norm <= tol || config.max_iters == 0 {
+            return Ok(make_report(r0_norm <= tol, 0, r0_norm, r0_norm, b_norm));
+        }
+
+        self.r_hat.copy_from(client, &self.r)?;
+        self.p.fill_zero(client);
+        self.v.fill_zero(client);
+
+        let (cc_n, cd_n) = launch_config_1d(n);
+        let mut rho_prev = Complex::<f64>::one();
+        let mut alpha = Complex::<f64>::one();
+        let mut omega = Complex::<f64>::one();
+        let mut r_norm = r0_norm;
+
+        for iter in 1..=config.max_iters {
+            let rho = zdot_with_scratch(client, &self.r_hat, &self.r, true, &mut self.scratch)?
+                .to_c64();
+            if !rho.is_finite() || rho.norm() == 0.0 {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: iter,
+                    reason: "Complex BiCGSTAB rho = r_hat^H r vanished".to_string(),
+                });
+            }
+
+            if iter == 1 {
+                self.p.copy_from(client, &self.r)?;
+            } else {
+                let beta = (rho / rho_prev) * (alpha / omega);
+                if !beta.is_finite() {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: "Complex BiCGSTAB beta became non-finite".to_string(),
+                    });
+                }
+                let beta_f = Complex::<F>::from_c64(beta);
+                let omega_f = Complex::<F>::from_c64(omega);
+                // Fused p = r + beta * (p - omega * v) in 1 launch.
+                unsafe {
+                    zbicgstab_update_p_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc_n.clone(),
+                        cd_n,
+                        self.r.re.as_array_arg(),
+                        self.r.im.as_array_arg(),
+                        self.v.re.as_array_arg(),
+                        self.v.im.as_array_arg(),
+                        self.p.re.as_array_arg(),
+                        self.p.im.as_array_arg(),
+                        beta_f.re,
+                        beta_f.im,
+                        omega_f.re,
+                        omega_f.im,
+                        n as u32,
+                    );
+                }
+            }
+
+            precond.apply(client, &self.p, &mut self.p_hat)?;
+            op.apply(client, &self.p_hat, &mut self.v)?;
+            let denom =
+                zdot_with_scratch(client, &self.r_hat, &self.v, true, &mut self.scratch)?.to_c64();
+            if !denom.is_finite() || denom.norm() == 0.0 {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: iter,
+                    reason: "Complex BiCGSTAB r_hat^H v vanished".to_string(),
+                });
+            }
+            alpha = rho / denom;
+            let alpha_f = Complex::<F>::from_c64(alpha);
+
+            // Fused s = r - alpha * v in 1 launch.
+            unsafe {
+                zbicgstab_form_s_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.r.re.as_array_arg(),
+                    self.r.im.as_array_arg(),
+                    self.v.re.as_array_arg(),
+                    self.v.im.as_array_arg(),
+                    self.s.re.as_array_arg(),
+                    self.s.im.as_array_arg(),
+                    alpha_f.re,
+                    alpha_f.im,
+                    n as u32,
+                );
+            }
+            let s_norm = znrm2_with_scratch(client, &self.s, &mut self.scratch)?
+                .to_f64()
+                .unwrap_or(f64::NAN);
+            if s_norm <= tol {
+                zaxpy(client, alpha_f, &self.p_hat, x)?;
+                return Ok(make_report(true, iter, s_norm, r0_norm, b_norm));
+            }
+
+            precond.apply(client, &self.s, &mut self.s_hat)?;
+            op.apply(client, &self.s_hat, &mut self.t)?;
+
+            // Compute tt = ||t||^2 and ts = t^H s with 1 single batched GPU->CPU readback.
+            znrm2_sq_into_with_scratch(
+                client,
+                &self.t,
+                &mut self.rr_sq,
+                &mut self.scratch.dot_scratch,
+            );
+            zdot_into_with_scratch(
+                client,
+                &self.t,
+                &self.s,
+                true,
+                &mut self.ts_re,
+                &mut self.ts_im,
+                &mut self.scratch.dot_scratch,
+            )?;
+            let reads = client.read(vec![
+                self.rr_sq.handle().clone(),
+                self.ts_re.handle().clone(),
+                self.ts_im.handle().clone(),
+            ]);
+            let tt = F::from_bytes(&reads[0])
+                .first()
+                .and_then(|v| v.to_f64())
+                .unwrap_or(0.0);
+            if !tt.is_finite() || tt == 0.0 {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: iter,
+                    reason: "Complex BiCGSTAB ||t||_2 == 0".to_string(),
+                });
+            }
+            let ts = Complex::new(
+                F::from_bytes(&reads[1])
+                    .first()
+                    .and_then(|v| v.to_f64())
+                    .unwrap_or(0.0),
+                F::from_bytes(&reads[2])
+                    .first()
+                    .and_then(|v| v.to_f64())
+                    .unwrap_or(0.0),
+            );
+            omega = ts / tt;
+            let omega_f = Complex::<F>::from_c64(omega);
+
+            // Fused x += alpha * p_hat + omega * s_hat AND r = s - omega * t in 1 launch.
+            unsafe {
+                zbicgstab_update_x_r_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.p_hat.re.as_array_arg(),
+                    self.p_hat.im.as_array_arg(),
+                    self.s_hat.re.as_array_arg(),
+                    self.s_hat.im.as_array_arg(),
+                    self.s.re.as_array_arg(),
+                    self.s.im.as_array_arg(),
+                    self.t.re.as_array_arg(),
+                    self.t.im.as_array_arg(),
+                    x.re.as_array_arg(),
+                    x.im.as_array_arg(),
+                    self.r.re.as_array_arg(),
+                    self.r.im.as_array_arg(),
+                    alpha_f.re,
+                    alpha_f.im,
+                    omega_f.re,
+                    omega_f.im,
+                    n as u32,
+                );
+            }
+
+            r_norm = znrm2_with_scratch(client, &self.r, &mut self.scratch)?
+                .to_f64()
+                .unwrap_or(f64::NAN);
+            if !r_norm.is_finite() {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: iter,
+                    reason: "Complex BiCGSTAB residual became non-finite".to_string(),
+                });
+            }
+            if r_norm <= tol {
+                return Ok(make_report(true, iter, r_norm, r0_norm, b_norm));
+            }
+            if omega.norm() == 0.0 {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: iter,
+                    reason: "Complex BiCGSTAB omega == 0".to_string(),
+                });
+            }
+            rho_prev = rho;
+        }
+
+        Ok(make_report(false, config.max_iters, r_norm, r0_norm, b_norm))
+    }
+}
+
+/// One-shot Complex BiCGSTAB solve (`zbicgstab_solve`) for general non-Hermitian complex systems.
+pub fn zbicgstab_solve<R, F, Op, P>(
+    client: &ComputeClient<R>,
+    op: &Op,
+    precond: &P,
+    b: &ComplexDeviceVec<R, F>,
+    x: &mut ComplexDeviceVec<R, F>,
+    config: &IterativeConfig,
+) -> Result<SolveReport>
+where
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+    Op: ComplexLinearOperator<R, F> + ?Sized,
+    P: ComplexPreconditioner<R, F> + ?Sized,
+{
+    let mut solver = ComplexBiCgStabSolver::new(client, op.nrows());
+    solver.solve(client, op, precond, b, x, config)
+}
+
+// ============================================================================
+// 4. Complex MINRES (Hermitian Indefinite: A = A^H, HPD Preconditioner M)
+// ============================================================================
+
+/// Workspace-reusable Complex MINRES solver for Hermitian indefinite systems ($A = A^H$) with
+/// Hermitian Positive Definite preconditioner $M = M^H \succ 0$.
+pub struct ComplexMinresSolver<R: Runtime, F: Float> {
+    v_prev: ComplexDeviceVec<R, F>,
+    v_curr: ComplexDeviceVec<R, F>,
+    v_next: ComplexDeviceVec<R, F>,
+    z_curr: ComplexDeviceVec<R, F>,
+    z_next: ComplexDeviceVec<R, F>,
+    w_prev2: ComplexDeviceVec<R, F>,
+    w_prev: ComplexDeviceVec<R, F>,
+    w_curr: ComplexDeviceVec<R, F>,
+    r_chk: ComplexDeviceVec<R, F>,
+    scratch: ComplexDotScratch<R, F>,
+    bb_sq: DeviceScalar<R, F>,
+    rr_sq: DeviceScalar<R, F>,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver<R, F> {
+    /// Allocate workspace for dimension `n`.
+    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+        Self {
+            v_prev: ComplexDeviceVec::uninit(client, n),
+            v_curr: ComplexDeviceVec::uninit(client, n),
+            v_next: ComplexDeviceVec::uninit(client, n),
+            z_curr: ComplexDeviceVec::uninit(client, n),
+            z_next: ComplexDeviceVec::uninit(client, n),
+            w_prev2: ComplexDeviceVec::uninit(client, n),
+            w_prev: ComplexDeviceVec::uninit(client, n),
+            w_curr: ComplexDeviceVec::uninit(client, n),
+            r_chk: ComplexDeviceVec::uninit(client, n),
+            scratch: ComplexDotScratch::new(client, n),
+            bb_sq: DeviceScalar::uninit(client),
+            rr_sq: DeviceScalar::uninit(client),
+        }
+    }
+
+    /// Solve Hermitian indefinite $A x = b$ with HPD preconditioner `precond`.
+    pub fn solve<Op, P>(
+        &mut self,
+        client: &ComputeClient<R>,
+        op: &Op,
+        precond: &P,
+        b: &ComplexDeviceVec<R, F>,
+        x: &mut ComplexDeviceVec<R, F>,
+        config: &IterativeConfig,
+    ) -> Result<SolveReport>
+    where
+        Op: ComplexLinearOperator<R, F> + ?Sized,
+        P: ComplexPreconditioner<R, F> + ?Sized,
+    {
+        config.validate()?;
+        let n = check_dims(op, b, x, "ComplexMinresSolver::solve")?;
+        if n == 0 {
+            return Ok(make_report(true, 0, 0.0, 0.0, 0.0));
+        }
+        if self.v_curr.len() != n {
+            *self = Self::new(client, n);
+        }
+
+        let (b_norm, r0_norm) = compute_initial_residual(
+            client,
+            op,
+            b,
+            x,
+            &mut self.v_curr,
+            &mut self.bb_sq,
+            &mut self.rr_sq,
+            &mut self.scratch,
+        )?;
+        let tol = config.atol.max(config.rtol * b_norm);
+        if r0_norm <= tol || config.max_iters == 0 {
+            return Ok(make_report(r0_norm <= tol, 0, r0_norm, r0_norm, b_norm));
+        }
+
+        precond.apply(client, &self.v_curr, &mut self.z_curr)?;
+        let beta1_sq =
+            zdot_with_scratch(client, &self.v_curr, &self.z_curr, true, &mut self.scratch)?
+                .re
+                .to_f64()
+                .unwrap_or(0.0);
+        if !beta1_sq.is_finite() || beta1_sq <= 0.0 {
+            return Err(LibreSparseError::NumericalBreakdown {
+                iteration: 0,
+                reason: format!(
+                    "Complex MINRES non-positive preconditioner r^H M^-1 r = {beta1_sq:e}"
+                ),
+            });
+        }
+        let beta1 = beta1_sq.sqrt();
+        let inv_beta = f64_to_scalar::<F>(1.0 / beta1);
+        zdscal(client, inv_beta, &mut self.v_curr);
+        zdscal(client, inv_beta, &mut self.z_curr);
+
+        self.v_prev.fill_zero(client);
+        self.w_prev2.fill_zero(client);
+        self.w_prev.fill_zero(client);
+
+        let (cc_n, cd_n) = launch_config_1d(n);
+        let mut c_old = 1.0f64;
+        let mut s_old = 0.0f64;
+        let mut c_curr = 1.0f64;
+        let mut s_curr = 0.0f64;
+        let mut phi_bar = beta1;
+        let mut beta_old = 0.0f64;
+        let mut true_r_norm = r0_norm;
+
+        for iter in 1..=config.max_iters {
+            // Complex Lanczos step: v_next = A z_curr - beta_old * v_prev
+            op.apply(client, &self.z_curr, &mut self.v_next)?;
+            if iter > 1 {
+                zaxpy(
+                    client,
+                    Complex::from_real(f64_to_scalar::<F>(-beta_old)),
+                    &self.v_prev,
+                    &mut self.v_next,
+                )?;
+            }
+            let alpha =
+                zdot_with_scratch(client, &self.z_curr, &self.v_next, true, &mut self.scratch)?
+                    .re
+                    .to_f64()
+                    .unwrap_or(0.0);
+            zaxpy(
+                client,
+                Complex::from_real(f64_to_scalar::<F>(-alpha)),
+                &self.v_curr,
+                &mut self.v_next,
+            )?;
+
+            precond.apply(client, &self.v_next, &mut self.z_next)?;
+            let beta_next_sq =
+                zdot_with_scratch(client, &self.v_next, &self.z_next, true, &mut self.scratch)?
+                    .re
+                    .to_f64()
+                    .unwrap_or(0.0);
+            let beta_next = if beta_next_sq > 0.0 {
+                beta_next_sq.sqrt()
+            } else {
+                0.0
+            };
+
+            // Apply previous two real Givens rotations to column [beta_old, alpha, beta_next].
+            let eps = s_old * beta_old;
+            let delta1 = c_old * beta_old;
+            let delta2 = c_curr * delta1 + s_curr * alpha;
+            let gamma1 = -s_curr * delta1 + c_curr * alpha;
+
+            // Compute new real Givens rotation for (gamma1, beta_next).
+            let gamma2 = gamma1.hypot(beta_next);
+            if gamma2 == 0.0 {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: iter,
+                    reason: "Complex MINRES singular tridiagonal system (gamma2 == 0)".to_string(),
+                });
+            }
+            let c_new = gamma1 / gamma2;
+            let s_new = beta_next / gamma2;
+            let phi = c_new * phi_bar;
+            phi_bar *= -s_new;
+
+            // Fused w_curr = (z_curr - delta2 * w_prev - eps * w_prev2) / gamma2 AND x += phi * w_curr.
+            let d2_s = if iter > 1 {
+                f64_to_scalar::<F>(delta2)
+            } else {
+                F::zero()
+            };
+            let eps_s = if iter > 2 {
+                f64_to_scalar::<F>(eps)
+            } else {
+                F::zero()
+            };
+            unsafe {
+                zminres_update_w_x_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.z_curr.re.as_array_arg(),
+                    self.z_curr.im.as_array_arg(),
+                    self.w_prev.re.as_array_arg(),
+                    self.w_prev.im.as_array_arg(),
+                    self.w_prev2.re.as_array_arg(),
+                    self.w_prev2.im.as_array_arg(),
+                    self.w_curr.re.as_array_arg(),
+                    self.w_curr.im.as_array_arg(),
+                    x.re.as_array_arg(),
+                    x.im.as_array_arg(),
+                    d2_s,
+                    eps_s,
+                    f64_to_scalar::<F>(1.0 / gamma2),
+                    f64_to_scalar::<F>(phi),
+                    n as u32,
+                );
+            }
+
+            if phi_bar.abs() <= tol || beta_next == 0.0 || iter % config.check_interval == 0 {
+                op.apply(client, x, &mut self.r_chk)?;
+                zaxpby(
+                    client,
+                    Complex::one(),
+                    b,
+                    Complex::from_real(-F::one()),
+                    &mut self.r_chk,
+                )?;
+                true_r_norm = znrm2_with_scratch(client, &self.r_chk, &mut self.scratch)?
+                    .to_f64()
+                    .unwrap_or(f64::NAN);
+                if !true_r_norm.is_finite() {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: "Complex MINRES residual became non-finite".to_string(),
+                    });
+                }
+                if true_r_norm <= tol {
+                    return Ok(make_report(true, iter, true_r_norm, r0_norm, b_norm));
+                }
+            }
+
+            if beta_next == 0.0 {
+                break;
+            }
+
+            // Advance Lanczos & direction vectors.
+            let inv_bn = f64_to_scalar::<F>(1.0 / beta_next);
+            zdscal(client, inv_bn, &mut self.v_next);
+            zdscal(client, inv_bn, &mut self.z_next);
+
+            core::mem::swap(&mut self.v_prev, &mut self.v_curr);
+            core::mem::swap(&mut self.v_curr, &mut self.v_next);
+            core::mem::swap(&mut self.z_curr, &mut self.z_next);
+            core::mem::swap(&mut self.w_prev2, &mut self.w_prev);
+            core::mem::swap(&mut self.w_prev, &mut self.w_curr);
+
+            c_old = c_curr;
+            s_old = s_curr;
+            c_curr = c_new;
+            s_curr = s_new;
+            beta_old = beta_next;
+        }
+
+        Ok(make_report(
+            false,
+            config.max_iters,
+            true_r_norm,
+            r0_norm,
+            b_norm,
+        ))
+    }
+}
+
+/// One-shot Complex MINRES solve (`zminres_solve`) for Hermitian indefinite systems ($A = A^H$).
+pub fn zminres_solve<R, F, Op, P>(
+    client: &ComputeClient<R>,
+    op: &Op,
+    precond: &P,
+    b: &ComplexDeviceVec<R, F>,
+    x: &mut ComplexDeviceVec<R, F>,
+    config: &IterativeConfig,
+) -> Result<SolveReport>
+where
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+    Op: ComplexLinearOperator<R, F> + ?Sized,
+    P: ComplexPreconditioner<R, F> + ?Sized,
+{
+    let mut solver = ComplexMinresSolver::new(client, op.nrows());
+    solver.solve(client, op, precond, b, x, config)
+}
+
+// ============================================================================
+// 5. Complex-Symmetric COCG (A = A^T != A^H, zero-sync device-resident loop)
+// ============================================================================
+
+/// Workspace-reusable GPU-resident Conjugate Orthogonal Conjugate Gradient (`COCG`, van der Vorst
+/// & Melissen 1990) solver for **complex-symmetric** systems ($A = A^T \ne A^H$) with
+/// complex-symmetric preconditioner ($M = M^T$, e.g. [`ComplexIdentityPreconditioner`] or
+/// [`ComplexJacobiPreconditioner`]).
+///
+/// Uses unconjugated bilinear inner products (`zdotu`: $x^T y$), runs zero-sync between
+/// `config.check_interval` checks, and requires only 1 matrix-vector product per iteration.
+pub struct ComplexCocgSolver<R: Runtime, F: Float> {
+    r: ComplexDeviceVec<R, F>,
+    z: ComplexDeviceVec<R, F>,
+    p: ComplexDeviceVec<R, F>,
+    q: ComplexDeviceVec<R, F>,
+    scratch: ComplexDotScratch<R, F>,
+    rho_re: DeviceScalar<R, F>,
+    rho_im: DeviceScalar<R, F>,
+    rho_new_re: DeviceScalar<R, F>,
+    rho_new_im: DeviceScalar<R, F>,
+    pq_re: DeviceScalar<R, F>,
+    pq_im: DeviceScalar<R, F>,
+    bb_sq: DeviceScalar<R, F>,
+    rr_sq: DeviceScalar<R, F>,
+    breakdown_flag: Handle,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R, F> {
+    /// Allocate workspace for dimension `n`.
+    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+        Self {
+            r: ComplexDeviceVec::uninit(client, n),
+            z: ComplexDeviceVec::uninit(client, n),
+            p: ComplexDeviceVec::uninit(client, n),
+            q: ComplexDeviceVec::uninit(client, n),
+            scratch: ComplexDotScratch::new(client, n),
+            rho_re: DeviceScalar::uninit(client),
+            rho_im: DeviceScalar::uninit(client),
+            rho_new_re: DeviceScalar::uninit(client),
+            rho_new_im: DeviceScalar::uninit(client),
+            pq_re: DeviceScalar::uninit(client),
+            pq_im: DeviceScalar::uninit(client),
+            bb_sq: DeviceScalar::uninit(client),
+            rr_sq: DeviceScalar::uninit(client),
+            breakdown_flag: client.create_from_slice(u32::as_bytes(&[0u32])),
+        }
+    }
+
+    /// Solve complex-symmetric $A x = b$ ($A = A^T$) with complex-symmetric preconditioner $M = M^T$.
+    pub fn solve<Op, P>(
+        &mut self,
+        client: &ComputeClient<R>,
+        op: &Op,
+        precond: &P,
+        b: &ComplexDeviceVec<R, F>,
+        x: &mut ComplexDeviceVec<R, F>,
+        config: &IterativeConfig,
+    ) -> Result<SolveReport>
+    where
+        Op: ComplexLinearOperator<R, F> + ?Sized,
+        P: ComplexPreconditioner<R, F> + ?Sized,
+    {
+        config.validate()?;
+        let n = check_dims(op, b, x, "ComplexCocgSolver::solve")?;
+        if n == 0 {
+            return Ok(make_report(true, 0, 0.0, 0.0, 0.0));
+        }
+        if self.r.len() != n {
+            *self = Self::new(client, n);
+        }
+
+        let (b_norm, r0_norm) = compute_initial_residual(
+            client,
+            op,
+            b,
+            x,
+            &mut self.r,
+            &mut self.bb_sq,
+            &mut self.rr_sq,
+            &mut self.scratch,
+        )?;
+        let tol = config.atol.max(config.rtol * b_norm);
+        if r0_norm <= tol || config.max_iters == 0 {
+            return Ok(make_report(r0_norm <= tol, 0, r0_norm, r0_norm, b_norm));
+        }
+
+        precond.apply(client, &self.r, &mut self.z)?;
+        self.p.copy_from(client, &self.z)?;
+        zdot_into_with_scratch(
+            client,
+            &self.r,
+            &self.z,
+            false,
+            &mut self.rho_re,
+            &mut self.rho_im,
+            &mut self.scratch.dot_scratch,
+        )?;
+        let reads0 = client.read(vec![
+            self.rho_re.handle().clone(),
+            self.rho_im.handle().clone(),
+        ]);
+        let rho0 = Complex::new(
+            F::from_bytes(&reads0[0])
+                .first()
+                .and_then(|v| v.to_f64())
+                .unwrap_or(0.0),
+            F::from_bytes(&reads0[1])
+                .first()
+                .and_then(|v| v.to_f64())
+                .unwrap_or(0.0),
+        );
+        if !rho0.is_finite() || rho0.norm() == 0.0 {
+            return Err(LibreSparseError::NumericalBreakdown {
+                iteration: 0,
+                reason: "COCG initial bilinear form r^T z vanished".to_string(),
+            });
+        }
+
+        unsafe {
+            zero_u32_flag_kernel::launch_unchecked::<R>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(1),
+                ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+            );
+        }
+
+        let (cc_n, cd_n) = launch_config_1d(n);
+        let mut r_norm = r0_norm;
+        for iter in 1..=config.max_iters {
+            op.apply(client, &self.p, &mut self.q)?;
+            zdot_into_with_scratch(
+                client,
+                &self.p,
+                &self.q,
+                false,
+                &mut self.pq_re,
+                &mut self.pq_im,
+                &mut self.scratch.dot_scratch,
+            )?;
+
+            unsafe {
+                zcocg_update_x_r_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.rho_re.as_array_arg(),
+                    self.rho_im.as_array_arg(),
+                    self.pq_re.as_array_arg(),
+                    self.pq_im.as_array_arg(),
+                    ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                    self.p.re.as_array_arg(),
+                    self.p.im.as_array_arg(),
+                    self.q.re.as_array_arg(),
+                    self.q.im.as_array_arg(),
+                    x.re.as_array_arg(),
+                    x.im.as_array_arg(),
+                    self.r.re.as_array_arg(),
+                    self.r.im.as_array_arg(),
+                    n as u32,
+                );
+            }
+
+            let should_check = iter % config.check_interval == 0 || iter == config.max_iters;
+            if should_check {
+                znrm2_sq_into_with_scratch(
+                    client,
+                    &self.r,
+                    &mut self.rr_sq,
+                    &mut self.scratch.dot_scratch,
+                );
+                let reads = client.read(vec![
+                    self.rr_sq.handle().clone(),
+                    self.breakdown_flag.clone(),
+                ]);
+                let rr_val = F::from_bytes(&reads[0])
+                    .first()
+                    .and_then(|v| v.to_f64())
+                    .unwrap_or(f64::NAN);
+                let flag = *u32::from_bytes(&reads[1]).first().unwrap_or(&0);
+                if !rr_val.is_finite() || rr_val < 0.0 {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: "COCG residual norm became non-finite".to_string(),
+                    });
+                }
+                r_norm = rr_val.sqrt();
+                if r_norm <= tol {
+                    return Ok(make_report(true, iter, r_norm, r0_norm, b_norm));
+                }
+                if flag != 0 {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: if flag == 1 {
+                            "COCG quasi-orthogonal breakdown (p^T A p == 0)".to_string()
+                        } else {
+                            "COCG bilinear form r^T z vanished".to_string()
+                        },
+                    });
+                }
+                if iter == config.max_iters {
+                    break;
+                }
+            }
+
+            precond.apply(client, &self.r, &mut self.z)?;
+            zdot_into_with_scratch(
+                client,
+                &self.r,
+                &self.z,
+                false,
+                &mut self.rho_new_re,
+                &mut self.rho_new_im,
+                &mut self.scratch.dot_scratch,
+            )?;
+
+            unsafe {
+                zcocg_update_p_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.rho_new_re.as_array_arg(),
+                    self.rho_new_im.as_array_arg(),
+                    self.rho_re.as_array_arg(),
+                    self.rho_im.as_array_arg(),
+                    ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                    self.z.re.as_array_arg(),
+                    self.z.im.as_array_arg(),
+                    self.p.re.as_array_arg(),
+                    self.p.im.as_array_arg(),
+                    n as u32,
+                );
+            }
+            core::mem::swap(&mut self.rho_re, &mut self.rho_new_re);
+            core::mem::swap(&mut self.rho_im, &mut self.rho_new_im);
+        }
+
+        Ok(make_report(false, config.max_iters, r_norm, r0_norm, b_norm))
+    }
+}
+
+/// One-shot Conjugate Orthogonal Conjugate Gradient solve (`zcocg_solve`) for complex-symmetric
+/// systems ($A = A^T \ne A^H$).
+pub fn zcocg_solve<R, F, Op, P>(
+    client: &ComputeClient<R>,
+    op: &Op,
+    precond: &P,
+    b: &ComplexDeviceVec<R, F>,
+    x: &mut ComplexDeviceVec<R, F>,
+    config: &IterativeConfig,
+) -> Result<SolveReport>
+where
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+    Op: ComplexLinearOperator<R, F> + ?Sized,
+    P: ComplexPreconditioner<R, F> + ?Sized,
+{
+    let mut solver = ComplexCocgSolver::new(client, op.nrows());
+    solver.solve(client, op, precond, b, x, config)
+}
+
+// ============================================================================
+// 6. Complex-Symmetric MINRES: CSYM (Bunse-Gerstner & Stöver 1999)
+// ============================================================================
+
+/// Workspace-reusable Complex-Symmetric MINRES (`CSYM`, Bunse-Gerstner & Stöver 1999) solver for
+/// indefinite **complex-symmetric** systems ($A = A^T \ne A^H$).
+///
+/// Builds a unitary conjugate-orthogonal Lanczos basis $A \bar{Q}_k = Q_{k+1} \underline{T}_k$
+/// with complex tridiagonal $\underline{T}_k$ and minimizes $\|b - A x_k\|_2$ monotonically via
+/// complex Givens QR rotations in $O(n)$ memory and 1 matrix-vector product per iteration.
+pub struct ComplexCsymSolver<R: Runtime, F: Float> {
+    q_prev: ComplexDeviceVec<R, F>,
+    q_curr: ComplexDeviceVec<R, F>,
+    q_conj: ComplexDeviceVec<R, F>,
+    v: ComplexDeviceVec<R, F>,
+    d_prev2: ComplexDeviceVec<R, F>,
+    d_prev: ComplexDeviceVec<R, F>,
+    d_curr: ComplexDeviceVec<R, F>,
+    r_chk: ComplexDeviceVec<R, F>,
+    scratch: ComplexDotScratch<R, F>,
+    bb_sq: DeviceScalar<R, F>,
+    rr_sq: DeviceScalar<R, F>,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R, F> {
+    /// Allocate workspace for dimension `n`.
+    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+        Self {
+            q_prev: ComplexDeviceVec::uninit(client, n),
+            q_curr: ComplexDeviceVec::uninit(client, n),
+            q_conj: ComplexDeviceVec::uninit(client, n),
+            v: ComplexDeviceVec::uninit(client, n),
+            d_prev2: ComplexDeviceVec::uninit(client, n),
+            d_prev: ComplexDeviceVec::uninit(client, n),
+            d_curr: ComplexDeviceVec::uninit(client, n),
+            r_chk: ComplexDeviceVec::uninit(client, n),
+            scratch: ComplexDotScratch::new(client, n),
+            bb_sq: DeviceScalar::uninit(client),
+            rr_sq: DeviceScalar::uninit(client),
+        }
+    }
+
+    /// Solve complex-symmetric $A x = b$ ($A = A^T$).
+    pub fn solve<Op>(
+        &mut self,
+        client: &ComputeClient<R>,
+        op: &Op,
+        b: &ComplexDeviceVec<R, F>,
+        x: &mut ComplexDeviceVec<R, F>,
+        config: &IterativeConfig,
+    ) -> Result<SolveReport>
+    where
+        Op: ComplexLinearOperator<R, F> + ?Sized,
+    {
+        config.validate()?;
+        let n = check_dims(op, b, x, "ComplexCsymSolver::solve")?;
+        if n == 0 {
+            return Ok(make_report(true, 0, 0.0, 0.0, 0.0));
+        }
+        if self.q_curr.len() != n {
+            *self = Self::new(client, n);
+        }
+
+        let (b_norm, r0_norm) = compute_initial_residual(
+            client,
+            op,
+            b,
+            x,
+            &mut self.q_curr,
+            &mut self.bb_sq,
+            &mut self.rr_sq,
+            &mut self.scratch,
+        )?;
+        let tol = config.atol.max(config.rtol * b_norm);
+        if r0_norm <= tol || config.max_iters == 0 {
+            return Ok(make_report(r0_norm <= tol, 0, r0_norm, r0_norm, b_norm));
+        }
+
+        zdscal(client, f64_to_scalar::<F>(1.0 / r0_norm), &mut self.q_curr);
+        self.q_prev.fill_zero(client);
+        self.d_prev2.fill_zero(client);
+        self.d_prev.fill_zero(client);
+
+        let (cc_n, cd_n) = launch_config_1d(n);
+        let mut c_old = 1.0f64;
+        let mut s_old = Complex::<f64>::zero();
+        let mut c_curr = 1.0f64;
+        let mut s_curr = Complex::<f64>::zero();
+        let mut phi_bar = Complex::<f64>::from_real(r0_norm);
+        let mut beta_k = 0.0f64;
+        let mut true_r_norm = r0_norm;
+
+        for iter in 1..=config.max_iters {
+            // q_conj = conj(q_curr)
+            self.q_conj.copy_from(client, &self.q_curr)?;
+            zconj(client, &mut self.q_conj);
+
+            // v = A * conj(q_curr) - beta_k * q_prev
+            op.apply(client, &self.q_conj, &mut self.v)?;
+            if iter > 1 {
+                zaxpy(
+                    client,
+                    Complex::from_real(f64_to_scalar::<F>(-beta_k)),
+                    &self.q_prev,
+                    &mut self.v,
+                )?;
+            }
+
+            // alpha_k = q_curr^H * v (complex!)
+            let alpha_k =
+                zdot_with_scratch(client, &self.q_curr, &self.v, true, &mut self.scratch)?.to_c64();
+            zaxpy(client, Complex::from_c64(-alpha_k), &self.q_curr, &mut self.v)?;
+            let beta_next = znrm2_with_scratch(client, &self.v, &mut self.scratch)?
+                .to_f64()
+                .unwrap_or(0.0);
+
+            // Apply previous two complex Givens rotations to column [0, beta_k, alpha_k, beta_next]:
+            let eps = s_old * beta_k;
+            let delta1 = Complex::from_real(c_old * beta_k);
+            let delta2 = delta1 * c_curr + s_curr * alpha_k;
+            let gamma1 = -s_curr.conj() * delta1 + alpha_k * c_curr;
+
+            // Compute new complex Givens rotation for (gamma1, beta_next).
+            let (c_new, s_new, gamma2) = complex_givens(gamma1, Complex::from_real(beta_next));
+            if gamma2.norm() == 0.0 {
+                return Err(LibreSparseError::NumericalBreakdown {
+                    iteration: iter,
+                    reason: "CSYM singular tridiagonal system (gamma2 == 0)".to_string(),
+                });
+            }
+            let phi = phi_bar * c_new;
+            phi_bar = -s_new.conj() * phi_bar;
+
+            // Fused d_curr = (conj(q_curr) - delta2 * d_prev - eps * d_prev2) / gamma2 AND x += phi * d_curr.
+            let d2_f = if iter > 1 {
+                Complex::<F>::from_c64(delta2)
+            } else {
+                Complex::zero()
+            };
+            let eps_f = if iter > 2 {
+                Complex::<F>::from_c64(eps)
+            } else {
+                Complex::zero()
+            };
+            let ig_f = Complex::<F>::from_c64(gamma2.inv());
+            let phi_f = Complex::<F>::from_c64(phi);
+            unsafe {
+                zcsym_update_d_x_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    self.q_conj.re.as_array_arg(),
+                    self.q_conj.im.as_array_arg(),
+                    self.d_prev.re.as_array_arg(),
+                    self.d_prev.im.as_array_arg(),
+                    self.d_prev2.re.as_array_arg(),
+                    self.d_prev2.im.as_array_arg(),
+                    self.d_curr.re.as_array_arg(),
+                    self.d_curr.im.as_array_arg(),
+                    x.re.as_array_arg(),
+                    x.im.as_array_arg(),
+                    d2_f.re,
+                    d2_f.im,
+                    eps_f.re,
+                    eps_f.im,
+                    ig_f.re,
+                    ig_f.im,
+                    phi_f.re,
+                    phi_f.im,
+                    n as u32,
+                );
+            }
+
+            let est_norm = phi_bar.norm();
+            if est_norm <= tol || beta_next == 0.0 || iter % config.check_interval == 0 {
+                op.apply(client, x, &mut self.r_chk)?;
+                zaxpby(
+                    client,
+                    Complex::one(),
+                    b,
+                    Complex::from_real(-F::one()),
+                    &mut self.r_chk,
+                )?;
+                true_r_norm = znrm2_with_scratch(client, &self.r_chk, &mut self.scratch)?
+                    .to_f64()
+                    .unwrap_or(f64::NAN);
+                if !true_r_norm.is_finite() {
+                    return Err(LibreSparseError::NumericalBreakdown {
+                        iteration: iter,
+                        reason: "CSYM residual norm became non-finite".to_string(),
+                    });
+                }
+                if true_r_norm <= tol {
+                    return Ok(make_report(true, iter, true_r_norm, r0_norm, b_norm));
+                }
+            }
+
+            if beta_next == 0.0 {
+                break;
+            }
+
+            zdscal(client, f64_to_scalar::<F>(1.0 / beta_next), &mut self.v);
+            core::mem::swap(&mut self.q_prev, &mut self.q_curr);
+            core::mem::swap(&mut self.q_curr, &mut self.v);
+            core::mem::swap(&mut self.d_prev2, &mut self.d_prev);
+            core::mem::swap(&mut self.d_prev, &mut self.d_curr);
+
+            c_old = c_curr;
+            s_old = s_curr;
+            c_curr = c_new;
+            s_curr = s_new;
+            beta_k = beta_next;
+        }
+
+        Ok(make_report(
+            false,
+            config.max_iters,
+            true_r_norm,
+            r0_norm,
+            b_norm,
+        ))
+    }
+}
+
+/// One-shot Complex-Symmetric MINRES solve (`zcsym_solve`) for complex-symmetric systems
+/// ($A = A^T \ne A^H$).
+pub fn zcsym_solve<R, F, Op>(
+    client: &ComputeClient<R>,
+    op: &Op,
+    b: &ComplexDeviceVec<R, F>,
+    x: &mut ComplexDeviceVec<R, F>,
+    config: &IterativeConfig,
+) -> Result<SolveReport>
+where
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+    Op: ComplexLinearOperator<R, F> + ?Sized,
+{
+    let mut solver = ComplexCsymSolver::new(client, op.nrows());
+    solver.solve(client, op, b, x, config)
+}

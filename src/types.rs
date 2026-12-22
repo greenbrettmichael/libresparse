@@ -220,6 +220,12 @@ impl<R: Runtime, T> DeviceVec<R, T> {
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.len.max(1)) }
     }
 
+    /// Alias for [`Self::as_array_arg`], matching `RawBuf::as_arg`.
+    #[inline]
+    pub(crate) fn as_arg(&self) -> ArrayArg<R> {
+        self.as_array_arg()
+    }
+
     /// Wrap an existing device handle as a `DeviceVec` of length `len` (zero allocation).
     #[inline]
     pub(crate) fn from_handle(handle: Handle, len: usize) -> Self {
@@ -327,6 +333,26 @@ impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
     /// Allocate a zero-initialized device vector of length `len` directly on device.
     pub fn zeros(client: &ComputeClient<R>, len: usize) -> Self {
         Self::fill(client, len, T::from_int(0))
+    }
+
+    /// Zero all elements of this device vector in-place without reallocating.
+    pub(crate) fn fill_zero(&mut self, client: &ComputeClient<R>) {
+        if self.len > 0 {
+            let vec_size = best_vector_size::<T>(self.len);
+            let n_vecs = self.len / vec_size;
+            let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+            unsafe {
+                fill_kernel::launch_unchecked::<T, R>(
+                    client,
+                    cube_count,
+                    cube_dim,
+                    vec_size,
+                    self.as_array_arg(),
+                    T::from_int(0),
+                    n_vecs as u32,
+                );
+            }
+        }
     }
 
     /// Copy elements from `src` into `self` entirely on device (no host synchronization).

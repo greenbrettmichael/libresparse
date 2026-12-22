@@ -3343,7 +3343,7 @@ pub(crate) fn tridiag_stedc<R: Runtime, F: Float + CubeElement + num_traits::Flo
 
 /// GPU-resident variant of [`tridiag_stedc`] that leaves the root eigenvector matrix `Q` directly
 /// on device as a [`DenseMatrix<R, F>`], eliminating all intermediate and root PCIe downloads.
-fn tridiag_stedc_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+pub(crate) fn tridiag_stedc_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     d: &[f64],
     e: &[f64],

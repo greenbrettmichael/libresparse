@@ -109,6 +109,10 @@ pub struct SymbolicCholesky {
     /// for entries ignored because their symmetric mirror was already mapped).
     pub(crate) a_to_l_src: Vec<u32>,
     pub(crate) a_to_l_dst: Vec<u32>,
+    /// `1` if the mapped CSR entry came from the strict upper triangle of $P A P^T$ and was
+    /// reflected across the diagonal into the lower triangle (requiring complex conjugation for
+    /// Hermitian matrices); `0` otherwise.
+    pub(crate) a_to_l_conj: Vec<u32>,
     pub(crate) l_total_elems: usize,
     pub(crate) cb_workspace_elems: usize,
     pub(crate) max_fwd_work_len: usize,
@@ -156,6 +160,7 @@ impl SymbolicCholesky {
                 level_fwd_gathers: Vec::new(),
                 a_to_l_src: Vec::new(),
                 a_to_l_dst: Vec::new(),
+                a_to_l_conj: Vec::new(),
                 l_total_elems: 0,
                 cb_workspace_elems: 0,
                 max_fwd_work_len: 0,
@@ -426,7 +431,7 @@ impl SymbolicCholesky {
 
         // 12. Precompute CSR A -> supernodal L scatter map (handles full symmetric, lower-only,
         //     and upper-only CSR without double-counting).
-        let (a_to_l_src, a_to_l_dst) = build_a_to_l_scatter_map(
+        let (a_to_l_src, a_to_l_dst, a_to_l_conj) = build_a_to_l_scatter_map(
             n,
             row_ptr,
             col_ind,
@@ -449,6 +454,7 @@ impl SymbolicCholesky {
             level_fwd_gathers,
             a_to_l_src,
             a_to_l_dst,
+            a_to_l_conj,
             l_total_elems,
             cb_workspace_elems,
             max_fwd_work_len,
@@ -1001,7 +1007,7 @@ fn build_a_to_l_scatter_map(
     col_to_snode: &[usize],
     snodes: &[SupernodeMeta],
     final_rows: &[Vec<usize>],
-) -> (Vec<u32>, Vec<u32>) {
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     // Build fast lookup of which original (row, col) pairs exist in CSR A.
     let nnz_a = row_ptr[n] as usize;
     let mut present: HashSet<(usize, usize)> = HashSet::with_capacity(nnz_a);
@@ -1015,6 +1021,7 @@ fn build_a_to_l_scatter_map(
 
     let mut src = Vec::with_capacity(nnz_a);
     let mut dst = Vec::with_capacity(nnz_a);
+    let mut conj = Vec::with_capacity(nnz_a);
 
     for r_orig in 0..n {
         let start = row_ptr[r_orig] as usize;
@@ -1027,10 +1034,10 @@ fn build_a_to_l_scatter_map(
 
             // Map each unordered pair {r_orig, c_orig} exactly once into the lower triangle
             // (r_lo >= c_lo) of P A P^T.
-            let (r_lo, c_lo) = if r_ord >= c_ord {
-                (r_ord, c_ord)
+            let (r_lo, c_lo, needs_conj) = if r_ord >= c_ord {
+                (r_ord, c_ord, 0u32)
             } else if !present.contains(&(c_orig, r_orig)) {
-                (c_ord, r_ord)
+                (c_ord, r_ord, 1u32)
             } else {
                 // Symmetric mirror (c_orig, r_orig) is present and has r_ord >= c_ord -> skip.
                 continue;
@@ -1044,10 +1051,11 @@ fn build_a_to_l_scatter_map(
             let l_idx = snodes[s].val_offset + local_row + local_col * snodes[s].nrows;
             src.push(csr_idx as u32);
             dst.push(l_idx as u32);
+            conj.push(needs_conj);
         }
     }
 
-    (src, dst)
+    (src, dst, conj)
 }
 
 #[cfg(test)]

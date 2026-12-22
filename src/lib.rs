@@ -89,6 +89,23 @@
 //!   [`getrf_vbatched`], [`getrf_vbatched_device_status`], [`getrs_vbatched`],
 //!   [`geqrf_vbatched`], [`ormqr_vbatched`], [`qr_solve_vbatched`],
 //!   [`syevd_strided_batched`], [`gesvd_strided_batched`].
+//! - **Complex Arithmetic (`Complex<f32>` / `Complex<f64>`) (Tier 12)**:
+//!   [`Complex`], [`Complex32`], [`Complex64`], [`ComplexOp`], [`ComplexSymmetry`],
+//!   [`ComplexDeviceVec`], [`ComplexDenseMatrix`], [`ComplexCsrMatrix`],
+//!   [`ComplexLinearOperator`], [`ComplexPreconditioner`],
+//!   [`zscal`], [`zdscal`], [`zconj`], [`zaxpy`], [`zaxpby`], [`zdotc`], [`zdotu`],
+//!   [`znrm2`], [`ziamax`], [`zgemv`], [`ztrsv`], [`zgemm`], [`zherk`], [`zsyrk`], [`ztrsm`],
+//!   [`zcsr_spmv`], [`zcsr_spmv_op`], [`zcsr_spmm`], [`zcsr_sptrsv`],
+//!   [`zpotrf`], [`zpotrs`], [`zpotrs_vec`], [`ComplexDenseCholesky`],
+//!   [`zgetrf`], [`zgetrs`], [`zgetrs_vec`], [`zlu_solve`], [`zlu_solve_mat`], [`ComplexDenseLu`],
+//!   [`zgeqrf`], [`zunmqr`], [`zormqr`], [`zqr_solve`], [`zqr_solve_mat`], [`ComplexDenseQr`],
+//!   [`ComplexEigenResult`], [`ComplexSvdResult`], [`zheevd`], [`zhegvd`], [`zgesvd`],
+//!   [`ComplexSparseCholesky`], [`ComplexSparseLdlt`], [`ComplexSparseLu`], [`ComplexSparseQr`],
+//!   [`ComplexIdentityPreconditioner`], [`ComplexJacobiPreconditioner`],
+//!   [`ComplexIc0Preconditioner`], [`ComplexIlu0Preconditioner`],
+//!   [`ComplexPcgSolver`], [`zpcg_solve`], [`ComplexGmresSolver`], [`zgmres_solve`],
+//!   [`ComplexBiCgStabSolver`], [`zbicgstab_solve`], [`ComplexMinresSolver`], [`zminres_solve`],
+//!   [`ComplexCocgSolver`], [`zcocg_solve`], [`ComplexCsymSolver`], [`zcsym_solve`].
 //! - **Advanced / Low-Level Escape Hatches**: [`low_level`] (custom kernel scratch buffers,
 //!   symbolic ordering internals, multi-stream pool, and the raw `cubecl` crate).
 
@@ -99,6 +116,11 @@ mod blas2;
 mod blas3;
 mod bsr;
 mod cholesky;
+mod complex;
+mod complex_dense;
+mod complex_krylov;
+mod complex_sparse;
+mod complex_spectral;
 mod context;
 mod dense;
 mod descriptors;
@@ -308,6 +330,31 @@ pub use vbatched::{
 };
 
 // ----------------------------------------------------------------------------
+// Complex Arithmetic (Complex<f32> / Complex<f64>) (Tier 12)
+// ----------------------------------------------------------------------------
+pub use complex::{
+    Complex, Complex32, Complex64, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec,
+    ComplexLinearOperator, ComplexOp, ComplexPreconditioner, ComplexSymmetry, zaxpby, zaxpy, zconj,
+    zcsr_spmm, zcsr_spmv, zcsr_spmv_op, zcsr_sptrsv, zdotc, zdotu, zdscal, zgemm, zgemv, zherk,
+    ziamax, znrm2, zscal, zsyrk, ztrsm, ztrsv,
+};
+pub use complex_dense::{
+    ComplexDenseCholesky, ComplexDenseLu, ComplexDenseQr, zgeqrf, zgetrf, zgetrs, zgetrs_vec,
+    zlu_solve, zlu_solve_mat, zormqr, zpotrf, zpotrs, zpotrs_vec, zqr_solve, zqr_solve_mat,
+    zunmqr,
+};
+pub use complex_krylov::{
+    ComplexBiCgStabSolver, ComplexCocgSolver, ComplexCsymSolver, ComplexGmresSolver,
+    ComplexIc0Preconditioner, ComplexIdentityPreconditioner, ComplexIlu0Preconditioner,
+    ComplexJacobiPreconditioner, ComplexMinresSolver, ComplexPcgSolver, zbicgstab_solve,
+    zcocg_solve, zcsym_solve, zgmres_solve, zminres_solve, zpcg_solve,
+};
+pub use complex_sparse::{
+    ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr,
+};
+pub use complex_spectral::{ComplexEigenResult, ComplexSvdResult, zgesvd, zheevd, zhegvd};
+
+// ----------------------------------------------------------------------------
 // Curated Prelude & Low-Level Escape Hatch
 // ----------------------------------------------------------------------------
 
@@ -324,7 +371,14 @@ pub mod prelude {
         AmgPreconditioner, AmgSmootherKind, ArnoldiConfig, BatchedEigenResult, BatchedSvdResult,
         BiCgStabSolver, BlockJacobiPreconditioner, BlockSchurEliminator, BsrIc0Preconditioner,
         BsrIlu0Preconditioner, BsrMatrix, BsrSpgemmPlan, BsrTriangularAnalysis, CgnrSolver,
-        ChebyshevConfig, ChebyshevSmoother, CoarseSolverKind, CsrMatrix, CsrTransposePair,
+        ChebyshevConfig, ChebyshevSmoother, CoarseSolverKind, Complex, Complex32, Complex64,
+        ComplexBiCgStabSolver, ComplexCocgSolver, ComplexCsrMatrix, ComplexCsymSolver,
+        ComplexDenseCholesky, ComplexDenseLu, ComplexDenseMatrix, ComplexDenseQr, ComplexDeviceVec,
+        ComplexEigenResult, ComplexGmresSolver, ComplexIc0Preconditioner,
+        ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
+        ComplexLinearOperator, ComplexMinresSolver, ComplexOp, ComplexPcgSolver,
+        ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu,
+        ComplexSparseQr, ComplexSvdResult, ComplexSymmetry, CsrMatrix, CsrTransposePair,
         DenseCholesky, DenseLdlt, DenseLu, DenseMatrix, DenseView, DenseViewMut, DeviceScalar,
         DeviceVec, Diag, DirectSolver, EigenTarget, EquilibrationConfig, EquilibrationMethod,
         EquilibrationResult, FcgConfig, FcgSolver, FgmresSolver, GeevJob, GeevResult, GehrdResult,
@@ -361,7 +415,11 @@ pub mod prelude {
         rsvd_dense, rsvd_operator, shift_invert_nonsym_eig, shift_invert_nonsym_eig_with_operator,
         shift_invert_sym_eig, shift_invert_sym_eig_with_operator, syevd_strided_batched, sygvd,
         syrk_view, sytrf, sytrf_solve, sytrf_solve_mat, sytrs, sytrs_vec, trsm_vbatched,
-        trsm_view, vbsr_spmv, vbsr_spmv_op,
+        trsm_view, vbsr_spmv, vbsr_spmv_op, zaxpby, zaxpy, zbicgstab_solve, zcocg_solve, zconj,
+        zcsr_spmm, zcsr_spmv, zcsr_spmv_op, zcsr_sptrsv, zcsym_solve, zdotc, zdotu, zdscal,
+        zgemm, zgemv, zgeqrf, zgesvd, zgetrf, zgetrs, zgetrs_vec, zgmres_solve, zheevd, zhegvd,
+        zherk, ziamax, zlu_solve, zlu_solve_mat, zminres_solve, znrm2, zormqr, zpcg_solve, zpotrf,
+        zpotrs, zpotrs_vec, zqr_solve, zqr_solve_mat, zscal, zsyrk, ztrsm, ztrsv, zunmqr,
     };
 }
 

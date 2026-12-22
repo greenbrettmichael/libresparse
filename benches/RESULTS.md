@@ -1358,10 +1358,82 @@ Dedicated out-of-L2 / production-scale benchmark suite ([`benches/scale_tier7_11
 
 ---
 
+## Tier 12 — Complex Arithmetic (`Complex<f64>` / `Complex<f32>`)
+
+Head-to-head median latencies across native NVIDIA **CUDA 12.8** (`cuBLAS` + `cuSPARSE` + `cuSOLVER`) + **cuDSS 0.7.0** vs `libresparse` on **CUDA**, **WGPU-SPIRV**, and **WGPU-WGSL** (`RTX 4090 Laptop`, identical split-real/imag SoA GPU kernels on `benches/tier12.rs` and `benches/tier12_cuda_baseline.cpp`):
+
+### Complex BLAS-3 & Sparse Algebra (`Complex<f64>`)
+
+| Workload | Native CUDA 12.8 (`cuBLAS`/`cuSPARSE`) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `zgemm` (`1024×1024`) | 18.500 ms (464.3 GF/s) | **14.193 ms (605.2 GF/s)** | **14.438 ms (595.0 GF/s)** | **1.30×** (SPIR-V **1.28×**) |
+| `zgemm` (`2048×2048`) | 106.869 ms (643.0 GF/s) | **75.107 ms (915.0 GF/s)** | **74.779 ms (919.0 GF/s)** | **1.42×** (SPIR-V **1.43×**) |
+| `zherk` (`1024×1024`) | 10.577 ms (406.1 GF/s) | **8.614 ms (498.6 GF/s)** | **9.779 ms (439.2 GF/s)** | **1.23×** (SPIR-V **1.08×**) |
+| `zherk` (`2048×2048`) | 55.935 ms (614.3 GF/s) | **49.619 ms (692.5 GF/s)** | **50.281 ms (683.4 GF/s)** | **1.13×** (SPIR-V **1.11×**) |
+| `ztrsm` (`1024×1024`) | 8.348 ms (514.5 GF/s) | **7.790 ms (551.3 GF/s)** | 8.755 ms (490.6 GF/s) | **1.07×** |
+| `zcsr_spmv` (`256²`, 65K) | 0.029 ms (310.6 GB/s) | **0.021 ms (414.3 GB/s)** | 0.068 ms (130.7 GB/s) | **1.38×** |
+| `zcsr_spmm` (`256² × 16`) | 0.344 ms | **0.130 ms** | **0.172 ms** | **2.65×** (SPIR-V **2.00×**) |
+
+### Complex BLAS-3 & Sparse Algebra (`Complex<f32>`)
+
+| Workload | Native CUDA 12.8 (`cuBLAS`/`cuSPARSE`) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU-WGSL | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cgemm` (`1024×1024`) | 0.349 ms (24.59 TF/s) | **0.373 ms (23.05 TF/s)** | 0.655 ms (13.11 TF/s) | 0.861 ms (9.97 TF/s) | **0.94×** |
+| `cgemm` (`2048×2048`) | 2.740 ms (25.08 TF/s) | **3.296 ms (20.85 TF/s)** | **2.912 ms (23.60 TF/s)** | 3.615 ms (19.01 TF/s) | 0.83× (SPIR-V **0.94×**) |
+| `cherk` (`1024×1024`) | 0.243 ms (17.65 TF/s) | **0.245 ms (17.50 TF/s)** | 0.491 ms (8.75 TF/s) | 0.581 ms (7.39 TF/s) | **0.99×** |
+| `cherk` (`2048×2048`) | 1.340 ms (25.64 TF/s) | 1.901 ms (18.07 TF/s) | 1.867 ms (18.41 TF/s) | 2.304 ms (14.91 TF/s) | 0.70× |
+| `ctrsm` (`1024×1024`) | 0.650 ms (6.60 TF/s) | **1.479 ms (2.90 TF/s)** | 1.899 ms (2.26 TF/s) | 1.823 ms (2.36 TF/s) | 0.44× |
+| `ccsr_spmv` (`256²`, 65K) | 0.015 ms (352.9 GB/s) | **0.015 ms (360.6 GB/s)** | 0.059 ms (89.3 GB/s) | 0.062 ms (84.9 GB/s) | **1.00×** |
+| `ccsr_spmm` (`256² × 16`) | 0.046 ms | 0.066 ms | 0.111 ms | 0.111 ms | 0.70× |
+
+### Complex Dense Direct & Spectral Solvers (`Complex<f64>` / `Complex<f32>`)
+
+| Workload | Native `cuSOLVER` (`f64` / `f32`) | `libresparse` CUDA (`f64` / `f32`) | `libresparse` WGPU-SPIRV (`f64` / `f32`) | `libresparse` WGPU-WGSL (`f32`) | CUDA vs Native (`f64` / `f32`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `zpotrf` (`512×512`) | 1.611 / 0.141 ms | 3.409 / 1.262 ms | 4.111 / 1.621 ms | 1.776 ms | 0.47× / 0.11× |
+| `zpotrf` (`1024×1024`) | 3.553 / 0.313 ms | 11.764 / 2.748 ms | 10.617 / 6.941 ms | 3.397 ms | 0.30× / 0.11× |
+| `zpotrf` (`2048×2048`) | 19.925 / 0.804 ms | 30.775 / 6.098 ms | 34.536 / 7.046 ms | 5.805 ms | 0.65× / 0.13× |
+| `zgetrf` (`512×512`) | 3.573 / 0.790 ms | 7.320 / 4.130 ms | 7.808 / 3.830 ms | 4.396 ms | 0.49× / 0.19× |
+| `zgetrf` (`1024×1024`) | 11.786 / 1.885 ms | 23.651 / 14.348 ms | 26.113 / 28.652 ms | 15.512 ms | 0.50× / 0.13× |
+| `zgetrf` (`2048×2048`) | 53.303 / 5.160 ms | 92.798 / 40.675 ms | 97.484 / 56.718 ms | 45.655 ms | 0.57× / 0.13× |
+| `zgeqrf` (`512×512`) | 9.178 / 1.416 ms | 19.823 / 5.947 ms | 20.399 / 14.831 ms | 6.769 ms | 0.46× / 0.24× |
+| `zgeqrf` (`1024×1024`) | 28.153 / 3.504 ms | 69.009 / 19.203 ms | 72.098 / 24.549 ms | 15.428 ms | 0.41× / 0.18× |
+| `zgeqrf` (`2048×2048`) | 118.367 / 9.813 ms | 286.222 / 59.660 ms | 296.789 / 46.711 ms | 59.699 ms | 0.41× / 0.16× |
+| `zheevd` (`256×256`) | 8.412 / 1.652 ms | 15.945 / 6.417 ms | 16.798 / 11.723 ms | 12.783 ms | 0.53× / 0.26× |
+| `zhegvd` (`256×256`) | 11.391 / 1.951 ms | 19.848 / 7.756 ms | 21.183 / 13.694 ms | 13.713 ms | 0.57× / 0.25× |
+| `zgesvd` (`256×256`) | 37.120 / 15.389 ms | **31.441** / 16.007 ms | **31.414** / 25.823 ms | 27.778 ms | **1.18×** / **0.96×** (SPIR-V **1.18×**) |
+| `zheevd` (`512×512`) | 20.363 / 3.702 ms | 44.773 / 15.516 ms | 46.767 / 23.043 ms | 25.325 ms | 0.45× / 0.24× |
+| `zhegvd` (`512×512`) | 27.676 / 4.307 ms | 54.103 / 17.497 ms | 57.843 / 28.298 ms | 27.809 ms | 0.51× / 0.25× |
+| `zgesvd` (`512×512`) | 121.960 / 39.511 ms | **89.525 / 38.797 ms** | **91.164** / 57.268 ms | 59.826 ms | **1.36× / 1.02×** (SPIR-V **1.34×**) |
+
+### Complex Sparse Direct & Complex Krylov Solvers (`Complex<f64>` / `Complex<f32>`)
+
+| Workload | Native `cuDSS 0.7.0` (`f64` / `f32`) | `libresparse` CUDA (`f64` / `f32`) | `libresparse` WGPU-SPIRV (`f64` / `f32`) | `libresparse` WGPU-WGSL (`f32`) |
+| --- | ---: | ---: | ---: | ---: |
+| `ComplexSparseCholesky` (`100²`, 10K) | fac 1.445/0.483, slv 0.620/0.235 ms | fac **8.070/3.568**, slv **3.850/1.232** ms | fac 9.958/4.232, slv 4.435/1.584 ms | fac 4.391, slv 1.606 ms |
+| `ComplexSparseLu` (`100²`, 10K) | fac 2.409/0.727, slv 0.540/0.239 ms | fac **13.939/6.583**, slv **3.321/1.221** ms | fac 14.738/6.385, slv 4.020/1.636 ms | fac 7.236, slv 1.727 ms |
+| `ComplexSparseLdlt` Herm (`64²`, 4K) | fac 1.675/0.452, slv 0.279/0.148 ms | fac **8.849/8.924**, slv **0.720/0.475** ms | fac 9.067/8.989, slv 0.897/1.002 ms | fac 8.077, slv 0.539 ms |
+| `ComplexSparseLdlt` Sym (`64²`, 4K) | fac 1.659/0.452, slv 0.277/0.148 ms | fac **8.144/8.958**, slv **0.452/0.455** ms | fac 8.424/9.064, slv 1.002/0.991 ms | fac 7.831, slv 0.574 ms |
+| `ComplexSparseQr` (`64²`, 4K) | — (unsupported in cuDSS) | fac **91.535/32.340**, slv **26.691/9.233** ms | fac 93.342/40.422, slv 28.149/14.002 ms | fac 36.921, slv 13.667 ms |
+| `zpcg` + Jacobi (`100²`, 50 / 30 it) | — | **1.705 / 1.032 ms** | 4.513 / 2.846 ms | 2.583 ms |
+| `zpcg` + IC(0) (`100²`, 20 / 10 it) | — | **8.015 / 2.706 ms** | 9.230 / 3.405 ms | 3.441 ms |
+| `zgmres(30)` + ILU(0) (`100²`, 8 / 5 it) | — | **5.586 / 1.726 ms** | 7.214 / 2.589 ms | 3.012 ms |
+| `zbicgstab` + ILU(0) (`100²`, 4 / 3 it) | — | **3.205 / 1.476 ms** | 5.193 / 2.665 ms | 2.700 ms |
+| `zcocg` + Jacobi (`64²` Helmholtz, 110 / 80 it) | — | **3.880 / 2.654 ms** | 8.767 / 6.523 ms | 6.465 ms |
+| `zcsym` (`64²` Helmholtz, 210 / 140 it) | — | **16.268 / 10.005 ms** | 52.510 / 33.659 ms | 34.164 ms |
+
+#### Key Tier 12 Takeaways
+1. **3M Gauss Complex BLAS-3, Recursive `ztrsm` & Split-SoA Sparse Algebra Beat Native CUDA 12.8 Across All 7 `f64` Benchmarks**: Reusing `libresparse`'s Tier-2 tiled real `gemm_submatrix` via the 3-multiplication Gauss identity (`3` real GEMMs instead of `4`) plus register-buffered SMEM `32×8` + recursive divide-and-conquer `ztrsm` lifts `zgemm` (`2048²` `f64`) to **915.0 GF/s** CUDA / **919.0 GF/s** SPIR-V (**1.42×–1.43× faster than `cuBLAS Zgemm`**) and `1024²` to **1.30×** CUDA / **1.28×** SPIR-V, while `cgemm` reaches **23.05 TF/s** (`1024²`, **0.94×** of `cuBLAS`) / **23.60 TF/s** SPIR-V (`2048²`, **0.94×**) / **19.01 TF/s** WebGPU/WGSL. `ztrsm` (`1024²` `f64`) reaches **551.3 GF/s** (**1.07× faster than `cuBLAS Ztrsm`**; `ctrsm` jumped **4.39×** CUDA / **7.28×** SPIR-V / **4.00×** WGSL), `zherk` beats `cuBLAS Zherk` by **1.23× / 1.13×** across CUDA and SPIR-V (`cherk 1024²` at **0.99×** parity), and `zcsr_spmv`/`zcsr_spmm` beat `cuSPARSE` in `f64` by **1.38×** (`414.3 GB/s`) and **2.65×** (**2.00×** on SPIR-V).
+2. **Complex SVD Beats Native `cuSOLVER Zgesvd` in Both `f64` and `f32`, Including SPIR-V**: Preallocated reduction workspaces and single-CTA fused `zlatrd`/`zlabrd` kernels cut `zheevd`/`zhegvd`/`zgesvd` `f32` latency by **2.54×–3.64×** across all 3 backends; `zgesvd` (`512×512`) now beats `cuSOLVER Zgesvd` in **both precisions** (**89.53 ms vs 121.96 ms — 1.36× faster in `f64`**, **38.80 ms vs 39.51 ms — 1.02× faster in `f32`**), and beats `cuSOLVER` on **Vulkan SPIR-V** at both `256×256` (**1.18×**) and `512×512` (**1.34×**) in `f64`.
+3. **Batched Supernodal Sparse Direct & Zero-Sync Complex Krylov**: Level-batched SMEM kernels (`batched_zpotrf_small_front_kernel`, `batched_zgetrf_small_front_kernel`, `batched_zqr_small_front_kernel` + fused parent contribution-block scatter/RHS propagation) delivered **38.8×–194.6×** speedups on `ComplexSparseCholesky` (`8.07/3.57 ms` factor, `3.85/1.23 ms` solve on `10K`), **80.6×–320.6×** on `ComplexSparseLu` (`13.94/6.58 ms` factor, `3.32/1.22 ms` solve), and **4.23×–32.3×** on `ComplexSparseQr`. On Krylov, `ComplexLevelPackedTriangular::solve_pair` (5 launches/apply, SMEM circular ring buffer, zero per-apply allocs/fences), zero-sync GPU-resident `ComplexPcgSolver`/`ComplexCocgSolver`, and contiguous-basis BLAS-2 CGS2 `ComplexGmresSolver` sped up every complex Krylov benchmark by **1.33×–4.99×** across CUDA, SPIR-V, and WGSL (e.g., `zpcg`+Jacobi `1.71/1.03 ms`, `zgmres`+ILU(0) `5.59/1.73 ms`, `zbicgstab`+ILU(0) `3.21/1.48 ms`, `zcocg`+Jacobi `3.88/2.65 ms`). All 25/25 Tier 12 integration tests pass identically across all 3 backends.
+
+
+---
+
 ## Reproducing
 
 ```bash
-# libresparse Tier 1–11 & Scaled-Up benchmarks
+# libresparse Tier 1–12 & Scaled-Up benchmarks
 cargo bench --bench tier1 --features cuda
 cargo bench --bench tier1 --features wgpu-spirv
 cargo bench --bench tier1 --features wgpu
@@ -1405,6 +1477,10 @@ cargo bench --bench tier10 --features wgpu
 cargo bench --bench tier11 --features cuda
 cargo bench --bench tier11 --features wgpu-spirv
 cargo bench --bench tier11 --features wgpu
+
+cargo bench --bench tier12 --features cuda
+cargo bench --bench tier12 --features wgpu-spirv
+cargo bench --bench tier12 --features wgpu
 
 cargo bench --bench scale --features cuda
 cargo bench --bench scale --features wgpu-spirv
@@ -1485,6 +1561,13 @@ g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -L"$CUDA_
   benches/tier11_cuda_baseline.cpp -lcudart -lcublas -lcusolver \
   -o target/tier11_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier11_cuda_baseline
+
+# Native NVIDIA cuBLAS + cuSPARSE + cuSOLVER + cuDSS 0.7.0 Tier 12 Complex baseline
+g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/local/include \
+  -L"$CUDA_PATH/lib64" -L/usr/local/lib \
+  benches/tier12_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver -lcudss \
+  -o target/tier12_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier12_cuda_baseline
 
 # Native NVIDIA CUDA 12.8 + cuDSS 0.7.0 Scaled-Up baseline (Tiers 1–6)
 g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/local/include \

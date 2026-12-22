@@ -963,7 +963,7 @@ fn complete_orthonormal_basis(basis: &mut [f64], n: usize, start_col: usize, can
 /// via the Jordan–Wielandt symmetric tridiagonal matrix $T_{2n}$.
 ///
 /// Returns `(sigma_desc, U_B_col_major, V_B_col_major)` (empty vecs if `!compute_vecs`).
-fn bidiag_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+pub(crate) fn bidiag_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     d: &[f64],
     e: &[f64],
