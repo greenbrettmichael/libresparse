@@ -1527,6 +1527,213 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
     let err_ls = rel_err_vec(&xi_out.to_vec(client).unwrap(), &xi_true);
     assert!(err_ls < tol * 20.0, "ComplexSparseLdlt Symmetric err={err_ls:.2e}");
 
+    // (c) Larger 24x24 (n=576) Hermitian indefinite + multi-RHS + refactorize (exercises large supernodes k_s > 16)
+    let (nl2, rp2, ci2, vals2_h) = make_2d_magnetic_laplacian(24, 24, -1.75, 0.35);
+    let a_lh2 =
+        ComplexCsrMatrix::<R, F>::from_host(client, nl2, nl2, &rp2, &ci2, &to_scalar_vec(&vals2_h))
+            .unwrap();
+    let x2_true: Vec<Complex<f64>> = (0..nl2).map(|i| det_c64(5250 + i as u64)).collect();
+    let b2h_h = host_csr_spmv(nl2, &rp2, &ci2, &vals2_h, &x2_true);
+    let b2h_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&b2h_h));
+    let mut ldlt_h2 = ComplexSparseLdlt::<R, F>::analyze_csr(
+        client,
+        &a_lh2,
+        ComplexSymmetry::Hermitian,
+        Ordering::Amd,
+        LdltConfig::default(),
+    )
+    .expect("ldlt hermitian 24x24 analyze");
+    ldlt_h2.factorize(client, &a_lh2).expect("ldlt hermitian 24x24 factorize");
+    let in2 = ldlt_h2.inertia().expect("hermitian 24x24 inertia");
+    assert_eq!(in2.positive + in2.negative + in2.zero, nl2);
+    assert!(in2.positive > 0 && in2.negative > 0 && in2.zero == 0);
+    let mut x2_out = ComplexDeviceVec::<R, F>::zeros(client, nl2);
+    ldlt_h2.solve(client, &b2h_d, &mut x2_out).expect("ldlt hermitian 24x24 solve");
+    let err_lh2 = rel_err_vec(&x2_out.to_vec(client).unwrap(), &x2_true);
+    assert!(err_lh2 < tol * 100.0, "ComplexSparseLdlt Hermitian 24x24 err={err_lh2:.2e}");
+
+    // Multi-RHS solve_mat on 24x24 Hermitian LDL^H
+    let nrhs_l = 3usize;
+    let xm2_true: Vec<Complex<f64>> = (0..nl2 * nrhs_l).map(|i| det_c64(5300 + i as u64)).collect();
+    let mut bm2_h = vec![Complex::zero(); nl2 * nrhs_l];
+    for c in 0..nrhs_l {
+        let cb = host_csr_spmv(nl2, &rp2, &ci2, &vals2_h, &xm2_true[c * nl2..(c + 1) * nl2]);
+        bm2_h[c * nl2..(c + 1) * nl2].copy_from_slice(&cb);
+    }
+    let bm2_d =
+        ComplexDenseMatrix::<R, F>::from_col_major(client, nl2, nrhs_l, &to_scalar_vec(&bm2_h))
+            .unwrap();
+    let mut xm2_d = ComplexDenseMatrix::<R, F>::zeros(client, nl2, nrhs_l);
+    ldlt_h2.solve_mat(client, &bm2_d, &mut xm2_d).expect("ldlt hermitian solve_mat");
+    let err_lh2_m = rel_err_vec(&xm2_d.to_col_major(client).unwrap(), &xm2_true);
+    assert!(err_lh2_m < tol * 100.0, "ComplexSparseLdlt Hermitian solve_mat err={err_lh2_m:.2e}");
+
+    // (d) Larger 24x24 Complex-Symmetric Helmholtz (L D L^T with large supernodes + multi-RHS)
+    let (_, rp2s, ci2s, vals2_s) = make_2d_helmholtz_sym(24, 24, 1.5, 0.4);
+    let a_ls2 =
+        ComplexCsrMatrix::<R, F>::from_host(client, nl2, nl2, &rp2s, &ci2s, &to_scalar_vec(&vals2_s))
+            .unwrap();
+    let b2s_h = host_csr_spmv(nl2, &rp2s, &ci2s, &vals2_s, &x2_true);
+    let b2s_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&b2s_h));
+    let mut ldlt_s2 = ComplexSparseLdlt::<R, F>::analyze_csr(
+        client,
+        &a_ls2,
+        ComplexSymmetry::Symmetric,
+        Ordering::Amd,
+        LdltConfig::default(),
+    )
+    .expect("ldlt symmetric 24x24 analyze");
+    ldlt_s2.factorize(client, &a_ls2).expect("ldlt symmetric 24x24 factorize");
+    ldlt_s2.solve(client, &b2s_d, &mut x2_out).expect("ldlt symmetric 24x24 solve");
+    let err_ls2 = rel_err_vec(&x2_out.to_vec(client).unwrap(), &x2_true);
+    assert!(err_ls2 < tol * 100.0, "ComplexSparseLdlt Symmetric 24x24 err={err_ls2:.2e}");
+
+    // (e) True 2x2 Bunch-Kaufman pivot stress tests:
+    //     - Zero-diagonal dense blocks of size 12 (small kernel, k_s <= 16) and 24 (large kernel, k_s > 16)
+    //       in BOTH Hermitian (L D L^H) and Complex-Symmetric (L D L^T) modes.
+    for &nb in &[12usize, 24usize] {
+        for &sym in &[ComplexSymmetry::Hermitian, ComplexSymmetry::Symmetric] {
+            let mut brp = Vec::with_capacity(nb + 1);
+            let mut bci = Vec::with_capacity(nb * nb);
+            let mut bvals = Vec::with_capacity(nb * nb);
+            brp.push(0);
+            for r in 0..nb {
+                for c in 0..nb {
+                    let v = if r == c {
+                        Complex::zero()
+                    } else if r < c {
+                        det_c64(5400 + (r * 37 + c) as u64)
+                    } else {
+                        let base = det_c64(5400 + (c * 37 + r) as u64);
+                        if sym == ComplexSymmetry::Hermitian {
+                            base.conj()
+                        } else {
+                            base
+                        }
+                    };
+                    bci.push(c as i32);
+                    bvals.push(v);
+                }
+                brp.push(bci.len() as i32);
+            }
+            let a_blk =
+                ComplexCsrMatrix::<R, F>::from_host(client, nb, nb, &brp, &bci, &to_scalar_vec(&bvals))
+                    .unwrap();
+            let xb_true: Vec<Complex<f64>> = (0..nb).map(|i| det_c64(5500 + i as u64)).collect();
+            let bb_h = host_csr_spmv(nb, &brp, &bci, &bvals, &xb_true);
+            let bb_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&bb_h));
+            let mut ldlt_blk = ComplexSparseLdlt::<R, F>::analyze_csr(
+                client,
+                &a_blk,
+                sym,
+                Ordering::Natural,
+                LdltConfig::default(),
+            )
+            .expect("ldlt 2x2 block analyze");
+            ldlt_blk.factorize(client, &a_blk).expect("ldlt 2x2 block factorize");
+            if sym == ComplexSymmetry::Hermitian {
+                let in_b = ldlt_blk.inertia().expect("2x2 block inertia");
+                assert_eq!(in_b.positive + in_b.negative + in_b.zero, nb);
+                assert_eq!(in_b.zero, 0);
+            }
+            let mut xb_out = ComplexDeviceVec::<R, F>::zeros(client, nb);
+            ldlt_blk.solve(client, &bb_d, &mut xb_out).expect("ldlt 2x2 block solve");
+            let err_b = rel_err_vec(&xb_out.to_vec(client).unwrap(), &xb_true);
+            assert!(
+                err_b < tol * 200.0,
+                "ComplexSparseLdlt 2x2-pivot (nb={nb}, {sym:?}) err={err_b:.2e}"
+            );
+        }
+    }
+
+    // (f) Coupled 2-DOF sparse Hermitian KKT saddle-point grid (8x8 nodes => n=128, exact inertia (64, 64, 0))
+    let (gnx, gny) = (8usize, 8usize);
+    let nnodes = gnx * gny;
+    let nkkt = 2 * nnodes;
+    let mut krp = Vec::with_capacity(nkkt + 1);
+    let mut kci = Vec::new();
+    let mut kvals = Vec::new();
+    krp.push(0);
+    for node in 0..nnodes {
+        let gx = node % gnx;
+        let gy = node / gnx;
+        // Row 2*node (primal u): +4.5 on diag, magnetic coupling to neighbors, complex coupling to dual p
+        let mut row_u: Vec<(i32, Complex<f64>)> = Vec::new();
+        row_u.push(((2 * node) as i32, Complex::new(4.5, 0.0)));
+        row_u.push(((2 * node + 1) as i32, Complex::new(0.8, 0.6)));
+        if gx > 0 {
+            let nb_node = node - 1;
+            row_u.push(((2 * nb_node) as i32, Complex::new(-0.9, -0.25)));
+            row_u.push(((2 * nb_node + 1) as i32, Complex::new(0.2, -0.1)));
+        }
+        if gx + 1 < gnx {
+            let nb_node = node + 1;
+            row_u.push(((2 * nb_node) as i32, Complex::new(-0.9, 0.25)));
+            row_u.push(((2 * nb_node + 1) as i32, Complex::new(-0.2, -0.1)));
+        }
+        if gy > 0 {
+            let nb_node = node - gnx;
+            row_u.push(((2 * nb_node) as i32, Complex::new(-0.9, 0.15)));
+        }
+        if gy + 1 < gny {
+            let nb_node = node + gnx;
+            row_u.push(((2 * nb_node) as i32, Complex::new(-0.9, -0.15)));
+        }
+        row_u.sort_by_key(|&(c, _)| c);
+        for (c, v) in row_u {
+            kci.push(c);
+            kvals.push(v);
+        }
+        krp.push(kci.len() as i32);
+
+        // Row 2*node+1 (dual p): ZERO diagonal, Hermitian-conjugate coupling to u!
+        let mut row_p: Vec<(i32, Complex<f64>)> = Vec::new();
+        row_p.push(((2 * node) as i32, Complex::new(0.8, -0.6)));
+        row_p.push(((2 * node + 1) as i32, Complex::zero()));
+        if gx > 0 {
+            let nb_node = node - 1;
+            row_p.push(((2 * nb_node) as i32, Complex::new(-0.2, 0.1)));
+        }
+        if gx + 1 < gnx {
+            let nb_node = node + 1;
+            row_p.push(((2 * nb_node) as i32, Complex::new(0.2, 0.1)));
+        }
+        row_p.sort_by_key(|&(c, _)| c);
+        for (c, v) in row_p {
+            kci.push(c);
+            kvals.push(v);
+        }
+        krp.push(kci.len() as i32);
+    }
+    let a_kkt =
+        ComplexCsrMatrix::<R, F>::from_host(client, nkkt, nkkt, &krp, &kci, &to_scalar_vec(&kvals))
+            .unwrap();
+    let xk_true: Vec<Complex<f64>> = (0..nkkt).map(|i| det_c64(5550 + i as u64)).collect();
+    let bk_h = host_csr_spmv(nkkt, &krp, &kci, &kvals, &xk_true);
+    let bk_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&bk_h));
+    let mut ldlt_kkt = ComplexSparseLdlt::<R, F>::analyze_csr(
+        client,
+        &a_kkt,
+        ComplexSymmetry::Hermitian,
+        Ordering::Natural,
+        LdltConfig::default(),
+    )
+    .expect("ldlt kkt analyze");
+    ldlt_kkt.factorize(client, &a_kkt).expect("ldlt kkt factorize");
+    let in_kkt = ldlt_kkt.inertia().expect("kkt inertia");
+    assert_eq!(
+        in_kkt,
+        libresparse::Inertia {
+            positive: nnodes,
+            negative: nnodes,
+            zero: 0,
+        }
+    );
+    let mut xk_out = ComplexDeviceVec::<R, F>::zeros(client, nkkt);
+    ldlt_kkt.solve(client, &bk_d, &mut xk_out).expect("ldlt kkt solve");
+    let err_kkt = rel_err_vec(&xk_out.to_vec(client).unwrap(), &xk_true);
+    assert!(err_kkt < tol * 200.0, "ComplexSparseLdlt KKT saddle err={err_kkt:.2e}");
+
     // 3. ComplexSparseLu (unsymmetric complex convection-diffusion, all 3 ops)
     let (nl, lrp, lci, lvals) = make_2d_complex_convdiff(12, 12);
     let a_slu =

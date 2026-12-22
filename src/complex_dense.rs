@@ -2567,6 +2567,49 @@ fn build_merged_t64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     );
 }
 
+/// Reusable GPU scratch workspace for repeated [`zgeqrf_submatrix_with_ws`] calls
+/// (e.g., large fronts inside `ComplexSparseQr::factorize`).
+pub(crate) struct ZgeqrfWorkspace<R: Runtime, F: Float> {
+    ib: usize,
+    macro_nb: usize,
+    y_ws: ComplexDenseMatrix<R, F>,
+    t_ws: ComplexDenseMatrix<R, F>,
+    t1_ws: ComplexDenseMatrix<R, F>,
+    g12_ws: ComplexDenseMatrix<R, F>,
+    tmp_ws: ComplexDenseMatrix<R, F>,
+    w1_ws: ComplexDenseMatrix<R, F>,
+    w2_ws: ComplexDenseMatrix<R, F>,
+}
+
+impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ZgeqrfWorkspace<R, F> {
+    pub(crate) fn new(client: &ComputeClient<R>, max_m: usize, max_n: usize) -> Self {
+        let max_smem = client.properties().hardware.max_shared_memory_size;
+        let elem_bytes = core::mem::size_of::<F>();
+        let ib = if 2 * 1024 * elem_bytes + 512 > max_smem {
+            16usize
+        } else {
+            ZGEQRF_IB
+        };
+        let max_k = max_m.min(max_n);
+        let macro_nb = if max_k >= 128 && max_n >= 128 {
+            ib * 2
+        } else {
+            ib
+        };
+        Self {
+            ib,
+            macro_nb,
+            y_ws: ComplexDenseMatrix::<R, F>::uninit(client, max_m.max(1), macro_nb),
+            t_ws: ComplexDenseMatrix::<R, F>::uninit(client, macro_nb, macro_nb),
+            t1_ws: ComplexDenseMatrix::<R, F>::uninit(client, ib, ib),
+            g12_ws: ComplexDenseMatrix::<R, F>::uninit(client, ib, ib),
+            tmp_ws: ComplexDenseMatrix::<R, F>::uninit(client, ib, ib),
+            w1_ws: ComplexDenseMatrix::<R, F>::uninit(client, macro_nb, max_n.max(1)),
+            w2_ws: ComplexDenseMatrix::<R, F>::uninit(client, macro_nb, max_n.max(1)),
+        }
+    }
+}
+
 /// Internal blocked complex Householder QR on an `m x n` submatrix (`tau` has length `min(m, n)`).
 ///
 /// Preallocates all panel/reflector workspaces once and merges pairs of `32`-column panels into
@@ -2584,39 +2627,48 @@ pub(crate) fn zgeqrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::
     tau_im: RawBuf<'_>,
     tau_offset: usize,
 ) {
+    if m.min(n) == 0 {
+        return;
+    }
+    let ws = ZgeqrfWorkspace::<R, F>::new(client, m, n);
+    zgeqrf_submatrix_with_ws::<R, F>(
+        client, m, n, a_re, a_im, a_offset, lda, tau_re, tau_im, tau_offset, &ws,
+    );
+}
+
+/// Blocked complex Householder QR on an `m x n` submatrix using a caller-owned [`ZgeqrfWorkspace`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn zgeqrf_submatrix_with_ws<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    m: usize,
+    n: usize,
+    a_re: RawBuf<'_>,
+    a_im: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    tau_re: RawBuf<'_>,
+    tau_im: RawBuf<'_>,
+    tau_offset: usize,
+    ws: &ZgeqrfWorkspace<R, F>,
+) {
     let k_min = m.min(n);
     if k_min == 0 {
         return;
     }
-    let max_smem = client.properties().hardware.max_shared_memory_size;
-    let elem_bytes = core::mem::size_of::<F>();
-    let ib = if 2 * 1024 * elem_bytes + 512 > max_smem {
-        16usize
-    } else {
-        ZGEQRF_IB
-    };
+    let ib = ws.ib;
     let macro_nb = if k_min >= 128 && n >= 128 {
-        ib * 2
+        (ib * 2).min(ws.macro_nb)
     } else {
         ib
     };
 
-    // Preallocate reusable GPU workspaces once for the entire factorization.
-    let y_ws = ComplexDenseMatrix::<R, F>::uninit(client, m, macro_nb);
-    let t_ws = ComplexDenseMatrix::<R, F>::uninit(client, macro_nb, macro_nb);
-    let t1_ws = ComplexDenseMatrix::<R, F>::uninit(client, ib, ib);
-    let g12_ws = ComplexDenseMatrix::<R, F>::uninit(client, ib, ib);
-    let tmp_ws = ComplexDenseMatrix::<R, F>::uninit(client, ib, ib);
-    let w1_ws = ComplexDenseMatrix::<R, F>::uninit(client, macro_nb, n.max(1));
-    let w2_ws = ComplexDenseMatrix::<R, F>::uninit(client, macro_nb, n.max(1));
-
-    let (y_re, y_im) = y_ws.raw_bufs();
-    let (t_re, t_im) = t_ws.raw_bufs();
-    let (t1_re, t1_im) = t1_ws.raw_bufs();
-    let (g12_re, g12_im) = g12_ws.raw_bufs();
-    let (tmp_re, tmp_im) = tmp_ws.raw_bufs();
-    let (w1_re, w1_im) = w1_ws.raw_bufs();
-    let (w2_re, w2_im) = w2_ws.raw_bufs();
+    let (y_re, y_im) = ws.y_ws.raw_bufs();
+    let (t_re, t_im) = ws.t_ws.raw_bufs();
+    let (t1_re, t1_im) = ws.t1_ws.raw_bufs();
+    let (g12_re, g12_im) = ws.g12_ws.raw_bufs();
+    let (tmp_re, tmp_im) = ws.tmp_ws.raw_bufs();
+    let (w1_re, w1_im) = ws.w1_ws.raw_bufs();
+    let (w2_re, w2_im) = ws.w2_ws.raw_bufs();
 
     let mut j = 0usize;
     while j < k_min {
