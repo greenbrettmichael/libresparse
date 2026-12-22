@@ -3179,3 +3179,1085 @@ where
         converged: t_cur >= t_abs * (1.0 - 1e-12) || beta == 0.0,
     })
 }
+
+// ============================================================================
+// 5. Dense Matrix Logarithm: `logm` & `zlogm` (Inverse Scaling & Squaring + Gauss-Legendre Padé)
+// ============================================================================
+
+/// Configuration for [`logm`] and [`zlogm`].
+#[derive(Debug, Clone)]
+pub struct LogmConfig {
+    /// Maximum number of square-root reduction steps before Padé evaluation. Default: `32`.
+    pub max_sqrt_steps: usize,
+    /// Threshold $\theta$ on $\|A^{2^{-s}} - I\|_1$ to stop taking square roots (`<= 0.0` uses
+    /// precision defaults: `0.25` for `f64`, `0.30` for `f32`).
+    pub theta: f64,
+    /// Inner [`sqrtm`] / [`zsqrtm`] convergence tolerance (`<= 0.0` uses precision default).
+    pub sqrt_tol: f64,
+    /// Maximum Denman–Beavers iterations per square root. Default: `50`.
+    pub sqrt_max_iters: usize,
+}
+
+impl Default for LogmConfig {
+    fn default() -> Self {
+        Self {
+            max_sqrt_steps: 32,
+            theta: 0.0,
+            sqrt_tol: 0.0,
+            sqrt_max_iters: 50,
+        }
+    }
+}
+
+/// Result of [`logm`].
+pub struct LogmResult<R: Runtime, F: Float> {
+    /// Principal matrix logarithm $L = \log(A)$ such that $\exp(L) = A$.
+    pub log: DenseMatrix<R, F>,
+    /// Number of square-root reduction steps $s$ performed.
+    pub sqrt_steps: usize,
+    /// Diagonal Padé degree $[m/m]$ (number of Gauss–Legendre quadrature nodes) used.
+    pub pade_degree: usize,
+}
+
+/// Result of [`zlogm`].
+pub struct ComplexLogmResult<R: Runtime, F: Float> {
+    /// Complex principal matrix logarithm $L = \log(A)$ such that $\exp(L) = A$.
+    pub log: ComplexDenseMatrix<R, F>,
+    /// Number of square-root reduction steps $s$ performed.
+    pub sqrt_steps: usize,
+    /// Diagonal Padé degree $[m/m]$ (number of Gauss–Legendre quadrature nodes) used.
+    pub pade_degree: usize,
+}
+
+/// Gauss–Legendre quadrature nodes and weights `(t_j, w_j)` on `[0, 1]`.
+/// Evaluating $\sum_{j=1}^m w_j (I + t_j X)^{-1} X$ yields the exact diagonal $[m/m]$ Padé
+/// approximant to $\log(I + X)$.
+const GL_NODES_3: [(f64, f64); 3] = [
+    (1.127_016_653_792_583e-1, 2.777_777_777_777_778e-1),
+    (5e-1, 4.444_444_444_444_444e-1),
+    (8.872_983_346_207_417e-1, 2.777_777_777_777_778e-1),
+];
+
+const GL_NODES_5: [(f64, f64); 5] = [
+    (4.691_007_703_066_802e-2, 1.184_634_425_280_945e-1),
+    (2.307_653_449_471_584e-1, 2.393_143_352_496_832e-1),
+    (5e-1, 2.844_444_444_444_444e-1),
+    (7.692_346_550_528_415e-1, 2.393_143_352_496_832e-1),
+    (9.530_899_229_693_319e-1, 1.184_634_425_280_945e-1),
+];
+
+const GL_NODES_7: [(f64, f64); 7] = [
+    (2.544_604_382_862_076e-2, 6.474_248_308_443_484e-2),
+    (1.292_344_072_003_028e-1, 1.398_526_957_446_384e-1),
+    (2.970_774_243_113_014e-1, 1.909_150_252_525_595e-1),
+    (5e-1, 2.089_795_918_367_347e-1),
+    (7.029_225_756_886_985e-1, 1.909_150_252_525_595e-1),
+    (8.707_655_927_996_972e-1, 1.398_526_957_446_384e-1),
+    (9.745_539_561_713_792e-1, 6.474_248_308_443_484e-2),
+];
+
+const GL_NODES_8: [(f64, f64); 8] = [
+    (1.985_507_175_123_186e-2, 5.061_426_814_518_809e-2),
+    (1.016_667_612_931_866e-1, 1.111_905_172_266_872e-1),
+    (2.372_337_950_418_355e-1, 1.568_533_229_389_437e-1),
+    (4.082_826_787_521_751e-1, 1.813_418_916_891_81e-1),
+    (5.917_173_212_478_25e-1, 1.813_418_916_891_81e-1),
+    (7.627_662_049_581_645e-1, 1.568_533_229_389_437e-1),
+    (8.983_332_387_068_135e-1, 1.111_905_172_266_872e-1),
+    (9.801_449_282_487_682e-1, 5.061_426_814_518_809e-2),
+];
+
+/// Compute `out = c0 * I + c1 * x` for square `n x n` real column-major matrix.
+#[cube(launch_unchecked)]
+fn dense_shift_scale_eye_kernel<F: Float + CubeElement>(
+    x: &Array<F>,
+    out: &mut Array<F>,
+    c0: F,
+    c1: F,
+    n_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = n_u32 as usize;
+    let total = n * n;
+    while idx < total {
+        let r = idx % n;
+        let c = idx / n;
+        let mut v = c1 * x[idx];
+        if r == c {
+            v += c0;
+        }
+        out[idx] = v;
+        idx += stride;
+    }
+}
+
+fn dense_shift_scale_eye<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    x: &DenseMatrix<R, F>,
+    c0: F,
+    c1: F,
+    out: &mut DenseMatrix<R, F>,
+) {
+    let n = x.nrows();
+    if n == 0 {
+        return;
+    }
+    let (cc, cd) = launch_config_1d(n * n);
+    unsafe {
+        dense_shift_scale_eye_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            x.as_array_arg(),
+            out.as_array_arg(),
+            c0,
+            c1,
+            n as u32,
+        );
+    }
+}
+
+fn z_dense_shift_scale_eye<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    x: &ComplexDenseMatrix<R, F>,
+    c0: F,
+    c1: F,
+    out: &mut ComplexDenseMatrix<R, F>,
+) {
+    let n = x.nrows();
+    if n == 0 {
+        return;
+    }
+    let (cc, cd) = launch_config_1d(n * n);
+    unsafe {
+        dense_shift_scale_eye_kernel::launch_unchecked::<F, R>(
+            client,
+            cc.clone(),
+            cd,
+            x.re().as_array_arg(),
+            out.re().as_array_arg(),
+            c0,
+            c1,
+            n as u32,
+        );
+        dense_scale_copy_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            x.im().as_array_arg(),
+            out.im().as_array_arg(),
+            c1,
+            (n * n) as u32,
+        );
+    }
+}
+
+/// Compute the real principal matrix logarithm $L = \log(A)$ on GPU via Higham–Al-Mohy
+/// inverse scaling-and-squaring ([`sqrtm`]) and Gauss–Legendre partial-fraction diagonal Padé
+/// evaluation:
+/// $$\log(I + X) \approx \sum_{j=1}^m w_j (I + t_j X)^{-1} X, \qquad \log(A) = 2^s \log(A^{2^{-s}}).$$
+///
+/// Requires $A \in \mathbb{R}^{n \times n}$ to have no eigenvalues on $(-\infty, 0]$.
+pub fn logm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &DenseMatrix<R, F>,
+    config: &LogmConfig,
+) -> Result<LogmResult<R, F>> {
+    let n = a.nrows();
+    if a.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "logm (matrix must be square)",
+            expected: n,
+            actual: a.ncols(),
+        });
+    }
+    if n == 0 {
+        return Ok(LogmResult {
+            log: DenseMatrix::zeros(client, 0, 0),
+            sqrt_steps: 0,
+            pade_degree: 0,
+        });
+    }
+
+    let is_f64 = size_of::<F>() >= 8;
+    let theta = if config.theta > 0.0 {
+        config.theta
+    } else if is_f64 {
+        0.25
+    } else {
+        0.30
+    };
+
+    let sqrt_cfg = SqrtmConfig {
+        max_iters: config.sqrt_max_iters,
+        tol: config.sqrt_tol,
+        determinantal_scaling: true,
+    };
+
+    let mut cur = a.clone_device(client);
+    let mut x = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut s = 0usize;
+
+    loop {
+        // X = cur - I
+        dense_shift_scale_eye(client, &cur, F::new(-1.0), F::new(1.0), &mut x);
+        let x_norm = dense_one_norm(client, &x)?;
+        if x_norm == 0.0 {
+            return Ok(LogmResult {
+                log: DenseMatrix::zeros(client, n, n),
+                sqrt_steps: s,
+                pade_degree: 0,
+            });
+        }
+        if x_norm <= theta || s >= config.max_sqrt_steps {
+            let nodes: &[(f64, f64)] = if is_f64 {
+                if x_norm <= 0.05 {
+                    &GL_NODES_5
+                } else if x_norm <= 0.25 {
+                    &GL_NODES_7
+                } else {
+                    &GL_NODES_8
+                }
+            } else if x_norm <= 0.14 {
+                &GL_NODES_3
+            } else {
+                &GL_NODES_5
+            };
+
+            let mut acc = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut lhs = DenseMatrix::<R, F>::zeros(client, n, n);
+            let one = F::new(1.0);
+            for &(tj, wj) in nodes {
+                // Solve (I + t_j * X) Y_j = X on GPU
+                dense_shift_scale_eye(client, &x, one, f_from::<F>(tj), &mut lhs);
+                let mut rhs = x.clone_device(client);
+                let piv = getrf(client, &mut lhs)?;
+                getrs(client, Transpose::NoTrans, &lhs, &piv, &mut rhs)?;
+                dense_axpby(client, f_from::<F>(wj), &rhs, one, &mut acc);
+            }
+
+            let log = if s > 0 {
+                let scale = f_from::<F>(2.0_f64.powi(s as i32));
+                dense_scale_copy(client, &acc, scale)
+            } else {
+                acc
+            };
+            return Ok(LogmResult {
+                log,
+                sqrt_steps: s,
+                pade_degree: nodes.len(),
+            });
+        }
+
+        let sr = sqrtm(client, &cur, &sqrt_cfg)?;
+        cur = sr.sqrt;
+        s += 1;
+    }
+}
+
+/// Compute the complex principal matrix logarithm $L = \log(A)$ on GPU via inverse
+/// scaling-and-squaring ([`zsqrtm`]) and Gauss–Legendre partial-fraction Padé solves
+/// (`zgetrf`/`zgetrs`).
+///
+/// Requires $A \in \mathbb{C}^{n \times n}$ to have no eigenvalues on $(-\infty, 0]$.
+pub fn zlogm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &ComplexDenseMatrix<R, F>,
+    config: &LogmConfig,
+) -> Result<ComplexLogmResult<R, F>> {
+    let n = a.nrows();
+    if a.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "zlogm (matrix must be square)",
+            expected: n,
+            actual: a.ncols(),
+        });
+    }
+    if n == 0 {
+        return Ok(ComplexLogmResult {
+            log: ComplexDenseMatrix::zeros(client, 0, 0),
+            sqrt_steps: 0,
+            pade_degree: 0,
+        });
+    }
+
+    let is_f64 = size_of::<F>() >= 8;
+    let theta = if config.theta > 0.0 {
+        config.theta
+    } else if is_f64 {
+        0.25
+    } else {
+        0.30
+    };
+
+    let sqrt_cfg = SqrtmConfig {
+        max_iters: config.sqrt_max_iters,
+        tol: config.sqrt_tol,
+        determinantal_scaling: true,
+    };
+
+    let mut cur = a.clone_device(client)?;
+    let mut x = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut s = 0usize;
+
+    loop {
+        z_dense_shift_scale_eye(client, &cur, F::new(-1.0), F::new(1.0), &mut x);
+        let x_norm = z_dense_one_norm(client, &x)?;
+        if x_norm == 0.0 {
+            return Ok(ComplexLogmResult {
+                log: ComplexDenseMatrix::zeros(client, n, n),
+                sqrt_steps: s,
+                pade_degree: 0,
+            });
+        }
+        if x_norm <= theta || s >= config.max_sqrt_steps {
+            let nodes: &[(f64, f64)] = if is_f64 {
+                if x_norm <= 0.05 {
+                    &GL_NODES_5
+                } else if x_norm <= 0.25 {
+                    &GL_NODES_7
+                } else {
+                    &GL_NODES_8
+                }
+            } else if x_norm <= 0.14 {
+                &GL_NODES_3
+            } else {
+                &GL_NODES_5
+            };
+
+            let mut acc = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let mut lhs = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let one = F::new(1.0);
+            for &(tj, wj) in nodes {
+                z_dense_shift_scale_eye(client, &x, one, f_from::<F>(tj), &mut lhs);
+                let mut rhs = x.clone_device(client)?;
+                let piv = zgetrf(client, &mut lhs)?;
+                zgetrs(client, ComplexOp::NoTrans, &lhs, &piv, &mut rhs)?;
+                z_dense_axpby_real(client, f_from::<F>(wj), &rhs, one, &mut acc);
+            }
+
+            let log = if s > 0 {
+                let scale = f_from::<F>(2.0_f64.powi(s as i32));
+                z_dense_scale_real_copy(client, &acc, scale)
+            } else {
+                acc
+            };
+            return Ok(ComplexLogmResult {
+                log,
+                sqrt_steps: s,
+                pade_degree: nodes.len(),
+            });
+        }
+
+        let sr = zsqrtm(client, &cur, &sqrt_cfg)?;
+        cur = sr.sqrt;
+        s += 1;
+    }
+}
+
+// ============================================================================
+// 6. Arbitrary Real Matrix Power: `powm` & `zpowm`
+// ============================================================================
+
+/// Configuration for [`powm`] and [`zpowm`].
+#[derive(Debug, Clone, Default)]
+pub struct PowmConfig {
+    /// Configuration forwarded to [`logm`] / [`zlogm`] (and [`sqrtm`] / [`zsqrtm`] for `p = ±0.5`).
+    pub logm: LogmConfig,
+}
+
+/// Result of [`powm`].
+pub struct PowmResult<R: Runtime, F: Float> {
+    /// Matrix power $A^p$.
+    pub power: DenseMatrix<R, F>,
+    /// Number of matrix square roots performed (0 for integer powers).
+    pub sqrt_steps: usize,
+}
+
+/// Result of [`zpowm`].
+pub struct ComplexPowmResult<R: Runtime, F: Float> {
+    /// Complex matrix power $A^p$.
+    pub power: ComplexDenseMatrix<R, F>,
+    /// Number of matrix square roots performed (0 for integer powers).
+    pub sqrt_steps: usize,
+}
+
+fn dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &DenseMatrix<R, F>,
+    k: i64,
+) -> Result<DenseMatrix<R, F>> {
+    let n = a.nrows();
+    if k == 0 {
+        return Ok(dense_eye(client, n));
+    }
+    let mut base = if k < 0 {
+        let mut a_lu = a.clone_device(client);
+        let piv = getrf(client, &mut a_lu)?;
+        let mut inv = dense_eye::<R, F>(client, n);
+        getrs(client, Transpose::NoTrans, &a_lu, &piv, &mut inv)?;
+        inv
+    } else {
+        a.clone_device(client)
+    };
+    let mut exp = k.unsigned_abs();
+    if exp == 1 {
+        return Ok(base);
+    }
+
+    let one = F::new(1.0);
+    let zero = F::new(0.0);
+    let mut res = dense_eye::<R, F>(client, n);
+    let mut tmp = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut has_res = false;
+
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            if !has_res {
+                res = base.clone_device(client);
+                has_res = true;
+            } else {
+                gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    one,
+                    &res,
+                    &base,
+                    zero,
+                    &mut tmp,
+                )?;
+                core::mem::swap(&mut res, &mut tmp);
+            }
+        }
+        exp >>= 1;
+        if exp > 0 {
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &base,
+                &base,
+                zero,
+                &mut tmp,
+            )?;
+            core::mem::swap(&mut base, &mut tmp);
+        }
+    }
+    Ok(res)
+}
+
+fn z_dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &ComplexDenseMatrix<R, F>,
+    k: i64,
+) -> Result<ComplexDenseMatrix<R, F>> {
+    let n = a.nrows();
+    if k == 0 {
+        return Ok(z_dense_eye(client, n));
+    }
+    let mut base = if k < 0 {
+        let mut a_lu = a.clone_device(client)?;
+        let piv = zgetrf(client, &mut a_lu)?;
+        let mut inv = z_dense_eye::<R, F>(client, n);
+        zgetrs(client, ComplexOp::NoTrans, &a_lu, &piv, &mut inv)?;
+        inv
+    } else {
+        a.clone_device(client)?
+    };
+    let mut exp = k.unsigned_abs();
+    if exp == 1 {
+        return Ok(base);
+    }
+
+    let mut res = z_dense_eye::<R, F>(client, n);
+    let mut tmp = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut has_res = false;
+
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            if !has_res {
+                res = base.clone_device(client)?;
+                has_res = true;
+            } else {
+                zgemm(
+                    client,
+                    ComplexOp::NoTrans,
+                    ComplexOp::NoTrans,
+                    Complex::one(),
+                    &res,
+                    &base,
+                    Complex::zero(),
+                    &mut tmp,
+                )?;
+                core::mem::swap(&mut res, &mut tmp);
+            }
+        }
+        exp >>= 1;
+        if exp > 0 {
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                Complex::one(),
+                &base,
+                &base,
+                Complex::zero(),
+                &mut tmp,
+            )?;
+            core::mem::swap(&mut base, &mut tmp);
+        }
+    }
+    Ok(res)
+}
+
+/// Compute an arbitrary real matrix power $A^p$ on GPU:
+/// - Exact binary exponentiation (`gemm` / `getrf`+`getrs`) for integer $p$.
+/// - Direct [`sqrtm`] for $p = \pm 0.5$.
+/// - Integer-plus-fractional split $p = k + \alpha$ ($|\alpha| \le 0.5$) computing
+///   $A^p = A^k \exp(\alpha \log(A))$ for general real $p$ (minimizing exponential error
+///   amplification).
+pub fn powm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &DenseMatrix<R, F>,
+    p: f64,
+    config: &PowmConfig,
+) -> Result<PowmResult<R, F>> {
+    let n = a.nrows();
+    if a.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "powm (matrix must be square)",
+            expected: n,
+            actual: a.ncols(),
+        });
+    }
+    if !p.is_finite() {
+        return Err(LibreSparseError::InvalidConfig(
+            "powm: exponent p must be finite".to_string(),
+        ));
+    }
+    if n == 0 {
+        return Ok(PowmResult {
+            power: DenseMatrix::zeros(client, 0, 0),
+            sqrt_steps: 0,
+        });
+    }
+    if p == 0.0 {
+        return Ok(PowmResult {
+            power: dense_eye(client, n),
+            sqrt_steps: 0,
+        });
+    }
+    if p.fract() == 0.0 && p.abs() <= 1e9 {
+        return Ok(PowmResult {
+            power: dense_int_pow(client, a, p as i64)?,
+            sqrt_steps: 0,
+        });
+    }
+    if (p - 0.5).abs() == 0.0 || (p + 0.5).abs() == 0.0 {
+        let sqrt_cfg = SqrtmConfig {
+            max_iters: config.logm.sqrt_max_iters,
+            tol: config.logm.sqrt_tol,
+            determinantal_scaling: true,
+        };
+        let sr = sqrtm(client, a, &sqrt_cfg)?;
+        return Ok(PowmResult {
+            power: if p > 0.0 { sr.sqrt } else { sr.inv_sqrt },
+            sqrt_steps: 1,
+        });
+    }
+
+    let k = if p.abs() <= 1e9 {
+        p.round() as i64
+    } else {
+        0
+    };
+    let alpha = p - (k as f64);
+
+    let lr = logm(client, a, &config.logm)?;
+    let scaled_log = dense_scale_copy(client, &lr.log, f_from::<F>(alpha));
+    let frac_pow = expm(client, &scaled_log)?;
+
+    if k == 0 {
+        return Ok(PowmResult {
+            power: frac_pow,
+            sqrt_steps: lr.sqrt_steps,
+        });
+    }
+    let int_pow = dense_int_pow(client, a, k)?;
+    let mut out = DenseMatrix::<R, F>::zeros(client, n, n);
+    gemm(
+        client,
+        Transpose::NoTrans,
+        Transpose::NoTrans,
+        F::new(1.0),
+        &int_pow,
+        &frac_pow,
+        F::new(0.0),
+        &mut out,
+    )?;
+    Ok(PowmResult {
+        power: out,
+        sqrt_steps: lr.sqrt_steps,
+    })
+}
+
+/// Compute an arbitrary real matrix power $A^p$ for a complex matrix $A \in \mathbb{C}^{n \times n}$
+/// on GPU.
+pub fn zpowm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &ComplexDenseMatrix<R, F>,
+    p: f64,
+    config: &PowmConfig,
+) -> Result<ComplexPowmResult<R, F>> {
+    let n = a.nrows();
+    if a.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "zpowm (matrix must be square)",
+            expected: n,
+            actual: a.ncols(),
+        });
+    }
+    if !p.is_finite() {
+        return Err(LibreSparseError::InvalidConfig(
+            "zpowm: exponent p must be finite".to_string(),
+        ));
+    }
+    if n == 0 {
+        return Ok(ComplexPowmResult {
+            power: ComplexDenseMatrix::zeros(client, 0, 0),
+            sqrt_steps: 0,
+        });
+    }
+    if p == 0.0 {
+        return Ok(ComplexPowmResult {
+            power: z_dense_eye(client, n),
+            sqrt_steps: 0,
+        });
+    }
+    if p.fract() == 0.0 && p.abs() <= 1e9 {
+        return Ok(ComplexPowmResult {
+            power: z_dense_int_pow(client, a, p as i64)?,
+            sqrt_steps: 0,
+        });
+    }
+    if (p - 0.5).abs() == 0.0 || (p + 0.5).abs() == 0.0 {
+        let sqrt_cfg = SqrtmConfig {
+            max_iters: config.logm.sqrt_max_iters,
+            tol: config.logm.sqrt_tol,
+            determinantal_scaling: true,
+        };
+        let sr = zsqrtm(client, a, &sqrt_cfg)?;
+        return Ok(ComplexPowmResult {
+            power: if p > 0.0 { sr.sqrt } else { sr.inv_sqrt },
+            sqrt_steps: 1,
+        });
+    }
+
+    let k = if p.abs() <= 1e9 {
+        p.round() as i64
+    } else {
+        0
+    };
+    let alpha = p - (k as f64);
+
+    let lr = zlogm(client, a, &config.logm)?;
+    let scaled_log = z_dense_scale_real_copy(client, &lr.log, f_from::<F>(alpha));
+    let frac_pow = zexpm(client, &scaled_log)?;
+
+    if k == 0 {
+        return Ok(ComplexPowmResult {
+            power: frac_pow,
+            sqrt_steps: lr.sqrt_steps,
+        });
+    }
+    let int_pow = z_dense_int_pow(client, a, k)?;
+    let mut out = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    zgemm(
+        client,
+        ComplexOp::NoTrans,
+        ComplexOp::NoTrans,
+        Complex::one(),
+        &int_pow,
+        &frac_pow,
+        Complex::zero(),
+        &mut out,
+    )?;
+    Ok(ComplexPowmResult {
+        power: out,
+        sqrt_steps: lr.sqrt_steps,
+    })
+}
+
+// ============================================================================
+// 7. Fréchet Derivative of the Matrix Exponential: `expm_frechet`
+// ============================================================================
+
+/// Result of [`expm_frechet`].
+pub struct ExpmFrechetResult<R: Runtime, F: Float> {
+    /// Matrix exponential $\exp(A)$.
+    pub expm: DenseMatrix<R, F>,
+    /// Fréchet derivative $L_{\exp}(A, E) = \left.\frac{d}{dt}\exp(A + t E)\right|_{t=0}$.
+    pub frechet: DenseMatrix<R, F>,
+    /// Number of scaling-and-squaring steps $s$ used.
+    pub squarings: u32,
+}
+
+/// Compute both the matrix exponential $\exp(A)$ and its Fréchet derivative $L_{\exp}(A, E)$ in
+/// direction $E$ simultaneously on GPU via Al-Mohy & Higham's (2009) coupled scaling-and-squaring
+/// Padé differentiation algorithm.
+///
+/// Reuses a single GPU LU factorization (`getrf`) of $(V - U)$ to solve both the base Padé
+/// rational approximant and its differentiated right-hand side, followed by coupled squarings
+/// $L_{k+1} = R_k L_k + L_k R_k$, $R_{k+1} = R_k^2$.
+pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &DenseMatrix<R, F>,
+    e: &DenseMatrix<R, F>,
+) -> Result<ExpmFrechetResult<R, F>> {
+    let n = a.nrows();
+    if a.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "expm_frechet: A must be square",
+            expected: n,
+            actual: a.ncols(),
+        });
+    }
+    if e.nrows() != n || e.ncols() != n {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "expm_frechet: E must have same dimensions as A",
+            expected: n * n,
+            actual: e.nrows() * e.ncols(),
+        });
+    }
+    if n == 0 {
+        return Ok(ExpmFrechetResult {
+            expm: DenseMatrix::zeros(client, 0, 0),
+            frechet: DenseMatrix::zeros(client, 0, 0),
+            squarings: 0,
+        });
+    }
+
+    let norm1 = dense_one_norm(client, a)?;
+    if norm1 == 0.0 {
+        return Ok(ExpmFrechetResult {
+            expm: dense_eye(client, n),
+            frechet: e.clone_device(client),
+            squarings: 0,
+        });
+    }
+
+    let is_f64 = size_of::<F>() >= 8;
+    let (deg, s) = select_pade_degree_and_squarings(norm1, is_f64);
+
+    let (b, es) = if s > 0 {
+        let scale = f_from::<F>(0.5_f64.powi(s as i32));
+        (
+            dense_scale_copy(client, a, scale),
+            dense_scale_copy(client, e, scale),
+        )
+    } else {
+        (a.clone_device(client), e.clone_device(client))
+    };
+
+    let one = F::new(1.0);
+    let zero = F::new(0.0);
+
+    // B2 = B^2, M2 = B*E + E*B
+    let mut b2 = DenseMatrix::<R, F>::zeros(client, n, n);
+    gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &b, zero, &mut b2)?;
+    let mut m2 = DenseMatrix::<R, F>::zeros(client, n, n);
+    gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &es, zero, &mut m2)?;
+    gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &b, one, &mut m2)?;
+
+    let mut u = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut v = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut lu = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut lv = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut w = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut lw = DenseMatrix::<R, F>::zeros(client, n, n);
+
+    match deg {
+        PadeDegree::D3 => {
+            dense_pade_comb4(
+                client, n, f_from(PADE3[1]), f_from(PADE3[3]), &b2, zero, &b2, zero, &b2, &mut w,
+            );
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE3[3]), &m2, zero, &m2, zero, &m2, &mut lw,
+            );
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+
+            dense_pade_comb4(
+                client, n, f_from(PADE3[0]), f_from(PADE3[2]), &b2, zero, &b2, zero, &b2, &mut v,
+            );
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE3[2]), &m2, zero, &m2, zero, &m2, &mut lv,
+            );
+        }
+        PadeDegree::D5 => {
+            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
+            let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m2, zero, &mut m4)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b2, one, &mut m4)?;
+
+            dense_pade_comb4(
+                client, n, f_from(PADE5[1]), f_from(PADE5[3]), &b2, f_from(PADE5[5]), &b4, zero,
+                &b2, &mut w,
+            );
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE5[3]), &m2, f_from(PADE5[5]), &m4, zero, &m2, &mut lw,
+            );
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+
+            dense_pade_comb4(
+                client, n, f_from(PADE5[0]), f_from(PADE5[2]), &b2, f_from(PADE5[4]), &b4, zero,
+                &b2, &mut v,
+            );
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE5[2]), &m2, f_from(PADE5[4]), &m4, zero, &m2, &mut lv,
+            );
+        }
+        PadeDegree::D7 => {
+            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
+            let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m2, zero, &mut m4)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b2, one, &mut m4)?;
+            let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m4, zero, &mut m6)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b4, one, &mut m6)?;
+
+            dense_pade_comb4(
+                client, n, f_from(PADE7[1]), f_from(PADE7[3]), &b2, f_from(PADE7[5]), &b4,
+                f_from(PADE7[7]), &b6, &mut w,
+            );
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE7[3]), &m2, f_from(PADE7[5]), &m4, f_from(PADE7[7]),
+                &m6, &mut lw,
+            );
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+
+            dense_pade_comb4(
+                client, n, f_from(PADE7[0]), f_from(PADE7[2]), &b2, f_from(PADE7[4]), &b4,
+                f_from(PADE7[6]), &b6, &mut v,
+            );
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE7[2]), &m2, f_from(PADE7[4]), &m4, f_from(PADE7[6]),
+                &m6, &mut lv,
+            );
+        }
+        PadeDegree::D9 => {
+            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b8 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b4, &b4, zero, &mut b8)?;
+
+            let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m2, zero, &mut m4)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b2, one, &mut m4)?;
+            let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m4, zero, &mut m6)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b4, one, &mut m6)?;
+            let mut m8 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b4, &m4, zero, &mut m8)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m4, &b4, one, &mut m8)?;
+
+            dense_pade_comb4(
+                client, n, f_from(PADE9[1]), f_from(PADE9[3]), &b2, f_from(PADE9[5]), &b4,
+                f_from(PADE9[7]), &b6, &mut w,
+            );
+            dense_axpby(client, f_from(PADE9[9]), &b8, one, &mut w);
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE9[3]), &m2, f_from(PADE9[5]), &m4, f_from(PADE9[7]),
+                &m6, &mut lw,
+            );
+            dense_axpby(client, f_from(PADE9[9]), &m8, one, &mut lw);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+
+            dense_pade_comb4(
+                client, n, f_from(PADE9[0]), f_from(PADE9[2]), &b2, f_from(PADE9[4]), &b4,
+                f_from(PADE9[6]), &b6, &mut v,
+            );
+            dense_axpby(client, f_from(PADE9[8]), &b8, one, &mut v);
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE9[2]), &m2, f_from(PADE9[4]), &m4, f_from(PADE9[6]),
+                &m6, &mut lv,
+            );
+            dense_axpby(client, f_from(PADE9[8]), &m8, one, &mut lv);
+        }
+        PadeDegree::D13 => {
+            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
+            let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m2, zero, &mut m4)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b2, one, &mut m4)?;
+            let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m4, zero, &mut m6)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b4, one, &mut m6)?;
+
+            let mut hi = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut lhi = DenseMatrix::<R, F>::zeros(client, n, n);
+
+            // U and L_U
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE13[9]), &b2, f_from(PADE13[11]), &b4,
+                f_from(PADE13[13]), &b6, &mut hi,
+            );
+            dense_pade_comb4(
+                client, n, f_from(PADE13[1]), f_from(PADE13[3]), &b2, f_from(PADE13[5]), &b4,
+                f_from(PADE13[7]), &b6, &mut w,
+            );
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &hi, one, &mut w)?;
+
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE13[9]), &m2, f_from(PADE13[11]), &m4,
+                f_from(PADE13[13]), &m6, &mut lhi,
+            );
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE13[3]), &m2, f_from(PADE13[5]), &m4,
+                f_from(PADE13[7]), &m6, &mut lw,
+            );
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m6, &hi, one, &mut lw)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &lhi, one, &mut lw)?;
+
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+
+            // V and L_V
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE13[8]), &b2, f_from(PADE13[10]), &b4,
+                f_from(PADE13[12]), &b6, &mut hi,
+            );
+            dense_pade_comb4(
+                client, n, f_from(PADE13[0]), f_from(PADE13[2]), &b2, f_from(PADE13[4]), &b4,
+                f_from(PADE13[6]), &b6, &mut v,
+            );
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &hi, one, &mut v)?;
+
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE13[8]), &m2, f_from(PADE13[10]), &m4,
+                f_from(PADE13[12]), &m6, &mut lhi,
+            );
+            dense_pade_comb4(
+                client, n, zero, f_from(PADE13[2]), &m2, f_from(PADE13[4]), &m4,
+                f_from(PADE13[6]), &m6, &mut lv,
+            );
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m6, &hi, one, &mut lv)?;
+            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &lhi, one, &mut lv)?;
+        }
+    }
+
+    // Single LU factorization of (V - U) solves BOTH:
+    //   (V - U) R_0 = V + U
+    //   (V - U) L_0 = (L_V + L_U) - (L_V - L_U) * R_0
+    let mut lhs = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut r = DenseMatrix::<R, F>::zeros(client, n, n);
+    let lv_minus_lu = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut l_mat = DenseMatrix::<R, F>::zeros(client, n, n);
+    let total = n * n;
+    let (cc, cd) = launch_config_1d(total);
+    unsafe {
+        dense_pade_vu_pair_kernel::launch_unchecked::<F, R>(
+            client,
+            cc.clone(),
+            cd,
+            v.as_array_arg(),
+            u.as_array_arg(),
+            lhs.as_array_arg(),
+            r.as_array_arg(),
+            total as u32,
+        );
+        dense_pade_vu_pair_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            lv.as_array_arg(),
+            lu.as_array_arg(),
+            lv_minus_lu.as_array_arg(),
+            l_mat.as_array_arg(),
+            total as u32,
+        );
+    }
+
+    let ipiv = getrf(client, &mut lhs)?;
+    getrs(client, Transpose::NoTrans, &lhs, &ipiv, &mut r)?;
+
+    // l_mat <- (L_V + L_U) - (L_V - L_U) * R_0
+    gemm(
+        client,
+        Transpose::NoTrans,
+        Transpose::NoTrans,
+        F::new(-1.0),
+        &lv_minus_lu,
+        &r,
+        one,
+        &mut l_mat,
+    )?;
+    getrs(client, Transpose::NoTrans, &lhs, &ipiv, &mut l_mat)?;
+
+    // Coupled repeated squaring:
+    //   L_{k+1} = R_k * L_k + L_k * R_k
+    //   R_{k+1} = R_k^2
+    if s > 0 {
+        let mut r_next = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut l_next = DenseMatrix::<R, F>::zeros(client, n, n);
+        for _ in 0..s {
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &r,
+                &l_mat,
+                zero,
+                &mut l_next,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &l_mat,
+                &r,
+                one,
+                &mut l_next,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &r,
+                &r,
+                zero,
+                &mut r_next,
+            )?;
+            core::mem::swap(&mut l_mat, &mut l_next);
+            core::mem::swap(&mut r, &mut r_next);
+        }
+    }
+
+    Ok(ExpmFrechetResult {
+        expm: r,
+        frechet: l_mat,
+        squarings: s,
+    })
+}

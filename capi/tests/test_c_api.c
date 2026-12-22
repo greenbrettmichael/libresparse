@@ -920,6 +920,220 @@ static void test_tiers_7_to_13_f64(const ls_context_t* ctx) {
     ls_vec_destroy(x);
 }
 
+static void test_tier14_f64(const ls_context_t* ctx) {
+    /* 1. Pillar 1: sylvester, dsylvester, lyap, lyap_chol, dlyap */
+    /* A = diag(-2, -3) (col-major), B = diag(-1, -4), C = [[1, 2], [3, 4]] */
+    const double a_dat[4] = {-2.0, 0.0, 0.0, -3.0};
+    const double b_dat[4] = {-1.0, 0.0, 0.0, -4.0};
+    const double c_dat[4] = {1.0, 3.0, 2.0, 4.0}; /* col 0: [1,3], col 1: [2,4] */
+    ls_dense_t *a = NULL, *b = NULL, *c = NULL, *x = NULL;
+    double out4[4] = {0};
+
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, a_dat, &a));
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, b_dat, &b));
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, c_dat, &c));
+
+    /* A X + X B = C => X_ij = C_ij / (a_ii + b_jj) */
+    CHECK_OK(ls_sylvester(ctx, a, b, c, &x));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, x, out4, 4));
+    CHECK_NEAR(out4[0], 1.0 / -3.0, 1e-10);
+    CHECK_NEAR(out4[1], 3.0 / -4.0, 1e-10);
+    CHECK_NEAR(out4[2], 2.0 / -6.0, 1e-10);
+    CHECK_NEAR(out4[3], 4.0 / -7.0, 1e-10);
+    ls_dense_destroy(x);
+
+    /* A_d = diag(0.5, 0.25), B_d = diag(0.4, 0.2): A_d X B_d + X = C */
+    const double ad_dat[4] = {0.5, 0.0, 0.0, 0.25};
+    const double bd_dat[4] = {0.4, 0.0, 0.0, 0.2};
+    ls_dense_t *ad = NULL, *bd = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, ad_dat, &ad));
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, bd_dat, &bd));
+    CHECK_OK(ls_dsylvester(ctx, ad, bd, c, &x));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, x, out4, 4));
+    CHECK_NEAR(out4[0], 1.0 / (0.5 * 0.4 + 1.0), 1e-10);
+    CHECK_NEAR(out4[3], 4.0 / (0.25 * 0.2 + 1.0), 1e-10);
+    ls_dense_destroy(x);
+
+    /* Continuous Lyapunov: A X + X A^T + Q = 0 with Q = I => X = diag(1/4, 1/6) */
+    const double eye2[4] = {1.0, 0.0, 0.0, 1.0};
+    ls_dense_t* q = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, eye2, &q));
+    CHECK_OK(ls_lyap(ctx, a, q, &x));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, x, out4, 4));
+    CHECK_NEAR(out4[0], 0.25, 1e-10);
+    CHECK_NEAR(out4[3], 1.0 / 6.0, 1e-10);
+    ls_dense_destroy(x);
+
+    /* Hammarling lyap_chol: A (R^T R) + (R^T R) A^T + B B^T = 0 with B = I => R = diag(0.5, 1/sqrt(6)) */
+    ls_dense_t* rfac = NULL;
+    CHECK_OK(ls_lyap_chol(ctx, a, q, &rfac));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, rfac, out4, 4));
+    CHECK_NEAR(out4[0] * out4[0], 0.25, 1e-10);
+    CHECK_NEAR(out4[3] * out4[3], 1.0 / 6.0, 1e-10);
+    ls_dense_destroy(rfac);
+
+    /* Discrete Lyapunov: A_d X A_d^T - X + Q = 0 => X = diag(1/(1-0.25), 1/(1-0.0625)) */
+    CHECK_OK(ls_dlyap(ctx, ad, q, &x));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, x, out4, 4));
+    CHECK_NEAR(out4[0], 1.0 / 0.75, 1e-10);
+    CHECK_NEAR(out4[3], 1.0 / 0.9375, 1e-10);
+    ls_dense_destroy(x);
+    ls_dense_destroy(ad);
+    ls_dense_destroy(bd);
+    ls_dense_destroy(b);
+    ls_dense_destroy(c);
+
+    /* 2. Pillar 2: CARE & DARE */
+    /* 2x2 double integrator: A = [[0, 1], [0, 0]], B = [[0], [1]], Q = I2, R = [1] */
+    const double a_ci[4] = {0.0, 0.0, 1.0, 0.0};
+    const double b_ci[2] = {0.0, 1.0};
+    const double r_1[1] = {1.0};
+    ls_dense_t *ac = NULL, *bc = NULL, *rc = NULL, *xc = NULL, *kc = NULL;
+    ls_riccati_config_t rcfg = ls_riccati_config_default();
+    ls_riccati_report_t rrep;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, a_ci, &ac));
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 1, b_ci, &bc));
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 1, 1, r_1, &rc));
+
+    CHECK_OK(ls_care(ctx, ac, bc, q, rc, &rcfg, &xc, &kc, &rrep));
+    CHECK_TRUE(rrep.converged != 0);
+    CHECK_TRUE(rrep.residual_norm < 1e-10);
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, xc, out4, 4));
+    CHECK_NEAR(out4[0], sqrt(3.0), 1e-9);
+    CHECK_NEAR(out4[1], 1.0, 1e-9);
+    CHECK_NEAR(out4[3], sqrt(3.0), 1e-9);
+    ls_dense_destroy(xc);
+    ls_dense_destroy(kc);
+
+    /* DARE on discrete double integrator A_d = [[1, 1], [0, 1]], B_d = [[0.5], [1]] */
+    const double a_di[4] = {1.0, 0.0, 1.0, 1.0};
+    const double b_di[2] = {0.5, 1.0};
+    ls_dense_t *adi = NULL, *bdi = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, a_di, &adi));
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 1, b_di, &bdi));
+    CHECK_OK(ls_dare(ctx, adi, bdi, q, rc, &rcfg, &xc, &kc, &rrep));
+    CHECK_TRUE(rrep.converged != 0);
+    CHECK_TRUE(rrep.residual_norm < 1e-10);
+    ls_dense_destroy(xc);
+    ls_dense_destroy(kc);
+    ls_dense_destroy(adi);
+    ls_dense_destroy(bdi);
+    ls_dense_destroy(ac);
+    ls_dense_destroy(bc);
+    ls_dense_destroy(rc);
+
+    /* 3. Pillar 3: logm, zlogm, powm, zpowm, expm_frechet */
+    const double spd2[4] = {exp(1.0), 0.0, 0.0, exp(2.0)};
+    ls_dense_t *m_spd = NULL, *m_log = NULL, *m_pow = NULL, *m_exp = NULL, *m_fr = NULL;
+    ls_logm_config_t lcfg = ls_logm_config_default();
+    size_t sqrt_steps = 0, pade_deg = 0;
+    uint32_t squarings = 0;
+
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, spd2, &m_spd));
+    CHECK_OK(ls_logm(ctx, m_spd, &lcfg, &m_log, &sqrt_steps, &pade_deg));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, m_log, out4, 4));
+    CHECK_NEAR(out4[0], 1.0, 1e-10);
+    CHECK_NEAR(out4[3], 2.0, 1e-10);
+    ls_dense_destroy(m_log);
+
+    CHECK_OK(ls_powm(ctx, m_spd, 0.5, &lcfg, &m_pow, &sqrt_steps));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, m_pow, out4, 4));
+    CHECK_NEAR(out4[0], exp(0.5), 1e-10);
+    CHECK_NEAR(out4[3], exp(1.0), 1e-10);
+    ls_dense_destroy(m_pow);
+
+    /* Complex zlogm & zpowm on diag(e^1, e^2) */
+    const double z_im0[4] = {0.0, 0.0, 0.0, 0.0};
+    double zre_out[4] = {0}, zim_out[4] = {0};
+    ls_complex_dense_t *zm = NULL, *zlog = NULL, *zpow = NULL;
+    CHECK_OK(ls_complex_dense_create_f64(ctx, 2, 2, spd2, z_im0, &zm));
+    CHECK_OK(ls_zlogm(ctx, zm, &lcfg, &zlog, &sqrt_steps, &pade_deg));
+    CHECK_OK(ls_complex_dense_download_f64(ctx, zlog, zre_out, zim_out, 4));
+    CHECK_NEAR(zre_out[0], 1.0, 1e-10);
+    CHECK_NEAR(zre_out[3], 2.0, 1e-10);
+    CHECK_NEAR(zim_out[0], 0.0, 1e-10);
+    ls_complex_dense_destroy(zlog);
+
+    CHECK_OK(ls_zpowm(ctx, zm, 0.5, &lcfg, &zpow, &sqrt_steps));
+    CHECK_OK(ls_complex_dense_download_f64(ctx, zpow, zre_out, zim_out, 4));
+    CHECK_NEAR(zre_out[0], exp(0.5), 1e-10);
+    CHECK_NEAR(zre_out[3], exp(1.0), 1e-10);
+    ls_complex_dense_destroy(zpow);
+    ls_complex_dense_destroy(zm);
+
+    /* expm_frechet on diagonal A = diag(1, 2), E = diag(1, 1) => L_exp(A, E) = diag(e, e^2) */
+    const double a_fr[4] = {1.0, 0.0, 0.0, 2.0};
+    ls_dense_t* af = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, a_fr, &af));
+    CHECK_OK(ls_expm_frechet(ctx, af, q, &m_exp, &m_fr, &squarings));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, m_fr, out4, 4));
+    CHECK_NEAR(out4[0], exp(1.0), 1e-10);
+    CHECK_NEAR(out4[3], exp(2.0), 1e-10);
+    ls_dense_destroy(af);
+    ls_dense_destroy(m_exp);
+    ls_dense_destroy(m_fr);
+    ls_dense_destroy(m_spd);
+    ls_dense_destroy(a);
+    ls_dense_destroy(q);
+
+    /* 4. Pillar 4: Sparse low-rank EKSM, LR-ADI, and Sylvester EKSM */
+    /* 6x6 negative 1D Laplacian A = tridiag(1, -2, 1) (symmetric negative definite) */
+    const int32_t rp[7] = {0, 2, 5, 8, 11, 14, 16};
+    const int32_t ci[16] = {
+        0, 1,
+        0, 1, 2,
+        1, 2, 3,
+        2, 3, 4,
+        3, 4, 5,
+        4, 5
+    };
+    const double av[16] = {
+        -2.0,  1.0,
+         1.0, -2.0,  1.0,
+         1.0, -2.0,  1.0,
+         1.0, -2.0,  1.0,
+         1.0, -2.0,  1.0,
+         1.0, -2.0
+    };
+    const double rhs_b[6] = {1.0, 0.5, 0.25, 0.1, 0.0, 0.0};
+    ls_csr_t* sp_a = NULL;
+    ls_dense_t* sp_b = NULL;
+    ls_dense_t* z_eksm = NULL;
+    ls_dense_t* z_adi = NULL;
+    ls_dense_t *za = NULL, *ym = NULL, *zb = NULL;
+    ls_low_rank_report_t lrep;
+
+    CHECK_OK(ls_csr_from_host_f64(ctx, 6, 6, rp, ci, av, 16, &sp_a));
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 6, 1, rhs_b, &sp_b));
+
+    ls_eksm_config_t ecfg = ls_eksm_config_default();
+    ecfg.symmetric_negative_definite = 1;
+    ecfg.tol = 1e-10;
+    CHECK_OK(ls_lyap_low_rank_eksm(ctx, sp_a, sp_b, &ecfg, &z_eksm, &lrep));
+    CHECK_TRUE(lrep.converged != 0);
+    CHECK_TRUE(lrep.residual_norm < 1e-9);
+    CHECK_TRUE(lrep.rank > 0);
+    ls_dense_destroy(z_eksm);
+
+    ls_adi_config_t acfg = ls_adi_config_default();
+    acfg.symmetric_negative_definite = 1;
+    acfg.tol = 1e-10;
+    CHECK_OK(ls_lyap_low_rank_adi(ctx, sp_a, sp_b, NULL, 0, &acfg, &z_adi, &lrep));
+    CHECK_TRUE(lrep.converged != 0);
+    CHECK_TRUE(lrep.residual_norm < 1e-9);
+    CHECK_TRUE(lrep.rank > 0);
+    ls_dense_destroy(z_adi);
+
+    CHECK_OK(ls_sylvester_low_rank_eksm(ctx, sp_a, sp_a, sp_b, sp_b, &ecfg, &za, &ym, &zb, &lrep));
+    CHECK_TRUE(lrep.converged != 0);
+    CHECK_TRUE(lrep.residual_norm < 1e-9);
+    ls_dense_destroy(za);
+    ls_dense_destroy(ym);
+    ls_dense_destroy(zb);
+    ls_dense_destroy(sp_b);
+    ls_csr_destroy(sp_a);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -937,6 +1151,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
         test_sparse_direct_and_refinement_f64(ctx);
         test_iterative_and_callbacks_f64(ctx);
         test_tiers_7_to_13_f64(ctx);
+        test_tier14_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));

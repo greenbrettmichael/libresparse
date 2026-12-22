@@ -1639,10 +1639,106 @@ Head-to-head benchmarks of Tier 13 ([tier13.rs](tier13.rs) vs [tier13_cuda_basel
 
 ---
 
+## Tier 14 Double Precision (`f64`)
+
+### Pillar 1 — Dense Linear Matrix Equations (`sylvester`, `lyap`, `lyap_chol`, `dlyap`)
+
+| Workload | `libresparse` CUDA | `libresparse` WGPU-SPIRV |
+| --- | ---: | ---: |
+| `sylvester` (`n = 128`, Bartels–Stewart) | **17.761 ms** | 18.310 ms |
+| `lyap` (`n = 128`, continuous Lyapunov) | **9.455 ms** | 9.856 ms |
+| `lyap_chol` (`n = 128`, Hammarling Cholesky factor) | **10.610 ms** | 10.949 ms |
+| `dlyap` (`n = 128`, Barraud discrete Lyapunov) | **9.977 ms** | 10.428 ms |
+| `sylvester` (`n = 256`, Bartels–Stewart) | 106.423 ms | **105.559 ms** |
+| `lyap` (`n = 256`, continuous Lyapunov) | **56.164 ms** | 56.760 ms |
+| `lyap_chol` (`n = 256`, Hammarling) | 58.779 ms | **58.724 ms** |
+| `dlyap` (`n = 256`, Barraud) | **56.187 ms** | 56.860 ms |
+
+### Pillar 2 — Algebraic Riccati Equations (`care` & `dare`, `m = 16` inputs)
+
+| Workload | Native CUDA 12.8 (`cuBLAS` + `cuSOLVER`) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `care` (`n = 128`, GPU Sign Function, 5 iters, `resid = 1.2e-15`) | 8.186 ms | 9.989 ms | 13.668 ms | 0.82× (**6.30×** vs Schur) |
+| `care` (`n = 256`, GPU Sign Function, 5 iters, `resid = 1.2e-15`) | 23.312 ms | 25.380 ms | 31.671 ms | **0.92×** |
+| `care` (`n = 64`, Laub Hamiltonian Schur, `resid = 5.4e-15`) | — | **7.598 ms** | 8.635 ms | — |
+| `care` (`n = 128`, Laub Hamiltonian Schur, `resid = 1.3e-14`) | — | **62.921 ms** | 63.083 ms | — |
+| `dare` (`n = 128`, GPU SDA, 6 iters, `resid = 2.0e-16`) | 6.564 ms | **6.571 ms** | 9.868 ms | **1.00×** |
+| `dare` (`n = 256`, GPU SDA, 6 iters, `resid = 2.6e-16`) | 14.730 ms | 15.668 ms | 19.430 ms | **0.94×** |
+| `dare` (`n = 512`, GPU SDA, 6 iters, `resid = 3.5e-16`) | 42.811 ms | 50.587 ms | 62.273 ms | 0.85× |
+
+### Pillar 3 — Extended Matrix Functions & Fréchet Derivatives (`logm`, `powm`, `expm_frechet`)
+
+| Workload | Native CUDA 12.8 (`cuBLAS` + `cuSOLVER`) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `logm` (`n = 128`, 3 sqrt steps + GL Padé `[8/8]`) | 14.607 ms | 19.654 ms | 35.557 ms | 0.74× |
+| `powm` (`n = 128`, $A^{0.35}$) | — | **19.767 ms** | 35.584 ms | — |
+| `logm` (`n = 256`, 3 sqrt steps + GL Padé `[8/8]`) | 36.408 ms | 45.484 ms | 61.991 ms | 0.80× |
+| `powm` (`n = 256`, $A^{0.35}$) | — | **46.854 ms** | 63.428 ms | — |
+| `expm_frechet` (`n = 128`, Al-Mohy & Higham 2009) | 1.217 ms | **0.867 ms** | 1.611 ms | **1.40×** |
+| `expm_frechet` (`n = 256`, Al-Mohy & Higham 2009) | 2.618 ms | 2.744 ms | 3.279 ms | **0.95×** |
+| `expm_frechet` (`n = 512`, Al-Mohy & Higham 2009) | 13.597 ms | **12.481 ms** | 14.303 ms | **1.09×** |
+
+### Pillar 4 — Large-Scale Sparse Low-Rank Lyapunov & Sylvester (`EKSM` & `LR-ADI`, 2D $-\Delta$, `p = 2`, `tol = 1e-6`)
+
+| Workload | Native CUDA 12.8 (`cuDSS 0.7.0` + `cuSPARSE` + `cuBLAS` core) | `libresparse` CUDA (end-to-end) | `libresparse` WGPU-SPIRV (end-to-end) | CUDA vs Core |
+| --- | ---: | ---: | ---: | ---: |
+| `lyap_low_rank_eksm` `64×64` (`n = 4,096`, 13 it, rank 50, `7.6e-7`) | 26.694 ms | 35.084 ms | 52.061 ms | 0.76× |
+| `lyap_low_rank_adi` `64×64` (`n = 4,096`, 12 sh, rank 24, `9.7e-7`) | 24.950 ms | 38.375 ms | 46.101 ms | 0.65× |
+| `sylvester_low_rank_eksm` `64×64` (`n = 4,096`, 13 it, rank 36) | — | **61.992 ms** | 104.308 ms | — |
+| `lyap_low_rank_eksm` `100×100` (`n = 10,000`, 16 it, rank 60, `4.4e-7`) | 44.010 ms | 71.279 ms | 98.029 ms | 0.62× |
+| `lyap_low_rank_adi` `100×100` (`n = 10,000`, 14 sh, rank 28, `7.9e-7`) | 48.315 ms | 64.294 ms | 89.469 ms | 0.75× |
+
+## Tier 14 Single Precision (`f32`)
+
+### Pillar 1 — Dense Linear Matrix Equations (`f32`)
+
+| Workload | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) |
+| --- | ---: | ---: | ---: |
+| `sylvester` (`n = 128`) | **13.301 ms** | 13.334 ms | 13.764 ms |
+| `lyap` (`n = 128`) | **7.136 ms** | 7.250 ms | 7.499 ms |
+| `lyap_chol` (`n = 128`) | **7.796 ms** | 8.093 ms | 8.355 ms |
+| `dlyap` (`n = 128`) | **7.123 ms** | 7.472 ms | 7.661 ms |
+| `sylvester` (`n = 256`) | 78.556 ms | **76.877 ms** | 77.851 ms |
+| `lyap` (`n = 256`) | 42.393 ms | **41.774 ms** | 42.320 ms |
+| `lyap_chol` (`n = 256`) | 43.431 ms | **42.879 ms** | 48.908 ms |
+| `dlyap` (`n = 256`) | 42.964 ms | **42.367 ms** | 43.144 ms |
+
+### Pillars 2 & 3 — Riccati Equations & Extended Matrix Functions (`f32`)
+
+| Workload | Native CUDA 12.8 (`cuBLAS` + `cuSOLVER`) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `care` Sign (`n = 128`, 4 it, `resid = 6.2e-7`) | 2.072 ms | **4.920 ms** | 17.597 ms | 7.783 ms | 0.42× |
+| `care` Sign (`n = 256`, 4 it, `resid = 6.7e-7`) | 5.169 ms | **9.766 ms** | 47.585 ms | 14.105 ms | 0.53× |
+| `dare` SDA (`n = 128`, 4 it, `resid = 1.0e-7`) | 1.109 ms | **2.353 ms** | 10.855 ms | 5.387 ms | 0.47× |
+| `dare` SDA (`n = 256`, 5 it, `resid = 1.1e-7`) | 2.790 ms | **6.109 ms** | 24.873 ms | 10.135 ms | 0.46× |
+| `dare` SDA (`n = 512`, 5 it, `resid = 1.4e-7`) | 6.496 ms | **12.377 ms** | 45.268 ms | 18.032 ms | 0.52× |
+| `logm` (`n = 128`, 3 sqrt + Padé `[5/5]`) | 4.585 ms | **9.200 ms** | 34.217 ms | 20.205 ms | 0.50× |
+| `logm` (`n = 256`, 3 sqrt + Padé `[5/5]`) | 9.895 ms | **18.657 ms** | 43.248 ms | 33.144 ms | 0.53× |
+| `expm_frechet` (`n = 128`) | 0.296 ms | **0.590 ms** | 1.078 ms | 1.166 ms | 0.50× |
+| `expm_frechet` (`n = 256`) | 0.595 ms | **1.061 ms** | 1.732 ms | 1.600 ms | 0.56× |
+| `expm_frechet` (`n = 512`) | 1.434 ms | **2.589 ms** | 3.302 ms | 2.703 ms | 0.55× |
+
+### Pillar 4 — Large-Scale Sparse Low-Rank Lyapunov & Sylvester (`f32`, `tol = 1e-4`)
+
+| Workload | Native CUDA 12.8 (`cuDSS 0.7.0` + `cuSPARSE` + `cuBLAS` core) | `libresparse` CUDA (end-to-end) | `libresparse` WGPU-SPIRV (end-to-end) | `libresparse` WGPU (WGSL) | CUDA vs Core |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `lyap_low_rank_eksm` `64×64` (`4,096`, 9 it, rank 33, `7.5e-5`) | 19.177 ms | **16.919 ms** | 30.092 ms | 26.938 ms | **1.13×** |
+| `lyap_low_rank_adi` `64×64` (`4,096`, 9 sh, rank 18, `5.1e-5`) | 20.736 ms | 22.950 ms | 34.850 ms | 30.058 ms | 0.90× |
+| `sylvester_low_rank_eksm` `64×64` (`4,096`, 9 it, rank 20) | — | **36.291 ms** | 78.537 ms | 63.942 ms | — |
+| `lyap_low_rank_eksm` `100×100` (`10,000`, 11 it, rank 36, `5.4e-5`) | 35.979 ms | **31.948 ms** | 65.462 ms | 54.924 ms | **1.13×** |
+| `lyap_low_rank_adi` `100×100` (`10,000`, 10 sh, rank 20, `2.7e-5`) | 39.231 ms | **38.806 ms** | 72.639 ms | 57.165 ms | **1.01×** |
+
+#### Key Tier 14 Takeaways
+1. **Coupled Padé `expm_frechet` Beats Native `cuBLAS + cuSOLVER`**: Al-Mohy & Higham (2009) coupled Padé differentiation reuses a single `getrf` LU factorization for both $e^A$ and $L_{\exp}(A, E)$, beating native CUDA 12.8 by **1.40× at `n = 128`** (`0.867 ms` vs `1.217 ms`) and **1.09× at `n = 512`** (`12.481 ms` vs `13.597 ms`) in `f64` (and achieving `0.95×` parity at `n = 512` even on Vulkan SPIR-V).
+2. **100% GPU Riccati Solvers Hit Machine Precision at Native Parity**: Structure-Preserving Doubling (`dare`) hits **1.00× parity** with native `cuBLAS + cuSOLVER` at `n = 128 f64` (`6.571 ms` vs `6.564 ms`, residual `2.0e-16`) and **0.94×** at `n = 256` (`15.668 ms`). Roberts/Byers Matrix Sign Function (`care`) solves `n = 128` **6.30× faster** than Hamiltonian Schur (`9.989 ms` vs `62.921 ms`, residual `1.15e-15`) and reaches **0.92×** of native `cuBLAS + cuSOLVER` at `n = 256 f64` (`25.380 ms`, including full QR least-squares extraction and gain recovery).
+3. **End-to-End Sparse Low-Rank `EKSM` & `LR-ADI` Beat `cuDSS 0.7.0` Core in `f32` and Scale to `10,000`-State PDEs in `<72 ms`**: With symbolic analysis reuse, auto Wachspress shifts, and exact $O(p^2 n)$ residual tracking, `lyap_low_rank_eksm` beats even the bare `cuDSS 0.7.0 + cuSPARSE + cuBLAS` GPU kernel core (which omits projected Lyapunov solves and SVD compression) by **1.13×** on both `64×64` (`16.92 ms` vs `19.18 ms`) and `100×100` (`31.95 ms` vs `35.98 ms`) in `f32`, while `lyap_low_rank_adi` achieves **1.01×** on `100×100` (`38.81 ms` vs `39.23 ms`) and reaches `4.4e-7`–`7.9e-7` accuracy on `10,000`-state `f64` 2D Laplacians in **64–71 ms**.
+
+---
+
 ## Reproducing
 
 ```bash
-# libresparse Tier 1–12 & Scaled-Up benchmarks
+# libresparse Tier 1–14 & Scaled-Up benchmarks
 cargo bench --bench tier1 --features cuda
 cargo bench --bench tier1 --features wgpu-spirv
 cargo bench --bench tier1 --features wgpu
@@ -1792,6 +1888,13 @@ g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/lo
   benches/tier13_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver -lcudss \
   -o target/tier13_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier13_cuda_baseline
+
+# Native NVIDIA cuBLAS + cuSOLVER + cuSPARSE + cuDSS 0.7.0 Tier 14 baseline
+g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/local/include \
+  -L"$CUDA_PATH/lib64" -L/usr/local/lib \
+  benches/tier14_cuda_baseline.cpp -lcudart -lcublas -lcusparse -lcusolver -lcudss \
+  -o target/tier14_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier14_cuda_baseline
 
 # Native NVIDIA CUDA 12.8 + cuDSS 0.7.0 Scaled-Up baseline (Tiers 1–6)
 g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/local/include \

@@ -1044,6 +1044,57 @@ typedef struct ls_gpu_buffer_desc {
     uint64_t             size_bytes;
 } ls_gpu_buffer_desc_t;
 
+typedef int32_t ls_care_method_t;
+#define LS_CARE_AUTO          ((ls_care_method_t)0)
+#define LS_CARE_SCHUR         ((ls_care_method_t)1)
+#define LS_CARE_SIGN_FUNCTION ((ls_care_method_t)2)
+
+typedef struct ls_riccati_config {
+    ls_care_method_t care_method;
+    double           tol;
+    size_t           max_iters;
+    size_t           newton_polish_steps;
+} ls_riccati_config_t;
+
+typedef struct ls_riccati_report {
+    double residual_norm;
+    size_t iterations;
+    int    converged;
+} ls_riccati_report_t;
+
+typedef struct ls_logm_config {
+    size_t max_sqrt_steps;
+    double theta;
+    double sqrt_tol;
+    size_t sqrt_max_iters;
+} ls_logm_config_t;
+
+typedef struct ls_eksm_config {
+    double        tol;
+    size_t        max_iters;
+    double        trunc_tol;
+    size_t        max_rank;
+    int           symmetric_negative_definite;
+    ls_ordering_t ordering;
+} ls_eksm_config_t;
+
+typedef struct ls_adi_config {
+    double        tol;
+    size_t        max_iters;
+    size_t        num_auto_shifts;
+    double        trunc_tol;
+    size_t        max_rank;
+    int           symmetric_negative_definite;
+    ls_ordering_t ordering;
+} ls_adi_config_t;
+
+typedef struct ls_low_rank_report {
+    double residual_norm;
+    size_t iterations;
+    size_t rank;
+    int    converged;
+} ls_low_rank_report_t;
+
 LS_API ls_amg_config_t           ls_amg_config_default(void);
 LS_API ls_fcg_config_t           ls_fcg_config_default(void);
 LS_API ls_idrs_config_t          ls_idrs_config_default(void);
@@ -1060,6 +1111,10 @@ LS_API ls_equilibration_config_t ls_equilibration_config_default(void);
 LS_API ls_sqrtm_config_t         ls_sqrtm_config_default(void);
 LS_API ls_polar_config_t         ls_polar_config_default(void);
 LS_API ls_expmv_config_t         ls_expmv_config_default(void);
+LS_API ls_riccati_config_t       ls_riccati_config_default(void);
+LS_API ls_logm_config_t          ls_logm_config_default(void);
+LS_API ls_eksm_config_t          ls_eksm_config_default(void);
+LS_API ls_adi_config_t           ls_adi_config_default(void);
 
 /* ============================================================================
  * Tiers 7-11: BSR, QRCP/GELSD, Advanced Preconditioners, Krylov, Eigensolvers,
@@ -1250,6 +1305,29 @@ LS_API ls_status_t ls_dense_from_cuda_ptr(const ls_context_t* ctx, ls_dtype_t dt
 LS_API ls_status_t ls_dense_copy_to_cuda_ptr(const ls_context_t* ctx, const ls_dense_t* a, uint64_t dst_cu_device_ptr);
 LS_API ls_status_t ls_csr_update_values_from_cuda_ptr(const ls_context_t* ctx, ls_csr_t* a, uint64_t src_cu_device_ptr);
 LS_API ls_status_t ls_csr64_update_values_from_cuda_ptr(const ls_context_t* ctx, ls_csr64_t* a, uint64_t src_cu_device_ptr);
+
+/* ============================================================================
+ * Tier 14: Control Theory, Matrix Equations & Extended Matrix Functions
+ * ============================================================================ */
+
+LS_API ls_status_t ls_sylvester(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* b, const ls_dense_t* c, ls_dense_t** out_x);
+LS_API ls_status_t ls_dsylvester(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* b, const ls_dense_t* c, ls_dense_t** out_x);
+LS_API ls_status_t ls_lyap(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* q, ls_dense_t** out_x);
+LS_API ls_status_t ls_lyap_chol(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* b, ls_dense_t** out_r);
+LS_API ls_status_t ls_dlyap(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* q, ls_dense_t** out_x);
+
+LS_API ls_status_t ls_care(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* b, const ls_dense_t* q, const ls_dense_t* r, const ls_riccati_config_t* config, ls_dense_t** out_x, ls_dense_t** out_gain, ls_riccati_report_t* out_report);
+LS_API ls_status_t ls_dare(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* b, const ls_dense_t* q, const ls_dense_t* r, const ls_riccati_config_t* config, ls_dense_t** out_x, ls_dense_t** out_gain, ls_riccati_report_t* out_report);
+
+LS_API ls_status_t ls_logm(const ls_context_t* ctx, const ls_dense_t* a, const ls_logm_config_t* config, ls_dense_t** out_log, size_t* out_sqrt_steps, size_t* out_pade_degree);
+LS_API ls_status_t ls_zlogm(const ls_context_t* ctx, const ls_complex_dense_t* a, const ls_logm_config_t* config, ls_complex_dense_t** out_log, size_t* out_sqrt_steps, size_t* out_pade_degree);
+LS_API ls_status_t ls_powm(const ls_context_t* ctx, const ls_dense_t* a, double p, const ls_logm_config_t* config, ls_dense_t** out_pow, size_t* out_sqrt_steps);
+LS_API ls_status_t ls_zpowm(const ls_context_t* ctx, const ls_complex_dense_t* a, double p, const ls_logm_config_t* config, ls_complex_dense_t** out_pow, size_t* out_sqrt_steps);
+LS_API ls_status_t ls_expm_frechet(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* e, ls_dense_t** out_expm, ls_dense_t** out_frechet, uint32_t* out_squarings);
+
+LS_API ls_status_t ls_lyap_low_rank_eksm(const ls_context_t* ctx, const ls_csr_t* a, const ls_dense_t* b, const ls_eksm_config_t* config, ls_dense_t** out_z, ls_low_rank_report_t* out_report);
+LS_API ls_status_t ls_lyap_low_rank_adi(const ls_context_t* ctx, const ls_csr_t* a, const ls_dense_t* b, const double* shifts, size_t num_shifts, const ls_adi_config_t* config, ls_dense_t** out_z, ls_low_rank_report_t* out_report);
+LS_API ls_status_t ls_sylvester_low_rank_eksm(const ls_context_t* ctx, const ls_csr_t* a, const ls_csr_t* b, const ls_dense_t* e, const ls_dense_t* f, const ls_eksm_config_t* config, ls_dense_t** out_za, ls_dense_t** out_y, ls_dense_t** out_zb, ls_low_rank_report_t* out_report);
 
 #ifdef __cplusplus
 } /* extern "C" */

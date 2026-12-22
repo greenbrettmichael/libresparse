@@ -5,22 +5,23 @@ use core::ffi::{c_int, c_void};
 use libresparse_core::{
     AinvConfig, AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod, AmgPreconditioner,
     AmgSmootherKind, ArnoldiConfig, Backend, BatchedDenseMatrix, BatchedLuPivots,
-    BlockJacobiPreconditioner, BsrMatrix, Complex, ComplexCsrMatrix, ComplexDenseMatrix,
-    ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
+    BlockJacobiPreconditioner, BsrMatrix, CareMethod, Complex, ComplexCsrMatrix,
+    ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
     ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexPreconditioner,
     ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry,
     ComputeClient, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt,
-    DenseLu, DenseMatrix, DeviceVec, Diag, EigJob, EigenTarget, EquilibrationConfig,
+    DenseLu, DenseMatrix, DeviceVec, Diag, EigJob, EigenTarget, EksmConfig, EquilibrationConfig,
     EquilibrationMethod, ExpmvConfig, FcgConfig, GeevJob, GenEigType, GmresConfig, GpuBufferDesc,
     GpuContext, GpuMemoryKind, Ic0Preconditioner, IckConfig, IckPreconditioner,
     IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner,
     IlutConfig, IlutPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LanczosConfig,
-    LdltConfig, LibreSparseError, LobpcgConfig, NonSymEigenTarget, Ordering, ParIc0Preconditioner,
-    ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig, Preconditioner,
-    RefinementConfig, RefinementReport, Result as CoreResult, RsvdConfig, Scalar, SchurJob, Side,
-    SolveReport, SpaiConfig, SpaiPattern, SpaiPreconditioner, SparseCholesky, SparseCholesky64,
-    SparseLdlt, SparseLdlt64, SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64,
-    SqrtmConfig, SvdJob, Transpose, UpdateSign, Uplo,
+    LdltConfig, LibreSparseError, LobpcgConfig, LogmConfig, LowRankAdiConfig, NonSymEigenTarget,
+    Ordering, ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig,
+    PolarConfig, Preconditioner, RefinementConfig, RefinementReport, Result as CoreResult,
+    RiccatiConfig, RsvdConfig, Scalar, SchurJob, Side, SolveReport, SpaiConfig, SpaiPattern,
+    SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64, SparseLu,
+    SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SqrtmConfig, SvdJob, Transpose, UpdateSign,
+    Uplo,
 };
 
 #[cfg(feature = "cuda")]
@@ -1142,6 +1143,181 @@ pub struct LsExpmvReport {
     pub substeps: usize,
     pub matvecs: usize,
     pub error_estimate: f64,
+    pub converged: c_int,
+}
+
+// --- Tier 14: Control Theory, Matrix Equations & Sparse Low-Rank Solvers ---
+
+pub type LsCareMethod = i32;
+pub const LS_CARE_AUTO: LsCareMethod = 0;
+pub const LS_CARE_SCHUR: LsCareMethod = 1;
+pub const LS_CARE_SIGN_FUNCTION: LsCareMethod = 2;
+
+pub fn parse_care_method(v: LsCareMethod) -> FfiResult<CareMethod> {
+    match v {
+        LS_CARE_AUTO => Ok(CareMethod::Auto),
+        LS_CARE_SCHUR => Ok(CareMethod::Schur),
+        LS_CARE_SIGN_FUNCTION => Ok(CareMethod::SignFunction),
+        _ => Err(FfiError::invalid(format!("invalid ls_care_method_t: {v}"))),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsRiccatiConfig {
+    pub care_method: LsCareMethod,
+    pub tol: f64,
+    pub max_iters: usize,
+    pub newton_polish_steps: usize,
+}
+
+impl TryFrom<LsRiccatiConfig> for RiccatiConfig {
+    type Error = FfiError;
+    fn try_from(c: LsRiccatiConfig) -> FfiResult<Self> {
+        Ok(Self {
+            care_method: parse_care_method(c.care_method)?,
+            tol: c.tol,
+            max_iters: c.max_iters,
+            newton_polish_steps: c.newton_polish_steps,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_riccati_config_default() -> LsRiccatiConfig {
+    let d = RiccatiConfig::default();
+    LsRiccatiConfig {
+        care_method: LS_CARE_AUTO,
+        tol: d.tol,
+        max_iters: d.max_iters,
+        newton_polish_steps: d.newton_polish_steps,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsRiccatiReport {
+    pub residual_norm: f64,
+    pub iterations: usize,
+    pub converged: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsLogmConfig {
+    pub max_sqrt_steps: usize,
+    pub theta: f64,
+    pub sqrt_tol: f64,
+    pub sqrt_max_iters: usize,
+}
+
+impl From<LsLogmConfig> for LogmConfig {
+    fn from(c: LsLogmConfig) -> Self {
+        Self {
+            max_sqrt_steps: c.max_sqrt_steps,
+            theta: c.theta,
+            sqrt_tol: c.sqrt_tol,
+            sqrt_max_iters: c.sqrt_max_iters,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_logm_config_default() -> LsLogmConfig {
+    let d = LogmConfig::default();
+    LsLogmConfig {
+        max_sqrt_steps: d.max_sqrt_steps,
+        theta: d.theta,
+        sqrt_tol: d.sqrt_tol,
+        sqrt_max_iters: d.sqrt_max_iters,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsEksmConfig {
+    pub tol: f64,
+    pub max_iters: usize,
+    pub trunc_tol: f64,
+    pub max_rank: usize,
+    pub symmetric_negative_definite: c_int,
+    pub ordering: LsOrdering,
+}
+
+impl TryFrom<LsEksmConfig> for EksmConfig {
+    type Error = FfiError;
+    fn try_from(c: LsEksmConfig) -> FfiResult<Self> {
+        Ok(Self {
+            tol: c.tol,
+            max_iters: c.max_iters,
+            trunc_tol: c.trunc_tol,
+            max_rank: c.max_rank,
+            symmetric_negative_definite: c.symmetric_negative_definite != 0,
+            ordering: parse_ordering(c.ordering)?,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_eksm_config_default() -> LsEksmConfig {
+    let d = EksmConfig::default();
+    LsEksmConfig {
+        tol: d.tol,
+        max_iters: d.max_iters,
+        trunc_tol: d.trunc_tol,
+        max_rank: d.max_rank,
+        symmetric_negative_definite: i32::from(d.symmetric_negative_definite),
+        ordering: LS_ORDERING_AMD,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsAdiConfig {
+    pub tol: f64,
+    pub max_iters: usize,
+    pub num_auto_shifts: usize,
+    pub trunc_tol: f64,
+    pub max_rank: usize,
+    pub symmetric_negative_definite: c_int,
+    pub ordering: LsOrdering,
+}
+
+impl LsAdiConfig {
+    pub fn into_core(self, shifts: Vec<f64>) -> FfiResult<LowRankAdiConfig> {
+        Ok(LowRankAdiConfig {
+            tol: self.tol,
+            max_iters: self.max_iters,
+            shifts,
+            num_auto_shifts: self.num_auto_shifts,
+            trunc_tol: self.trunc_tol,
+            max_rank: self.max_rank,
+            symmetric_negative_definite: self.symmetric_negative_definite != 0,
+            ordering: parse_ordering(self.ordering)?,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_adi_config_default() -> LsAdiConfig {
+    let d = LowRankAdiConfig::default();
+    LsAdiConfig {
+        tol: d.tol,
+        max_iters: d.max_iters,
+        num_auto_shifts: d.num_auto_shifts,
+        trunc_tol: d.trunc_tol,
+        max_rank: d.max_rank,
+        symmetric_negative_definite: i32::from(d.symmetric_negative_definite),
+        ordering: LS_ORDERING_AMD,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsLowRankReport {
+    pub residual_norm: f64,
+    pub iterations: usize,
+    pub rank: usize,
     pub converged: c_int,
 }
 
