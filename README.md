@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tiers 1–10 Complete
+## Current Status: Tiers 1–11 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Ergonomic context & device containers**: `GpuContext<R>` (`Backend`, `Scalar`, `prelude::*`, `sync`, `flush`, `memory_cleanup`, `csr_from_host_usize`), `DeviceVec<R, T>` (`write_slice`), `DeviceScalar<R, F>` (`write_value`), and validated 0-based `CsrMatrix<R, F>` (`from_host_usize`, GPU `sort_indices`).
@@ -72,7 +72,13 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Fill-Level & Dual-Threshold Incomplete Factorizations**: Exact Saad symbolic `IC(k)` (`IckPreconditioner`) and `ILU(k)` (`IlukPreconditioner`) with exact wavefront OR async Chow–Patel GPU refactorization (`0.192 ms` `f64` / `0.136 ms` `f32` for `ILU(1)`), plus dual-threshold `IlutPreconditioner` (`ILUT(p, τ)`) cutting `2D 256²` convection-diffusion GMRES iterations by **7.1×** (`163 → 23`).
 - **Sparse Approximate Inverse Preconditioners (`SPAI` & `SAINV`/`AINV`)**: GPU-native Left-SPAI (`SpaiPreconditioner` via $H = A A^T$ + warp-parallel SMEM batched Cholesky, `12–13 µs` single-SpMV apply, zero-alloc `refactorize`, plus `PowerOfA` and Grote–Huckle `Adaptive`) and Benzi–Cullum–Tůma breakdown-free SPD `SAINV` / nonsymmetric `AINV` (`AinvPreconditioner`, 2-SpMV/SpMM apply) — beating `cuSPARSE IC(0)-PCG` by **44.1× (`f64`) / 29.6× (`f32`)** and `cuSPARSE ILU(0)-GMRES` by **11.7× (`f64`) / 11.0× (`f32`)** on `2D 256²`.
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all ten implemented tiers and planned future tiers.
+### Tier 11 — Dense LAPACK, Rank Updates & Variable-Batched Completeness
+- **Non-Symmetric Dense Eigensolver (`geev`), Real Schur (`gees`) & Hessenberg (`gehrd` / `orghr`)**: Blocked GPU Householder Hessenberg reduction (`gehrd`, `orghr`), real Schur decomposition (`gees`, `SchurOrder` Sylvester block reordering), and full general non-symmetric eigensolver (`geev`, Parlett–Reinsch radix-2 balancing, multi-shift Francis QR with Aggressive Early Deflation, and parallel `dtrevc3` right/left eigenvectors) — beating `cuSOLVER cusolverDnXgeev` on eigenvalue-only `n = 256` by **1.89× (`f64`) / 1.21× (`f32`)**.
+- **Blocked Dense Symmetric Indefinite Bunch–Kaufman (`sytrf` / `sytrs` / `DenseLdlt`)**: Blocked $1{\times}1$/$2{\times}2$ pivoted $L D L^T$ / $U D U^T$ (`sytrf`, `sytrs`, `sytrs_vec`, `sytrf_solve`, `sytrf_solve_mat`, `DenseLdlt` implementing `DirectSolver`) with exact Sylvester `Inertia` reporting — beating `cuSOLVER cusolverDn{D,S}sytrf` across `n = 512..2048` by **1.39×–2.29× (`f64`)** and **2.03×–4.48× (`f32`)** (**1.70×–3.71× faster even on WebGPU/WGSL**).
+- **Low-Rank Cholesky & QR Updates/Downdates**: Fused register-resident GPU rank-1 / rank-$k$ Cholesky updates and hyperbolic downdates (`cholupdate`, `cholupdate_rank_k`, `Uplo::{Lower, Upper}`, **2.90× faster than full `potrf`** at `n = 2048` `f64`), plus GPU Givens QR updates (`qrupdate_rank1`, `qr_insert_col`, `qr_delete_col`, `qr_append_row`, `qr_delete_row`, **8.67× faster rank-1 update** and **33.2× faster column insert** than full `geqrf` at `n = 2048` `f64`).
+- **Variable-Size Batched BLAS/LAPACK & Strided-Batched Spectral Solvers**: Heterogeneous `VariableBatchedMatrix` with cached zero-upload tile/tier schedules (`gemm`/`trsm`/`potrf`/`potrs`/`getrf`/`getrs`/`geqrf`/`ormqr`/`qr_solve_vbatched`, beating CUDA 12.8 on `1,000 × 4..64` across both precisions: **2.15× `gemm` / 2.81× `getrf` / 4.19× `geqrf` `f64`** and **1.76× `gemm` / 1.20× `getrf` / 2.97× `geqrf` `f32`**), plus 2D-CTA Brent–Luk SMEM Jacobi `syevd_strided_batched` and `gesvd_strided_batched` beating `cuSOLVER gesvdjBatched` on **7/8 tested `(3×3..32×32)` configs by 1.12×–233×** and `cuSOLVER syevjBatched` by **1.40×–19.4×** on `3×3` and `8×8`.
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all eleven implemented tiers and planned future tiers.
 
 ## Feature Flags
 
@@ -338,6 +344,22 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `SparseLu(Mc64Ruiz)` `ZeroDiag 128²` (`f64` / `f32`) | 54.81 / 53.11 ms (`cuDSS 0.7.0`) | **35.11 / 31.54 ms** (`1.2e-16` / `6.6e-8`) | **36.62 / 36.21 ms** (`WGSL: 33.10 ms`) | **1.56× / 1.68×** |
 | `SparseLdlt(RuizInf)` `KKT-96²` (`f64` / `f32`) | 46.01 / 45.48 ms (`cuDSS`, `3.5e-11` / `1.8e-2`) | **23.89 / 19.73 ms** (`3.0e-12` / `3.4e-3`) | **36.40 / 23.86 ms** (`WGSL: 21.44 ms`) | **1.93× / 2.31×** |
 | GPU `RuizInf` equilibration `2D 512²` (`262K`) | — | **2.86 ms** (`f64`) / **1.38 ms** (`f32`) | 7.16 / 3.87 ms (`WGSL: 2.71 ms`) | — |
+
+### Tier 11 (Non-Symmetric Eigen, Bunch–Kaufman `sytrf`, Low-Rank Updates, Variable-Batched & Batched Spectral vs CUDA 12.8)
+
+| Workload | Native cuBLAS / cuSOLVER | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `geev(val)` `n=256` (`f64` / `f32`) | 46.02 / 22.86 ms (`Xgeev`) | **24.30 / 18.95 ms** | **24.27 / 19.08 ms** (`WGSL: 19.48 ms`) | **1.89× / 1.21×** |
+| `sytrf` `n=512` (`f64` / `f32`) | 10.02 / 9.27 ms (`sytrf`) | **4.37 / 2.07 ms** | **5.92** / 11.87 ms (`WGSL: 2.50 ms`) | **2.29× / 4.48×** |
+| `sytrf` / `sytrs` `n=2048` (`f64`, `nrhs=32`) | 49.01 / 21.83 ms (`sytrf`) | **35.15 / 11.56 ms** | **40.12 / 11.88 ms** | **1.39× / 1.89×** |
+| `sytrf` / `sytrs` `n=2048` (`f32`, `nrhs=32`) | 37.28 / 16.55 ms (`sytrf`) | **18.32 / 10.62 ms** | **28.49 / 11.40 ms** (`WGSL: 21.98 / 11.36`) | **2.03× / 1.56×** |
+| `cholupdate` r1 vs `potrf` (`n=2048`, `f64`) | 7.458 ms (full `dpotrf`) | **2.745 ms** (`7.949` full) | **4.395 ms** | **2.72×** (**2.90×** vs own) |
+| `qrupdate_rank1` / `qr_insert_col` (`n=2048`, `f64`) | 44.417 ms (full `dgeqrf`) | **6.945 / 1.811 ms** | **8.829 / 2.364 ms** | **6.40× / 24.5×** (**8.67× / 33.2×** vs own) |
+| `vbatched` `1K×4..64` `gemm` / `getrf` / `geqrf` (`f64`) | 0.477 / 1.047 / 5.058 ms | **0.222 / 0.372 / 1.208 ms** | **0.296 / 0.681 / 1.418 ms** | **2.15× / 2.81× / 4.19×** |
+| `vbatched` `1K×4..64` `gemm` / `getrf` / `geqrf` (`f32`) | 0.074 / 0.219 / 2.715 ms | **0.042 / 0.182 / 0.914 ms** | 0.115 / 0.307 / **1.415 ms** (`WGSL: 0.105 / 0.257 / 1.012`) | **1.76× / 1.20× / 2.97×** |
+| `syevd` / `gesvd` batched `10K×3×3` (`f64`) | 1.320 / 20.468 ms (`syevj`/`gesvdj`) | **0.068 / 0.088 ms** | **0.144 / 0.166 ms** | **19.4× / 232.6×** |
+| `syevd` / `gesvd` batched `4K×8×8` (`f64` / `f32`) | 2.33 / 18.04 (`f64`), 0.17 / 2.62 (`f32`) | **1.17 / 1.62** (`f64`), **0.12 / 0.14** (`f32`) | **2.08 / 2.42** (`f64`), 0.18 / **0.22** (`f32`) | **1.98× / 11.1×** (`f64`), **1.40× / 18.2×** (`f32`) |
+| `gesvd` batched `1K×16×16` (`f64` / `f32`) | 11.28 / 1.00 ms (`gesvdj`) | **6.71 / 0.39 ms** | **6.96 / 0.47 ms** (`WGSL: 0.34 ms`) | **1.68× / 2.56×** (`WGSL: 2.98×`) |
 
 ## C / C++ Bindings (`libresparse-capi`)
 

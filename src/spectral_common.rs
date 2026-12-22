@@ -2725,6 +2725,61 @@ pub(crate) fn cpu_reorder_real_schur(
     kept.min(n)
 }
 
+/// Reorder an `n x n` real quasi-upper-triangular Schur form `(s, q)` so that all diagonal blocks
+/// marked `true` in `select` (length `n`) are moved to the top-left corner, preserving the
+/// relative order of selected blocks.
+///
+/// Returns the number of rows/columns `kept` now occupied by the selected blocks at the top-left.
+pub(crate) fn cpu_reorder_real_schur_select(
+    n: usize,
+    s: &mut [f64],
+    q: &mut [f64],
+    select: &[bool],
+) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let mut blocks: Vec<(usize, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if i + 1 < n && s[(i + 1) + i * n] != 0.0 {
+            let sel = select[i] || select[i + 1];
+            blocks.push((2, sel));
+            i += 2;
+        } else {
+            blocks.push((1, select[i]));
+            i += 1;
+        }
+    }
+
+    let mut cur: Vec<(usize, usize)> = blocks
+        .iter()
+        .enumerate()
+        .map(|(id, &(sz, _))| (id, sz))
+        .collect();
+    let mut dest_slot = 0usize;
+    let mut kept = 0usize;
+    for (target_id, &(sz, sel)) in blocks.iter().enumerate() {
+        if !sel {
+            continue;
+        }
+        let pos = cur
+            .iter()
+            .position(|&(id, _)| id == target_id)
+            .expect("selected block exists");
+        for p in (dest_slot..pos).rev() {
+            let j1: usize = cur[..p].iter().map(|&(_, s)| s).sum();
+            let n1 = cur[p].1;
+            let n2 = cur[p + 1].1;
+            swap_schur_blocks(n, s, q, j1, n1, n2);
+            cur.swap(p, p + 1);
+        }
+        dest_slot += 1;
+        kept += sz;
+    }
+    kept.min(n)
+}
+
 /// Compute right eigenvectors of the top-left `p x p` real quasi-upper-triangular Schur block
 /// `s_top` (`p x p` embedded in leading dimension `ld_s`) via LAPACK `dtrevc` back-substitution.
 ///

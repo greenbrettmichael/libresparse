@@ -237,18 +237,25 @@ Hardens sparse direct and preconditioned iterative solvers on ill-conditioned, p
 
 ---
 
-## Tier 11 — Dense LAPACK, Rank Updates & Variable-Batched Completeness [Planned]
+## Tier 11 — Dense LAPACK, Rank Updates & Variable-Batched Completeness [Implemented]
 
-Closes the remaining dense LAPACK and batched linear algebra gaps for control theory, robotics, physics simulation, and general `cuSOLVER` parity:
+Closes the remaining dense LAPACK and batched linear algebra gaps for control theory, robotics, physics simulation, active-set optimization, and general `cuSOLVER` parity across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`):
 
-- **Non-Symmetric Dense Eigensolver (`geev`) & Real Schur Decomposition (`gees`)**
-  - Blocked Householder Hessenberg reduction (`gehrd`) paired with multi-shift Francis QR iteration for general non-symmetric eigenvalue, stability, and Lyapunov/Riccati problems.
-- **Dense Symmetric Indefinite Factorization (`sytrf` / `sytrs`)**
-  - Blocked dense Bunch–Kaufman $L D L^T$ counterpart to `SparseLdlt` with $1{\times}1$/$2{\times}2$ pivoting and inertia reporting.
-- **Low-Rank Factorization Updates & Downdates**
-  - Cholesky rank-1 / rank-$k$ update and downdate (`cholupdate`) and QR column/row updates (`qrupdate`) for active-set QP, square-root Kalman filtering, and sequential least squares.
-- **Variable-Size Batched BLAS/LAPACK (`*_vbatched`) & Batched Spectral Solvers**
-  - Variable-dimension batched `gemm`/`trsm`/`potrf`/`getrf`/`geqrf` for heterogeneous block sizes, plus strided-batched small `syevd` and `gesvd` (polar decomposition in FEM/physics, robotics, computer vision).
+- **Non-Symmetric Dense Eigensolver (`geev`), Real Schur (`gees`) & Hessenberg (`gehrd` / `orghr`) (`src/geev.rs`)**
+  - Blocked GPU Householder Hessenberg reduction (`gehrd`, `HessenbergResult`, `NB = 32` compact-WY `Y`/`T` panel + BLAS-3 trailing `gemm`) and orthogonal factor materialization (`orghr`).
+  - Real Schur decomposition (`gees`, `SchurResult`, `SchurOrder`, exact `1×1`/`2×2` Sylvester block reordering) and general non-symmetric eigensolver (`geev`, `GeevResult`, `EigVecSide::{None, Vectors}`, Parlett–Reinsch radix-2 balancing `dgebal`/`dgebak`, blocked CPU `dlahr2` fast path for `n < 768`, tightly-packed multi-shift Francis QR with Aggressive Early Deflation (`dlaqr3`/`dlaqr5`), and parallel real-Schur right/left eigenvector solver `dtrevc3`).
+  - Beats native `cuSOLVER cusolverDnXgeev` on eigenvalue-only `n = 256` by **1.89× in `f64`** (`24.30 ms` vs `46.02 ms`) and **1.21× in `f32`** (`18.95 ms` vs `22.86 ms`, beating `cuSOLVER` even on Vulkan SPIR-V and WebGPU/WGSL).
+- **Blocked Dense Symmetric Indefinite Factorization (`sytrf` / `sytrs` / `DenseLdlt`, `src/sytrf.rs`)**
+  - Blocked dense Bunch–Kaufman $L D L^T$ / $U D U^T$ (`sytrf`, `sytrs`, `sytrs_vec`, `sytrf_solve`, `sytrf_solve_mat`, `DenseLdlt`, `SytrfPivots`, `SytrfResult`, implementing `DirectSolver`) with `Uplo::{Lower, Upper}`, $1{\times}1$/$2{\times}2$ pivoting (`NB = 64`), BLAS-3 `gemm_submatrix` trailing updates, and exact Sylvester `Inertia` reporting.
+  - Beats native `cuSOLVER cusolverDn{D,S}sytrf` across all tested sizes (`n = 512, 1024, 2048`): **1.39×–2.29× faster in `f64`** (`4.37 / 13.18 / 35.15 ms` vs `10.02 / 21.83 / 49.01 ms`, `sytrs` up to **1.89× faster**) and **2.03×–4.48× faster in `f32`** (`2.07 / 6.99 / 18.32 ms` vs `9.27 / 18.55 / 37.28 ms`; even WebGPU/WGSL beats `cuSOLVER` by **1.70×–3.71×**).
+- **Low-Rank Cholesky & QR Updates/Downdates (`src/rank_updates.rs`)**
+  - Fused register-resident GPU rank-1 and rank-$k$ (`kb = 8`) Cholesky updates and hyperbolic downdates (`cholupdate`, `cholupdate_rank_k`, `UpdateSign::{Add, Sub}`, `Uplo::{Lower, Upper}`) achieving **2.90× speedup over full `potrf`** (`2.745 ms` vs `7.949 ms` at `n = 2048` `f64`) and **2.72× faster than native `cuSOLVER dpotrf`**.
+  - GPU Givens-rotation QR updates (`qrupdate_rank1`, `qr_insert_col`, `qr_delete_col`, `qr_append_row`, `qr_delete_row`) delivering **8.67× (`f64`) / 5.23× (`f32`) speedup** for rank-1 QR updates and **33.2× (`f64`) / 22.7× (`f32`) speedup** for column insertion over full `geqrf` at `n = 2048` (**24.5× / 8.69× faster than native `cuSOLVER geqrf`**).
+- **Variable-Size Batched BLAS/LAPACK (`*_vbatched`) & Strided-Batched Spectral Solvers (`src/vbatched.rs`)**
+  - `VariableBatchedMatrix<R, F>` with immutable `Arc`-shared heterogeneous per-batch `(m_i, n_i)` layouts, zero-upload cached tile/tier dispatch schedules, `32×32×16` register-blocked `gemm` with CTA-uniform quadrant pruning, multi-tier SMEM + L2-panel `getrf` with overlapped scaling/pivot-scan, and WGSL-uniform GPU kernels (`gemm_vbatched`, `trsm_vbatched`, `potrf_vbatched`, `potrf_vbatched_device_status`, `potrs_vbatched`, `getrf_vbatched`, `getrf_vbatched_device_status`, `getrs_vbatched`, `geqrf_vbatched`, `ormqr_vbatched`, `qr_solve_vbatched`) — beating native CUDA 12.8 on `1,000 × (4..64)` heterogeneous blocks across both precisions: **2.15× (`gemm`)**, **1.14× (`potrf`)**, **2.81× (`getrf`)**, and **4.19× (`geqrf`) in `f64`**, and **1.76× (`gemm`)**, **1.20× (`getrf`)**, and **2.97× (`geqrf`) in `f32`**.
+  - `syevd_strided_batched` and `gesvd_strided_batched` (`BatchedEigenResult`, `BatchedSvdResult`) combining closed-form Cardano / register-resident tiny kernels (`n <= 4`) with 2D-CTA `(kt_dim, num_pairs)` Brent–Luk round-robin SMEM Jacobi kernels (`5 <= n <= 32`, bank-conflict-free `max_n + 1` stride, WGSL-uniform early sweep skip) and large-block fallback — beating native `cuSOLVER gesvdjBatched` on **7/8 tested `(f64/f32) × (3×3..32×32)` configs by 1.12×–233×** and beating `cuSOLVER syevjBatched` by **1.40×–19.4×** on `3×3` and `8×8`.
+- **Verification & Scaled Benchmarks (`tests/tier11.rs`, `benches/tier11.rs`, `benches/tier11_cuda_baseline.cpp`)**
+  - Full 3-backend integration test coverage (25/25 passing across CUDA `f32`/`f64`, WGPU-SPIRV `f32`/`f64`, and WGPU-WGSL `f32`), plus head-to-head benchmarks against native CUDA 12.8 (`cuBLAS`, `cuSOLVER` `Xgeev`/`sytrf`/`potrf`/`geqrf`/`XsyevjBatched`/`gesvdjBatched`).
 
 ---
 
