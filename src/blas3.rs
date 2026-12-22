@@ -1114,6 +1114,7 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
 #[allow(clippy::too_many_arguments)]
 fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
     a: &Array<Vector<F, Const<4>>>,
+    b: &Array<Vector<F, Const<4>>>,
     c: &mut Array<Vector<F, Const<4>>>,
     alpha: F,
     beta: F,
@@ -1122,6 +1123,8 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
     k_chunk_u32: u32,
     a_off4_u32: u32,
     lda4_u32: u32,
+    b_off4_u32: u32,
+    ldb4_u32: u32,
     c_off4_u32: u32,
     ldc4_u32: u32,
     #[comptime] is_lower: bool,
@@ -1141,6 +1144,8 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
     let k = k_u32 as usize;
     let a_off4 = a_off4_u32 as usize;
     let lda4 = lda4_u32 as usize;
+    let b_off4 = b_off4_u32 as usize;
+    let ldb4 = ldb4_u32 as usize;
     let c_off4 = c_off4_u32 as usize;
     let ldc4 = ldc4_u32 as usize;
 
@@ -1190,7 +1195,7 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
                 zero4
             };
             let vb = if g_col4 < n4 && g_k < k_end {
-                a[a_off4 + g_col4 + g_k * lda4]
+                b[b_off4 + g_col4 + g_k * ldb4]
             } else {
                 zero4
             };
@@ -1207,7 +1212,7 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
                 zero4
             };
             let raw_b = if g_col < n && g_k4 < k_end4 {
-                a[a_off4 + g_k4 + g_col * lda4]
+                b[b_off4 + g_k4 + g_col * ldb4]
             } else {
                 zero4
             };
@@ -1237,7 +1242,7 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
                     zero4
                 };
                 let vb = if g_col4 < n4 && g_k < k_end {
-                    a[a_off4 + g_col4 + g_k * lda4]
+                    b[b_off4 + g_col4 + g_k * ldb4]
                 } else {
                     zero4
                 };
@@ -1252,7 +1257,7 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
                     zero4
                 };
                 let raw_b = if g_col < n && g_k4 < k_end4 {
-                    a[a_off4 + g_k4 + g_col * lda4]
+                    b[b_off4 + g_k4 + g_col * ldb4]
                 } else {
                     zero4
                 };
@@ -1439,6 +1444,7 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
 #[allow(clippy::too_many_arguments)]
 fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
     a: &Array<Vector<F, Const<4>>>,
+    b: &Array<Vector<F, Const<4>>>,
     c: &mut Array<Vector<F, Const<4>>>,
     alpha: F,
     beta: F,
@@ -1447,6 +1453,8 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
     k_chunk_u32: u32,
     a_off4_u32: u32,
     lda4_u32: u32,
+    b_off4_u32: u32,
+    ldb4_u32: u32,
     c_off4_u32: u32,
     ldc4_u32: u32,
     #[comptime] is_lower: bool,
@@ -1466,6 +1474,8 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
     let k = k_u32 as usize;
     let a_off4 = a_off4_u32 as usize;
     let lda4 = lda4_u32 as usize;
+    let b_off4 = b_off4_u32 as usize;
+    let ldb4 = ldb4_u32 as usize;
     let c_off4 = c_off4_u32 as usize;
     let ldc4 = ldc4_u32 as usize;
 
@@ -1515,7 +1525,7 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
                 zero4
             };
             let vb = if g_col4 < n4 && g_k < k_end {
-                a[a_off4 + g_col4 + g_k * lda4]
+                b[b_off4 + g_col4 + g_k * ldb4]
             } else {
                 zero4
             };
@@ -1532,7 +1542,7 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
                 zero4
             };
             let raw_b = if g_col < n && g_k4 < k_end4 {
-                a[a_off4 + g_k4 + g_col * lda4]
+                b[b_off4 + g_k4 + g_col * ldb4]
             } else {
                 zero4
             };
@@ -1557,7 +1567,7 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
                     zero4
                 };
                 let vb = if g_col4 < n4 && g_k < k_end {
-                    a[a_off4 + g_col4 + g_k * lda4]
+                    b[b_off4 + g_col4 + g_k * ldb4]
                 } else {
                     zero4
                 };
@@ -1572,7 +1582,7 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
                     zero4
                 };
                 let raw_b = if g_col < n && g_k4 < k_end4 {
-                    a[a_off4 + g_k4 + g_col * lda4]
+                    b[b_off4 + g_k4 + g_col * ldb4]
                 } else {
                     zero4
                 };
@@ -2205,6 +2215,7 @@ fn splitk_reduce_kernel<F: Float + CubeElement>(
 #[allow(clippy::too_many_arguments)]
 fn syrk_tile32_kernel<F: Float + CubeElement>(
     a: &Array<F>,
+    b: &Array<F>,
     c: &mut Array<F>,
     alpha: F,
     beta: F,
@@ -2212,6 +2223,8 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
     k_u32: u32,
     a_offset: u32,
     lda_u32: u32,
+    b_offset: u32,
+    ldb_u32: u32,
     c_offset: u32,
     ldc_u32: u32,
     #[comptime] is_lower: bool,
@@ -2228,6 +2241,8 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
     let k = k_u32 as usize;
     let a_off = a_offset as usize;
     let lda = lda_u32 as usize;
+    let b_off = b_offset as usize;
+    let ldb = ldb_u32 as usize;
     let c_off = c_offset as usize;
     let ldc = ldc_u32 as usize;
 
@@ -2259,7 +2274,7 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
                     F::new(0.0)
                 };
                 bs_tile[kk * TILE32_PAD + idx32] = if g_col < n && g_k < k {
-                    a[a_off + g_col + g_k * lda]
+                    b[b_off + g_col + g_k * ldb]
                 } else {
                     F::new(0.0)
                 };
@@ -2279,7 +2294,7 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
                     F::new(0.0)
                 };
                 bs_tile[kk * TILE32_PAD + idx32] = if g_col < n && g_k < k {
-                    a[a_off + g_k + g_col * lda]
+                    b[b_off + g_k + g_col * ldb]
                 } else {
                     F::new(0.0)
                 };
@@ -2559,6 +2574,7 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
 #[allow(clippy::too_many_arguments)]
 fn syrk_tile128_kernel<F: Float + CubeElement>(
     a: &Array<F>,
+    b: &Array<F>,
     c: &mut Array<F>,
     alpha: F,
     beta: F,
@@ -2566,6 +2582,8 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
     k_u32: u32,
     a_offset: u32,
     lda_u32: u32,
+    b_offset: u32,
+    ldb_u32: u32,
     c_offset: u32,
     ldc_u32: u32,
     #[comptime] is_lower: bool,
@@ -2582,6 +2600,8 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
     let k = k_u32 as usize;
     let a_off = a_offset as usize;
     let lda = lda_u32 as usize;
+    let b_off = b_offset as usize;
+    let ldb = ldb_u32 as usize;
     let c_off = c_offset as usize;
     let ldc = ldc_u32 as usize;
 
@@ -2625,7 +2645,7 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
                     F::new(0.0)
                 };
                 bs_tile[kk * TILE128_PAD + idx128] = if g_col < n && g_k < k {
-                    a[a_off + g_col + g_k * lda]
+                    b[b_off + g_col + g_k * ldb]
                 } else {
                     F::new(0.0)
                 };
@@ -2645,7 +2665,7 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
                     F::new(0.0)
                 };
                 bs_tile[kk * TILE128_PAD + idx128] = if g_col < n && g_k < k {
-                    a[a_off + g_k + g_col * lda]
+                    b[b_off + g_k + g_col * ldb]
                 } else {
                     F::new(0.0)
                 };
@@ -2774,6 +2794,7 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
 #[allow(clippy::too_many_arguments)]
 fn syrk_submatrix_kernel<F: Float + CubeElement>(
     a: &Array<F>,
+    b: &Array<F>,
     c: &mut Array<F>,
     alpha: F,
     beta: F,
@@ -2781,6 +2802,8 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
     k_u32: u32,
     a_offset: u32,
     lda_u32: u32,
+    b_offset: u32,
+    ldb_u32: u32,
     c_offset: u32,
     ldc_u32: u32,
     #[comptime] is_lower: bool,
@@ -2797,6 +2820,8 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
     let k = k_u32 as usize;
     let a_off = a_offset as usize;
     let lda = lda_u32 as usize;
+    let b_off = b_offset as usize;
+    let ldb = ldb_u32 as usize;
     let c_off = c_offset as usize;
     let ldc = ldc_u32 as usize;
 
@@ -2825,9 +2850,9 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
 
     let mut k0 = 0usize;
     while k0 < k {
-        // Left factor op(A) and right factor op(A)^T:
-        // - !trans_a: C += alpha * A * A^T  -> A is n x k (row contiguous), A^T is k x n
-        // -  trans_a: C += alpha * A^T * A  -> A is k x n (k contiguous)
+        // Left factor op(A) and right factor op(B)^T:
+        // - !trans_a: C += alpha * A * B^T  -> A, B are n x k (row contiguous)
+        // -  trans_a: C += alpha * A^T * B  -> A, B are k x n (k contiguous)
         if comptime!(!trans_a) {
             let idx64 = tid & 63;
             let kk_base = tid >> 6;
@@ -2843,7 +2868,7 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
                     F::new(0.0)
                 };
                 bs_tile[kk * TILE_PAD_N + idx64] = if g_col < n && g_k < k {
-                    a[a_off + g_col + g_k * lda]
+                    b[b_off + g_col + g_k * ldb]
                 } else {
                     F::new(0.0)
                 };
@@ -2863,7 +2888,7 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
                     F::new(0.0)
                 };
                 bs_tile[kk * TILE_PAD_N + idx64] = if g_col < n && g_k < k {
-                    a[a_off + g_k + g_col * lda]
+                    b[b_off + g_k + g_col * ldb]
                 } else {
                     F::new(0.0)
                 };
@@ -5277,10 +5302,14 @@ pub fn gemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Internal submatrix symmetric rank-$k$ update (`syrk`):
-/// updates only the triangle specified by `uplo` of $C[c_{\text{off}}..]$.
+/// Internal submatrix triangular GEMM (`C_tri <- alpha * op(A) * op(B)^T + beta * C_tri`):
+/// - `Transpose::NoTrans`: `C_tri <- alpha * A * B^T + beta * C_tri` (`A`, `B` are `n x k`)
+/// - `Transpose::Trans`:   `C_tri <- alpha * A^T * B + beta * C_tri` (`A`, `B` are `k x n`)
+///
+/// Updates strictly the triangle specified by `uplo` of `C[c_offset..]` in a single compact
+/// triangular GPU dispatch (`tri = T * (T + 1) / 2` workgroups).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
     trans: Transpose,
@@ -5290,6 +5319,9 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     a: RawBuf<'_>,
     a_offset: usize,
     lda: usize,
+    b: RawBuf<'_>,
+    b_offset: usize,
+    ldb: usize,
     beta: F,
     c: RawBuf<'_>,
     c_offset: usize,
@@ -5300,15 +5332,23 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     }
     let beta_is_zero = beta == F::new(0.0);
 
-    // Vectorized double-buffered `f32` SYRK with compact triangular 1D dispatch and Split-K.
+    // Vectorized double-buffered `f32` triangular GEMM / SYRK with compact 1D dispatch and Split-K.
+    // Note: `!trans` loads scalar `k` columns with `vec4` along `n`, so arbitrary `k` (e.g. `kb = 63`
+    // from Bunch-Kaufman 2x2 pivots) works directly in `vec4`!
+    let k_vec4_ok = trans == Transpose::NoTrans || (k & 3) == 0;
     if core::mem::size_of::<F>() == 4
         && k >= 16
         && (n & 3) == 0
-        && (k & 3) == 0
+        && k_vec4_ok
         && (a_offset & 3) == 0
         && (lda & 3) == 0
+        && (b_offset & 3) == 0
+        && (ldb & 3) == 0
         && (c_offset & 3) == 0
         && (ldc & 3) == 0
+        && (a.len & 3) == 0
+        && (b.len & 3) == 0
+        && (c.len & 3) == 0
     {
         let needs_shuffle = trans == Transpose::Trans;
         let (use_plane, num_warps) = plane_reduce_params(client);
@@ -5316,13 +5356,14 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
         if vec4_ok {
             let tiles128 = n.div_ceil(TILE128);
             let tri128 = tiles128 * (tiles128 + 1) / 2;
-            if tri128 >= 105 && k >= 128 {
+            if tri128 >= 105 && k >= 60 {
                 unsafe {
                     syrk_tile128_vec4_kernel::launch_unchecked::<F, R>(
                         client,
                         CubeCount::Static(tri128 as u32, 1, 1),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
+                        b.as_vec4_arg(),
                         c.as_vec4_arg(),
                         alpha,
                         beta,
@@ -5331,6 +5372,8 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         k as u32,
                         (a_offset >> 2) as u32,
                         (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
                         (c_offset >> 2) as u32,
                         (ldc >> 2) as u32,
                         uplo == Uplo::Lower,
@@ -5355,6 +5398,7 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         CubeCount::Static(tri128 as u32, 1, slices as u32),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
+                        b.as_vec4_arg(),
                         partials.as_vec4_arg(),
                         alpha,
                         beta,
@@ -5363,6 +5407,8 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         k_chunk as u32,
                         (a_offset >> 2) as u32,
                         (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
                         0,
                         n4 as u32,
                         uplo == Uplo::Lower,
@@ -5406,6 +5452,7 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         CubeCount::Static(tri64 as u32, 1, slices as u32),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
+                        b.as_vec4_arg(),
                         partials.as_vec4_arg(),
                         alpha,
                         beta,
@@ -5414,6 +5461,8 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         k_chunk as u32,
                         (a_offset >> 2) as u32,
                         (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
                         0,
                         n4 as u32,
                         uplo == Uplo::Lower,
@@ -5447,6 +5496,7 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         CubeCount::Static(tri64 as u32, 1, 1),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
+                        b.as_vec4_arg(),
                         c.as_vec4_arg(),
                         alpha,
                         beta,
@@ -5455,6 +5505,8 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         k as u32,
                         (a_offset >> 2) as u32,
                         (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
                         (c_offset >> 2) as u32,
                         (ldc >> 2) as u32,
                         uplo == Uplo::Lower,
@@ -5482,6 +5534,7 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 CubeCount::Static(tri, 1, 1),
                 CubeDim::new_2d(WG_DIM, WG_DIM),
                 a.as_arg(),
+                b.as_arg(),
                 c.as_arg(),
                 alpha,
                 beta,
@@ -5489,6 +5542,8 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 k as u32,
                 a_offset as u32,
                 lda as u32,
+                b_offset as u32,
+                ldb as u32,
                 c_offset as u32,
                 ldc as u32,
                 uplo == Uplo::Lower,
@@ -5507,6 +5562,7 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 CubeCount::Static(tri, 1, 1),
                 CubeDim::new_2d(WG_DIM, WG_DIM),
                 a.as_arg(),
+                b.as_arg(),
                 c.as_arg(),
                 alpha,
                 beta,
@@ -5514,6 +5570,8 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 k as u32,
                 a_offset as u32,
                 lda as u32,
+                b_offset as u32,
+                ldb as u32,
                 c_offset as u32,
                 ldc as u32,
                 uplo == Uplo::Lower,
@@ -5531,6 +5589,7 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             CubeCount::Static(tri, 1, 1),
             CubeDim::new_2d(WG_DIM, WG_DIM),
             a.as_arg(),
+            b.as_arg(),
             c.as_arg(),
             alpha,
             beta,
@@ -5538,6 +5597,8 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             k as u32,
             a_offset as u32,
             lda as u32,
+            b_offset as u32,
+            ldb as u32,
             c_offset as u32,
             ldc as u32,
             uplo == Uplo::Lower,
@@ -5545,6 +5606,30 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             beta_is_zero,
         );
     }
+}
+
+/// Internal submatrix symmetric rank-$k$ update (`syrk`):
+/// updates only the triangle specified by `uplo` of $C[c_{\text{off}}..]$.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    uplo: Uplo,
+    trans: Transpose,
+    n: usize,
+    k: usize,
+    alpha: F,
+    a: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    beta: F,
+    c: RawBuf<'_>,
+    c_offset: usize,
+    ldc: usize,
+) {
+    gemm_tri_submatrix(
+        client, uplo, trans, n, k, alpha, a, a_offset, lda, a, a_offset, lda, beta, c, c_offset,
+        ldc,
+    );
 }
 
 /// Symmetric rank-$k$ update on a column-major matrix:

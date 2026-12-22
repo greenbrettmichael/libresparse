@@ -18,7 +18,7 @@ use cubecl::prelude::*;
 
 use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, plane_reduce_params};
 use crate::blas2::gemv_submatrix;
-use crate::blas3::gemm_submatrix;
+use crate::blas3::{gemm_submatrix, gemm_tri_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
@@ -28,8 +28,6 @@ use crate::types::{DeviceVec, launch_config_1d};
 
 /// Panel width for blocked GPU Bunch–Kaufman factorization (`dlasyf`).
 const SYTRF_BLOCK_SIZE: usize = 64;
-/// Column strip width for lower-triangular trailing GEMM updates (halves trailing FLOPs vs full square).
-const SYTRF_TRAIL_STRIP: usize = 256;
 /// Panel width for blocked GPU `sytrs` forward/backward solves.
 const SYTRS_BLOCK_SIZE: usize = 64;
 /// Optimal Bunch–Kaufman pivoting constant $\alpha = (1 + \sqrt{17}) / 8$.
@@ -144,7 +142,7 @@ fn block_reduce_argmax<F: Float>(
     sync_cube();
 
     #[unroll]
-    for shift in 0..8usize {
+    for shift in 0..10usize {
         let step = comptime!(block_size >> (shift + 1));
         if comptime!(step > 0) {
             if tid < step {
@@ -166,7 +164,9 @@ fn block_reduce_argmax<F: Float>(
 /// Single-CTA zero-host-sync GPU Bunch–Kaufman lower-triangular panel factorization (`dlasyf`).
 ///
 /// Factors up to `nb` columns starting at global offset `k0` (`m = n - k0` local rows):
-/// - Updates columns on-the-fly using `L` (in `a[:, k0..k0+j]`) and `W` (`m x (nb + 1)`).
+/// - Updates columns on-the-fly using `L` (in `a[:, k0..k0+j]`) and `W` (padded with `k_pad`
+///   leading rows and 4-aligned stride `ldw` so trailing `f32` `gemm_tri_submatrix` updates
+///   always stay 128-bit `vec4`-aligned even after `2x2` pivots).
 /// - Performs exact Bunch–Kaufman $1{\times}1$ / $2{\times}2$ pivoting with threshold $\alpha$.
 /// - Applies symmetric swaps inside columns `k0..n` of `a` and inside `W`, recording `(gp, gq)`
 ///   pairs into `swaps_out` so a subsequent multi-CTA kernel applies them to columns `0..k0`.
@@ -187,6 +187,8 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
     lda_u32: u32,
     k0_u32: u32,
     nb_u32: u32,
+    k_pad_u32: u32,
+    ldw_u32: u32,
     alpha_f: F,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -197,6 +199,8 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
     let lda = lda_u32 as usize;
     let k0 = k0_u32 as usize;
     let nb = nb_u32 as usize;
+    let k_pad = k_pad_u32 as usize;
+    let ldw = ldw_u32 as usize;
     let m = n - k0;
 
     // Small shared scratch (< 2 KB even in f64).
@@ -230,7 +234,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
         // ------------------------------------------------------------------
         if active {
             if tid < j {
-                s_wrow[tid] = w_buf[j + tid * m];
+                s_wrow[tid] = w_buf[k_pad + j + tid * ldw];
             }
         }
         sync_cube();
@@ -241,13 +245,24 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
             let col_g = k0 + j;
             let mut r = j + tid;
             while r < m {
-                let mut val = a[(k0 + r) + col_g * lda];
+                let gr = k0 + r;
+                let mut val = a[gr + col_g * lda];
                 let mut p = 0usize;
-                while p < j {
-                    val -= a[(k0 + r) + (k0 + p) * lda] * s_wrow[p];
-                    p += 1;
+                let mut a_ptr = gr + k0 * lda;
+                while p + 4usize <= j {
+                    val -= a[a_ptr] * s_wrow[p];
+                    val -= a[a_ptr + lda] * s_wrow[p + 1usize];
+                    val -= a[a_ptr + 2usize * lda] * s_wrow[p + 2usize];
+                    val -= a[a_ptr + 3usize * lda] * s_wrow[p + 3usize];
+                    a_ptr += 4usize * lda;
+                    p += 4usize;
                 }
-                w_buf[r + j * m] = val;
+                while p < j {
+                    val -= a[a_ptr] * s_wrow[p];
+                    a_ptr += lda;
+                    p += 1usize;
+                }
+                w_buf[k_pad + r + j * ldw] = val;
                 if r > j {
                     let av = F::abs(val);
                     if av > local_max {
@@ -264,7 +279,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
 
         if tid == 0 {
             if active {
-                let absakk = F::abs(w_buf[j + j * m]);
+                let absakk = F::abs(w_buf[k_pad + j + j * ldw]);
                 let colmax = if colmax_raw < F::new(0.0) {
                     F::new(0.0)
                 } else {
@@ -303,7 +318,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
         let imax = s_imeta[2] as usize;
         if active && need_imax {
             if tid < j {
-                s_wrow[tid] = w_buf[imax + tid * m];
+                s_wrow[tid] = w_buf[k_pad + imax + tid * ldw];
             }
         }
         sync_cube();
@@ -322,11 +337,21 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                     a[gr + g_imax * lda]
                 };
                 let mut p = 0usize;
-                while p < j {
-                    val -= a[gr + (k0 + p) * lda] * s_wrow[p];
-                    p += 1;
+                let mut a_ptr = gr + k0 * lda;
+                while p + 4usize <= j {
+                    val -= a[a_ptr] * s_wrow[p];
+                    val -= a[a_ptr + lda] * s_wrow[p + 1usize];
+                    val -= a[a_ptr + 2usize * lda] * s_wrow[p + 2usize];
+                    val -= a[a_ptr + 3usize * lda] * s_wrow[p + 3usize];
+                    a_ptr += 4usize * lda;
+                    p += 4usize;
                 }
-                w_buf[r + (j + 1) * m] = val;
+                while p < j {
+                    val -= a[a_ptr] * s_wrow[p];
+                    a_ptr += lda;
+                    p += 1usize;
+                }
+                w_buf[k_pad + r + (j + 1) * ldw] = val;
                 if r != imax {
                     let av = F::abs(val);
                     if av > local_rmax {
@@ -344,7 +369,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
             if active && need_imax {
                 let absakk = s_fmeta[0];
                 let colmax = s_fmeta[1];
-                let a_imax_imax = F::abs(w_buf[imax + (j + 1) * m]);
+                let a_imax_imax = F::abs(w_buf[k_pad + imax + (j + 1) * ldw]);
 
                 // Bunch-Kaufman partial pivoting decision (matching LAPACK `dlasyf`).
                 if absakk * rowmax >= alpha_f * colmax * colmax {
@@ -402,9 +427,9 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                 a[gp + (k0 + pc) * lda] = a[gq + (k0 + pc) * lda];
                 a[gq + (k0 + pc) * lda] = t_a;
 
-                let t_w = w_buf[swap_p + pc * m];
-                w_buf[swap_p + pc * m] = w_buf[kp + pc * m];
-                w_buf[kp + pc * m] = t_w;
+                let t_w = w_buf[k_pad + swap_p + pc * ldw];
+                w_buf[k_pad + swap_p + pc * ldw] = w_buf[k_pad + kp + pc * ldw];
+                w_buf[k_pad + kp + pc * ldw] = t_w;
                 pc += block_size;
             }
 
@@ -431,18 +456,18 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                 if step == 1 {
                     // W[:, j+1] holds updated column `kp`. Swap entries `j` and `kp` in W[:, j+1],
                     // then below we copy W[j..m, j+1] -> W[j..m, j].
-                    let tmp = w_buf[j + (j + 1) * m];
-                    w_buf[j + (j + 1) * m] = w_buf[kp + (j + 1) * m];
-                    w_buf[kp + (j + 1) * m] = tmp;
+                    let tmp = w_buf[k_pad + j + (j + 1) * ldw];
+                    w_buf[k_pad + j + (j + 1) * ldw] = w_buf[k_pad + kp + (j + 1) * ldw];
+                    w_buf[k_pad + kp + (j + 1) * ldw] = tmp;
                 } else {
                     // 2x2 pivot: swap rows `j+1` and `kp` in both W[:, j] and W[:, j+1].
-                    let t0 = w_buf[(j + 1) + j * m];
-                    w_buf[(j + 1) + j * m] = w_buf[kp + j * m];
-                    w_buf[kp + j * m] = t0;
+                    let t0 = w_buf[k_pad + (j + 1) + j * ldw];
+                    w_buf[k_pad + (j + 1) + j * ldw] = w_buf[k_pad + kp + j * ldw];
+                    w_buf[k_pad + kp + j * ldw] = t0;
 
-                    let t1 = w_buf[(j + 1) + (j + 1) * m];
-                    w_buf[(j + 1) + (j + 1) * m] = w_buf[kp + (j + 1) * m];
-                    w_buf[kp + (j + 1) * m] = t1;
+                    let t1 = w_buf[k_pad + (j + 1) + (j + 1) * ldw];
+                    w_buf[k_pad + (j + 1) + (j + 1) * ldw] = w_buf[k_pad + kp + (j + 1) * ldw];
+                    w_buf[k_pad + kp + (j + 1) * ldw] = t1;
                 }
             }
         }
@@ -452,7 +477,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
         if do_swap && step == 1 {
             let mut r_cp = j + tid;
             while r_cp < m {
-                w_buf[r_cp + j * m] = w_buf[r_cp + (j + 1) * m];
+                w_buf[k_pad + r_cp + j * ldw] = w_buf[k_pad + r_cp + (j + 1) * ldw];
                 r_cp += block_size;
             }
         }
@@ -464,7 +489,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
         if still_active {
             if step == 1 {
                 if tid == 0 {
-                    let d11 = w_buf[j + j * m];
+                    let d11 = w_buf[k_pad + j + j * ldw];
                     a[(k0 + j) + (k0 + j) * lda] = d11;
                     s_fmeta[2] = d11;
                     if d11 == F::new(0.0) {
@@ -486,9 +511,9 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
             } else {
                 // 2x2 pivot at (j, j+1).
                 if tid == 0 {
-                    let d11 = w_buf[j + j * m];
-                    let d21 = w_buf[(j + 1) + j * m];
-                    let d22 = w_buf[(j + 1) + (j + 1) * m];
+                    let d11 = w_buf[k_pad + j + j * ldw];
+                    let d21 = w_buf[k_pad + (j + 1) + j * ldw];
+                    let d22 = w_buf[k_pad + (j + 1) + (j + 1) * ldw];
                     a[(k0 + j) + (k0 + j) * lda] = d11;
                     a[(k0 + j + 1) + (k0 + j) * lda] = d21;
                     a[(k0 + j + 1) + (k0 + j + 1) * lda] = d22;
@@ -543,10 +568,10 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                 let inv_d = s_fmeta[3];
                 let mut r_sc = j + 1 + tid;
                 while r_sc < m {
-                    let wv = w_buf[r_sc + j * m];
+                    let wv = w_buf[k_pad + r_sc + j * ldw];
                     if inv_d == F::new(0.0) {
                         a[(k0 + r_sc) + (k0 + j) * lda] = F::new(0.0);
-                        w_buf[r_sc + j * m] = F::new(0.0);
+                        w_buf[k_pad + r_sc + j * ldw] = F::new(0.0);
                     } else {
                         a[(k0 + r_sc) + (k0 + j) * lda] = wv * inv_d;
                     }
@@ -558,8 +583,8 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                 let td = s_fmeta[4];
                 let mut r_sc = j + 2 + tid;
                 while r_sc < m {
-                    let w0 = w_buf[r_sc + j * m];
-                    let w1 = w_buf[r_sc + (j + 1) * m];
+                    let w0 = w_buf[k_pad + r_sc + j * ldw];
+                    let w1 = w_buf[k_pad + r_sc + (j + 1) * ldw];
                     a[(k0 + r_sc) + (k0 + j) * lda] = (d22_s * w0 - w1) * td;
                     a[(k0 + r_sc) + (k0 + j + 1) * lda] = (d11_s * w1 - w0) * td;
                     r_sc += block_size;
@@ -937,8 +962,11 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     let nb_max = SYTRF_BLOCK_SIZE.min(n);
-    // W needs `nb_max + 1` columns (column `j+1` holds candidate column `imax` during panel step).
-    let w_buf = DeviceVec::<R, F>::uninit(client, n * (nb_max + 1));
+    // W needs `nb_max + 1` columns (column `j+1` holds candidate column `imax` during panel step),
+    // padded with up to 3 leading rows (`k_pad = k & 3`) and 4-aligned stride `ldw` so trailing
+    // `f32` `gemm_tri_submatrix` updates always stay 128-bit `vec4`-aligned even after 2x2 pivots.
+    let w_ld_max = (n + 6) & !3;
+    let w_buf = DeviceVec::<R, F>::uninit(client, w_ld_max * (nb_max + 1));
     let ipiv_dev = DeviceVec::<R, i32>::zeros(client, n);
     let swaps_dev = DeviceVec::<R, u32>::zeros(client, 2 * (nb_max + 1));
     let inertia_dev = DeviceVec::<R, u32>::zeros(client, 3);
@@ -950,19 +978,33 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let alpha = F::from(BK_ALPHA).unwrap_or_else(|| F::new(BK_ALPHA as f32));
     let one = F::new(1.0);
     let neg_one = F::new(-1.0);
-    let (use_plane, num_warps) = plane_reduce_params(client);
+    let (use_plane, num_warps_256) = plane_reduce_params(client);
+    let hw = &client.properties().hardware;
+    let use_512 = use_plane
+        && hw.max_units_per_cube >= 512
+        && hw.max_cube_dim.0 >= 512
+        && num_warps_256 * 2 <= 32
+        && hw.max_shared_memory_size >= 16_384;
+    let panel_bs: u32 = if use_512 { 512 } else { REDUCE_BLOCK_SIZE };
+    let panel_warps: usize = if use_512 {
+        num_warps_256 * 2
+    } else {
+        num_warps_256
+    };
 
     let mut first_zero = 0usize;
     let mut k = 0usize;
     while k < n {
         let nb = nb_max.min(n - k);
         let m = n - k;
+        let k_pad = k & 3;
+        let ldw = (m + k_pad + 3) & !3;
 
         unsafe {
             sytrf_lower_panel_cta_kernel::launch_unchecked::<F, R>(
                 client,
                 CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                CubeDim::new_1d(panel_bs),
                 a.as_array_arg(),
                 w_buf.as_array_arg(),
                 ipiv_dev.as_array_arg(),
@@ -973,14 +1015,16 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 lda as u32,
                 k as u32,
                 nb as u32,
+                k_pad as u32,
+                ldw as u32,
                 alpha,
-                REDUCE_BLOCK_SIZE as usize,
+                panel_bs as usize,
                 use_plane,
-                num_warps,
+                panel_warps,
             );
         }
 
-        // Single tiny 16-byte host readback per 64-column panel to retrieve realized `kb` and `num_swaps`.
+        // Single tiny 16-byte host readback per panel to retrieve realized `kb` and `num_swaps`.
         let info = panel_info_dev.to_vec(client)?;
         let kb = (info[0] as usize).max(1);
         let num_swaps = info[1] as usize;
@@ -1005,33 +1049,75 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
         }
 
-        // Trailing lower-triangular update: A[k_end..n, k_end..n] -= L[k_end..n, k..k_end] * W[kb..m, 0..kb]^T.
+        // Trailing lower-triangular update:
+        // A[k_end..n, k_end..n]_lower -= L[k_end..n, k..k_end] * W[k_pad+kb..k_pad+m, 0..kb]^T.
         let k_end = k + kb;
         if k_end < n {
-            let mut c0 = k_end;
-            while c0 < n {
-                let cw = SYTRF_TRAIL_STRIP.min(n - c0);
-                let rh = n - c0;
-                gemm_submatrix::<R, F>(
+            // Split off 0..3 unaligned prefix columns so the main lower triangle starts at
+            // `c_align % 4 == 0` with `b_offset = c_align - (k & !3)` also 4-aligned for `vec4`.
+            let c_align = ((k_end + 3) & !3).min(n);
+            let cw_pre = c_align - k_end;
+            let n_rem = n - c_align;
+            if cw_pre > 0 {
+                gemm_tri_submatrix::<R, F>(
                     client,
+                    Uplo::Lower,
                     Transpose::NoTrans,
-                    Transpose::Trans,
-                    rh,
-                    cw,
+                    cw_pre,
                     kb,
                     neg_one,
                     a_raw,
-                    c0 + k * lda,
+                    k_end + k * lda,
                     lda,
                     w_raw,
-                    c0 - k,
-                    m,
+                    k_pad + kb,
+                    ldw,
                     one,
                     a_raw,
-                    c0 + c0 * lda,
+                    k_end + k_end * lda,
                     lda,
                 );
-                c0 += cw;
+                if n_rem > 0 {
+                    gemm_submatrix::<R, F>(
+                        client,
+                        Transpose::NoTrans,
+                        Transpose::Trans,
+                        n_rem,
+                        cw_pre,
+                        kb,
+                        neg_one,
+                        a_raw,
+                        c_align + k * lda,
+                        lda,
+                        w_raw,
+                        k_pad + kb,
+                        ldw,
+                        one,
+                        a_raw,
+                        c_align + k_end * lda,
+                        lda,
+                    );
+                }
+            }
+            if n_rem > 0 {
+                gemm_tri_submatrix::<R, F>(
+                    client,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    n_rem,
+                    kb,
+                    neg_one,
+                    a_raw,
+                    c_align + k * lda,
+                    lda,
+                    w_raw,
+                    c_align - (k & !3),
+                    ldw,
+                    one,
+                    a_raw,
+                    c_align + c_align * lda,
+                    lda,
+                );
             }
         }
 

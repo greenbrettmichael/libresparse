@@ -273,6 +273,170 @@ fn check_gehrd_gees_geev<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         assert!(sum_wi.abs() < tol * (n as f64), "sum(wi) != 0: {sum_wi}");
     }
 
+    // 2b. GPU-resident multi-shift Francis QR + AED (`n = 512 >= GPU_SCHUR_MIN_N`) for `gees` & `geev`
+    {
+        let n = 512usize;
+        let (a_dev, a_f64) = make_random_dense::<R, F>(client, n, n, 2900);
+        let schur = gees(client, &a_dev, SchurJob::SchurAndVectors).unwrap();
+        let t = dense_to_f64(client, &schur.schur_form);
+        let q_dev = schur.schur_vectors.as_ref().unwrap();
+        let wr = vec_to_f64(client, &schur.eigenvalues_re);
+        let wi = vec_to_f64(client, &schur.eigenvalues_im);
+
+        // Quasi-upper-triangular structure: zero below first subdiagonal, no consecutive 2x2 subdiags.
+        for j in 0..n {
+            for i in (j + 2)..n {
+                assert!(
+                    t[i + j * n].abs() < tol,
+                    "GPU gees T[{i},{j}] = {} not zero (n={n})",
+                    t[i + j * n]
+                );
+            }
+        }
+        let mut i = 0usize;
+        while i + 2 < n {
+            if t[(i + 1) + i * n].abs() > tol {
+                assert!(
+                    t[(i + 2) + (i + 1) * n].abs() < tol,
+                    "GPU gees consecutive subdiagonals nonzero at i={i} (n={n})"
+                );
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+
+        // Verify Q^T Q = I and Q T Q^T = A on GPU via BLAS-3 `gemm` (fast even in debug builds).
+        let mut qtq_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+        libresparse::gemm(
+            client,
+            Transpose::Trans,
+            Transpose::NoTrans,
+            F::from_f64(1.0),
+            q_dev,
+            q_dev,
+            F::from_f64(0.0),
+            &mut qtq_dev,
+        )
+        .unwrap();
+        let qtq = dense_to_f64(client, &qtq_dev);
+        let mut oerr_sq = 0.0f64;
+        for j in 0..n {
+            for r in 0..n {
+                let d = qtq[r + j * n] - if r == j { 1.0 } else { 0.0 };
+                oerr_sq += d * d;
+            }
+        }
+        let oerr = oerr_sq.sqrt();
+        assert!(
+            oerr < tol * (n as f64),
+            "GPU gees Q orthogonality failed (n={n}): {oerr}"
+        );
+
+        let mut qt_prod = DenseMatrix::<R, F>::zeros(client, n, n);
+        libresparse::gemm(
+            client,
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            F::from_f64(1.0),
+            q_dev,
+            &schur.schur_form,
+            F::from_f64(0.0),
+            &mut qt_prod,
+        )
+        .unwrap();
+        let mut recon_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+        libresparse::gemm(
+            client,
+            Transpose::NoTrans,
+            Transpose::Trans,
+            F::from_f64(1.0),
+            &qt_prod,
+            q_dev,
+            F::from_f64(0.0),
+            &mut recon_dev,
+        )
+        .unwrap();
+        let recon = dense_to_f64(client, &recon_dev);
+        let a_norm = frob_norm(&a_f64);
+        let rel = frob_diff(&a_f64, &recon) / a_norm;
+        assert!(
+            rel < tol * (n as f64),
+            "GPU gees reconstruction failed (n={n}): {rel}"
+        );
+        let trace_a: f64 = (0..n).map(|k| a_f64[k + k * n]).sum();
+        let sum_wr: f64 = wr.iter().sum();
+        let sum_wi: f64 = wi.iter().sum();
+        assert!(
+            (trace_a - sum_wr).abs() < tol * (n as f64) * a_norm,
+            "GPU gees trace mismatch (n={n}): {trace_a} vs {sum_wr}"
+        );
+        assert!(sum_wi.abs() < tol * (n as f64), "GPU gees sum(wi) != 0: {sum_wi}");
+
+        // Verify GPU `geev` (eigenvalues-only + right eigenvectors) on n = 512.
+        let ev_only = geev(client, &a_dev, GeevJob::None, GeevJob::None).unwrap();
+        let ev_wr = vec_to_f64(client, &ev_only.eigenvalues_re);
+        let ev_sum_wr: f64 = ev_wr.iter().sum();
+        assert!(
+            (trace_a - ev_sum_wr).abs() < tol * (n as f64) * a_norm,
+            "GPU geev (vals-only) trace mismatch (n={n}): {trace_a} vs {ev_sum_wr}"
+        );
+
+        let ev_vr = geev(client, &a_dev, GeevJob::None, GeevJob::Compute).unwrap();
+        let vr_dev = ev_vr.right_eigenvectors.as_ref().unwrap();
+        let mut avr_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+        libresparse::gemm(
+            client,
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            F::from_f64(1.0),
+            &a_dev,
+            vr_dev,
+            F::from_f64(0.0),
+            &mut avr_dev,
+        )
+        .unwrap();
+        let avr = dense_to_f64(client, &avr_dev);
+        let vr = dense_to_f64(client, vr_dev);
+        let g_wr = vec_to_f64(client, &ev_vr.eigenvalues_re);
+        let g_wi = vec_to_f64(client, &ev_vr.eigenvalues_im);
+        let ev_tol = if F::is_f64() {
+            1.0e-10 * (n as f64)
+        } else {
+            2.0e-3 * (n as f64).sqrt()
+        };
+        let mut j = 0usize;
+        while j < n {
+            if g_wi[j] == 0.0 {
+                let mut err_sq = 0.0;
+                for r in 0..n {
+                    let d = avr[r + j * n] - g_wr[j] * vr[r + j * n];
+                    err_sq += d * d;
+                }
+                let rel_j = err_sq.sqrt() / a_norm;
+                assert!(
+                    rel_j < ev_tol,
+                    "GPU geev real right eigenpair {j} residual too large (n={n}): {rel_j}"
+                );
+                j += 1;
+            } else {
+                let mut err_sq = 0.0;
+                for r in 0..n {
+                    let lv_re = g_wr[j] * vr[r + j * n] - g_wi[j] * vr[r + (j + 1) * n];
+                    let lv_im = g_wr[j] * vr[r + (j + 1) * n] + g_wi[j] * vr[r + j * n];
+                    err_sq += (avr[r + j * n] - lv_re).powi(2)
+                        + (avr[r + (j + 1) * n] - lv_im).powi(2);
+                }
+                let rel_j = err_sq.sqrt() / a_norm;
+                assert!(
+                    rel_j < ev_tol,
+                    "GPU geev complex right eigenpair {j} residual too large (n={n}): {rel_j}"
+                );
+                j += 2;
+            }
+        }
+    }
+
     // 3. geev left & right eigenvectors on well-conditioned, non-normal, and badly-scaled matrices
     for &(n, scaled) in &[(24usize, false), (24usize, true), (128usize, false)] {
         let mut a_f64 = vec![0.0f64; n * n];
@@ -984,6 +1148,7 @@ fn check_vbatched<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         (54, 36),
         (64, 18),
         (72, 20),
+        (112, 24),
     ];
     let mut mode_idx = 0usize;
     for &side in &[Side::Left, Side::Right] {
@@ -1109,7 +1274,7 @@ fn check_vbatched<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     // 3. potrf_vbatched + potrs_vbatched (Lower & Upper) across Smem16, Smem32, Smem48, Smem64
     //    (RFP half-crossing + tail remainders 1/2/3), and General (n > 64), plus non-SPD 1-based
     //    failure detection across every tier.
-    let sq_sizes: &[usize] = &[3, 8, 16, 17, 32, 33, 48, 54, 63, 64, 72];
+    let sq_sizes: &[usize] = &[3, 8, 16, 17, 32, 33, 48, 54, 63, 64, 72, 97, 127];
     for &uplo in &[Uplo::Lower, Uplo::Upper] {
         let mut a_blocks_f = Vec::new();
         let mut b_blocks_f = Vec::new();
@@ -1203,16 +1368,17 @@ fn check_vbatched<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             }
         }
 
-        // Exact 1-based non-SPD failure detection across Smem16, Smem32, Smem64, and General.
+        // Exact 1-based non-SPD failure detection across Smem16, Smem32, Smem64, L2Panel96, and L2Panel128.
         {
             // (n, fail_1based_or_0)
             let fail_specs: &[(usize, i32)] = &[
-                (6, 5),   // Smem16 tail failure
-                (12, 0),  // Smem16 valid SPD in same warp
-                (20, 11), // Smem32 mid-block failure
-                (40, 35), // Smem64/48 past RFP half boundary
-                (58, 57), // Smem64 tail failure (rem = 2)
-                (70, 42), // General n > 64 failure
+                (6, 5),    // Smem16 tail failure
+                (12, 0),   // Smem16 valid SPD in same warp
+                (20, 11),  // Smem32 mid-block failure
+                (40, 35),  // Smem64/48 past RFP half boundary
+                (58, 57),  // Smem64 tail failure (rem = 2)
+                (70, 42),  // L2Panel96 failure
+                (110, 99), // L2Panel128 failure
             ];
             let mut blocks_f = Vec::new();
             for &(n, fail_idx) in fail_specs {

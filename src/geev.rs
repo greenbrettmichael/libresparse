@@ -38,11 +38,15 @@ use crate::types::{DeviceVec, launch_config_1d};
 /// Panel width for GPU blocked Householder Hessenberg reduction (`gehrd` / `lahr2`).
 const GEHRD_BLOCK_SIZE: usize = 32;
 /// Minimum matrix dimension to invoke GPU blocked `gehrd` inside `gees`/`geev`.
-/// Below this, blocked CPU `dlahr2` Hessenberg + Francis QR avoids per-column GPU launch overhead.
-const GPU_GEHRD_MIN_N: usize = 768;
+const GPU_GEHRD_MIN_N: usize = 512;
+/// Minimum active submatrix dimension to run GPU-resident multi-shift Francis QR (`gpu_multishift_schur`),
+/// keeping `H` and `Q` on device and executing all off-diagonal similarity updates via GPU BLAS-3 `gemm`.
+const GPU_SCHUR_MIN_N: usize = 512;
 /// Active submatrix size threshold for switching from single-bulge `dlahqr` to
 /// multi-shift Francis QR + Aggressive Early Deflation (`dlaqr0`/`dlaqr3`/`dlaqr5`).
 const MULTISHIFT_MIN_NH: usize = 64;
+/// Maximum number of paired double-shift bulges chased simultaneously (`ns <= 2 * MAX_NBM = 64`).
+const MAX_NBM: usize = 32;
 
 /// Schur vector computation mode for [`gees`] (matching LAPACK `JOBVS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,6 +157,172 @@ fn copy_square_kernel<F: Float>(
         let c = idx / n;
         dst[r + c * ld_dst] = src[r + c * ld_src];
         idx += stride;
+    }
+}
+
+/// 2D coalesced submatrix copy with optional zero-padding (`nrows_pad >= nrows`, `ncols_pad >= ncols`).
+/// Copies `src[src_off + r + c * ld_src]` into `dst[dst_off + r + c * ld_dst]` and zero-fills
+/// padded lanes so `f32` GPU `gemm_submatrix` always executes the vectorized `vec4` path.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn copy_submatrix_pad_kernel<F: Float>(
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    src_off_u32: u32,
+    ld_src_u32: u32,
+    dst_off_u32: u32,
+    ld_dst_u32: u32,
+    nrows_u32: u32,
+    ncols_u32: u32,
+    nrows_pad_u32: u32,
+    ncols_pad_u32: u32,
+) {
+    let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let c = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let nrows_pad = nrows_pad_u32 as usize;
+    let ncols_pad = ncols_pad_u32 as usize;
+    if r < nrows_pad && c < ncols_pad {
+        let nrows = nrows_u32 as usize;
+        let ncols = ncols_u32 as usize;
+        let dst_off = dst_off_u32 as usize;
+        let ld_dst = ld_dst_u32 as usize;
+        let mut v = F::new(0.0);
+        if r < nrows && c < ncols {
+            let src_off = src_off_u32 as usize;
+            let ld_src = ld_src_u32 as usize;
+            v = src[src_off + r + c * ld_src];
+        }
+        dst[dst_off + r + c * ld_dst] = v;
+    }
+}
+
+/// Zero all strict lower-Hessenberg entries `h[r + c * ldh]` (`r >= c + 2`, `0 <= c < n`, `r < n`).
+#[cube(launch_unchecked)]
+fn zero_below_subdiag_kernel<F: Float>(h: &mut Array<F>, n_u32: u32, ldh_u32: u32) {
+    let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let c = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let n = n_u32 as usize;
+    if r < n && c < n && r >= c + 2usize {
+        h[r + c * (ldh_u32 as usize)] = F::new(0.0);
+    }
+}
+
+/// Extract tridiagonal entries of `H[0..n, 0..n]` (`ld = ldh`) into a flat `3 * n` buffer:
+/// `out[0..n]` = diag `H[i, i]`, `out[n..2n]` = subdiag `H[i, i-1]`, `out[2n..3n]` = superdiag `H[i-1, i]`.
+#[cube(launch_unchecked)]
+fn extract_tridiag_kernel<F: Float>(
+    h: &Array<F>,
+    out: &mut Array<F>,
+    n_u32: u32,
+    ldh_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let ldh = ldh_u32 as usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while i < n {
+        out[i] = h[i + i * ldh];
+        if i > 0usize {
+            out[n + i] = h[i + (i - 1usize) * ldh];
+            out[2usize * n + i] = h[(i - 1usize) + i * ldh];
+        } else {
+            out[n] = F::new(0.0);
+            out[2usize * n] = F::new(0.0);
+        }
+        i += stride;
+    }
+}
+
+/// Zero a single element `h[idx] = 0.0` (used to deflate a negligible subdiagonal in-place on GPU).
+#[cube(launch_unchecked)]
+fn zero_elem_kernel<F: Float>(h: &mut Array<F>, idx_u32: u32) {
+    if ABSOLUTE_POS == 0usize {
+        h[idx_u32 as usize] = F::new(0.0);
+    }
+}
+
+/// Apply Givens similarity update on `(i1, i2)` (`i2 = i1 + 1`) to off-diagonal entries of `H`
+/// (`H[i1..=i2, (i2+1)..col_end]` from left, `H[row_start..i1, i1..=i2]` from right) and write
+/// standardized `2 x 2` Schur block `(a_out, b_out, c_out, d_out)` at `(i1..=i2, i1..=i2)`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn apply_givens_sim_h_kernel<F: Float + CubeElement>(
+    h: &mut Array<F>,
+    ldh_u32: u32,
+    i1_u32: u32,
+    row_start_u32: u32,
+    col_end_u32: u32,
+    cs: F,
+    sn: F,
+    a_out: F,
+    b_out: F,
+    c_out: F,
+    d_out: F,
+) {
+    let ldh = ldh_u32 as usize;
+    let i1 = i1_u32 as usize;
+    let i2 = i1 + 1usize;
+    let row_start = row_start_u32 as usize;
+    let col_end = col_end_u32 as usize;
+    let left_start = i2 + 1usize;
+    let mut n_left = 0usize;
+    if col_end > left_start {
+        n_left = col_end - left_start;
+    }
+    let mut n_right = 0usize;
+    if i1 > row_start {
+        n_right = i1 - row_start;
+    }
+    let total = n_left + n_right;
+
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    if idx == 0usize {
+        h[i1 + i1 * ldh] = a_out;
+        h[i1 + i2 * ldh] = b_out;
+        h[i2 + i1 * ldh] = c_out;
+        h[i2 + i2 * ldh] = d_out;
+    }
+    while idx < total {
+        if idx < n_left {
+            let j = left_start + idx;
+            let a = h[i1 + j * ldh];
+            let b = h[i2 + j * ldh];
+            h[i1 + j * ldh] = cs * a + sn * b;
+            h[i2 + j * ldh] = cs * b - sn * a;
+        } else {
+            let i = row_start + (idx - n_left);
+            let a = h[i + i1 * ldh];
+            let b = h[i + i2 * ldh];
+            h[i + i1 * ldh] = cs * a + sn * b;
+            h[i + i2 * ldh] = cs * b - sn * a;
+        }
+        idx += stride;
+    }
+}
+
+/// Apply Givens right rotation on columns `(i1, i1 + 1)` of `Q[0..n, :]`.
+#[cube(launch_unchecked)]
+fn apply_givens_right_q_kernel<F: Float + CubeElement>(
+    q: &mut Array<F>,
+    n_u32: u32,
+    ldq_u32: u32,
+    i1_u32: u32,
+    cs: F,
+    sn: F,
+) {
+    let n = n_u32 as usize;
+    let ldq = ldq_u32 as usize;
+    let i1 = i1_u32 as usize;
+    let i2 = i1 + 1usize;
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while i < n {
+        let a = q[i + i1 * ldq];
+        let b = q[i + i2 * ldq];
+        q[i + i1 * ldq] = cs * a + sn * b;
+        q[i + i2 * ldq] = cs * b - sn * a;
+        i += stride;
     }
 }
 
@@ -728,8 +898,8 @@ fn apply_right_orth_update(
         return;
     }
     let work_flops = nrows * w * w;
-    let n_threads = if work_flops >= 16_000_000 {
-        (w / 32).clamp(1, cached_max_threads())
+    let n_threads = if work_flops >= 2_000_000 {
+        (w / 16).clamp(1, cached_max_threads())
     } else {
         1
     };
@@ -980,8 +1150,8 @@ fn apply_left_orth_t_update(
     };
 
     let work_flops = ncols * w * w;
-    let n_threads = if work_flops >= 16_000_000 {
-        (ncols / 32).clamp(1, cached_max_threads())
+    let n_threads = if work_flops >= 2_000_000 {
+        (ncols / 16).clamp(1, cached_max_threads())
     } else {
         1
     };
@@ -1656,16 +1826,16 @@ fn multishift_qr_sweep(
         dlahqr_range(n, h, q, ilo, ihi, want_t, eps_conv, Some(2));
         return;
     }
-    let nbm = (shifts_re.len() / 2).clamp(1, 8);
+    let nbm = (shifts_re.len() / 2).clamp(1, MAX_NBM);
 
     // 4-row spacing keeps consecutive bulges strictly non-overlapping; setting `kwin = 8 * nbm`
     // gives `travel = 4 * nbm` (exact analytical optimum minimizing GEMM FLOPs per shift).
-    let kwin = (8 * nbm).clamp(24, 64).min(nh);
+    let kwin = (8 * nbm).clamp(24, 256).min(nh);
     let step = (kwin / 2).max(4 * nbm).min(kwin).max(8);
 
     // Precompute (trace, det) for each of the nbm shift pairs.
-    let mut tr = [0.0f64; 8];
-    let mut det = [0.0f64; 8];
+    let mut tr = [0.0f64; MAX_NBM];
+    let mut det = [0.0f64; MAX_NBM];
     for m in 0..nbm {
         let r0 = shifts_re[2 * m];
         let i0 = shifts_im[2 * m];
@@ -1677,7 +1847,7 @@ fn multishift_qr_sweep(
 
     // For each bulge `m`, `b_pos[m]` is `None` before introduction, `Some(k)` while active at
     // row `k` (`ilo <= k < ihi - 1`), and `Some(ihi)` once chased off the bottom.
-    let mut b_pos: [Option<usize>; 8] = [None; 8];
+    let mut b_pos: [Option<usize>; MAX_NBM] = [None; MAX_NBM];
 
     // Walk diagonal windows from `ilo` down to `ihi` until all bulges have exited.
     let mut w_top = ilo;
@@ -1954,8 +2124,7 @@ fn cpu_multishift_schur(
             continue;
         }
 
-        // Choose compact AED window (matching LAPACK `iparmq`: cubic cost in `nw` stays tiny).
-        let nw = (nh / 4).clamp(20, 32);
+        let (nw, max_ns) = choose_schur_params(nh);
         let (nd, mut sr, mut si) =
             aggressive_early_deflation(n, h, q.as_deref_mut(), ilo, ihi, nw, want_t, eps_conv);
 
@@ -1983,8 +2152,8 @@ fn cpu_multishift_schur(
             }
         }
 
-        // Choose up to 16 shifts (8 paired bulges -> optimal `kwin = 64`), preserving conjugate pairs.
-        let mut ns = sr.len().min(16);
+        // Choose up to `max_ns` shifts (preserving conjugate pairs).
+        let mut ns = sr.len().min(max_ns);
         if ns > 0 && si[ns - 1] > 0.0 {
             ns -= 1;
         }
@@ -2034,6 +2203,1177 @@ fn cpu_multishift_schur(
         }
     }
 
+    Ok(())
+}
+
+/// Choose LAPACK `iparmq`-style `(nw, max_ns)` AED window size and shift count for active block `nh`.
+#[inline]
+fn choose_schur_params(nh: usize) -> (usize, usize) {
+    if nh >= 1536 {
+        (96, 64)
+    } else if nh >= 1024 {
+        (72, 48)
+    } else if nh >= 512 {
+        (48, 32)
+    } else if nh >= 256 {
+        (36, 24)
+    } else {
+        ((nh / 4).clamp(20, 32), 16)
+    }
+}
+
+// ============================================================================
+// GPU-Resident Multi-Shift Francis QR + AED (`n >= GPU_SCHUR_MIN_N`)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn gpu_copy_submatrix_pad<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    src: &DeviceVec<R, F>,
+    src_off: usize,
+    ld_src: usize,
+    dst: &mut DeviceVec<R, F>,
+    dst_off: usize,
+    ld_dst: usize,
+    nrows: usize,
+    ncols: usize,
+    nrows_pad: usize,
+    ncols_pad: usize,
+) {
+    if nrows_pad == 0 || ncols_pad == 0 {
+        return;
+    }
+    let gx = nrows_pad.div_ceil(16) as u32;
+    let gy = ncols_pad.div_ceil(16) as u32;
+    unsafe {
+        copy_submatrix_pad_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(gx, gy, 1),
+            CubeDim::new_2d(16, 16),
+            src.as_array_arg(),
+            dst.as_array_arg(),
+            src_off as u32,
+            ld_src as u32,
+            dst_off as u32,
+            ld_dst as u32,
+            nrows as u32,
+            ncols as u32,
+            nrows_pad as u32,
+            ncols_pad as u32,
+        );
+    }
+}
+
+fn gpu_zero_below_subdiag<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    h: &mut DeviceVec<R, F>,
+    n: usize,
+    ldh: usize,
+) {
+    if n < 3 {
+        return;
+    }
+    let g = n.div_ceil(16) as u32;
+    unsafe {
+        zero_below_subdiag_kernel::launch_unchecked::<F, R>(
+            client,
+            CubeCount::Static(g, g, 1),
+            CubeDim::new_2d(16, 16),
+            h.as_array_arg(),
+            n as u32,
+            ldh as u32,
+        );
+    }
+}
+
+/// Extract tridiagonal vectors `(diag, sub, sup)` of length `n` from GPU `H`.
+fn gpu_extract_tridiag<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    h: &DeviceVec<R, F>,
+    tridiag_dev: &mut DeviceVec<R, F>,
+    n: usize,
+    ldh: usize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let (cc, cd) = launch_config_1d(n);
+    unsafe {
+        extract_tridiag_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            h.as_array_arg(),
+            tridiag_dev.as_array_arg(),
+            n as u32,
+            ldh as u32,
+        );
+    }
+    let raw = tridiag_dev.to_vec(client)?;
+    let mut diag = Vec::with_capacity(n);
+    let mut sub = Vec::with_capacity(n);
+    let mut sup = Vec::with_capacity(n);
+    for i in 0..n {
+        diag.push(num_traits::ToPrimitive::to_f64(&raw[i]).unwrap_or(0.0));
+        sub.push(num_traits::ToPrimitive::to_f64(&raw[n + i]).unwrap_or(0.0));
+        sup.push(num_traits::ToPrimitive::to_f64(&raw[2 * n + i]).unwrap_or(0.0));
+    }
+    Ok((diag, sub, sup))
+}
+
+/// Extract eigenvalues directly from GPU Schur matrix `H` via `3 * n` tridiagonal readback.
+fn gpu_extract_schur_eigenvalues<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    h: &DeviceVec<R, F>,
+    n: usize,
+    ldh: usize,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let mut tridiag_dev = DeviceVec::<R, F>::uninit(client, (3 * n).max(1));
+    let (diag, sub, sup) = gpu_extract_tridiag(client, h, &mut tridiag_dev, n, ldh)?;
+    let mut re = Vec::with_capacity(n);
+    let mut im = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if i + 1 < n && sub[i + 1] != 0.0 {
+            let (_, _, _, _, wr1, wi1, wr2, wi2, _, _) =
+                cpu_dlanv2(diag[i], sup[i + 1], sub[i + 1], diag[i + 1]);
+            re.push(wr1);
+            im.push(wi1);
+            re.push(wr2);
+            im.push(wi2);
+            i += 2;
+        } else {
+            re.push(diag[i]);
+            im.push(0.0);
+            i += 1;
+        }
+    }
+    Ok((re, im))
+}
+
+/// Extract a small `nrows x ncols` submatrix `h_dev[row0..row0+nrows, col0..col0+ncols]` to host `f64`.
+#[allow(clippy::too_many_arguments)]
+fn gpu_extract_submatrix_f64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    h_dev: &DeviceVec<R, F>,
+    ldh: usize,
+    row0: usize,
+    col0: usize,
+    nrows: usize,
+    ncols: usize,
+) -> Result<Vec<f64>> {
+    let mut tmp = DeviceVec::<R, F>::uninit(client, (nrows * ncols).max(1));
+    gpu_copy_submatrix_pad(
+        client,
+        h_dev,
+        row0 + col0 * ldh,
+        ldh,
+        &mut tmp,
+        0,
+        nrows,
+        nrows,
+        ncols,
+        nrows,
+        ncols,
+    );
+    let host_f = tmp.to_vec(client)?;
+    Ok(host_f
+        .into_iter()
+        .map(|v| num_traits::ToPrimitive::to_f64(&v).unwrap_or(0.0))
+        .collect())
+}
+
+/// Upload a small `nrows x ncols` host `f64` submatrix into `h_dev[row0..row0+nrows, col0..col0+ncols]`.
+#[allow(clippy::too_many_arguments)]
+fn gpu_insert_submatrix_f64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    h_dev: &mut DeviceVec<R, F>,
+    ldh: usize,
+    row0: usize,
+    col0: usize,
+    nrows: usize,
+    ncols: usize,
+    data: &[f64],
+) {
+    let host_f: Vec<F> = data.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
+    let tmp = DeviceVec::<R, F>::from_slice(client, &host_f);
+    gpu_copy_submatrix_pad(
+        client,
+        &tmp,
+        0,
+        nrows,
+        h_dev,
+        row0 + col0 * ldh,
+        ldh,
+        nrows,
+        ncols,
+        nrows,
+        ncols,
+    );
+}
+
+/// Apply orthogonal similarity updates for diagonal window `[w_top, w_bot)` (`w = w_bot - w_top`)
+/// directly on GPU via 4-aligned BLAS-3 `gemm_submatrix`:
+/// 1. `H[w_top..w_bot, w_bot..col_end] <- U^T * H[w_top..w_bot, w_bot..col_end]`
+/// 2. `H[row_top..w_top, w_top..w_bot] <- H[row_top..w_top, w_top..w_bot] * U`
+/// 3. `Q[0..n, w_top..w_bot] <- Q[0..n, w_top..w_bot] * U` (when `q_dev` is `Some`).
+#[allow(clippy::too_many_arguments)]
+fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    n: usize,
+    ldh: usize,
+    h_dev: &mut DeviceVec<R, F>,
+    q_dev: Option<&mut DeviceVec<R, F>>,
+    src_dev: &mut DeviceVec<R, F>,
+    work_dev: &mut DeviceVec<R, F>,
+    w_top: usize,
+    w_bot: usize,
+    row_top: usize,
+    col_end: usize,
+    u_host: &[f64],
+) {
+    let w = w_bot.saturating_sub(w_top);
+    if w == 0 {
+        return;
+    }
+    let ncols = col_end.saturating_sub(w_bot);
+    let nrows = w_top.saturating_sub(row_top);
+    if ncols == 0 && nrows == 0 && q_dev.is_none() {
+        return;
+    }
+
+    // Pad U to `w4 x w4` (`w4 = (w + 3) & !3`) with zeros so `f32` GEMM always uses `vec4`.
+    let w4 = (w + 3) & !3;
+    let mut u_pad = vec![F::new(0.0); w4 * w4];
+    for c in 0..w {
+        let src_col = &u_host[c * w..(c + 1) * w];
+        let dst_col = &mut u_pad[c * w4..c * w4 + w];
+        for r in 0..w {
+            dst_col[r] = f64_to_scalar::<F>(src_col[r]);
+        }
+    }
+    let u_dev = DeviceVec::<R, F>::from_slice(client, &u_pad);
+    let u_buf = RawBuf::new(u_dev.handle(), u_dev.len());
+    let work_buf = RawBuf::new(work_dev.handle(), work_dev.len());
+    let one = F::new(1.0);
+    let zero = F::new(0.0);
+
+    // 1. Left update: H[w_top..w_bot, w_bot..col_end] = U^T * H[w_top..w_bot, w_bot..col_end]
+    if ncols > 0 {
+        gpu_copy_submatrix_pad(
+            client,
+            h_dev,
+            w_top + w_bot * ldh,
+            ldh,
+            src_dev,
+            0,
+            w4,
+            w,
+            ncols,
+            w4,
+            ncols,
+        );
+        let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
+        gemm_submatrix::<R, F>(
+            client,
+            Transpose::Trans,
+            Transpose::NoTrans,
+            w4,
+            ncols,
+            w4,
+            one,
+            u_buf,
+            0,
+            w4,
+            src_buf,
+            0,
+            w4,
+            zero,
+            work_buf,
+            0,
+            w4,
+        );
+        gpu_copy_submatrix_pad(
+            client,
+            work_dev,
+            0,
+            w4,
+            h_dev,
+            w_top + w_bot * ldh,
+            ldh,
+            w,
+            ncols,
+            w,
+            ncols,
+        );
+    }
+
+    // 2. Right update on H: H[row_top..w_top, w_top..w_bot] = H[row_top..w_top, w_top..w_bot] * U
+    if nrows > 0 {
+        let m4 = (nrows + 3) & !3;
+        if (row_top & 3) == 0 && nrows == m4 && w == w4 {
+            let h_buf = RawBuf::new(h_dev.handle(), h_dev.len());
+            gemm_submatrix::<R, F>(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                m4,
+                w4,
+                w4,
+                one,
+                h_buf,
+                row_top + w_top * ldh,
+                ldh,
+                u_buf,
+                0,
+                w4,
+                zero,
+                work_buf,
+                0,
+                m4,
+            );
+        } else {
+            gpu_copy_submatrix_pad(
+                client,
+                h_dev,
+                row_top + w_top * ldh,
+                ldh,
+                src_dev,
+                0,
+                m4,
+                nrows,
+                w,
+                m4,
+                w4,
+            );
+            let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
+            gemm_submatrix::<R, F>(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                m4,
+                w4,
+                w4,
+                one,
+                src_buf,
+                0,
+                m4,
+                u_buf,
+                0,
+                w4,
+                zero,
+                work_buf,
+                0,
+                m4,
+            );
+        }
+        gpu_copy_submatrix_pad(
+            client,
+            work_dev,
+            0,
+            m4,
+            h_dev,
+            row_top + w_top * ldh,
+            ldh,
+            nrows,
+            w,
+            nrows,
+            w,
+        );
+    }
+
+    // 3. Right update on Q: Q[0..n, w_top..w_bot] = Q[0..n, w_top..w_bot] * U
+    if let Some(q_mat) = q_dev {
+        let n4 = ldh;
+        if w == w4 {
+            let q_buf = RawBuf::new(q_mat.handle(), q_mat.len());
+            gemm_submatrix::<R, F>(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                n4,
+                w4,
+                w4,
+                one,
+                q_buf,
+                w_top * n4,
+                n4,
+                u_buf,
+                0,
+                w4,
+                zero,
+                work_buf,
+                0,
+                n4,
+            );
+        } else {
+            gpu_copy_submatrix_pad(
+                client,
+                q_mat,
+                w_top * n4,
+                n4,
+                src_dev,
+                0,
+                n4,
+                n,
+                w,
+                n4,
+                w4,
+            );
+            let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
+            gemm_submatrix::<R, F>(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                n4,
+                w4,
+                w4,
+                one,
+                src_buf,
+                0,
+                n4,
+                u_buf,
+                0,
+                w4,
+                zero,
+                work_buf,
+                0,
+                n4,
+            );
+        }
+        gpu_copy_submatrix_pad(
+            client,
+            work_dev,
+            0,
+            n4,
+            q_mat,
+            w_top * n4,
+            n4,
+            n,
+            w,
+            n,
+            w,
+        );
+    }
+}
+
+/// GPU-resident Aggressive Early Deflation (`dlaqr3`): extracts only the tiny `nw x (nw+1)`
+/// trailing corner to CPU `f64`, runs exact `f64` Schur + block reordering + spike reduction,
+/// uploads the updated corner, and executes all off-diagonal `H` and `Q` updates on GPU.
+#[allow(clippy::too_many_arguments)]
+fn gpu_aggressive_early_deflation<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    n: usize,
+    ldh: usize,
+    h_dev: &mut DeviceVec<R, F>,
+    q_dev: Option<&mut DeviceVec<R, F>>,
+    src_dev: &mut DeviceVec<R, F>,
+    work_dev: &mut DeviceVec<R, F>,
+    ilo: usize,
+    ihi: usize,
+    nw_req: usize,
+    want_t: bool,
+    eps_conv: f64,
+) -> Result<(usize, Vec<f64>, Vec<f64>)> {
+    let nh = ihi - ilo;
+    let nw = nw_req.min(nh);
+    if nw < 2 {
+        return Ok((0, Vec::new(), Vec::new()));
+    }
+    let kw = ihi - nw;
+    let has_sub = kw > ilo;
+    let col_start = if has_sub { kw - 1 } else { kw };
+    let ncol_ext = ihi - col_start;
+
+    let ext = gpu_extract_submatrix_f64(client, h_dev, ldh, kw, col_start, nw, ncol_ext)?;
+    let sub_val = if has_sub { ext[0] } else { 0.0 };
+    let mut sw = vec![0.0f64; nw * nw];
+    let c_off = if has_sub { 1 } else { 0 };
+    for c in 0..nw {
+        for r in 0..nw {
+            sw[r + c * nw] = if r >= c + 2 {
+                0.0
+            } else {
+                ext[r + (c + c_off) * nw]
+            };
+        }
+    }
+    let mut uw = vec![0.0f64; nw * nw];
+    for i in 0..nw {
+        uw[i + i * nw] = 1.0;
+    }
+
+    let unconverged = dlahqr_range(nw, &mut sw, Some(&mut uw), 0, nw, true, eps_conv, None);
+    if unconverged > 0 {
+        return Ok((0, Vec::new(), Vec::new()));
+    }
+
+    let eps = eps_conv;
+    let smlnum = f64::MIN_POSITIVE * (n as f64) / f64::EPSILON;
+    let mut ifst = nw;
+    let mut ilst_undef = 0usize;
+
+    while ifst > ilst_undef {
+        let is_2x2 = ifst >= ilst_undef + 2 && sw[(ifst - 1) + (ifst - 2) * nw] != 0.0;
+        let b_size = if is_2x2 { 2 } else { 1 };
+        let b_start = ifst - b_size;
+
+        let spike_mag = if is_2x2 {
+            (sub_val * uw[b_start * nw])
+                .abs()
+                .max((sub_val * uw[(b_start + 1) * nw]).abs())
+        } else {
+            (sub_val * uw[b_start * nw]).abs()
+        };
+
+        let mut diag_scale = if is_2x2 {
+            sw[b_start + b_start * nw].abs()
+                + sw[b_start + (b_start + 1) * nw].abs()
+                + sw[(b_start + 1) + b_start * nw].abs()
+                + sw[(b_start + 1) + (b_start + 1) * nw].abs()
+        } else {
+            sw[b_start + b_start * nw].abs()
+        };
+        if diag_scale == 0.0 {
+            diag_scale = 1.0;
+        }
+
+        if kw == ilo || spike_mag <= (eps * diag_scale).max(smlnum) {
+            ifst -= b_size;
+        } else if b_start > ilst_undef {
+            let mut select = vec![false; nw];
+            for s in select.iter_mut().take(ilst_undef) {
+                *s = true;
+            }
+            for s in select.iter_mut().take(b_start + b_size).skip(b_start) {
+                *s = true;
+            }
+            let moved = cpu_reorder_real_schur_select(nw, &mut sw, &mut uw, &select);
+            if moved >= ilst_undef + b_size {
+                ilst_undef = moved;
+            } else {
+                break;
+            }
+        } else {
+            ilst_undef += b_size;
+        }
+    }
+
+    let ns_undef = ifst;
+    let nd = nw - ns_undef;
+    let (all_re, all_im) = extract_schur_eigenvalues(nw, &sw);
+    let shifts_re = all_re[..ns_undef].to_vec();
+    let shifts_im = all_im[..ns_undef].to_vec();
+
+    if nd > 0 {
+        let mut spike = vec![0.0f64; nw];
+        for (j, sp) in spike.iter_mut().enumerate().take(ns_undef) {
+            *sp = sub_val * uw[j * nw];
+        }
+        if ns_undef > 1 && has_sub {
+            re_hessenbergize_with_spike(ns_undef, &mut sw, nw, &mut spike, &mut uw, nw);
+        }
+        let mut ext_out = vec![0.0f64; nw * ncol_ext];
+        if has_sub {
+            ext_out[0] = if ns_undef > 0 { spike[0] } else { 0.0 };
+        }
+        for c in 0..nw {
+            ext_out[(c + c_off) * nw..(c + c_off + 1) * nw]
+                .copy_from_slice(&sw[c * nw..(c + 1) * nw]);
+        }
+        gpu_insert_submatrix_f64(client, h_dev, ldh, kw, col_start, nw, ncol_ext, &ext_out);
+        let row_top = if want_t { 0 } else { ilo };
+        let col_end = if want_t { n } else { ihi };
+        gpu_apply_orth_updates(
+            client, n, ldh, h_dev, q_dev, src_dev, work_dev, kw, ihi, row_top, col_end, &uw,
+        );
+    }
+
+    Ok((nd, shifts_re, shifts_im))
+}
+
+/// Banded slice-vectorized 2x2/3x3 Householder update on local window `h_win` (`w x w`) and
+/// orthogonal accumulator `u_loc` (`w x w`), updating ONLY the exact nonzero row envelope
+/// `[r_lo, r_hi)` of `u_loc`'s affected columns.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_householder_tiny_banded(
+    w: usize,
+    h: &mut [f64],
+    u_loc: &mut [f64],
+    col_lo: &mut [usize],
+    col_hi: &mut [usize],
+    lk: usize,
+    nr: usize,
+    w1: f64,
+    w2: f64,
+    tau: f64,
+    left_col_start: usize,
+    right_row_end: usize,
+) {
+    if nr == 3 {
+        for j in left_col_start..w {
+            let base = lk + j * w;
+            let dot = h[base] + w1 * h[base + 1] + w2 * h[base + 2];
+            let s = tau * dot;
+            h[base] -= s;
+            h[base + 1] -= s * w1;
+            h[base + 2] -= s * w2;
+        }
+        {
+            let (left_h, rest_h) = h.split_at_mut((lk + 1) * w);
+            let h0 = &mut left_h[lk * w..lk * w + right_row_end];
+            let (mid_h, right_h) = rest_h.split_at_mut(w);
+            let h1 = &mut mid_h[..right_row_end];
+            let h2 = &mut right_h[..right_row_end];
+            for i in 0..right_row_end {
+                let s = tau * (h0[i] + w1 * h1[i] + w2 * h2[i]);
+                h0[i] -= s;
+                h1[i] -= s * w1;
+                h2[i] -= s * w2;
+            }
+        }
+        let r_lo = col_lo[lk].min(col_lo[lk + 1]).min(col_lo[lk + 2]);
+        let r_hi = col_hi[lk].max(col_hi[lk + 1]).max(col_hi[lk + 2]);
+        col_lo[lk] = r_lo;
+        col_lo[lk + 1] = r_lo;
+        col_lo[lk + 2] = r_lo;
+        col_hi[lk] = r_hi;
+        col_hi[lk + 1] = r_hi;
+        col_hi[lk + 2] = r_hi;
+        let (left_u, rest_u) = u_loc.split_at_mut((lk + 1) * w);
+        let u0 = &mut left_u[lk * w + r_lo..lk * w + r_hi];
+        let (mid_u, right_u) = rest_u.split_at_mut(w);
+        let u1 = &mut mid_u[r_lo..r_hi];
+        let u2 = &mut right_u[r_lo..r_hi];
+        let len = r_hi - r_lo;
+        for i in 0..len {
+            let s = tau * (u0[i] + w1 * u1[i] + w2 * u2[i]);
+            u0[i] -= s;
+            u1[i] -= s * w1;
+            u2[i] -= s * w2;
+        }
+    } else {
+        for j in left_col_start..w {
+            let base = lk + j * w;
+            let dot = h[base] + w1 * h[base + 1];
+            let s = tau * dot;
+            h[base] -= s;
+            h[base + 1] -= s * w1;
+        }
+        {
+            let (left_h, rest_h) = h.split_at_mut((lk + 1) * w);
+            let h0 = &mut left_h[lk * w..lk * w + right_row_end];
+            let h1 = &mut rest_h[..right_row_end];
+            for i in 0..right_row_end {
+                let s = tau * (h0[i] + w1 * h1[i]);
+                h0[i] -= s;
+                h1[i] -= s * w1;
+            }
+        }
+        let r_lo = col_lo[lk].min(col_lo[lk + 1]);
+        let r_hi = col_hi[lk].max(col_hi[lk + 1]);
+        col_lo[lk] = r_lo;
+        col_lo[lk + 1] = r_lo;
+        col_hi[lk] = r_hi;
+        col_hi[lk + 1] = r_hi;
+        let (left_u, rest_u) = u_loc.split_at_mut((lk + 1) * w);
+        let u0 = &mut left_u[lk * w + r_lo..lk * w + r_hi];
+        let u1 = &mut rest_u[r_lo..r_hi];
+        let len = r_hi - r_lo;
+        for i in 0..len {
+            let s = tau * (u0[i] + w1 * u1[i]);
+            u0[i] -= s;
+            u1[i] -= s * w1;
+        }
+    }
+}
+
+/// GPU-resident tightly-packed multi-bulge Francis QR sweep (`dlaqr5`): chases `nbm` paired
+/// double-shift bulges inside small `w x w` diagonal windows in `f64` on CPU, uploads `H_win`
+/// and `U_loc`, and applies all off-diagonal `H` and `Q` updates on GPU via BLAS-3 `gemm`.
+#[allow(clippy::too_many_arguments)]
+fn gpu_multishift_qr_sweep<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    n: usize,
+    ldh: usize,
+    h_dev: &mut DeviceVec<R, F>,
+    mut q_dev: Option<&mut DeviceVec<R, F>>,
+    src_dev: &mut DeviceVec<R, F>,
+    work_dev: &mut DeviceVec<R, F>,
+    ilo: usize,
+    ihi: usize,
+    shifts_re: &[f64],
+    shifts_im: &[f64],
+    want_t: bool,
+) -> Result<()> {
+    let nh = ihi - ilo;
+    let nbm = (shifts_re.len() / 2).clamp(1, MAX_NBM);
+    let kwin = (8 * nbm).clamp(24, 256).min(nh);
+    let step = (kwin / 2).max(4 * nbm).min(kwin).max(8);
+
+    let mut tr = [0.0f64; MAX_NBM];
+    let mut det = [0.0f64; MAX_NBM];
+    for m in 0..nbm {
+        let r0 = shifts_re[2 * m];
+        let i0 = shifts_im[2 * m];
+        let r1 = shifts_re[2 * m + 1];
+        let i1 = shifts_im[2 * m + 1];
+        tr[m] = r0 + r1;
+        det[m] = r0 * r1 - i0 * i1;
+    }
+
+    let mut b_pos: [Option<usize>; MAX_NBM] = [None; MAX_NBM];
+    let mut w_top = ilo;
+    let mut u_loc = vec![0.0f64; kwin * kwin];
+    let mut col_lo = vec![0usize; kwin];
+    let mut col_hi = vec![0usize; kwin];
+    let row_top = if want_t { 0 } else { ilo };
+    let col_end = if want_t { n } else { ihi };
+
+    loop {
+        if b_pos[..nbm].iter().all(|&p| p == Some(ihi)) {
+            break;
+        }
+        let w_bot = (w_top + kwin).min(ihi);
+        let w = w_bot - w_top;
+
+        let mut h_win = gpu_extract_submatrix_f64(client, h_dev, ldh, w_top, w_top, w, w)?;
+        u_loc[..w * w].fill(0.0);
+        for i in 0..w {
+            u_loc[i + i * w] = 1.0;
+            col_lo[i] = i;
+            col_hi[i] = i + 1;
+        }
+        let mut window_moved = false;
+
+        loop {
+            let mut moved_any = false;
+
+            for m in 0..nbm {
+                if let Some(k) = b_pos[m] {
+                    if k >= ihi - 1 {
+                        b_pos[m] = Some(ihi);
+                        continue;
+                    }
+                    let nr = (ihi - k).min(3);
+                    let left_ok = if w_top > ilo { k > w_top } else { k >= w_top };
+                    let right_ok = if w_bot < ihi {
+                        k + nr < w_bot
+                    } else {
+                        k + nr <= w_bot
+                    };
+                    if !left_ok || !right_ok {
+                        continue;
+                    }
+                    if m > 0
+                        && let Some(prev_k) = b_pos[m - 1]
+                        && prev_k < ihi
+                        && prev_k < k + 4
+                    {
+                        continue;
+                    }
+
+                    let lk = k - w_top;
+                    let u = [
+                        h_win[lk + (lk - 1) * w],
+                        h_win[(lk + 1) + (lk - 1) * w],
+                        if nr == 3 {
+                            h_win[(lk + 2) + (lk - 1) * w]
+                        } else {
+                            0.0
+                        },
+                    ];
+                    let (beta, w1, w2, tau) = householder_tiny(u, nr);
+                    if tau != 0.0 {
+                        h_win[lk + (lk - 1) * w] = beta;
+                        h_win[(lk + 1) + (lk - 1) * w] = 0.0;
+                        if nr == 3 {
+                            h_win[(lk + 2) + (lk - 1) * w] = 0.0;
+                        }
+                        let lr_lim = (lk + nr + 1).min(w);
+                        apply_householder_tiny_banded(
+                            w,
+                            &mut h_win,
+                            &mut u_loc[..w * w],
+                            &mut col_lo[..w],
+                            &mut col_hi[..w],
+                            lk,
+                            nr,
+                            w1,
+                            w2,
+                            tau,
+                            lk,
+                            lr_lim,
+                        );
+                    }
+                    b_pos[m] = if k + 1 >= ihi - 1 {
+                        Some(ihi)
+                    } else {
+                        Some(k + 1)
+                    };
+                    moved_any = true;
+                    window_moved = true;
+                }
+            }
+
+            if w_top == ilo
+                && w >= 4
+                && let Some(m_next) = b_pos[..nbm].iter().position(|p| p.is_none())
+            {
+                let space_clear = if m_next == 0 {
+                    true
+                } else {
+                    match b_pos[m_next - 1] {
+                        Some(prev_k) => prev_k >= ilo + 4,
+                        None => false,
+                    }
+                };
+                if space_clear {
+                    let h00 = h_win[0];
+                    let h10 = h_win[1];
+                    let h01 = h_win[w];
+                    let h11 = h_win[1 + w];
+                    let h21 = h_win[2 + w];
+                    let c0 = (h00 * h00 - tr[m_next] * h00 + det[m_next]) + h01 * h10;
+                    let c1 = h10 * (h00 + h11 - tr[m_next]);
+                    let c2 = h10 * h21;
+                    let sc = c0.abs() + c1.abs() + c2.abs();
+                    let u_init = if sc > 0.0 {
+                        [c0 / sc, c1 / sc, c2 / sc]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    let (_, w1, w2, tau) = householder_tiny(u_init, 3);
+                    if tau != 0.0 {
+                        let lr_lim = 4usize.min(w);
+                        apply_householder_tiny_banded(
+                            w,
+                            &mut h_win,
+                            &mut u_loc[..w * w],
+                            &mut col_lo[..w],
+                            &mut col_hi[..w],
+                            0,
+                            3,
+                            w1,
+                            w2,
+                            tau,
+                            0,
+                            lr_lim,
+                        );
+                    }
+                    b_pos[m_next] = Some(ilo + 1);
+                    moved_any = true;
+                    window_moved = true;
+                }
+            }
+
+            if !moved_any {
+                break;
+            }
+        }
+
+        if window_moved {
+            gpu_insert_submatrix_f64(client, h_dev, ldh, w_top, w_top, w, w, &h_win);
+            gpu_apply_orth_updates(
+                client,
+                n,
+                ldh,
+                h_dev,
+                q_dev.as_deref_mut(),
+                src_dev,
+                work_dev,
+                w_top,
+                w_bot,
+                row_top,
+                col_end,
+                &u_loc[..w * w],
+            );
+        }
+
+        let min_active = b_pos[..nbm]
+            .iter()
+            .filter_map(|&p| p)
+            .filter(|&k| k < ihi)
+            .min();
+        match min_active {
+            Some(k_min) => {
+                let next_top = k_min.saturating_sub(1).max(ilo).min(w_top + step);
+                if next_top <= w_top {
+                    if w_bot == ihi {
+                        break;
+                    }
+                    w_top = (w_top + 1).min(ihi.saturating_sub(3));
+                } else {
+                    w_top = next_top;
+                }
+            }
+            None => {
+                if b_pos[..nbm].iter().all(|&p| p == Some(ihi)) {
+                    break;
+                }
+                w_top = ilo;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Top-level GPU-resident multi-shift Francis QR driver (`dlaqr0`) reducing an upper Hessenberg
+/// matrix `h_dev` (`n x n`, `ld = ldh`, 4-aligned) to real Schur form `T` on active range
+/// `ilo_root..ihi_root`, accumulating orthogonal similarity updates directly into GPU `q_dev`.
+#[allow(clippy::too_many_arguments)]
+fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    n: usize,
+    ldh: usize,
+    h_dev: &mut DeviceVec<R, F>,
+    mut q_dev: Option<&mut DeviceVec<R, F>>,
+    ilo_root: usize,
+    ihi_root: usize,
+    want_t: bool,
+    eps_conv: f64,
+) -> Result<()> {
+    let eps = eps_conv;
+    let smlnum = f64::MIN_POSITIVE * (n as f64) / f64::EPSILON;
+    let mut ihi = ihi_root;
+    let mut no_deflate_sweeps = 0usize;
+    let max_outer = 40 * (ihi_root - ilo_root).max(10);
+
+    let max_w = 256usize;
+    let mut src_dev = DeviceVec::<R, F>::uninit(client, (ldh * max_w).max(4));
+    let mut work_dev = DeviceVec::<R, F>::uninit(client, (ldh * max_w).max(4));
+    let mut tridiag_dev = DeviceVec::<R, F>::uninit(client, (3 * n).max(1));
+
+    for _outer in 0..max_outer {
+        if ihi <= ilo_root {
+            break;
+        }
+
+        let (diag, sub, sup) = gpu_extract_tridiag(client, h_dev, &mut tridiag_dev, n, ldh)?;
+
+        let mut ilo = ihi - 1;
+        while ilo > ilo_root {
+            let sub_v = sub[ilo].abs();
+            if sub_v <= smlnum {
+                unsafe {
+                    zero_elem_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(1),
+                        h_dev.as_array_arg(),
+                        (ilo + (ilo - 1) * ldh) as u32,
+                    );
+                }
+                break;
+            }
+            let mut tst = diag[ilo - 1].abs() + diag[ilo].abs();
+            if tst == 0.0 {
+                if ilo >= ilo_root + 2 {
+                    tst += sub[ilo - 1].abs();
+                }
+                if ilo + 1 < ihi {
+                    tst += sub[ilo + 1].abs();
+                }
+            }
+            if sub_v <= (eps * tst).max(smlnum) {
+                unsafe {
+                    zero_elem_kernel::launch_unchecked::<F, R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(1),
+                        h_dev.as_array_arg(),
+                        (ilo + (ilo - 1) * ldh) as u32,
+                    );
+                }
+                break;
+            }
+            ilo -= 1;
+        }
+
+        let nh = ihi - ilo;
+        if nh == 1 {
+            ihi -= 1;
+            no_deflate_sweeps = 0;
+            continue;
+        }
+        if nh == 2 {
+            let i1 = ilo;
+            let i2 = ilo + 1;
+            let (a, b, c, d, _, _, _, _, cs, sn) =
+                cpu_dlanv2(diag[i1], sup[i2], sub[i2], diag[i2]);
+            let col_end = if want_t { n } else { ihi };
+            let row_start = if want_t { 0 } else { ilo };
+            let total_h = col_end.saturating_sub(i2 + 1) + i1.saturating_sub(row_start);
+            let (cc, cd) = launch_config_1d(total_h.max(1));
+            unsafe {
+                apply_givens_sim_h_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    h_dev.as_array_arg(),
+                    ldh as u32,
+                    i1 as u32,
+                    row_start as u32,
+                    col_end as u32,
+                    f64_to_scalar::<F>(cs),
+                    f64_to_scalar::<F>(sn),
+                    f64_to_scalar::<F>(a),
+                    f64_to_scalar::<F>(b),
+                    f64_to_scalar::<F>(c),
+                    f64_to_scalar::<F>(d),
+                );
+            }
+            if let Some(q_mat) = q_dev.as_deref_mut()
+                && (cs != 1.0 || sn != 0.0)
+            {
+                let (cc_q, cd_q) = launch_config_1d(n);
+                unsafe {
+                    apply_givens_right_q_kernel::launch_unchecked::<F, R>(
+                        client,
+                        cc_q,
+                        cd_q,
+                        q_mat.as_array_arg(),
+                        n as u32,
+                        ldh as u32,
+                        i1 as u32,
+                        f64_to_scalar::<F>(cs),
+                        f64_to_scalar::<F>(sn),
+                    );
+                }
+            }
+            ihi -= 2;
+            no_deflate_sweeps = 0;
+            continue;
+        }
+
+        if nh <= MULTISHIFT_MIN_NH {
+            let mut h_sub = gpu_extract_submatrix_f64(client, h_dev, ldh, ilo, ilo, nh, nh)?;
+            let mut u_loc = vec![0.0f64; nh * nh];
+            for i in 0..nh {
+                u_loc[i + i * nh] = 1.0;
+            }
+            let rem = dlahqr_range(nh, &mut h_sub, Some(&mut u_loc), 0, nh, true, eps_conv, None);
+            if rem > 0 {
+                return Err(LibreSparseError::NonConvergence {
+                    iterations: max_outer,
+                    residual_norm: h_sub[rem.saturating_sub(1) + rem.saturating_sub(2) * nh].abs(),
+                });
+            }
+            gpu_insert_submatrix_f64(client, h_dev, ldh, ilo, ilo, nh, nh, &h_sub);
+            let row_top = if want_t { 0 } else { ilo };
+            let col_end = if want_t { n } else { ihi };
+            gpu_apply_orth_updates(
+                client,
+                n,
+                ldh,
+                h_dev,
+                q_dev.as_deref_mut(),
+                &mut src_dev,
+                &mut work_dev,
+                ilo,
+                ihi,
+                row_top,
+                col_end,
+                &u_loc,
+            );
+            ihi = ilo;
+            no_deflate_sweeps = 0;
+            continue;
+        }
+
+        let (nw, max_ns) = choose_schur_params(nh);
+        let (nd, mut sr, mut si) = gpu_aggressive_early_deflation(
+            client,
+            n,
+            ldh,
+            h_dev,
+            q_dev.as_deref_mut(),
+            &mut src_dev,
+            &mut work_dev,
+            ilo,
+            ihi,
+            nw,
+            want_t,
+            eps_conv,
+        )?;
+
+        if nd > 0 {
+            ihi -= nd;
+            no_deflate_sweeps = 0;
+            let nibble = (nw / 6).max(4);
+            if nd >= nibble || ihi <= ilo + MULTISHIFT_MIN_NH {
+                continue;
+            }
+        } else {
+            no_deflate_sweeps += 1;
+            if no_deflate_sweeps.is_multiple_of(6) {
+                // Exceptional Wilkinson shift sweep to break any stubborn cyclic symmetry.
+                let dat1 = if no_deflate_sweeps.is_multiple_of(12) {
+                    0.9567
+                } else {
+                    0.75
+                };
+                let dat2 = -0.4375;
+                let s = sub[ihi - 1].abs() + sub[ihi - 2].abs();
+                let aa = dat1 * s + diag[ihi - 1];
+                let (_, _, _, _, wr1, wi1, wr2, wi2, _, _) =
+                    cpu_dlanv2(aa, dat2 * s, s, aa);
+                gpu_multishift_qr_sweep(
+                    client,
+                    n,
+                    ldh,
+                    h_dev,
+                    q_dev.as_deref_mut(),
+                    &mut src_dev,
+                    &mut work_dev,
+                    ilo,
+                    ihi,
+                    &[wr1, wr2],
+                    &[wi1, wi2],
+                    want_t,
+                )?;
+                continue;
+            }
+        }
+
+        let mut ns = sr.len().min(max_ns);
+        if ns > 0 && si[ns - 1] > 0.0 {
+            ns -= 1;
+        }
+        ns &= !1;
+        if ns < 2 {
+            let m2 = ihi - 2;
+            let m1 = ihi - 1;
+            let (_, _, _, _, wr1, wi1, wr2, wi2, _, _) =
+                cpu_dlanv2(diag[m2], sup[m1], sub[m1], diag[m1]);
+            sr = vec![wr1, wr2];
+            si = vec![wi1, wi2];
+            ns = 2;
+        }
+        gpu_multishift_qr_sweep(
+            client,
+            n,
+            ldh,
+            h_dev,
+            q_dev.as_deref_mut(),
+            &mut src_dev,
+            &mut work_dev,
+            ilo,
+            ihi,
+            &sr[..ns],
+            &si[..ns],
+            want_t,
+        )?;
+    }
+
+    if ihi > ilo_root {
+        let (_, sub, _) = gpu_extract_tridiag(client, h_dev, &mut tridiag_dev, n, ldh)?;
+        return Err(LibreSparseError::NonConvergence {
+            iterations: max_outer,
+            residual_norm: sub[ihi - 1].abs(),
+        });
+    }
+
+    gpu_zero_below_subdiag(client, h_dev, n, ldh);
     Ok(())
 }
 
@@ -3223,15 +4563,100 @@ fn backtransform_eigenvectors<R: Runtime, F: Float + CubeElement + num_traits::F
     f64_col_major_to_dense::<R, F>(client, n, n, &v_host)
 }
 
+/// Copy a `DenseMatrix` (`nrows x ncols`, `ld = mat.ld()`) into a 4-aligned padded `DeviceVec`
+/// (`ldh x ncols`), zero-padding rows `nrows..ldh` on device.
+fn dense_to_padded_vec<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    mat: &DenseMatrix<R, F>,
+    ldh: usize,
+) -> DeviceVec<R, F> {
+    let nrows = mat.nrows();
+    let ncols = mat.ncols();
+    let dst = DeviceVec::<R, F>::uninit(client, (ldh * ncols).max(1));
+    if nrows > 0 && ncols > 0 {
+        let gx = ldh.div_ceil(16) as u32;
+        let gy = ncols.div_ceil(16) as u32;
+        unsafe {
+            copy_submatrix_pad_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(gx, gy, 1),
+                CubeDim::new_2d(16, 16),
+                mat.as_array_arg(),
+                dst.as_array_arg(),
+                0u32,
+                mat.ld() as u32,
+                0u32,
+                ldh as u32,
+                nrows as u32,
+                ncols as u32,
+                ldh as u32,
+                ncols as u32,
+            );
+        }
+    }
+    dst
+}
+
+/// Copy an `n x n` matrix from a 4-aligned padded `DeviceVec` (`ld = ldh`) into a tightly packed
+/// `DenseMatrix` (`ld = n`) on device.
+fn padded_vec_to_dense<R: Runtime, F: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    src: &DeviceVec<R, F>,
+    ldh: usize,
+    n: usize,
+) -> DenseMatrix<R, F> {
+    let dst = DenseMatrix::<R, F>::uninit(client, n, n);
+    if n > 0 {
+        let g = n.div_ceil(16) as u32;
+        unsafe {
+            copy_submatrix_pad_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(g, g, 1),
+                CubeDim::new_2d(16, 16),
+                src.as_array_arg(),
+                dst.as_array_arg(),
+                0u32,
+                ldh as u32,
+                0u32,
+                n as u32,
+                n as u32,
+                n as u32,
+                n as u32,
+                n as u32,
+            );
+        }
+    }
+    dst
+}
+
+/// Upload an `n x n` host `f64` column-major matrix into a 4-aligned padded `DeviceVec` (`ldh x n`).
+fn f64_col_major_to_padded_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    n: usize,
+    ldh: usize,
+    data: &[f64],
+) -> DeviceVec<R, F> {
+    let mut buf = vec![F::new(0.0); (ldh * n).max(1)];
+    for c in 0..n {
+        let src_col = &data[c * n..(c + 1) * n];
+        let dst_col = &mut buf[c * ldh..c * ldh + n];
+        for r in 0..n {
+            dst_col[r] = f64_to_scalar::<F>(src_col[r]);
+        }
+    }
+    DeviceVec::from_slice(client, &buf)
+}
+
 // ============================================================================
 // Public `gees` & `geev` Entry Points
 // ============================================================================
 
 /// Compute the real Schur decomposition $A = Q T Q^T$ of a general real `n x n` matrix (`dgees` / `sgees`).
 ///
-/// Uses blocked Householder Hessenberg reduction (blocked CPU `dlahr2` for `n < 768`, GPU
-/// [`gehrd`] + [`orghr`] for `n >= 768`), followed by Braman–Byers–Mathias multi-shift Francis QR
-/// with Aggressive Early Deflation (`dlaqr0`/`dlaqr3`/`dlaqr5`) in `f64` precision.
+/// Uses blocked Householder Hessenberg reduction (blocked CPU `dlahr2` for `n < 512`, GPU
+/// [`gehrd`] + [`orghr`] for `n >= 512`), followed by Braman–Byers–Mathias multi-shift Francis QR
+/// with Aggressive Early Deflation (`dlaqr0`/`dlaqr3`/`dlaqr5`) — CPU for `n < 512`, GPU-resident
+/// BLAS-3 for `n >= 512`.
 pub fn gees<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -3259,42 +4684,64 @@ pub fn gees<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     let want_q = job == SchurJob::SchurAndVectors;
+
+    // GPU-resident Hessenberg + multi-shift Francis QR + AED for large matrices (`n >= 512`).
+    if n >= GPU_SCHUR_MIN_N {
+        let gehrd_res = gehrd(client, a)?;
+        let n4 = (n + 3) & !3;
+        let mut h_dev = dense_to_padded_vec(client, &gehrd_res.hessenberg, n4);
+        gpu_zero_below_subdiag(client, &mut h_dev, n, n4);
+        let mut q_dev = if want_q {
+            let q_dense = orghr(client, &gehrd_res)?;
+            Some(dense_to_padded_vec(client, &q_dense, n4))
+        } else {
+            None
+        };
+        let eps_gpu = if size_of::<F>() == 4 {
+            f32::EPSILON as f64
+        } else {
+            f64::EPSILON
+        };
+        gpu_multishift_schur(
+            client,
+            n,
+            n4,
+            &mut h_dev,
+            q_dev.as_mut(),
+            0,
+            n,
+            true,
+            eps_gpu,
+        )?;
+        let (eigs_re_f64, eigs_im_f64) = gpu_extract_schur_eigenvalues(client, &h_dev, n, n4)?;
+        let schur_form = padded_vec_to_dense(client, &h_dev, n4, n);
+        let schur_vectors = q_dev.map(|qd| padded_vec_to_dense(client, &qd, n4, n));
+        let eigs_re_t: Vec<F> = eigs_re_f64.into_iter().map(f64_to_scalar::<F>).collect();
+        let eigs_im_t: Vec<F> = eigs_im_f64.into_iter().map(f64_to_scalar::<F>).collect();
+        return Ok(SchurResult {
+            schur_form,
+            schur_vectors,
+            eigenvalues_re: DeviceVec::from_slice(client, &eigs_re_t),
+            eigenvalues_im: DeviceVec::from_slice(client, &eigs_im_t),
+        });
+    }
+
     let eps_conv = if size_of::<F>() == 4 {
         0.25 * (f32::EPSILON as f64)
     } else {
         f64::EPSILON
     };
-    let (mut h_host, mut q_host) = if n >= GPU_GEHRD_MIN_N {
-        let gehrd_res = gehrd(client, a)?;
-        let q_opt = if want_q {
-            let q_dev = orghr(client, &gehrd_res)?;
-            Some(dense_to_f64_col_major(client, &q_dev)?)
-        } else {
-            None
-        };
-        let mut hh = dense_to_f64_col_major(client, &gehrd_res.hessenberg)?;
-        // Zero Householder reflector tails below the first subdiagonal.
-        for c in 0..n {
-            for r in (c + 2)..n {
-                hh[r + c * n] = 0.0;
-            }
+    let mut h_host = dense_to_f64_col_major(client, a)?;
+    let mut q_host = if want_q {
+        let mut q = vec![0.0f64; n * n];
+        for i in 0..n {
+            q[i + i * n] = 1.0;
         }
-        (hh, q_opt)
+        Some(q)
     } else {
-        let mut hh = dense_to_f64_col_major(client, a)?;
-        let mut q_opt = if want_q {
-            let mut q = vec![0.0f64; n * n];
-            for i in 0..n {
-                q[i + i * n] = 1.0;
-            }
-            Some(q)
-        } else {
-            None
-        };
-        cpu_hessenberg_range(n, &mut hh, q_opt.as_deref_mut(), 0, n);
-        (hh, q_opt)
+        None
     };
-
+    cpu_hessenberg_range(n, &mut h_host, q_host.as_deref_mut(), 0, n);
     cpu_multishift_schur(n, &mut h_host, q_host.as_deref_mut(), 0, n, true, eps_conv)?;
     let (eigs_re_f64, eigs_im_f64) = extract_schur_eigenvalues(n, &h_host);
 
@@ -3319,9 +4766,10 @@ pub fn gees<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// Pipeline:
 /// 1. Parlett–Reinsch exact power-of-2 balancing (`gebal`).
-/// 2. Blocked Householder Hessenberg reduction (blocked CPU `dlahr2` for `nh < 768`, GPU
-///    [`gehrd`] + [`orghr`] for `nh >= 768`).
-/// 3. Multi-shift Francis QR with Aggressive Early Deflation (`dlaqr0`/`dlaqr3`/`dlaqr5`).
+/// 2. Blocked Householder Hessenberg reduction (blocked CPU `dlahr2` for `nh < 512`, GPU
+///    [`gehrd`] + [`orghr`] for `nh >= 512`).
+/// 3. Multi-shift Francis QR with Aggressive Early Deflation (`dlaqr0`/`dlaqr3`/`dlaqr5`) —
+///    CPU for `nh < 512`, GPU-resident BLAS-3 for `nh >= 512`.
 /// 4. Multi-threaded real-Schur eigenvector back/forward substitution (`dtrevc3`), blocked
 ///    back-transformation ($V = Q Y$), and inverse balancing (`gebak`) with unit normalization.
 pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
@@ -3358,45 +4806,42 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let want_vl = job_vl == GeevJob::Compute;
     let want_vr = job_vr == GeevJob::Compute;
     let want_q = want_vl || want_vr;
-    let eps_conv = if size_of::<F>() == 4 {
-        0.25 * (f32::EPSILON as f64)
-    } else {
-        f64::EPSILON
-    };
 
     // 1. Download A to f64 and apply Parlett-Reinsch balancing (`dgebal`).
     let mut h_host = dense_to_f64_col_major(client, a)?;
     let bal = cpu_gebal(n, &mut h_host);
     let nh = bal.ihi.saturating_sub(bal.ilo);
+    let bal_is_identity = bal.ilo == 0 && bal.ihi == n && bal.scale.iter().all(|&s| s == 1.0);
 
-    // 2. Hessenberg reduction on `bal.ilo..bal.ihi`.
-    let mut q_host = if want_q {
-        let mut q = vec![0.0f64; n * n];
-        for i in 0..n {
-            q[i + i * n] = 1.0;
-        }
-        Some(q)
-    } else {
-        None
-    };
-
-    if nh >= GPU_GEHRD_MIN_N {
-        if bal.ilo == 0 && bal.ihi == n {
-            // Fast path: entire matrix is active -> run GPU blocked `gehrd` directly on balanced matrix!
-            let b_dev = f64_col_major_to_dense::<R, F>(client, n, n, &h_host)?;
-            let gehrd_res = gehrd(client, &b_dev)?;
-            if want_q {
-                let q_dev = orghr(client, &gehrd_res)?;
-                q_host = Some(dense_to_f64_col_major(client, &q_dev)?);
-            }
-            h_host = dense_to_f64_col_major(client, &gehrd_res.hessenberg)?;
-            for c in 0..n {
-                for r in (c + 2)..n {
-                    h_host[r + c * n] = 0.0;
-                }
-            }
+    // GPU-resident Hessenberg + multi-shift Francis QR + AED path for large active blocks (`nh >= 512`).
+    if nh >= GPU_SCHUR_MIN_N {
+        let n4 = (n + 3) & !3;
+        let eps_gpu = if size_of::<F>() == 4 {
+            f32::EPSILON as f64
         } else {
-            // Extract active `nh x nh` submatrix, reduce via GPU blocked `gehrd`, and update off-blocks.
+            f64::EPSILON
+        };
+
+        let (mut h_dev, mut q_dev) = if bal.ilo == 0 && bal.ihi == n {
+            // Fast path: entire matrix is active -> run GPU blocked `gehrd` directly on device!
+            let gehrd_res = if bal_is_identity {
+                gehrd(client, a)?
+            } else {
+                let b_dev = f64_col_major_to_dense::<R, F>(client, n, n, &h_host)?;
+                gehrd(client, &b_dev)?
+            };
+            let mut hd = dense_to_padded_vec(client, &gehrd_res.hessenberg, n4);
+            gpu_zero_below_subdiag(client, &mut hd, n, n4);
+            let qd = if want_q {
+                let q_dense = orghr(client, &gehrd_res)?;
+                Some(dense_to_padded_vec(client, &q_dense, n4))
+            } else {
+                None
+            };
+            (hd, qd)
+        } else {
+            // Partial balancing: reduce active `nh x nh` submatrix via GPU `gehrd` + `orghr`,
+            // update off-diagonal coupling blocks on host, then upload padded matrices to GPU.
             let mut sub = vec![0.0f64; nh * nh];
             for c in 0..nh {
                 for r in 0..nh {
@@ -3418,20 +4863,117 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     h_host[(bal.ilo + r) + (bal.ilo + c) * n] = h_sub[r + c * nh];
                 }
             }
-            // Update off-diagonal coupling blocks with q_sub.
             apply_right_orth_update(&mut h_host, n, 0, bal.ilo, bal.ilo, &q_sub, nh);
             apply_left_orth_t_update(&mut h_host, n, bal.ilo, bal.ihi, n, &q_sub, nh);
-            if let Some(q_mat) = q_host.as_deref_mut() {
+            let hd = f64_col_major_to_padded_vec::<R, F>(client, n, n4, &h_host);
+            let qd = if want_q {
+                let mut q_mat = vec![0.0f64; n * n];
+                for i in 0..n {
+                    q_mat[i + i * n] = 1.0;
+                }
                 for c in 0..nh {
                     for r in 0..nh {
                         q_mat[(bal.ilo + r) + (bal.ilo + c) * n] = q_sub[r + c * nh];
                     }
                 }
-            }
+                Some(f64_col_major_to_padded_vec::<R, F>(client, n, n4, &q_mat))
+            } else {
+                None
+            };
+            (hd, qd)
+        };
+
+        gpu_multishift_schur(
+            client,
+            n,
+            n4,
+            &mut h_dev,
+            q_dev.as_mut(),
+            bal.ilo,
+            bal.ihi,
+            want_q,
+            eps_gpu,
+        )?;
+
+        if !want_q {
+            let (eigs_re_f64, eigs_im_f64) =
+                gpu_extract_schur_eigenvalues(client, &h_dev, n, n4)?;
+            let eigs_re_t: Vec<F> = eigs_re_f64.into_iter().map(f64_to_scalar::<F>).collect();
+            let eigs_im_t: Vec<F> = eigs_im_f64.into_iter().map(f64_to_scalar::<F>).collect();
+            return Ok(GeevResult {
+                eigenvalues_re: DeviceVec::from_slice(client, &eigs_re_t),
+                eigenvalues_im: DeviceVec::from_slice(client, &eigs_im_t),
+                left_eigenvectors: None,
+                right_eigenvectors: None,
+            });
         }
-    } else {
-        cpu_hessenberg_range(n, &mut h_host, q_host.as_deref_mut(), bal.ilo, bal.ihi);
+
+        // Download converged real Schur matrix `T` for multi-threaded `dtrevc3`, while keeping `Q` on GPU!
+        let h_dense = padded_vec_to_dense(client, &h_dev, n4, n);
+        h_host = dense_to_f64_col_major(client, &h_dense)?;
+        let (eigs_re_f64, eigs_im_f64) = extract_schur_eigenvalues(n, &h_host);
+        let q_gpu = padded_vec_to_dense(client, q_dev.as_ref().unwrap(), n4, n);
+        let bal_opt = if bal_is_identity { None } else { Some(&bal) };
+
+        let right_eigenvectors = if want_vr {
+            let yr = cpu_schur_right_eigenvectors_parallel(n, &h_host);
+            Some(backtransform_eigenvectors::<R, F>(
+                client,
+                n,
+                &[],
+                Some(&q_gpu),
+                &yr,
+                &eigs_im_f64,
+                bal_opt,
+                false,
+            )?)
+        } else {
+            None
+        };
+
+        let left_eigenvectors = if want_vl {
+            let yl = cpu_schur_left_eigenvectors_parallel(n, &h_host);
+            Some(backtransform_eigenvectors::<R, F>(
+                client,
+                n,
+                &[],
+                Some(&q_gpu),
+                &yl,
+                &eigs_im_f64,
+                bal_opt,
+                true,
+            )?)
+        } else {
+            None
+        };
+
+        let eigs_re_t: Vec<F> = eigs_re_f64.into_iter().map(f64_to_scalar::<F>).collect();
+        let eigs_im_t: Vec<F> = eigs_im_f64.into_iter().map(f64_to_scalar::<F>).collect();
+        return Ok(GeevResult {
+            eigenvalues_re: DeviceVec::from_slice(client, &eigs_re_t),
+            eigenvalues_im: DeviceVec::from_slice(client, &eigs_im_t),
+            left_eigenvectors,
+            right_eigenvectors,
+        });
     }
+
+    let eps_conv = if size_of::<F>() == 4 {
+        0.25 * (f32::EPSILON as f64)
+    } else {
+        f64::EPSILON
+    };
+
+    // 2. CPU blocked Hessenberg reduction on `bal.ilo..bal.ihi` (`nh < 512`).
+    let mut q_host = if want_q {
+        let mut q = vec![0.0f64; n * n];
+        for i in 0..n {
+            q[i + i * n] = 1.0;
+        }
+        Some(q)
+    } else {
+        None
+    };
+    cpu_hessenberg_range(n, &mut h_host, q_host.as_deref_mut(), bal.ilo, bal.ihi);
 
     // 3. Multi-shift Francis QR with Aggressive Early Deflation on `bal.ilo..bal.ihi`.
     //    When no eigenvectors are requested (`!want_q`), skip full Schur off-diagonal updates!

@@ -707,126 +707,260 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
 ///
 /// Each thread computes 4 consecutive output columns of one scalar row `row = brow * b + lr`,
 /// amortizing BSR index and block-value loads 4x with zero float atomics.
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn bsr_spmm_col4_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    b_mat: &Array<F>,
-    c_mat: &mut Array<F>,
-    alpha: F,
-    beta: F,
-    m_u32: u32,
-    n_u32: u32,
-    ldb_u32: u32,
-    ldc_u32: u32,
-    b_dyn: u32,
-    #[comptime] b_const: u32,
-    #[comptime] beta_is_zero: bool,
-) {
-    let row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    let col0 = (CUBE_POS_Y * 4u32) as usize;
-    let m = m_u32 as usize;
-    let n = n_u32 as usize;
-    if row >= m || col0 >= n {
-        terminate!();
-    }
+/// Helper macro to emit column-tiled BSR SpMM kernels (`col4`, `col8`, `col16`) with:
+/// - Compile-time `bs` division/modulo when `b_const > 0` (`row / 4` -> shift, `row % 4` -> mask),
+/// - Contiguous `b = 2, 3, 4` block-row value preloads + column-outer contiguous `B` loads so
+///   PTX/SPIR-V vectorizes `values[v_base + 0..4]` and `b_mat[x_base + 0..4 + col*ldb]` into
+///   128-bit `v4` loads,
+/// - CTA-uniform `col0 + NC <= n` branchless fast path (zero per-column predicates in the hot loop).
+macro_rules! define_bsr_spmm_coln_kernel {
+    ($fn_name:ident, $nc:expr, [$(($idx:expr, $acc:ident, $valid:ident)),+]) => {
+        #[cube(launch_unchecked)]
+        #[allow(
+            clippy::too_many_arguments,
+            clippy::manual_is_multiple_of,
+            unused_assignments
+        )]
+        fn $fn_name<F: Float + CubeElement>(
+            row_ptr: &Array<i32>,
+            col_ind: &Array<i32>,
+            values: &Array<F>,
+            b_mat: &Array<F>,
+            c_mat: &mut Array<F>,
+            alpha: F,
+            beta: F,
+            m_u32: u32,
+            n_u32: u32,
+            ldb_u32: u32,
+            ldc_u32: u32,
+            b_dyn: u32,
+            #[comptime] b_const: u32,
+            #[comptime] beta_is_zero: bool,
+        ) {
+            let row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+            let col0 = (CUBE_POS_Y * ($nc as u32)) as usize;
+            let m = m_u32 as usize;
+            let n = n_u32 as usize;
+            if row >= m || col0 >= n {
+                terminate!();
+            }
 
-    let bs = b_dyn as usize;
-    let b2 = bs * bs;
-    let ldb = ldb_u32 as usize;
-    let ldc = ldc_u32 as usize;
+            let mut bs = b_dyn as usize;
+            let mut brow = 0usize;
+            let mut lr = 0usize;
+            if comptime!(b_const > 0u32) {
+                bs = comptime!(b_const as usize);
+                brow = row / comptime!(b_const as usize);
+                lr = row - brow * comptime!(b_const as usize);
+            } else {
+                brow = row / bs;
+                lr = row - brow * bs;
+            }
+            let b2 = bs * bs;
+            let ldb = ldb_u32 as usize;
+            let ldc = ldc_u32 as usize;
+            let start = row_ptr[brow] as usize;
+            let end = row_ptr[brow + 1usize] as usize;
 
-    let brow = row / bs;
-    let lr = row - brow * bs;
-    let start = row_ptr[brow] as usize;
-    let end = row_ptr[brow + 1] as usize;
+            $(let mut $acc = F::new(0.0);)+
 
-    let c1_valid = col0 + 1 < n;
-    let c2_valid = col0 + 2 < n;
-    let c3_valid = col0 + 3 < n;
+            let b_base0 = col0 * ldb;
+            let full_tile = col0 + $nc <= n;
 
-    let b_col0 = col0 * ldb;
-    let b_col1 = if c1_valid { (col0 + 1) * ldb } else { b_col0 };
-    let b_col2 = if c2_valid { (col0 + 2) * ldb } else { b_col0 };
-    let b_col3 = if c3_valid { (col0 + 3) * ldb } else { b_col0 };
-
-    let mut acc0 = F::new(0.0);
-    let mut acc1 = F::new(0.0);
-    let mut acc2 = F::new(0.0);
-    let mut acc3 = F::new(0.0);
-
-    let mut blk = start;
-    while blk < end {
-        let x_base = (col_ind[blk] as usize) * bs;
-        let v_base = blk * b2 + lr * bs;
-        if comptime!(b_const > 0u32) {
-            #[unroll]
-            for lc in 0..b_const {
-                let lcu = lc as usize;
-                let av = values[v_base + lcu];
-                let kr = x_base + lcu;
-                acc0 += av * b_mat[kr + b_col0];
-                if c1_valid {
-                    acc1 += av * b_mat[kr + b_col1];
+            if full_tile {
+                let mut blk = start;
+                while blk < end {
+                    let x_base = (col_ind[blk] as usize) * bs + b_base0;
+                    let v_base = blk * b2 + lr * bs;
+                    if comptime!(b_const == 4u32) {
+                        let a0 = values[v_base];
+                        let a1 = values[v_base + 1usize];
+                        let a2 = values[v_base + 2usize];
+                        let a3 = values[v_base + 3usize];
+                        $(
+                            let bp = x_base + ($idx as usize) * ldb;
+                            $acc += a0 * b_mat[bp];
+                            $acc += a1 * b_mat[bp + 1usize];
+                            $acc += a2 * b_mat[bp + 2usize];
+                            $acc += a3 * b_mat[bp + 3usize];
+                        )+
+                    } else if comptime!(b_const == 3u32) {
+                        let a0 = values[v_base];
+                        let a1 = values[v_base + 1usize];
+                        let a2 = values[v_base + 2usize];
+                        $(
+                            let bp = x_base + ($idx as usize) * ldb;
+                            $acc += a0 * b_mat[bp];
+                            $acc += a1 * b_mat[bp + 1usize];
+                            $acc += a2 * b_mat[bp + 2usize];
+                        )+
+                    } else if comptime!(b_const == 2u32) {
+                        let a0 = values[v_base];
+                        let a1 = values[v_base + 1usize];
+                        $(
+                            let bp = x_base + ($idx as usize) * ldb;
+                            $acc += a0 * b_mat[bp];
+                            $acc += a1 * b_mat[bp + 1usize];
+                        )+
+                    } else if comptime!(b_const > 0u32) {
+                        #[unroll]
+                        for lc in 0..b_const {
+                            let lcu = lc as usize;
+                            let av = values[v_base + lcu];
+                            let kr = x_base + lcu;
+                            $(
+                                $acc += av * b_mat[kr + ($idx as usize) * ldb];
+                            )+
+                        }
+                    } else {
+                        let mut lc = 0usize;
+                        while lc < bs {
+                            let av = values[v_base + lc];
+                            let kr = x_base + lc;
+                            $(
+                                $acc += av * b_mat[kr + ($idx as usize) * ldb];
+                            )+
+                            lc += 1usize;
+                        }
+                    }
+                    blk += 1usize;
                 }
-                if c2_valid {
-                    acc2 += av * b_mat[kr + b_col2];
+
+                let c_base0 = row + col0 * ldc;
+                if comptime!(beta_is_zero) {
+                    $(
+                        c_mat[c_base0 + ($idx as usize) * ldc] = alpha * $acc;
+                    )+
+                } else {
+                    $(
+                        let ci = c_base0 + ($idx as usize) * ldc;
+                        c_mat[ci] = alpha * $acc + beta * c_mat[ci];
+                    )+
                 }
-                if c3_valid {
-                    acc3 += av * b_mat[kr + b_col3];
+            } else {
+                $(let $valid = col0 + ($idx as usize) < n;)+
+
+                let mut blk = start;
+                while blk < end {
+                    let x_base = (col_ind[blk] as usize) * bs + b_base0;
+                    let v_base = blk * b2 + lr * bs;
+                    if comptime!(b_const == 4u32) {
+                        let a0 = values[v_base];
+                        let a1 = values[v_base + 1usize];
+                        let a2 = values[v_base + 2usize];
+                        let a3 = values[v_base + 3usize];
+                        $(
+                            if $valid {
+                                let bp = x_base + ($idx as usize) * ldb;
+                                $acc += a0 * b_mat[bp];
+                                $acc += a1 * b_mat[bp + 1usize];
+                                $acc += a2 * b_mat[bp + 2usize];
+                                $acc += a3 * b_mat[bp + 3usize];
+                            }
+                        )+
+                    } else if comptime!(b_const == 3u32) {
+                        let a0 = values[v_base];
+                        let a1 = values[v_base + 1usize];
+                        let a2 = values[v_base + 2usize];
+                        $(
+                            if $valid {
+                                let bp = x_base + ($idx as usize) * ldb;
+                                $acc += a0 * b_mat[bp];
+                                $acc += a1 * b_mat[bp + 1usize];
+                                $acc += a2 * b_mat[bp + 2usize];
+                            }
+                        )+
+                    } else if comptime!(b_const > 0u32) {
+                        #[unroll]
+                        for lc in 0..b_const {
+                            let lcu = lc as usize;
+                            let av = values[v_base + lcu];
+                            let kr = x_base + lcu;
+                            $(
+                                if $valid {
+                                    $acc += av * b_mat[kr + ($idx as usize) * ldb];
+                                }
+                            )+
+                        }
+                    } else {
+                        let mut lc = 0usize;
+                        while lc < bs {
+                            let av = values[v_base + lc];
+                            let kr = x_base + lc;
+                            $(
+                                if $valid {
+                                    $acc += av * b_mat[kr + ($idx as usize) * ldb];
+                                }
+                            )+
+                            lc += 1usize;
+                        }
+                    }
+                    blk += 1usize;
+                }
+
+                let c_base0 = row + col0 * ldc;
+                if comptime!(beta_is_zero) {
+                    $(
+                        if $valid {
+                            c_mat[c_base0 + ($idx as usize) * ldc] = alpha * $acc;
+                        }
+                    )+
+                } else {
+                    $(
+                        if $valid {
+                            let ci = c_base0 + ($idx as usize) * ldc;
+                            c_mat[ci] = alpha * $acc + beta * c_mat[ci];
+                        }
+                    )+
                 }
             }
-        } else {
-            let mut lc = 0usize;
-            while lc < bs {
-                let av = values[v_base + lc];
-                let kr = x_base + lc;
-                acc0 += av * b_mat[kr + b_col0];
-                if c1_valid {
-                    acc1 += av * b_mat[kr + b_col1];
-                }
-                if c2_valid {
-                    acc2 += av * b_mat[kr + b_col2];
-                }
-                if c3_valid {
-                    acc3 += av * b_mat[kr + b_col3];
-                }
-                lc += 1;
-            }
         }
-        blk += 1;
-    }
-
-    let c_idx0 = row + col0 * ldc;
-    if comptime!(beta_is_zero) {
-        c_mat[c_idx0] = alpha * acc0;
-        if c1_valid {
-            c_mat[row + (col0 + 1) * ldc] = alpha * acc1;
-        }
-        if c2_valid {
-            c_mat[row + (col0 + 2) * ldc] = alpha * acc2;
-        }
-        if c3_valid {
-            c_mat[row + (col0 + 3) * ldc] = alpha * acc3;
-        }
-    } else {
-        c_mat[c_idx0] = alpha * acc0 + beta * c_mat[c_idx0];
-        if c1_valid {
-            let i1 = row + (col0 + 1) * ldc;
-            c_mat[i1] = alpha * acc1 + beta * c_mat[i1];
-        }
-        if c2_valid {
-            let i2 = row + (col0 + 2) * ldc;
-            c_mat[i2] = alpha * acc2 + beta * c_mat[i2];
-        }
-        if c3_valid {
-            let i3 = row + (col0 + 3) * ldc;
-            c_mat[i3] = alpha * acc3 + beta * c_mat[i3];
-        }
-    }
+    };
 }
+
+define_bsr_spmm_coln_kernel!(
+    bsr_spmm_col4_kernel,
+    4usize,
+    [(0, acc0, v0), (1, acc1, v1), (2, acc2, v2), (3, acc3, v3)]
+);
+
+define_bsr_spmm_coln_kernel!(
+    bsr_spmm_col8_kernel,
+    8usize,
+    [
+        (0, acc0, v0),
+        (1, acc1, v1),
+        (2, acc2, v2),
+        (3, acc3, v3),
+        (4, acc4, v4),
+        (5, acc5, v5),
+        (6, acc6, v6),
+        (7, acc7, v7)
+    ]
+);
+
+define_bsr_spmm_coln_kernel!(
+    bsr_spmm_col16_kernel,
+    16usize,
+    [
+        (0, acc0, v0),
+        (1, acc1, v1),
+        (2, acc2, v2),
+        (3, acc3, v3),
+        (4, acc4, v4),
+        (5, acc5, v5),
+        (6, acc6, v6),
+        (7, acc7, v7),
+        (8, acc8, v8),
+        (9, acc9, v9),
+        (10, acc10, v10),
+        (11, acc11, v11),
+        (12, acc12, v12),
+        (13, acc13, v13),
+        (14, acc14, v14),
+        (15, acc15, v15)
+    ]
+);
 
 /// 1-column-per-thread BSR SpMM kernel (fallback for narrow `n < 4` or huge `m` grids).
 #[cube(launch_unchecked)]
@@ -853,7 +987,10 @@ fn bsr_spmm_col1_kernel<F: Float + CubeElement>(
     if col >= n {
         terminate!();
     }
-    let bs = b_dyn as usize;
+    let mut bs = b_dyn as usize;
+    if comptime!(b_const > 0u32) {
+        bs = comptime!(b_const as usize);
+    }
     let b2 = bs * bs;
     let ldb = ldb_u32 as usize;
     let ldc = ldc_u32 as usize;
@@ -959,7 +1096,53 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let beta_is_zero = beta == F::new(0.0);
     let gx = m.div_ceil(WORKGROUP_SIZE as usize) as u32;
 
-    if n >= 4 && gx <= MAX_GRID_BLOCKS && n.div_ceil(4) as u32 <= MAX_GRID_BLOCKS {
+    if n >= 16 && gx <= MAX_GRID_BLOCKS && n.div_ceil(16) as u32 <= MAX_GRID_BLOCKS {
+        let gy = n.div_ceil(16) as u32;
+        unsafe {
+            bsr_spmm_col16_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(gx, gy, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                a_eff.row_ptr_arg(),
+                a_eff.col_ind_arg(),
+                a_eff.values_arg(),
+                b.as_array_arg(),
+                c.as_array_arg(),
+                alpha,
+                beta,
+                m as u32,
+                n as u32,
+                b.ld() as u32,
+                c.ld() as u32,
+                bs as u32,
+                b_const,
+                beta_is_zero,
+            );
+        }
+    } else if n >= 8 && gx <= MAX_GRID_BLOCKS && n.div_ceil(8) as u32 <= MAX_GRID_BLOCKS {
+        let gy = n.div_ceil(8) as u32;
+        unsafe {
+            bsr_spmm_col8_kernel::launch_unchecked::<F, R>(
+                client,
+                CubeCount::Static(gx, gy, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                a_eff.row_ptr_arg(),
+                a_eff.col_ind_arg(),
+                a_eff.values_arg(),
+                b.as_array_arg(),
+                c.as_array_arg(),
+                alpha,
+                beta,
+                m as u32,
+                n as u32,
+                b.ld() as u32,
+                c.ld() as u32,
+                bs as u32,
+                b_const,
+                beta_is_zero,
+            );
+        }
+    } else if n >= 4 && gx <= MAX_GRID_BLOCKS && n.div_ceil(4) as u32 <= MAX_GRID_BLOCKS {
         let gy = n.div_ceil(4) as u32;
         unsafe {
             bsr_spmm_col4_kernel::launch_unchecked::<F, R>(
