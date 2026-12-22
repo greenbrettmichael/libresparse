@@ -839,6 +839,275 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
     }
 }
 
+/// Double-buffered 128-bit vectorized `64×32×16` (`4×4`/thread, 128 threads/CTA, 12 KB smem)
+/// tall-skinny GEMM kernel for narrow-`N` (`n <= 32`) `f32` products (e.g. randomized SVD,
+/// block Krylov, and tall-skinny subspace projections).
+///
+/// Eliminates the >50% idle N-tile threads of `64×64` when `n <= 32` while maintaining 100%
+/// coalesced `LDG.128` / `STG.128` and 2-stage software-pipelined prefetching.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
+    a: &Array<Vector<F, Const<4>>>,
+    b: &Array<Vector<F, Const<4>>>,
+    c: &mut Array<Vector<F, Const<4>>>,
+    alpha: F,
+    beta: F,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    k_chunk_u32: u32,
+    a_off4_u32: u32,
+    lda4_u32: u32,
+    b_off4_u32: u32,
+    ldb4_u32: u32,
+    c_off4_u32: u32,
+    ldc4_u32: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] trans_b: bool,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] is_splitk: bool,
+) {
+    let tx = UNIT_POS_X as usize; // 0..15 (16 vec4 = 64 rows)
+    let ty = UNIT_POS_Y as usize; // 0..7  (8 vec4 = 32 cols)
+    let tid = ty * 16 + tx;       // 0..127 (4 warps)
+    let lane = (tid & 31) as u32;
+
+    let m = m_u32 as usize;
+    let m4 = m >> 2usize;
+    let n = n_u32 as usize;
+    let n4 = n >> 2usize;
+    let k = k_u32 as usize;
+    let a_off4 = a_off4_u32 as usize;
+    let lda4 = lda4_u32 as usize;
+    let b_off4 = b_off4_u32 as usize;
+    let ldb4 = ldb4_u32 as usize;
+    let c_off4 = c_off4_u32 as usize;
+    let ldc4 = ldc4_u32 as usize;
+
+    let row_start4 = (CUBE_POS_X as usize) * 16;
+    let row_start = row_start4 * 4;
+    let col_start4 = (CUBE_POS_Y as usize) * 8;
+    let col_start = col_start4 * 4;
+
+    let mut slice = 0usize;
+    let mut k_start = 0usize;
+    let mut k_end = k;
+    if comptime!(is_splitk) {
+        slice = CUBE_POS_Z as usize;
+        k_start = slice * (k_chunk_u32 as usize);
+        k_end = k_start + (k_chunk_u32 as usize);
+        if k_end > k {
+            k_end = k;
+        }
+    }
+    let k_end4 = k_end >> 2usize;
+
+    // 2 stages × 16 K × 16 row-vec4 (8 KB) + 2 stages × 16 K × 8 col-vec4 (4 KB) = 12 KB
+    let mut as_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
+    let mut bs_tile = SharedMemory::<Vector<F, Const<4>>>::new(256usize);
+
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
+    let mut c0 = zero4;
+    let mut c1 = zero4;
+    let mut c2 = zero4;
+    let mut c3 = zero4;
+
+    // Loader coordinates (128 threads: 2 vec4 loads of A, 1 vec4 load of B per K-step).
+    let v_a = tid & 15;
+    let kk_a0 = tid >> 4usize;
+    let kk_a1 = kk_a0 + 8;
+
+    let v_b = tid & 7;
+    let kk_b = tid >> 3usize;
+
+    let kh_t = tid & 3;
+    let col_t0 = tid >> 2usize;
+    let col_t1 = col_t0 + 32;
+    let r_t = (tid >> 2usize) & 3;
+    let cg_t0 = tid >> 4usize;
+    let cg_t1 = cg_t0 + 8;
+    let kk_t = kh_t * 4 + r_t;
+
+    if k_start < k_end {
+        if comptime!(!trans_a) {
+            let g_row4 = row_start4 + v_a;
+            let g_k0 = k_start + kk_a0;
+            let g_k1 = k_start + kk_a1;
+            let va0 = if g_row4 < m4 && g_k0 < k_end {
+                a[a_off4 + g_row4 + g_k0 * lda4]
+            } else {
+                zero4
+            };
+            let va1 = if g_row4 < m4 && g_k1 < k_end {
+                a[a_off4 + g_row4 + g_k1 * lda4]
+            } else {
+                zero4
+            };
+            as_tile[kk_a0 * 16 + (v_a ^ kk_a0)] = va0;
+            as_tile[kk_a1 * 16 + (v_a ^ kk_a1)] = va1;
+        } else {
+            let g_r0 = row_start + col_t0;
+            let g_r1 = row_start + col_t1;
+            let g_k4 = (k_start >> 2usize) + kh_t;
+            let raw0 = if g_r0 < m && g_k4 < k_end4 {
+                a[a_off4 + g_k4 + g_r0 * lda4]
+            } else {
+                zero4
+            };
+            let raw1 = if g_r1 < m && g_k4 < k_end4 {
+                a[a_off4 + g_k4 + g_r1 * lda4]
+            } else {
+                zero4
+            };
+            as_tile[kk_t * 16 + (cg_t0 ^ kk_t)] = transpose_4x4_plane::<F>(raw0, lane, 2u32);
+            as_tile[kk_t * 16 + (cg_t1 ^ kk_t)] = transpose_4x4_plane::<F>(raw1, lane, 2u32);
+        }
+
+        if comptime!(trans_b) {
+            let g_col4 = col_start4 + v_b;
+            let g_k = k_start + kk_b;
+            let vb = if g_col4 < n4 && g_k < k_end {
+                b[b_off4 + g_col4 + g_k * ldb4]
+            } else {
+                zero4
+            };
+            bs_tile[kk_b * 8 + (v_b ^ (kk_b & 7))] = vb;
+        } else {
+            let g_col = col_start + col_t0;
+            let g_k4 = (k_start >> 2usize) + kh_t;
+            let raw = if g_col < n && g_k4 < k_end4 {
+                b[b_off4 + g_k4 + g_col * ldb4]
+            } else {
+                zero4
+            };
+            bs_tile[kk_t * 8 + (cg_t0 ^ (kk_t & 7))] = transpose_4x4_plane::<F>(raw, lane, 2u32);
+        }
+
+        sync_cube();
+
+        let mut stage = 0usize;
+        let mut k0 = k_start;
+        while k0 + TILE_K < k_end {
+            let k_next = k0 + TILE_K;
+            let (pref_a0, pref_a1) = if comptime!(!trans_a) {
+                let g_row4 = row_start4 + v_a;
+                let g_k0 = k_next + kk_a0;
+                let g_k1 = k_next + kk_a1;
+                let va0 = if g_row4 < m4 && g_k0 < k_end {
+                    a[a_off4 + g_row4 + g_k0 * lda4]
+                } else {
+                    zero4
+                };
+                let va1 = if g_row4 < m4 && g_k1 < k_end {
+                    a[a_off4 + g_row4 + g_k1 * lda4]
+                } else {
+                    zero4
+                };
+                (va0, va1)
+            } else {
+                let g_r0 = row_start + col_t0;
+                let g_r1 = row_start + col_t1;
+                let g_k4 = (k_next >> 2usize) + kh_t;
+                let raw0 = if g_r0 < m && g_k4 < k_end4 {
+                    a[a_off4 + g_k4 + g_r0 * lda4]
+                } else {
+                    zero4
+                };
+                let raw1 = if g_r1 < m && g_k4 < k_end4 {
+                    a[a_off4 + g_k4 + g_r1 * lda4]
+                } else {
+                    zero4
+                };
+                (raw0, raw1)
+            };
+
+            let pref_b = if comptime!(trans_b) {
+                let g_col4 = col_start4 + v_b;
+                let g_k = k_next + kk_b;
+                if g_col4 < n4 && g_k < k_end {
+                    b[b_off4 + g_col4 + g_k * ldb4]
+                } else {
+                    zero4
+                }
+            } else {
+                let g_col = col_start + col_t0;
+                let g_k4 = (k_next >> 2usize) + kh_t;
+                if g_col < n && g_k4 < k_end4 {
+                    b[b_off4 + g_k4 + g_col * ldb4]
+                } else {
+                    zero4
+                }
+            };
+
+            let src_a = stage * 256;
+            let src_b = stage * 128;
+            #[unroll]
+            for kk in 0..16usize {
+                let a0 = as_tile[src_a + kk * 16 + (tx ^ kk)];
+                let b0 = bs_tile[src_b + kk * 8 + (ty ^ (kk & 7))];
+                c0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
+                c1 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
+                c2 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
+                c3 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
+            }
+
+            let next_stage = 1usize - stage;
+            let dst_a = next_stage * 256;
+            let dst_b = next_stage * 128;
+            if comptime!(!trans_a) {
+                as_tile[dst_a + kk_a0 * 16 + (v_a ^ kk_a0)] = pref_a0;
+                as_tile[dst_a + kk_a1 * 16 + (v_a ^ kk_a1)] = pref_a1;
+            } else {
+                as_tile[dst_a + kk_t * 16 + (cg_t0 ^ kk_t)] =
+                    transpose_4x4_plane::<F>(pref_a0, lane, 2u32);
+                as_tile[dst_a + kk_t * 16 + (cg_t1 ^ kk_t)] =
+                    transpose_4x4_plane::<F>(pref_a1, lane, 2u32);
+            }
+            if comptime!(trans_b) {
+                bs_tile[dst_b + kk_b * 8 + (v_b ^ (kk_b & 7))] = pref_b;
+            } else {
+                bs_tile[dst_b + kk_t * 8 + (cg_t0 ^ (kk_t & 7))] =
+                    transpose_4x4_plane::<F>(pref_b, lane, 2u32);
+            }
+
+            sync_cube();
+            stage = next_stage;
+            k0 = k_next;
+        }
+
+        let src_a = stage * 256;
+        let src_b = stage * 128;
+        #[unroll]
+        for kk in 0..16usize {
+            let a0 = as_tile[src_a + kk * 16 + (tx ^ kk)];
+            let b0 = bs_tile[src_b + kk * 8 + (ty ^ (kk & 7))];
+            c0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
+            c1 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
+            c2 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
+            c3 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
+        }
+    }
+
+    let r4 = row_start4 + tx;
+    let g0 = col_start + ty * 4;
+    if comptime!(!is_splitk) {
+        let alpha4 = Vector::<F, Const<4>>::new(alpha);
+        let beta4 = Vector::<F, Const<4>>::new(beta);
+        write_c_vec4(c, c_off4, ldc4, r4, g0, m4, n, alpha4, beta4, c0, beta_is_zero);
+        write_c_vec4(c, c_off4, ldc4, r4, g0 + 1, m4, n, alpha4, beta4, c1, beta_is_zero);
+        write_c_vec4(c, c_off4, ldc4, r4, g0 + 2, m4, n, alpha4, beta4, c2, beta_is_zero);
+        write_c_vec4(c, c_off4, ldc4, r4, g0 + 3, m4, n, alpha4, beta4, c3, beta_is_zero);
+    } else {
+        let p_base = slice * (m4 * n);
+        let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
+        write_c_vec4(c, p_base, m4, r4, g0, m4, n, one4, zero4, c0, true);
+        write_c_vec4(c, p_base, m4, r4, g0 + 1, m4, n, one4, zero4, c1, true);
+        write_c_vec4(c, p_base, m4, r4, g0 + 2, m4, n, one4, zero4, c2, true);
+        write_c_vec4(c, p_base, m4, r4, g0 + 3, m4, n, one4, zero4, c3, true);
+    }
+}
+
 /// Double-buffered 128-bit vectorized `128×128×8` (`8×8`/thread) SYRK kernel with compact
 /// triangular 1D block dispatch and optional Split-K.
 #[cube(launch_unchecked)]
@@ -4517,17 +4786,25 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let beta_is_zero = beta == F::new(0.0);
 
     // Vectorized double-buffered `f32` path (`LDG.128` / `LDS.128` / `STG.128`, 16 KB XOR-swizzled smem).
+    // Column-major `vec4` packs along `m` (for `C` and `NoTrans A`), along `n` ONLY when
+    // `trans_b == Trans`, and along `k` ONLY when `trans_a == Trans || trans_b == NoTrans`.
+    let n_vec4_ok = trans_b == Transpose::NoTrans || (n & 3) == 0;
+    let k_vec4_ok =
+        (trans_a == Transpose::NoTrans && trans_b == Transpose::Trans) || (k & 3) == 0;
     if core::mem::size_of::<F>() == 4
         && k >= 16
         && (m & 3) == 0
-        && (n & 3) == 0
-        && (k & 3) == 0
+        && n_vec4_ok
+        && k_vec4_ok
         && (a_offset & 3) == 0
         && (lda & 3) == 0
         && (b_offset & 3) == 0
         && (ldb & 3) == 0
         && (c_offset & 3) == 0
         && (ldc & 3) == 0
+        && (a.len & 3) == 0
+        && (b.len & 3) == 0
+        && (c.len & 3) == 0
     {
         let needs_shuffle = trans_a == Transpose::Trans || trans_b == Transpose::NoTrans;
         let (use_plane, num_warps) = plane_reduce_params(client);
@@ -4616,11 +4893,98 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 }
                 return;
             }
+            if n <= 32 {
+                let gx = m.div_ceil(TILE_M);
+                let gy = 1usize;
+                if gx < 128 && k >= 256 {
+                    let max_slices = (k / 64).clamp(2, 64);
+                    let target = if m * n <= 262_144 { 256 } else { 152 };
+                    let slices = target.div_ceil(gx).clamp(2, max_slices);
+                    let k_chunk = k.div_ceil(slices).div_ceil(TILE_K) * TILE_K;
+                    let m4 = m >> 2;
+                    let mn4 = m4 * n;
+                    let partials_len = slices * m * n;
+                    let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
+                    let partials = RawBuf::new(&partials_handle, partials_len);
+                    unsafe {
+                        gemm_tile64x32_vec4_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(gx as u32, gy as u32, slices as u32),
+                            CubeDim::new_2d(16, 8),
+                            a.as_vec4_arg(),
+                            b.as_vec4_arg(),
+                            partials.as_vec4_arg(),
+                            alpha,
+                            beta,
+                            m as u32,
+                            n as u32,
+                            k as u32,
+                            k_chunk as u32,
+                            (a_offset >> 2) as u32,
+                            (lda >> 2) as u32,
+                            (b_offset >> 2) as u32,
+                            (ldb >> 2) as u32,
+                            0,
+                            m4 as u32,
+                            trans_a == Transpose::Trans,
+                            trans_b == Transpose::Trans,
+                            true,
+                            true,
+                        );
+                        splitk_reduce_vec4_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(mn4.div_ceil(256) as u32, 1, 1),
+                            CubeDim::new_1d(256),
+                            partials.as_vec4_arg(),
+                            c.as_vec4_arg(),
+                            alpha,
+                            beta,
+                            m4 as u32,
+                            n as u32,
+                            slices as u32,
+                            (c_offset >> 2) as u32,
+                            (ldc >> 2) as u32,
+                            beta_is_zero,
+                        );
+                    }
+                    return;
+                }
+                if gx >= 8 || k >= 64 {
+                    unsafe {
+                        gemm_tile64x32_vec4_kernel::launch_unchecked::<F, R>(
+                            client,
+                            CubeCount::Static(gx as u32, gy as u32, 1),
+                            CubeDim::new_2d(16, 8),
+                            a.as_vec4_arg(),
+                            b.as_vec4_arg(),
+                            c.as_vec4_arg(),
+                            alpha,
+                            beta,
+                            m as u32,
+                            n as u32,
+                            k as u32,
+                            k as u32,
+                            (a_offset >> 2) as u32,
+                            (lda >> 2) as u32,
+                            (b_offset >> 2) as u32,
+                            (ldb >> 2) as u32,
+                            (c_offset >> 2) as u32,
+                            (ldc >> 2) as u32,
+                            trans_a == Transpose::Trans,
+                            trans_b == Transpose::Trans,
+                            beta_is_zero,
+                            false,
+                        );
+                    }
+                    return;
+                }
+            }
             if (1..128).contains(&blocks64) && k >= 256 {
                 let gx64 = m.div_ceil(TILE_M);
                 let gy64 = n.div_ceil(TILE_N);
                 let max_slices = (k / 64).clamp(2, 64);
-                let slices = 152usize.div_ceil(blocks64).clamp(2, max_slices);
+                let target = if m * n <= 262_144 { 256 } else { 152 };
+                let slices = target.div_ceil(blocks64).clamp(2, max_slices);
                 let k_chunk = k.div_ceil(slices).div_ceil(TILE_K) * TILE_K;
                 let m4 = m >> 2;
                 let mn4 = m4 * n;

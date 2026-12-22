@@ -18,8 +18,8 @@ use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
 use crate::krylov::CsrTransposePair;
 use crate::spectral_common::{
-    cpu_small_svd, dense_transpose_gpu, f64_col_major_to_dense, f64_to_scalar,
-    random_gaussian_matrix, thin_qr_orthonormalize_host_r,
+    ASYNC_CHOL_MAX_K, AsyncCholQrWorkspace, cpu_small_svd, dense_transpose_gpu,
+    f64_col_major_to_dense, f64_to_scalar, random_gaussian_matrix, thin_qr_orthonormalize_host_r,
 };
 use crate::spmm::{csr_spmm, csr_transpose};
 use crate::spmv::csr_spmv;
@@ -251,30 +251,85 @@ fn rsvd_tall_core<
     let m = op.nrows();
     let n = op.ncols();
 
-    // 1. Gaussian random sketch Omega (n x l) on GPU and initial sample Y = A * Omega (m x l).
-    let omega = random_gaussian_matrix::<R, F>(client, n, l, seed);
-    let mut y = DenseMatrix::<R, F>::uninit(client, m, l);
-    op.apply_mat(client, &omega, &mut y)?;
+    // Fast zero-host-sync GPU Shifted Cholesky-QR3 path for L2-resident tall-skinny sketches
+    // (n >= 4*l, l <= 56, sketch <= 4 MiB) where host-sync and launch latency dominate over DRAM
+    // traffic. Larger DRAM-bound sketches (e.g. 100K+ sparse rows) use adaptive 1/2-pass
+    // `thin_qr_orthonormalize_host_r` with vec4 BLAS-3 GEMM to minimize memory passes.
+    let sketch_bytes = m.saturating_mul(l).saturating_mul(size_of::<F>());
+    let async_attempt = if n >= 4 * l && l <= ASYNC_CHOL_MAX_K && sketch_bytes <= 4 * 1024 * 1024 {
+        let omega = random_gaussian_matrix::<R, F>(client, n, l, seed);
+        let mut y = DenseMatrix::<R, F>::uninit(client, m, l);
+        let mut q = DenseMatrix::<R, F>::uninit(client, m, l);
+        let mut z = DenseMatrix::<R, F>::uninit(client, n, l);
+        let mut q_z = DenseMatrix::<R, F>::uninit(client, n, l);
+        let ws = AsyncCholQrWorkspace::<R, F>::new(client, m, l);
 
-    // 2. Orthonormalize Q <- qr(Y) (m x l). Strict orthogonality is required if power_iters == 0.
-    let (mut q, _) = thin_qr_orthonormalize_host_r(client, &mut y, false, power_iters == 0)?;
+        // 1. Initial sample Y = A * Omega (m x l). `omega` is then free as n x l scratch.
+        op.apply_mat(client, &omega, &mut y)?;
 
-    // 3. Stabilized subspace power iterations: Z = qr(A^T Q), Q = qr(A Z).
-    let mut z = DenseMatrix::<R, F>::uninit(client, n, l);
-    for pi in 0..power_iters {
-        let is_last = pi + 1 == power_iters;
+        // 2. Orthonormalize Q <- qr(Y) and zero sticky `status[0]` on GPU.
+        if power_iters == 0 {
+            ws.orthonormalize_async(client, &y, &y, &q, true, false, true);
+        } else {
+            ws.orthonormalize_async(client, &y, &q, &y, false, false, true);
+            core::mem::swap(&mut y, &mut q);
+        }
+
+        // 3. Stabilized subspace power iterations: Z = qr(A^T Q), Q = qr(A Z).
+        for pi in 0..power_iters {
+            let is_last = pi + 1 == power_iters;
+            op.apply_transpose_mat(client, &q, &mut z)?;
+            ws.orthonormalize_async(client, &z, &q_z, &z, false, false, false);
+            core::mem::swap(&mut z, &mut q_z);
+
+            op.apply_mat(client, &q_z, &mut y)?;
+            if is_last {
+                ws.orthonormalize_async(client, &y, &y, &q, true, false, false);
+            } else {
+                ws.orthonormalize_async(client, &y, &q, &y, false, false, false);
+                core::mem::swap(&mut y, &mut q);
+            }
+        }
+
+        // 4. Project B^T = A^T * Q into `z`, orthonormalize `q_z = Q_B` preserving `z`,
+        //    and compute `R_B = upper(Q_B^T * B^T)` + `status` in a SINGLE host readback.
         op.apply_transpose_mat(client, &q, &mut z)?;
-        let (q_z, _) = thin_qr_orthonormalize_host_r(client, &mut z, false, false)?;
-        op.apply_mat(client, &q_z, &mut y)?;
-        let (q_y, _) = thin_qr_orthonormalize_host_r(client, &mut y, false, is_last)?;
-        q = q_y;
-    }
+        ws.orthonormalize_async(client, &z, &omega, &q_z, true, true, false);
+        let (ok, r_b_host) = ws.finalize_r_and_check(client, &q_z, &z)?;
+        if ok {
+            Some((q, q_z, r_b_host))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
-    // 4. Project B^T = A^T * Q (n x l), then reduce via thin QR: B^T = Q_B * R_B (Q_B: n x l, R_B: l x l).
-    //    Then A ≈ Q * B = Q * R_B^T * Q_B^T, so SVD only runs on the tiny l x l matrix R_B^T!
-    op.apply_transpose_mat(client, &q, &mut z)?;
-    let (q_b, r_b_host_opt) = thin_qr_orthonormalize_host_r(client, &mut z, true, true)?;
-    let r_b_host = r_b_host_opt.expect("want_r = true");
+    let (q, q_b, r_b_host) = if let Some(res) = async_attempt {
+        res
+    } else {
+        // General / rank-deficient fallback path with Householder QR safety.
+        let omega = random_gaussian_matrix::<R, F>(client, n, l, seed);
+        let mut y = DenseMatrix::<R, F>::uninit(client, m, l);
+        op.apply_mat(client, &omega, &mut y)?;
+
+        let (mut q, _) = thin_qr_orthonormalize_host_r(client, &mut y, false, power_iters == 0)?;
+
+        let mut z = DenseMatrix::<R, F>::uninit(client, n, l);
+        for pi in 0..power_iters {
+            let is_last = pi + 1 == power_iters;
+            op.apply_transpose_mat(client, &q, &mut z)?;
+            let (q_z, _) = thin_qr_orthonormalize_host_r(client, &mut z, false, false)?;
+            op.apply_mat(client, &q_z, &mut y)?;
+            let (q_y, _) = thin_qr_orthonormalize_host_r(client, &mut y, false, is_last)?;
+            q = q_y;
+        }
+
+        op.apply_transpose_mat(client, &q, &mut z)?;
+        let (q_b, r_b_host_opt) = thin_qr_orthonormalize_host_r(client, &mut z, true, true)?;
+        let r_b_host = r_b_host_opt.expect("want_r = true");
+        (q, q_b, r_b_host)
+    };
 
     // 5. Small l x l thin SVD: R_B^T = U_hat * diag(sigma) * Vt_hat.
     //    For l <= 128, compute directly on CPU in f64 (<50 us vs ~3 ms of GPU launch overhead).

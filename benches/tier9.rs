@@ -905,11 +905,27 @@ fn bench_rsvd_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backen
 }
 
 fn run_all<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    bench_lobpcg_suite::<R, F>(client, backend);
-    bench_lanczos_suite::<R, F>(client, backend);
-    bench_arnoldi_suite::<R, F>(client, backend);
-    bench_shift_invert_suite::<R, F>(client, backend);
-    bench_rsvd_suite::<R, F>(client, backend);
+    let filter = std::env::var("TIER9_FILTER").ok();
+    let want = |name: &str| {
+        filter
+            .as_deref()
+            .is_none_or(|f| f.split(',').any(|p| p.eq_ignore_ascii_case(name)))
+    };
+    if want("lobpcg") {
+        bench_lobpcg_suite::<R, F>(client, backend);
+    }
+    if want("lanczos") {
+        bench_lanczos_suite::<R, F>(client, backend);
+    }
+    if want("arnoldi") {
+        bench_arnoldi_suite::<R, F>(client, backend);
+    }
+    if want("shift_invert") {
+        bench_shift_invert_suite::<R, F>(client, backend);
+    }
+    if want("rsvd") {
+        bench_rsvd_suite::<R, F>(client, backend);
+    }
 }
 
 fn main() {
