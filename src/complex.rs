@@ -2436,12 +2436,15 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 
     if alpha.im == zero {
         let ar = alpha.re;
-        let thr_3m = if core::mem::size_of::<F>() == 8 {
-            128usize
+        let use_3m = if core::mem::size_of::<F>() == 8 {
+            m >= 64
+                && n >= 64
+                && k >= 64
+                && (m as u64) * (n as u64) * (k as u64) >= 24_000_000u64
         } else {
-            256usize
+            m >= 256 && n >= 256 && k >= 256
         };
-        if m >= thr_3m && n >= thr_3m && k >= thr_3m {
+        if use_3m {
             // 3M Gauss complex multiplication: 3 real GEMMs instead of 4 (25% FLOP reduction).
             // T_A = A_r + sa * A_i, T_B = B_r + sb * B_i, s = sa * sb
             // P1 = ar * A_r B_r, P2 = ar * A_i B_i, P3 = ar * T_A T_B

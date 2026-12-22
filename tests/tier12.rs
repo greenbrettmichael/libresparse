@@ -1112,6 +1112,198 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
     let qr_obj = ComplexDenseQr::factorize(client, &a_lu).unwrap();
     let x_qr = qr_obj.solve(client, &b_lu_d).unwrap();
     assert!(rel_err_vec(&x_qr.to_vec(client).unwrap(), &x_true[..n]) < tol * 10.0);
+
+    // 4. Scaled Complex Dense Direct (n = 768 + 600x80): exercises zpotrf_block_kernel,
+    //    Multi-CTA Complex CALU (m >= 512), Multi-CTA Complex TSQR + Householder reconstruction
+    //    (m >= 512), 4-panel macro_nb = 128 (k_min, n >= 768), and f64 3M GEMM.
+    let n_big = 768usize;
+    let nrhs_big = 4usize;
+    let tol_big = if F::is_f64() { 1e-9 } else { 5e-3 };
+
+    let x_big_h: Vec<Complex<f64>> = (0..n_big * nrhs_big)
+        .map(|i| det_c64(9000 + i as u64))
+        .collect();
+    let x_big_d = ComplexDenseMatrix::<R, F>::from_col_major(
+        client,
+        n_big,
+        nrhs_big,
+        &to_scalar_vec(&x_big_h),
+    )
+    .unwrap();
+
+    // 4a. Large zpotrf (Lower & Upper) on strictly diagonally dominant HPD 768x768
+    let hpd_big_h = make_hermitian_dense(n_big, 45.0, 9100);
+    let hpd_big_d = ComplexDenseMatrix::<R, F>::from_col_major(
+        client,
+        n_big,
+        n_big,
+        &to_scalar_vec(&hpd_big_h),
+    )
+    .unwrap();
+    let mut b_hpd_big = ComplexDenseMatrix::<R, F>::zeros(client, n_big, nrhs_big);
+    zgemm(
+        client,
+        ComplexOp::NoTrans,
+        ComplexOp::NoTrans,
+        Complex::one(),
+        &hpd_big_d,
+        &x_big_d,
+        Complex::zero(),
+        &mut b_hpd_big,
+    )
+    .unwrap();
+    for uplo in [Uplo::Lower, Uplo::Upper] {
+        let mut fac = hpd_big_d.clone_device(client).unwrap();
+        zpotrf(client, uplo, &mut fac).expect("zpotrf 768");
+        let mut rhs = b_hpd_big.clone_device(client).unwrap();
+        zpotrs(client, uplo, &fac, &mut rhs).expect("zpotrs 768");
+        let err = rel_err_vec(&rhs.to_col_major(client).unwrap(), &x_big_h);
+        assert!(err < tol_big, "zpotrf/zpotrs 768 ({uplo:?}) err={err:.2e}");
+    }
+
+    // 4b. Large zgetrf (Multi-CTA CALU + deferred laswp) on non-diagonally-dominant 768x768
+    let scale_big = 1.0 / (n_big as f64).sqrt();
+    let mut lu_big_h: Vec<Complex<f64>> = (0..n_big * n_big)
+        .map(|i| det_c64(9200 + i as u64) * scale_big)
+        .collect();
+    for i in 0..n_big {
+        // Modest diagonal shift keeps condition number O(1) while forcing heavy partial pivoting
+        lu_big_h[i + i * n_big] += Complex::new(0.4, -0.2);
+    }
+    let lu_big_d = ComplexDenseMatrix::<R, F>::from_col_major(
+        client,
+        n_big,
+        n_big,
+        &to_scalar_vec(&lu_big_h),
+    )
+    .unwrap();
+    let mut fac_lu_big = lu_big_d.clone_device(client).unwrap();
+    let ipiv_big = zgetrf(client, &mut fac_lu_big).expect("zgetrf 768");
+    for op in [ComplexOp::NoTrans, ComplexOp::ConjTrans] {
+        let mut rhs = ComplexDenseMatrix::<R, F>::zeros(client, n_big, nrhs_big);
+        zgemm(
+            client,
+            op,
+            ComplexOp::NoTrans,
+            Complex::one(),
+            &lu_big_d,
+            &x_big_d,
+            Complex::zero(),
+            &mut rhs,
+        )
+        .unwrap();
+        zgetrs(client, op, &fac_lu_big, &ipiv_big, &mut rhs).expect("zgetrs 768");
+        let err = rel_err_vec(&rhs.to_col_major(client).unwrap(), &x_big_h);
+        assert!(err < tol_big * 10.0, "zgetrf/zgetrs 768 ({op:?}) err={err:.2e}");
+    }
+
+    // 4c. Large zgeqrf (Multi-CTA TSQR + Householder reconstruction + 4-panel macro_nb=128) on 768x768
+    let qr_big = ComplexDenseQr::factorize(client, &lu_big_d).expect("ComplexDenseQr 768");
+    let x_vec_big_h = &x_big_h[..n_big];
+    let x_vec_big_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(x_vec_big_h));
+    let mut b_vec_big_d = ComplexDeviceVec::<R, F>::zeros(client, n_big);
+    zgemv(
+        client,
+        ComplexOp::NoTrans,
+        Complex::one(),
+        &lu_big_d,
+        &x_vec_big_d,
+        Complex::zero(),
+        &mut b_vec_big_d,
+    )
+    .unwrap();
+    let x_qr_big = qr_big.solve(client, &b_vec_big_d).expect("zqr_solve 768");
+    let err_qr_big = rel_err_vec(&x_qr_big.to_vec(client).unwrap(), x_vec_big_h);
+    assert!(
+        err_qr_big < tol_big * 10.0,
+        "zgeqrf/solve 768 err={err_qr_big:.2e}"
+    );
+
+    // 4d. Tall-skinny 1600x64 zgeqrf (Multi-CTA TSQR on both f32 & f64 + Q^H Q = I + normal eq)
+    let (mt, nt) = (1600usize, 64usize);
+    let at_h: Vec<Complex<f64>> = (0..mt * nt)
+        .map(|i| det_c64(9500 + i as u64) * (1.0 / (mt as f64).sqrt()))
+        .collect();
+    let at_d =
+        ComplexDenseMatrix::<R, F>::from_col_major(client, mt, nt, &to_scalar_vec(&at_h)).unwrap();
+    let mut qr_t = at_d.clone_device(client).unwrap();
+    let tau_t = zgeqrf(client, &mut qr_t).expect("zgeqrf 600x80");
+    // Apply Q to I_{600 x 80} -> thin Q (600x80) and verify Q^H Q = I_80
+    let mut e_cols = vec![c_from::<F>(0.0, 0.0); mt * nt];
+    for j in 0..nt {
+        e_cols[j + j * mt] = Complex::one();
+    }
+    let mut q_thin = ComplexDenseMatrix::<R, F>::from_col_major(client, mt, nt, &e_cols).unwrap();
+    zunmqr(client, Side::Left, ComplexOp::NoTrans, &qr_t, &tau_t, &mut q_thin)
+        .expect("zunmqr 600x80");
+    let mut qtq_t = ComplexDenseMatrix::<R, F>::zeros(client, nt, nt);
+    zgemm(
+        client,
+        ComplexOp::ConjTrans,
+        ComplexOp::NoTrans,
+        Complex::one(),
+        &q_thin,
+        &q_thin,
+        Complex::zero(),
+        &mut qtq_t,
+    )
+    .unwrap();
+    let qtq_t_h = qtq_t.to_col_major(client).unwrap();
+    let mut max_orth_t = 0.0f64;
+    for c in 0..nt {
+        for r in 0..nt {
+            let e = if r == c { Complex::one() } else { Complex::zero() };
+            max_orth_t = max_orth_t.max((c_to64(qtq_t_h[r + c * nt]) - e).norm());
+        }
+    }
+    assert!(
+        max_orth_t < tol_big * 10.0,
+        "TSQR 600x80 Q^H Q != I: max_err={max_orth_t:.2e}"
+    );
+    // Verify normal equations A^H (A x - b) = 0 on GPU
+    let bt_h: Vec<Complex<f64>> = (0..mt).map(|i| det_c64(9700 + i as u64)).collect();
+    let bt_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&bt_h));
+    let xt_d = zqr_solve(client, &at_d, &bt_d).expect("zqr_solve 600x80");
+    let mut res_t = bt_d.clone_device(client).unwrap();
+    zgemv(
+        client,
+        ComplexOp::NoTrans,
+        Complex::one(),
+        &at_d,
+        &xt_d,
+        Complex::from_real(-F::one()),
+        &mut res_t,
+    )
+    .unwrap();
+    let mut ah_r_t = ComplexDeviceVec::<R, F>::zeros(client, nt);
+    let mut ah_b_t = ComplexDeviceVec::<R, F>::zeros(client, nt);
+    zgemv(
+        client,
+        ComplexOp::ConjTrans,
+        Complex::one(),
+        &at_d,
+        &res_t,
+        Complex::zero(),
+        &mut ah_r_t,
+    )
+    .unwrap();
+    zgemv(
+        client,
+        ComplexOp::ConjTrans,
+        Complex::one(),
+        &at_d,
+        &bt_d,
+        Complex::zero(),
+        &mut ah_b_t,
+    )
+    .unwrap();
+    let nr_t = znrm2(client, &ah_r_t).unwrap().to_f64_val();
+    let nb_t = znrm2(client, &ah_b_t).unwrap().to_f64_val();
+    assert!(
+        nr_t / nb_t < tol_big * 10.0,
+        "TSQR 600x80 normal eq err={:.2e}",
+        nr_t / nb_t
+    );
 }
 
 // ============================================================================
