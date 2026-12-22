@@ -265,7 +265,16 @@ where
             bj.refactorize(ctx, am)?;
             Ok(())
         }
-        PrecondInner::Identity(_) | PrecondInner::Callback(_) => Err(FfiError::invalid(
+        PrecondInner::Identity(_)
+        | PrecondInner::Callback(_)
+        | PrecondInner::Amg(_)
+        | PrecondInner::Iluk(_)
+        | PrecondInner::Ick(_)
+        | PrecondInner::Ilut(_)
+        | PrecondInner::ParIlu0(_)
+        | PrecondInner::ParIc0(_)
+        | PrecondInner::Spai(_)
+        | PrecondInner::Ainv(_) => Err(FfiError::invalid(
             "ls_precond_refactorize is only supported for Jacobi, IC(0), ILU(0), and BlockJacobi preconditioners",
         )),
     }

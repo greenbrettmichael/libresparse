@@ -217,6 +217,32 @@ impl<R: Runtime> GpuContext<R> {
         ComplexCsrMatrix::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
+    /// Validate and upload a host 0-based 64-bit CSR matrix into a [`CsrMatrix64<R, F>`].
+    #[inline]
+    pub fn csr64_from_host<F: Float + CubeElement>(
+        &self,
+        nrows: usize,
+        ncols: usize,
+        row_ptr: &[i64],
+        col_ind: &[i64],
+        values: &[F],
+    ) -> Result<crate::types::CsrMatrix64<R, F>> {
+        crate::types::CsrMatrix64::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
+    }
+
+    /// Assemble a sorted, duplicate-summed 64-bit [`CsrMatrix64<R, F>`] from host 64-bit COO triplets.
+    #[inline]
+    pub fn csr64_from_coo<F: Scalar>(
+        &self,
+        nrows: usize,
+        ncols: usize,
+        rows: &[i64],
+        cols: &[i64],
+        values: &[F],
+    ) -> Result<crate::types::CsrMatrix64<R, F>> {
+        crate::types::CsrMatrix64::from_coo_i64(&self.client, nrows, ncols, rows, cols, values)
+    }
+
     /// Block the host thread until all previously submitted GPU work on this context has completed.
     pub fn sync(&self) -> Result<()> {
         sync_device(&self.client)
@@ -281,5 +307,27 @@ impl GpuContext<cubecl::wgpu::WgpuRuntime> {
     /// Initialize a WebGPU / Vulkan SPIR-V context on an explicit [`WgpuDevice`].
     pub fn wgpu_device(device: cubecl::wgpu::WgpuDevice) -> Self {
         Self::from_client(cubecl::wgpu::WgpuRuntime::client(&device))
+    }
+
+    /// Attach `libresparse` to an **externally created [`cubecl::wgpu::WgpuSetup`]** (sharing the
+    /// caller's `wgpu::Device` and `wgpu::Queue` for zero-copy `wgpu::Buffer` interop).
+    ///
+    /// Note: call at most once per `WgpuSetup`, per `cubecl::wgpu::init_device` requirements.
+    pub fn wgpu_from_setup(setup: cubecl::wgpu::WgpuSetup) -> Self {
+        let dev = cubecl::wgpu::init_device(setup, cubecl::wgpu::RuntimeOptions::default());
+        Self::from_client(cubecl::wgpu::WgpuRuntime::client(&dev))
+    }
+
+    /// Initialize a fresh WGPU context and return both the [`GpuContext`] and its underlying
+    /// [`cubecl::wgpu::WgpuSetup`] (exposing the shared `wgpu::Device` and `wgpu::Queue`).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn wgpu_with_setup() -> (Self, cubecl::wgpu::WgpuSetup) {
+        let dev = cubecl::wgpu::WgpuDevice::default();
+        let setup = cubecl::wgpu::init_setup::<cubecl::wgpu::AutoGraphicsApi>(
+            &dev,
+            cubecl::wgpu::RuntimeOptions::default(),
+        );
+        let ctx = Self::from_client(cubecl::wgpu::WgpuRuntime::client(&dev));
+        (ctx, setup)
     }
 }

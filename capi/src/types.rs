@@ -3,19 +3,30 @@
 use core::ffi::{c_int, c_void};
 
 use libresparse_core::{
-    Backend, BatchedDenseMatrix, BatchedLuPivots, BlockJacobiPreconditioner, ComputeClient,
-    CsrMatrix, CsrTransposePair, DenseLu, DenseMatrix, DeviceVec, Diag, EigJob, GenEigType,
-    GmresConfig, GpuContext, Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner,
-    Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig, LibreSparseError, Ordering,
-    Preconditioner, RefinementConfig, RefinementReport, Result as CoreResult, Scalar, Side,
-    SolveReport, SparseCholesky, SparseLdlt, SparseLu, SparseLuConfig, SparseQr, SvdJob,
-    Transpose, Uplo,
+    AinvConfig, AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod, AmgPreconditioner,
+    AmgSmootherKind, ArnoldiConfig, Backend, BatchedDenseMatrix, BatchedLuPivots,
+    BlockJacobiPreconditioner, BsrMatrix, Complex, ComplexCsrMatrix, ComplexDenseMatrix,
+    ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
+    ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexPreconditioner,
+    ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry,
+    ComputeClient, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt,
+    DenseLu, DenseMatrix, DeviceVec, Diag, EigJob, EigenTarget, EquilibrationConfig,
+    EquilibrationMethod, ExpmvConfig, FcgConfig, GeevJob, GenEigType, GmresConfig, GpuBufferDesc,
+    GpuContext, GpuMemoryKind, Ic0Preconditioner, IckConfig, IckPreconditioner,
+    IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner,
+    IlutConfig, IlutPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LanczosConfig,
+    LdltConfig, LibreSparseError, LobpcgConfig, NonSymEigenTarget, Ordering, ParIc0Preconditioner,
+    ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig, Preconditioner,
+    RefinementConfig, RefinementReport, Result as CoreResult, RsvdConfig, Scalar, SchurJob, Side,
+    SolveReport, SpaiConfig, SpaiPattern, SpaiPreconditioner, SparseCholesky, SparseCholesky64,
+    SparseLdlt, SparseLdlt64, SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64,
+    SqrtmConfig, SvdJob, Transpose, UpdateSign, Uplo,
 };
 
 #[cfg(feature = "cuda")]
-pub use libresparse_core::CudaRuntime;
+pub use libresparse_core::{CudaBufferView, CudaRuntime};
 #[cfg(feature = "wgpu")]
-pub use libresparse_core::WgpuRuntime;
+pub use libresparse_core::{WgpuBufferView, WgpuRuntime};
 
 use crate::error::{
     FfiError, FfiResult, LS_ERR_INVALID_ARG, LS_ERR_UNSUPPORTED_PRECISION, LS_OK, LsStatus,
@@ -143,6 +154,176 @@ pub fn parse_dtype(v: LsDtype) -> FfiResult<LsDtype> {
     match v {
         LS_DTYPE_F32 | LS_DTYPE_F64 => Ok(v),
         _ => Err(FfiError::invalid(format!("invalid ls_dtype_t value: {v}"))),
+    }
+}
+
+// ---- Tier 8-13 C-ABI Enums ----
+
+pub type LsAmgMethod = i32;
+pub const LS_AMG_SMOOTHED_AGGREGATION: LsAmgMethod = 0;
+pub const LS_AMG_CLASSICAL: LsAmgMethod = 1;
+
+pub type LsAmgCycle = i32;
+pub const LS_AMG_CYCLE_V: LsAmgCycle = 0;
+pub const LS_AMG_CYCLE_W: LsAmgCycle = 1;
+pub const LS_AMG_CYCLE_K: LsAmgCycle = 2;
+
+pub type LsEigenTarget = i32;
+pub const LS_EIG_SMALLEST_ALGEBRAIC: LsEigenTarget = 0;
+pub const LS_EIG_LARGEST_ALGEBRAIC: LsEigenTarget = 1;
+pub const LS_EIG_LARGEST_MAGNITUDE: LsEigenTarget = 2;
+pub const LS_EIG_SMALLEST_MAGNITUDE: LsEigenTarget = 3;
+
+pub type LsNonSymEigenTarget = i32;
+pub const LS_NSEIG_LARGEST_MAGNITUDE: LsNonSymEigenTarget = 0;
+pub const LS_NSEIG_SMALLEST_MAGNITUDE: LsNonSymEigenTarget = 1;
+pub const LS_NSEIG_LARGEST_REAL: LsNonSymEigenTarget = 2;
+pub const LS_NSEIG_SMALLEST_REAL: LsNonSymEigenTarget = 3;
+pub const LS_NSEIG_LARGEST_IMAG: LsNonSymEigenTarget = 4;
+
+pub type LsEquilibrationMethod = i32;
+pub const LS_EQUIL_NONE: LsEquilibrationMethod = 0;
+pub const LS_EQUIL_RUIZ_INF: LsEquilibrationMethod = 1;
+pub const LS_EQUIL_RUIZ_L2: LsEquilibrationMethod = 2;
+pub const LS_EQUIL_SINKHORN_L1: LsEquilibrationMethod = 3;
+pub const LS_EQUIL_MC64: LsEquilibrationMethod = 4;
+
+pub type LsSchurJob = i32;
+pub const LS_SCHUR_ONLY: LsSchurJob = 0;
+pub const LS_SCHUR_AND_VECTORS: LsSchurJob = 1;
+
+pub type LsGeevJob = i32;
+pub const LS_GEEV_NONE: LsGeevJob = 0;
+pub const LS_GEEV_COMPUTE: LsGeevJob = 1;
+
+pub type LsUpdateSign = i32;
+pub const LS_UPDATE_ADD: LsUpdateSign = 0;
+pub const LS_UPDATE_SUB: LsUpdateSign = 1;
+
+pub type LsComplexOp = i32;
+pub const LS_COMPLEX_NO_TRANS: LsComplexOp = 0;
+pub const LS_COMPLEX_TRANS: LsComplexOp = 1;
+pub const LS_COMPLEX_CONJ_TRANS: LsComplexOp = 2;
+
+pub type LsComplexSymmetry = i32;
+pub const LS_COMPLEX_HERMITIAN: LsComplexSymmetry = 0;
+pub const LS_COMPLEX_SYMMETRIC: LsComplexSymmetry = 1;
+
+pub type LsGpuMemoryKind = i32;
+pub const LS_GPU_MEM_CUDA_PTR: LsGpuMemoryKind = 0;
+pub const LS_GPU_MEM_WGPU_BUFFER: LsGpuMemoryKind = 1;
+pub const LS_GPU_MEM_VULKAN_BUFFER: LsGpuMemoryKind = 2;
+
+/// C-ABI double-precision complex scalar (`ls_complex64_t`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LsComplex64 {
+    pub re: f64,
+    pub im: f64,
+}
+
+impl LsComplex64 {
+    #[inline]
+    pub fn to_core<F: FfiScalar>(self) -> Complex<F> {
+        Complex::new(F::from_f64_val(self.re), F::from_f64_val(self.im))
+    }
+
+    #[inline]
+    pub fn from_core<F: FfiScalar>(z: Complex<F>) -> Self {
+        Self {
+            re: z.re.to_f64_val(),
+            im: z.im.to_f64_val(),
+        }
+    }
+}
+
+pub fn parse_amg_method(v: LsAmgMethod) -> FfiResult<AmgMethod> {
+    match v {
+        LS_AMG_SMOOTHED_AGGREGATION => Ok(AmgMethod::SmoothedAggregation),
+        LS_AMG_CLASSICAL => Ok(AmgMethod::Classical),
+        _ => Err(FfiError::invalid(format!("invalid ls_amg_method_t value: {v}"))),
+    }
+}
+
+pub fn parse_amg_cycle(v: LsAmgCycle) -> FfiResult<AmgCycle> {
+    match v {
+        LS_AMG_CYCLE_V => Ok(AmgCycle::V),
+        LS_AMG_CYCLE_W => Ok(AmgCycle::W),
+        LS_AMG_CYCLE_K => Ok(AmgCycle::K),
+        _ => Err(FfiError::invalid(format!("invalid ls_amg_cycle_t value: {v}"))),
+    }
+}
+
+pub fn parse_eigen_target(v: LsEigenTarget) -> FfiResult<EigenTarget> {
+    match v {
+        LS_EIG_SMALLEST_ALGEBRAIC => Ok(EigenTarget::SmallestAlgebraic),
+        LS_EIG_LARGEST_ALGEBRAIC => Ok(EigenTarget::LargestAlgebraic),
+        LS_EIG_LARGEST_MAGNITUDE => Ok(EigenTarget::LargestMagnitude),
+        LS_EIG_SMALLEST_MAGNITUDE => Ok(EigenTarget::SmallestMagnitude),
+        _ => Err(FfiError::invalid(format!("invalid ls_eigen_target_t value: {v}"))),
+    }
+}
+
+pub fn parse_nonsym_eigen_target(v: LsNonSymEigenTarget) -> FfiResult<NonSymEigenTarget> {
+    match v {
+        LS_NSEIG_LARGEST_MAGNITUDE => Ok(NonSymEigenTarget::LargestMagnitude),
+        LS_NSEIG_SMALLEST_MAGNITUDE => Ok(NonSymEigenTarget::SmallestMagnitude),
+        LS_NSEIG_LARGEST_REAL => Ok(NonSymEigenTarget::LargestReal),
+        LS_NSEIG_SMALLEST_REAL => Ok(NonSymEigenTarget::SmallestReal),
+        LS_NSEIG_LARGEST_IMAG => Ok(NonSymEigenTarget::LargestImag),
+        _ => Err(FfiError::invalid(format!("invalid ls_nonsym_eigen_target_t value: {v}"))),
+    }
+}
+
+pub fn parse_equil_method(v: LsEquilibrationMethod) -> FfiResult<EquilibrationMethod> {
+    match v {
+        LS_EQUIL_NONE => Ok(EquilibrationMethod::None),
+        LS_EQUIL_RUIZ_INF => Ok(EquilibrationMethod::RuizInf),
+        LS_EQUIL_RUIZ_L2 => Ok(EquilibrationMethod::RuizL2),
+        LS_EQUIL_SINKHORN_L1 => Ok(EquilibrationMethod::SinkhornL1),
+        LS_EQUIL_MC64 => Ok(EquilibrationMethod::Mc64),
+        _ => Err(FfiError::invalid(format!("invalid ls_equil_method_t value: {v}"))),
+    }
+}
+
+pub fn parse_schur_job(v: LsSchurJob) -> FfiResult<SchurJob> {
+    match v {
+        LS_SCHUR_ONLY => Ok(SchurJob::SchurOnly),
+        LS_SCHUR_AND_VECTORS => Ok(SchurJob::SchurAndVectors),
+        _ => Err(FfiError::invalid(format!("invalid ls_schur_job_t value: {v}"))),
+    }
+}
+
+pub fn parse_geev_job(v: LsGeevJob) -> FfiResult<GeevJob> {
+    match v {
+        LS_GEEV_NONE => Ok(GeevJob::None),
+        LS_GEEV_COMPUTE => Ok(GeevJob::Compute),
+        _ => Err(FfiError::invalid(format!("invalid ls_geev_job_t value: {v}"))),
+    }
+}
+
+pub fn parse_update_sign(v: LsUpdateSign) -> FfiResult<UpdateSign> {
+    match v {
+        LS_UPDATE_ADD => Ok(UpdateSign::Update),
+        LS_UPDATE_SUB => Ok(UpdateSign::Downdate),
+        _ => Err(FfiError::invalid(format!("invalid ls_update_sign_t value: {v}"))),
+    }
+}
+
+pub fn parse_complex_op(v: LsComplexOp) -> FfiResult<ComplexOp> {
+    match v {
+        LS_COMPLEX_NO_TRANS => Ok(ComplexOp::NoTrans),
+        LS_COMPLEX_TRANS => Ok(ComplexOp::Trans),
+        LS_COMPLEX_CONJ_TRANS => Ok(ComplexOp::ConjTrans),
+        _ => Err(FfiError::invalid(format!("invalid ls_complex_op_t value: {v}"))),
+    }
+}
+
+pub fn parse_complex_symmetry(v: LsComplexSymmetry) -> FfiResult<ComplexSymmetry> {
+    match v {
+        LS_COMPLEX_HERMITIAN => Ok(ComplexSymmetry::Hermitian),
+        LS_COMPLEX_SYMMETRIC => Ok(ComplexSymmetry::Symmetric),
+        _ => Err(FfiError::invalid(format!("invalid ls_complex_symmetry_t value: {v}"))),
     }
 }
 
@@ -393,6 +574,600 @@ pub extern "C" fn ls_sparse_lu_config_default() -> LsSparseLuConfig {
         ordering,
         use_matching: i32::from(d.use_matching),
         pivot_perturbation: d.pivot_perturbation,
+    }
+}
+
+// ---- Tier 8-13 POD Configs & Reports ----
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsAmgConfig {
+    pub method: LsAmgMethod,
+    pub cycle: LsAmgCycle,
+    pub pre_sweeps: usize,
+    pub post_sweeps: usize,
+    pub strength_threshold: f64,
+    pub chebyshev_degree: usize,
+}
+
+impl TryFrom<LsAmgConfig> for AmgConfig {
+    type Error = FfiError;
+    fn try_from(c: LsAmgConfig) -> FfiResult<Self> {
+        let mut cfg = match parse_amg_method(c.method)? {
+            AmgMethod::SmoothedAggregation => AmgConfig::smoothed_aggregation(),
+            AmgMethod::Classical => AmgConfig::classical(),
+        };
+        cfg.cycle = parse_amg_cycle(c.cycle)?;
+        cfg.pre_sweeps = c.pre_sweeps;
+        cfg.post_sweeps = c.post_sweeps;
+        cfg.strength_threshold = c.strength_threshold;
+        if c.chebyshev_degree > 0 {
+            cfg.smoother = AmgSmootherKind::Chebyshev {
+                degree: c.chebyshev_degree,
+                lower_ratio: 0.08,
+            };
+        }
+        Ok(cfg)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_amg_config_default() -> LsAmgConfig {
+    let d = AmgConfig::default();
+    LsAmgConfig {
+        method: LS_AMG_SMOOTHED_AGGREGATION,
+        cycle: LS_AMG_CYCLE_V,
+        pre_sweeps: d.pre_sweeps,
+        post_sweeps: d.post_sweeps,
+        strength_threshold: d.strength_threshold,
+        chebyshev_degree: 2,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsFcgConfig {
+    pub max_iters: usize,
+    pub truncation: usize,
+    pub rtol: f64,
+    pub atol: f64,
+}
+
+impl From<LsFcgConfig> for FcgConfig {
+    fn from(c: LsFcgConfig) -> Self {
+        Self {
+            max_iters: c.max_iters,
+            truncation: c.truncation,
+            rtol: c.rtol,
+            atol: c.atol,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_fcg_config_default() -> LsFcgConfig {
+    let d = FcgConfig::default();
+    LsFcgConfig {
+        max_iters: d.max_iters,
+        truncation: d.truncation,
+        rtol: d.rtol,
+        atol: d.atol,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsIdrsConfig {
+    pub max_iters: usize,
+    pub s: usize,
+    pub rtol: f64,
+    pub atol: f64,
+    pub angle: f64,
+}
+
+impl From<LsIdrsConfig> for IdrsConfig {
+    fn from(c: LsIdrsConfig) -> Self {
+        Self {
+            max_iters: c.max_iters,
+            s: c.s,
+            rtol: c.rtol,
+            atol: c.atol,
+            angle: c.angle,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_idrs_config_default() -> LsIdrsConfig {
+    let d = IdrsConfig::default();
+    LsIdrsConfig {
+        max_iters: d.max_iters,
+        s: d.s,
+        rtol: d.rtol,
+        atol: d.atol,
+        angle: d.angle,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsLobpcgConfig {
+    pub num_eigenvalues: usize,
+    pub block_size: usize,
+    pub target: LsEigenTarget,
+    pub tol: f64,
+    pub max_iter: usize,
+    pub seed: u64,
+}
+
+impl TryFrom<LsLobpcgConfig> for LobpcgConfig {
+    type Error = FfiError;
+    fn try_from(c: LsLobpcgConfig) -> FfiResult<Self> {
+        Ok(LobpcgConfig {
+            num_eigenvalues: c.num_eigenvalues,
+            block_size: if c.block_size == 0 { None } else { Some(c.block_size) },
+            target: parse_eigen_target(c.target)?,
+            tol: c.tol,
+            max_iter: c.max_iter,
+            seed: c.seed,
+            ..Default::default()
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_lobpcg_config_default(num_eigenvalues: usize) -> LsLobpcgConfig {
+    let d = LobpcgConfig::default();
+    LsLobpcgConfig {
+        num_eigenvalues,
+        block_size: 0,
+        target: LS_EIG_SMALLEST_ALGEBRAIC,
+        tol: d.tol,
+        max_iter: d.max_iter,
+        seed: d.seed,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsLanczosConfig {
+    pub num_eigenvalues: usize,
+    pub target: LsEigenTarget,
+    pub ncv: usize,
+    pub tol: f64,
+    pub max_restarts: usize,
+    pub seed: u64,
+}
+
+impl TryFrom<LsLanczosConfig> for LanczosConfig {
+    type Error = FfiError;
+    fn try_from(c: LsLanczosConfig) -> FfiResult<Self> {
+        Ok(Self {
+            num_eigenvalues: c.num_eigenvalues,
+            target: parse_eigen_target(c.target)?,
+            ncv: if c.ncv == 0 { None } else { Some(c.ncv) },
+            tol: c.tol,
+            max_restarts: c.max_restarts,
+            seed: c.seed,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_lanczos_config_default(num_eigenvalues: usize) -> LsLanczosConfig {
+    let d = LanczosConfig::default();
+    LsLanczosConfig {
+        num_eigenvalues,
+        target: LS_EIG_LARGEST_MAGNITUDE,
+        ncv: 0,
+        tol: d.tol,
+        max_restarts: d.max_restarts,
+        seed: d.seed,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsArnoldiConfig {
+    pub num_eigenvalues: usize,
+    pub target: LsNonSymEigenTarget,
+    pub ncv: usize,
+    pub tol: f64,
+    pub max_restarts: usize,
+    pub seed: u64,
+}
+
+impl TryFrom<LsArnoldiConfig> for ArnoldiConfig {
+    type Error = FfiError;
+    fn try_from(c: LsArnoldiConfig) -> FfiResult<Self> {
+        Ok(Self {
+            num_eigenvalues: c.num_eigenvalues,
+            target: parse_nonsym_eigen_target(c.target)?,
+            ncv: if c.ncv == 0 { None } else { Some(c.ncv) },
+            tol: c.tol,
+            max_restarts: c.max_restarts,
+            seed: c.seed,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_arnoldi_config_default(num_eigenvalues: usize) -> LsArnoldiConfig {
+    let d = ArnoldiConfig::default();
+    LsArnoldiConfig {
+        num_eigenvalues,
+        target: LS_NSEIG_LARGEST_MAGNITUDE,
+        ncv: 0,
+        tol: d.tol,
+        max_restarts: d.max_restarts,
+        seed: d.seed,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsRsvdConfig {
+    pub rank: usize,
+    pub oversampling: usize,
+    pub power_iters: usize,
+    pub seed: u64,
+}
+
+impl From<LsRsvdConfig> for RsvdConfig {
+    fn from(c: LsRsvdConfig) -> Self {
+        Self {
+            rank: c.rank,
+            oversampling: c.oversampling,
+            power_iters: c.power_iters,
+            seed: c.seed,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_rsvd_config_default(rank: usize) -> LsRsvdConfig {
+    let d = RsvdConfig::new(rank);
+    LsRsvdConfig {
+        rank: d.rank,
+        oversampling: d.oversampling,
+        power_iters: d.power_iters,
+        seed: d.seed,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsIlukConfig {
+    pub fill_level: usize,
+    pub ordering: LsOrdering,
+    pub use_par_factor: c_int,
+    pub par_sweeps: usize,
+    pub diag_shift: f64,
+}
+
+impl TryFrom<LsIlukConfig> for IlukConfig {
+    type Error = FfiError;
+    fn try_from(c: LsIlukConfig) -> FfiResult<Self> {
+        Ok(Self {
+            fill_level: c.fill_level,
+            ordering: parse_ordering(c.ordering)?,
+            use_par_factor: c.use_par_factor != 0,
+            par_sweeps: c.par_sweeps,
+            diag_shift: c.diag_shift,
+        })
+    }
+}
+
+impl TryFrom<LsIlukConfig> for IckConfig {
+    type Error = FfiError;
+    fn try_from(c: LsIlukConfig) -> FfiResult<Self> {
+        Ok(Self {
+            fill_level: c.fill_level,
+            ordering: parse_ordering(c.ordering)?,
+            use_par_factor: c.use_par_factor != 0,
+            par_sweeps: c.par_sweeps,
+            diag_shift: c.diag_shift,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_iluk_config_default() -> LsIlukConfig {
+    let d = IlukConfig::default();
+    LsIlukConfig {
+        fill_level: d.fill_level,
+        ordering: LS_ORDERING_NATURAL,
+        use_par_factor: i32::from(d.use_par_factor),
+        par_sweeps: d.par_sweeps,
+        diag_shift: d.diag_shift,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsIlutConfig {
+    pub drop_tol: f64,
+    pub max_fill_per_row: usize,
+    pub pivot_tol: f64,
+    pub ordering: LsOrdering,
+    pub equilibration: LsEquilibrationMethod,
+}
+
+impl TryFrom<LsIlutConfig> for IlutConfig {
+    type Error = FfiError;
+    fn try_from(c: LsIlutConfig) -> FfiResult<Self> {
+        Ok(Self {
+            drop_tol: c.drop_tol,
+            max_fill_per_row: c.max_fill_per_row,
+            pivot_tol: c.pivot_tol,
+            ordering: parse_ordering(c.ordering)?,
+            equilibration: parse_equil_method(c.equilibration)?,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_ilut_config_default() -> LsIlutConfig {
+    let d = IlutConfig::default();
+    LsIlutConfig {
+        drop_tol: d.drop_tol,
+        max_fill_per_row: d.max_fill_per_row,
+        pivot_tol: d.pivot_tol,
+        ordering: LS_ORDERING_NATURAL,
+        equilibration: LS_EQUIL_NONE,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsParIluConfig {
+    pub sweeps: usize,
+    pub jacobi_apply_sweeps: usize,
+    pub diag_shift: f64,
+    pub ordering: LsOrdering,
+}
+
+impl TryFrom<LsParIluConfig> for ParIluConfig {
+    type Error = FfiError;
+    fn try_from(c: LsParIluConfig) -> FfiResult<Self> {
+        Ok(Self {
+            sweeps: c.sweeps,
+            apply_mode: if c.jacobi_apply_sweeps == 0 {
+                ParIluApplyMode::ExactSpTrsv
+            } else {
+                ParIluApplyMode::JacobiIter {
+                    sweeps: c.jacobi_apply_sweeps,
+                }
+            },
+            diag_shift: c.diag_shift,
+            ordering: parse_ordering(c.ordering)?,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_par_ilu_config_default() -> LsParIluConfig {
+    let d = ParIluConfig::default();
+    LsParIluConfig {
+        sweeps: d.sweeps,
+        jacobi_apply_sweeps: 0,
+        diag_shift: d.diag_shift,
+        ordering: LS_ORDERING_NATURAL,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsSpaiConfig {
+    pub power_of_a: usize,
+    pub regularization: f64,
+}
+
+impl From<LsSpaiConfig> for SpaiConfig {
+    fn from(c: LsSpaiConfig) -> Self {
+        Self {
+            pattern: if c.power_of_a <= 1 {
+                SpaiPattern::SparsityOfA
+            } else {
+                SpaiPattern::PowerOfA(c.power_of_a)
+            },
+            regularization: c.regularization,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_spai_config_default() -> LsSpaiConfig {
+    let d = SpaiConfig::default();
+    LsSpaiConfig {
+        power_of_a: 1,
+        regularization: d.regularization,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsAinvConfig {
+    pub drop_tol: f64,
+    pub max_nnz_per_col: usize,
+    pub symmetric: c_int,
+    pub ordering: LsOrdering,
+}
+
+impl TryFrom<LsAinvConfig> for AinvConfig {
+    type Error = FfiError;
+    fn try_from(c: LsAinvConfig) -> FfiResult<Self> {
+        Ok(Self {
+            drop_tol: c.drop_tol,
+            max_nnz_per_col: c.max_nnz_per_col,
+            symmetric: c.symmetric != 0,
+            ordering: parse_ordering(c.ordering)?,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_ainv_config_default() -> LsAinvConfig {
+    let d = AinvConfig::default();
+    LsAinvConfig {
+        drop_tol: d.drop_tol,
+        max_nnz_per_col: d.max_nnz_per_col,
+        symmetric: i32::from(d.symmetric),
+        ordering: LS_ORDERING_NATURAL,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsEquilibrationConfig {
+    pub method: LsEquilibrationMethod,
+    pub max_iters: usize,
+    pub tol: f64,
+    pub symmetric: c_int,
+}
+
+impl TryFrom<LsEquilibrationConfig> for EquilibrationConfig {
+    type Error = FfiError;
+    fn try_from(c: LsEquilibrationConfig) -> FfiResult<Self> {
+        Ok(Self {
+            method: parse_equil_method(c.method)?,
+            max_iters: c.max_iters,
+            tol: c.tol,
+            symmetric: c.symmetric != 0,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_equilibration_config_default() -> LsEquilibrationConfig {
+    let d = EquilibrationConfig::default();
+    LsEquilibrationConfig {
+        method: LS_EQUIL_RUIZ_INF,
+        max_iters: d.max_iters,
+        tol: d.tol,
+        symmetric: i32::from(d.symmetric),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsSqrtmConfig {
+    pub max_iters: usize,
+    pub tol: f64,
+    pub determinantal_scaling: c_int,
+}
+
+impl From<LsSqrtmConfig> for SqrtmConfig {
+    fn from(c: LsSqrtmConfig) -> Self {
+        Self {
+            max_iters: c.max_iters,
+            tol: c.tol,
+            determinantal_scaling: c.determinantal_scaling != 0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_sqrtm_config_default() -> LsSqrtmConfig {
+    let d = SqrtmConfig::default();
+    LsSqrtmConfig {
+        max_iters: d.max_iters,
+        tol: d.tol,
+        determinantal_scaling: i32::from(d.determinantal_scaling),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsPolarConfig {
+    pub max_iters: usize,
+    pub tol: f64,
+    pub initial_lower_bound: f64,
+}
+
+impl From<LsPolarConfig> for PolarConfig {
+    fn from(c: LsPolarConfig) -> Self {
+        Self {
+            max_iters: c.max_iters,
+            tol: c.tol,
+            initial_lower_bound: c.initial_lower_bound,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_polar_config_default() -> LsPolarConfig {
+    let d = PolarConfig::default();
+    LsPolarConfig {
+        max_iters: d.max_iters,
+        tol: d.tol,
+        initial_lower_bound: d.initial_lower_bound,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsExpmvConfig {
+    pub krylov_dim: usize,
+    pub tol: f64,
+    pub max_substeps: usize,
+    pub norm_hint: f64,
+}
+
+impl From<LsExpmvConfig> for ExpmvConfig {
+    fn from(c: LsExpmvConfig) -> Self {
+        Self {
+            krylov_dim: c.krylov_dim,
+            tol: c.tol,
+            max_substeps: c.max_substeps,
+            norm_hint: c.norm_hint,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_expmv_config_default() -> LsExpmvConfig {
+    let d = ExpmvConfig::default();
+    LsExpmvConfig {
+        krylov_dim: d.krylov_dim,
+        tol: d.tol,
+        max_substeps: d.max_substeps,
+        norm_hint: d.norm_hint,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsExpmvReport {
+    pub substeps: usize,
+    pub matvecs: usize,
+    pub error_estimate: f64,
+    pub converged: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsGpuBufferDesc {
+    pub kind: LsGpuMemoryKind,
+    pub device_id: i32,
+    pub handle: u64,
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+}
+
+impl From<GpuBufferDesc> for LsGpuBufferDesc {
+    fn from(d: GpuBufferDesc) -> Self {
+        Self {
+            kind: match d.kind {
+                GpuMemoryKind::CudaDevicePtr => LS_GPU_MEM_CUDA_PTR,
+                GpuMemoryKind::WgpuBuffer => LS_GPU_MEM_WGPU_BUFFER,
+                GpuMemoryKind::VulkanBuffer => LS_GPU_MEM_VULKAN_BUFFER,
+            },
+            device_id: d.device_id,
+            handle: d.handle,
+            offset_bytes: d.offset_bytes,
+            size_bytes: d.size_bytes,
+        }
     }
 }
 
@@ -753,6 +1528,14 @@ pub enum PrecondInner<R: Backend, F: Scalar> {
     Ic0(Box<Ic0Preconditioner<R, F>>),
     Ilu0(Box<Ilu0Preconditioner<R, F>>),
     BlockJacobi(BlockJacobiPreconditioner<R, F>),
+    Amg(Box<AmgPreconditioner<R, F>>),
+    Iluk(Box<IlukPreconditioner<R, F>>),
+    Ick(Box<IckPreconditioner<R, F>>),
+    Ilut(Box<IlutPreconditioner<R, F>>),
+    ParIlu0(Box<ParIlu0Preconditioner<R, F>>),
+    ParIc0(Box<ParIc0Preconditioner<R, F>>),
+    Spai(Box<SpaiPreconditioner<R, F>>),
+    Ainv(Box<AinvPreconditioner<R, F>>),
     Callback(CallbackOp),
 }
 
@@ -775,6 +1558,14 @@ where
             Self::Ic0(p) => p.apply(client, r, z),
             Self::Ilu0(p) => p.apply(client, r, z),
             Self::BlockJacobi(p) => p.apply(client, r, z),
+            Self::Amg(p) => p.apply(client, r, z),
+            Self::Iluk(p) => p.apply(client, r, z),
+            Self::Ick(p) => p.apply(client, r, z),
+            Self::Ilut(p) => p.apply(client, r, z),
+            Self::ParIlu0(p) => p.apply(client, r, z),
+            Self::ParIc0(p) => p.apply(client, r, z),
+            Self::Spai(p) => p.apply(client, r, z),
+            Self::Ainv(p) => p.apply(client, r, z),
             Self::Callback(cb) => {
                 let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
                 let r_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(r);
@@ -804,6 +1595,29 @@ where
         match self {
             Self::Jacobi(p) => Some(p.inv_diagonal()),
             _ => None,
+        }
+    }
+}
+
+pub enum ComplexPrecondInner<R: Backend, F: Scalar> {
+    Identity(ComplexIdentityPreconditioner),
+    Jacobi(ComplexJacobiPreconditioner<R, F>),
+    Ic0(Box<ComplexIc0Preconditioner<R, F>>),
+    Ilu0(Box<ComplexIlu0Preconditioner<R, F>>),
+}
+
+impl<R: Backend, F: FfiScalar> ComplexPreconditioner<R, F> for ComplexPrecondInner<R, F> {
+    fn apply(
+        &self,
+        client: &ComputeClient<R>,
+        r: &ComplexDeviceVec<R, F>,
+        z: &mut ComplexDeviceVec<R, F>,
+    ) -> CoreResult<()> {
+        match self {
+            Self::Identity(p) => p.apply(client, r, z),
+            Self::Jacobi(p) => p.apply(client, r, z),
+            Self::Ic0(p) => p.apply(client, r, z),
+            Self::Ilu0(p) => p.apply(client, r, z),
         }
     }
 }
@@ -988,6 +1802,132 @@ define_typed_handle!(
     /// Opaque paired `(A, A^T)` CSR operator handle for CGNR (`ls_csr_transpose_pair_t`).
     pub struct LsCsrTransposePair / CsrTransposePairInner(CsrTransposePair);
 );
+define_typed_handle!(
+    /// Opaque 0-based BSR block-sparse GPU matrix handle (`ls_bsr_t`).
+    pub struct LsBsr / BsrInner(BsrMatrix);
+);
+define_typed_handle!(
+    /// Opaque stateful dense symmetric indefinite LDL^T solver handle (`ls_dense_ldlt_t`).
+    pub struct LsDenseLdlt / DenseLdltInner(DenseLdlt);
+);
+define_typed_handle!(
+    /// Opaque complex GPU vector handle (`ls_complex_vec_t`).
+    pub struct LsComplexVec / ComplexVecInner(ComplexDeviceVec);
+);
+define_typed_handle!(
+    /// Opaque column-major complex dense GPU matrix handle (`ls_complex_dense_t`).
+    pub struct LsComplexDense / ComplexDenseInner(ComplexDenseMatrix);
+);
+define_typed_handle!(
+    /// Opaque 0-based complex CSR sparse GPU matrix handle (`ls_complex_csr_t`).
+    pub struct LsComplexCsr / ComplexCsrInner(ComplexCsrMatrix);
+);
+define_typed_handle!(
+    /// Opaque complex iterative preconditioner handle (`ls_complex_precond_t`).
+    pub struct LsComplexPrecond / ComplexPrecondHandleInner(ComplexPrecondInner);
+);
+define_typed_handle!(
+    /// Opaque complex sparse direct Hermitian Cholesky solver handle (`ls_complex_sparse_cholesky_t`).
+    pub struct LsComplexSparseCholesky / ComplexSparseCholeskyInner(ComplexSparseCholesky);
+);
+define_typed_handle!(
+    /// Opaque complex sparse direct Hermitian/symmetric LDL^T solver handle (`ls_complex_sparse_ldlt_t`).
+    pub struct LsComplexSparseLdlt / ComplexSparseLdltInner(ComplexSparseLdlt);
+);
+define_typed_handle!(
+    /// Opaque complex sparse direct general LU solver handle (`ls_complex_sparse_lu_t`).
+    pub struct LsComplexSparseLu / ComplexSparseLuInner(ComplexSparseLu);
+);
+define_typed_handle!(
+    /// Opaque complex sparse direct multifrontal QR solver handle (`ls_complex_sparse_qr_t`).
+    pub struct LsComplexSparseQr / ComplexSparseQrInner(ComplexSparseQr);
+);
+define_typed_handle!(
+    /// Opaque 64-bit-index CSR sparse GPU matrix handle (`ls_csr64_t`).
+    pub struct LsCsr64 / Csr64Inner(CsrMatrix64);
+);
+pub enum TriAnalysis64Inner {
+    #[cfg(feature = "cuda")]
+    Cuda(CsrTriangularAnalysis64<CudaRuntime>),
+    #[cfg(feature = "wgpu")]
+    Wgpu(CsrTriangularAnalysis64<WgpuRuntime>),
+    #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
+    _None,
+}
+
+/// Opaque 64-bit-index CSR triangular level-set analysis handle (`ls_tri_analysis64_t`).
+pub struct LsTriAnalysis64 {
+    pub(crate) inner: TriAnalysis64Inner,
+}
+
+#[cfg(feature = "cuda")]
+impl BackendRef<CudaRuntime> for LsTriAnalysis64 {
+    type Target = CsrTriangularAnalysis64<CudaRuntime>;
+    fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
+        let _ = ctx_name;
+        match &self.inner {
+            TriAnalysis64Inner::Cuda(a) => Ok(a),
+            #[cfg(feature = "wgpu")]
+            _ => Err(FfiError::backend_mismatch(ctx_name)),
+        }
+    }
+    fn from_backend(val: Self::Target) -> Self {
+        Self {
+            inner: TriAnalysis64Inner::Cuda(val),
+        }
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl BackendRef<WgpuRuntime> for LsTriAnalysis64 {
+    type Target = CsrTriangularAnalysis64<WgpuRuntime>;
+    fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
+        let _ = ctx_name;
+        match &self.inner {
+            TriAnalysis64Inner::Wgpu(a) => Ok(a),
+            #[cfg(feature = "cuda")]
+            _ => Err(FfiError::backend_mismatch(ctx_name)),
+        }
+    }
+    fn from_backend(val: Self::Target) -> Self {
+        Self {
+            inner: TriAnalysis64Inner::Wgpu(val),
+        }
+    }
+}
+define_typed_handle!(
+    /// Opaque 64-bit-index sparse direct Cholesky solver handle (`ls_sparse_cholesky64_t`).
+    pub struct LsSparseCholesky64 / SparseCholesky64Inner(SparseCholesky64);
+);
+define_typed_handle!(
+    /// Opaque 64-bit-index sparse direct LDL^T solver handle (`ls_sparse_ldlt64_t`).
+    pub struct LsSparseLdlt64 / SparseLdlt64Inner(SparseLdlt64);
+);
+define_typed_handle!(
+    /// Opaque 64-bit-index sparse direct LU solver handle (`ls_sparse_lu64_t`).
+    pub struct LsSparseLu64 / SparseLu64Inner(SparseLu64);
+);
+define_typed_handle!(
+    /// Opaque 64-bit-index sparse direct QR solver handle (`ls_sparse_qr64_t`).
+    pub struct LsSparseQr64 / SparseQr64Inner(SparseQr64);
+);
+
+/// Pinned zero-copy external GPU buffer view guard (`ls_gpu_buf_view_t`).
+pub enum GpuBufViewInner {
+    #[cfg(feature = "cuda")]
+    Cuda(CudaBufferView),
+    #[cfg(feature = "wgpu")]
+    Wgpu(WgpuBufferView),
+    #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
+    _None,
+}
+
+/// Opaque zero-copy GPU buffer view guard handle (`ls_gpu_buf_view_t`).
+pub struct LsGpuBufView {
+    #[allow(dead_code)]
+    pub(crate) inner: GpuBufViewInner,
+    pub(crate) desc: LsGpuBufferDesc,
+}
 
 pub enum BatchedLuPivotsInner {
     #[cfg(feature = "cuda")]
@@ -1099,6 +2039,33 @@ macro_rules! dispatch_ctx_dtype {
             _ => Err($crate::error::FfiError::invalid(format!(
                 "invalid ls_dtype_t value: {dt}"
             ))),
+        }
+    }};
+}
+
+/// Dispatch a generic function `fn<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, ...)` for a
+/// compile-time fixed scalar type (`f32` or `f64`).
+#[macro_export]
+macro_rules! dispatch_ctx_fixed {
+    ($ctx:expr, $dtype_const:expr, $scalar:ty, $func:ident $(, $arg:expr)* $(,)?) => {{
+        $ctx.check_dtype($dtype_const)?;
+        match &$ctx.inner {
+            #[cfg(feature = "cuda")]
+            $crate::types::ContextInner::Cuda(c) => {
+                $func::<$crate::types::CudaRuntime, $scalar>(c $(, $arg)*)
+            }
+            #[cfg(feature = "wgpu")]
+            $crate::types::ContextInner::Wgpu(c) => {
+                $func::<$crate::types::WgpuRuntime, $scalar>(c $(, $arg)*)
+            }
+            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
+            $crate::types::ContextInner::_None => {
+                $(let _ = &$arg;)*
+                Err($crate::error::FfiError::new(
+                    $crate::error::LS_ERR_BACKEND_UNAVAILABLE,
+                    "libresparse-capi was compiled without any GPU backend feature (`cuda` or `wgpu`)",
+                ))
+            }
         }
     }};
 }

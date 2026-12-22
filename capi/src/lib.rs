@@ -15,11 +15,14 @@ use core::ffi::c_char;
 #[macro_use]
 pub mod types;
 pub mod blas;
+pub mod complex;
 pub mod context;
 pub mod dense_solvers;
 pub mod error;
 pub mod iterative;
 pub mod sparse_solvers;
+pub mod tier13;
+pub mod tier7_11;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 

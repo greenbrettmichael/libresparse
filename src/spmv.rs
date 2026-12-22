@@ -538,6 +538,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
         x: &DeviceVec<R, F>,
         y: &mut DeviceVec<R, F>,
     ) -> Result<()> {
-        csr_spmv_i64(client, F::new(1.0), self, x, F::new(0.0), y)
+        crate::csr64::csr_spmv_op_i64(
+            client,
+            crate::Transpose::NoTrans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
     }
 }

@@ -16,7 +16,7 @@ default-members = ["."]
 [features]
 default = []
 cuda = ["cubecl/cuda"]
-wgpu = ["cubecl/wgpu"]
+wgpu = ["cubecl/wgpu", "dep:wgpu", "dep:ash"]
 wgpu-spirv = ["wgpu", "cubecl/wgpu-spirv"]
 nalgebra-interop = ["dep:nalgebra"]
 sprs-interop = ["dep:sprs"]
@@ -27,6 +27,8 @@ all-interop = ["nalgebra-interop", "sprs-interop", "faer-interop"]
 cubecl = { version = "0.10", default-features = false, features = ["std", "stdlib"] }
 num-traits = "0.2"
 thiserror = "2"
+wgpu = { version = "29", optional = true }
+ash = { version = "0.38", optional = true }
 nalgebra = { version = "0.35", optional = true }
 sprs = { version = "0.11", optional = true }
 faer = { version = "0.24", optional = true }
@@ -91,4 +93,6 @@ harness = false
 name = "scale_tier12"
 harness = false
 
-
+[[bench]]
+name = "tier13"
+harness = false

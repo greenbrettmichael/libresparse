@@ -4,7 +4,7 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 
 `libresparse` provides a vendor-neutral Rust alternative to CUDA math libraries (`cuBLAS`, `cuSPARSE`, `cuSOLVER`, `cuDSS`) for scientific computing and nonlinear least-squares solvers, targeting CUDA, Vulkan/WGPU, and Metal backends from a single set of CubeCL kernels.
 
-## Current Status: Tiers 1–12 Complete
+## Current Status: Tiers 1–13 Complete
 
 ### Tier 1 — Iterative / Sparse-Vector Core (`cuBLAS L1` + `cuSPARSE SpMV`)
 - **Ergonomic context & device containers**: `GpuContext<R>` (`Backend`, `Scalar`, `prelude::*`, `sync`, `flush`, `memory_cleanup`, `csr_from_host_usize`), `DeviceVec<R, T>` (`write_slice`), `DeviceScalar<R, F>` (`write_value`), and validated 0-based `CsrMatrix<R, F>` (`from_host_usize`, GPU `sort_indices`).
@@ -83,7 +83,12 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Complex Dense Direct & Spectral Solvers**: Two-level macro-blocked zero-sync `zpotrf`/`zpotrs`/`ComplexDenseCholesky` and `zgetrf`/`zgetrs`/`zlu_solve`/`ComplexDenseLu`, 8-warp compact-WY `zgeqrf`/`zunmqr`/`zqr_solve`/`ComplexDenseQr`, Hermitian eigensolver `zheevd`, generalized Hermitian-definite `zhegvd`, and complex thin/full SVD `zgesvd` (**1.36× faster in `f64` and 1.02× faster in `f32` than `cuSOLVER Zgesvd`** at `n = 512`; **1.34× faster even on Vulkan SPIR-V**).
 - **Complex Sparse Direct & Complex Krylov Solvers**: 100% GPU-resident level-batched SMEM `ComplexSparseCholesky` ($L L^H$), `ComplexSparseLdlt` in both `Hermitian` ($L D L^H$ with GPU Bunch–Kaufman pivoting and exact `Inertia`) and `Symmetric` ($L D L^T$ for Helmholtz/EM) modes, `ComplexSparseLu` (`NoTrans`/`Trans`/`ConjTrans`), and `ComplexSparseQr` (square & overdetermined), plus GPU preconditioners (`ComplexIdentity`, `ComplexJacobi`, SMEM ring-buffer `ComplexIc0`/`ComplexIlu0`) and complex Krylov solvers (zero-sync GPU-resident `zpcg_solve` & `zcocg_solve`, BLAS-2 CGS2 `zgmres_solve`, `zbicgstab_solve`, `zminres_solve`, and `zcsym_solve`).
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all twelve implemented tiers and planned future tiers.
+### Tier 13 — Matrix Functions, 64-bit Scale & Zero-Copy Systems Interop
+- **Matrix Functions & Sparse Krylov Exponential Actions**: Higham (2005/2009) scaling-and-squaring Padé `expm` & `zexpm` (**1.03× faster than native `cuBLAS + cuSOLVER`** at `n = 512 f64`), scaled product-form Denman–Beavers principal square root `sqrtm` & `zsqrtm`, QR/Cholesky-accelerated QDWH polar decomposition `polar` (**2.15×–2.71× faster in `f64`** and **3.83×–3.97× faster in `f32` than `cuSOLVER gesvd`** — beating `cuSOLVER` by **1.83×–2.42× even on Vulkan SPIR-V and WebGPU/WGSL**), plus adaptive-substep Krylov exponential actions `expmv`, `expmv_symmetric`, and complex `zexpmv` ($e^{tA} v$, Schrödinger propagators $e^{-itH}\psi$).
+- **Full 64-Bit Index (`i64`) Sparse Pipeline & Direct Solvers**: Portable split-`u32` `(lo, hi)` GPU kernels compatible with CUDA, Vulkan SPIR-V, and WebGPU/WGSL: `CsrMatrix64` (`from_csr32`, `to_csr32`, `from_coo_i64`, `update_values`, `LinearOperator`/`RectangularOperator`), `csr_spmv_op_i64`, `csr_spmm_i64` (**1.88×–3.38× faster than `cuSPARSE CUSPARSE_INDEX_64I` in `f64`**, **1.51× in `f32`**), `csr_transpose_i64`, `csr_geam_i64`, `csr_spgemm_i64` (supported end-to-end whereas `cuSPARSE 12.8` rejects 64-bit SpGEMM), level-scheduled `CsrTriangularAnalysis64` + `csr_sptrsv_i64` (**1.09×–1.17× faster than `cuSPARSE SpSV 64I`**), and value-sharing 64-bit direct solvers (`SparseCholesky64` at **1.00× parity** with 32-bit `SparseCholesky`, `SparseLdlt64`, `SparseLu64`, `SparseQr64`).
+- **Zero-Copy External GPU Buffer Interop & Full C99 ABI Parity**: Export raw `CUdeviceptr` (`CudaBufferView`) and `wgpu::Buffer` / Vulkan `VkBuffer` (`WgpuBufferView`, `GpuContext::wgpu_with_setup` / `from_wgpu_setup`) handles in **0.016–0.023 ms**, with zero-host-roundtrip D2D import/export sustaining **395–509 GB/s on CUDA**, **390 GB/s on SPIR-V**, and **420 GB/s on WGSL** (**187×–391× faster** than PCIe host round-trips), plus **100% C99 ABI parity** across all 13 tiers in [`capi/include/libresparse.h`](capi/include/libresparse.h).
+
+See [ROADMAP.md](ROADMAP.md) for full architectural details across all thirteen implemented tiers.
 
 ## Feature Flags
 
@@ -387,12 +392,26 @@ Head-to-head median latencies against native NVIDIA **cuBLAS + cuSPARSE + cuSOLV
 | `zpcg`+Jacobi / `zbicgstab`+ILU0 (`256²`, 65K, `f64`/`f32`) | — | **2.54/1.03** & **11.22/3.56 ms** | 4.47/2.42 & 12.04/5.86 ms (`WGSL: 2.47 / 5.41 ms`) | — |
 | `zcocg`+Jacobi / `zcsym` (`128²` Helmholtz, `f64`/`f32`) | — | **3.85/2.60** & **16.88/9.77 ms** | 7.87/6.04 & 49.60/39.98 ms (`WGSL: 6.27 / 33.76 ms`) | — |
 
+### Tier 13 (Matrix Functions, Full `i64` Sparse Pipeline & Zero-Copy GPU Buffer Interop vs CUDA 12.8)
+
+| Workload | Native cuBLAS / cuSPARSE 64I / cuSOLVER / cuDSS | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| `expm` `n=512` (`f64`, Higham Padé) | 7.866 ms (`cuBLAS+cuSOLVER`) | **7.602 ms** | 8.665 ms | **1.03×** |
+| `polar` `256×256` (`f64` / `f32`, QDWH vs SVD) | 23.836 / 10.676 ms (`gesvd`) | **8.800 / 2.692 ms** | **10.569** ms (`WGSL: 4.407 ms`) | **2.71× / 3.97×** (`WGSL: 2.42×`) |
+| `polar` `512×256` (`f64` / `f32`, QDWH vs SVD) | 23.295 / 11.811 ms (`gesvd`) | **10.836 / 3.080 ms** | **12.723** ms (`WGSL: 5.032 ms`) | **2.15× / 3.83×** (`WGSL: 2.35×`) |
+| `expmv` / `expmv_sym` / `zexpmv` (`256²`, `f64`, 31 mv) | — | **35.62 / 20.77 / 46.35 ms** | 118.48 / 69.87 / 150.37 ms | — |
+| `csr_spmm_i64` `256² × 16` (`f64` / `f32`) | 150.91 / 32.64 µs (`cuSPARSE 64I`) | **44.62 / 21.55 µs** | **130.27** / 101.27 µs (`WGSL: 86.30 µs`) | **3.38× / 1.51×** (SPIR-V **1.16×**) |
+| `csr_sptrsv_i64` `256²` Lower (`f64`) | 1,125.05 µs (`cuSPARSE SpSV 64I`) | **962.07 µs** | 1,176.86 µs | **1.17×** |
+| `csr_spgemm_i64` `100²` / `256²` (`f64`) | *unsupported (`cuSPARSE 12.8` 32-bit only)* | **2.582 / 17.601 ms** | 4.515 / 29.787 ms | *cuSPARSE N/A* |
+| `SparseCholesky64` `256²` ND Factor (`f64` / `f32`) | 3.182 / 1.873 ms (`cuDSS 64I`) | **8.556 / 2.622 ms** (**1.00×** vs `i32`) | 11.322 ms (`WGSL: 3.384 ms`, **1.00×** vs `i32`) | 0.37× / 0.71× |
+| Zero-Copy View / D2D (`122 MB f64`, `61 MB f32`) | 0.506 / 0.255 ms (`cudaMemcpyDtoD`) | **0.017 ms** view · **0.647 / 0.270 ms** (**337× / 391×** vs Host RT) | **0.023 ms** view · **0.656 ms** (`390 GB/s`; `WGSL: 0.305 ms / 420 GB/s`) | **337×–391×** vs Host RT |
+
 ## C / C++ Bindings (`libresparse-capi`)
 
-`capi/` provides a self-contained, panic-safe C99 / C++11 ABI (`liblibresparse.so` / `liblibresparse.a` + [`capi/include/libresparse.h`](capi/include/libresparse.h) + [`capi/CMakeLists.txt`](capi/CMakeLists.txt)) designed for native C/C++ libraries such as **Ceres Solver**, scientific codes, and FFI wrappers:
+`capi/` provides a self-contained, panic-safe C99 / C++11 ABI (`liblibresparse.so` / `liblibresparse.a` + [`capi/include/libresparse.h`](capi/include/libresparse.h) + [`capi/CMakeLists.txt`](capi/CMakeLists.txt)) designed for native C/C++ libraries such as **Ceres Solver**, PyTorch/JAX extensions, scientific codes, and FFI wrappers:
 
 - **Runtime backend & precision selection**: Compile with `--features "cuda,wgpu-spirv"` (or any single backend `cuda`, `wgpu`, `wgpu-spirv`) and pick `LS_BACKEND_AUTO`, `LS_BACKEND_CUDA`, `LS_BACKEND_WGPU_SPIRV`, or `LS_BACKEND_WGPU` and `LS_DTYPE_F32` / `LS_DTYPE_F64` at runtime.
-- **Full solver & algebra coverage**: BLAS L1/L2/L3, CSR sparse algebra (`spmv`, `spmm`, `transpose`, `geam`, `spgemm`, `gram`, COO assembly, symmetric-triangle upload, zero-alloc value updates), dense direct/eigen/SVD/strided-batched solvers (`potrf`/`potrs`, `geqrf`/`qr_solve`, `DenseLu`, `syevd`, `sygvd`, `gesvd`, batched LU/QR/Cholesky), sparse direct solvers (`SparseCholesky`, `SparseLdlt`, `SparseLu`, `SparseQr`), mixed-precision `f32`→`f64` iterative refinement, and Krylov solvers (`PCG`, `CGNR`, `BiCGSTAB`, `GMRES`, `MINRES`) with built-in preconditioners (`Jacobi`, `IC(0)`, `ILU(0)`, `BlockJacobi`) and zero-copy C callback linear operators/preconditioners.
+- **Full Tiers 1–13 ABI parity**: BLAS L1/L2/L3, CSR/BSR/VBSR & 64-bit `CsrMatrix64` sparse algebra (`spmv`, `spmm`, `transpose`, `geam`, `spgemm`, `gram`, `sptrsv`, COO assembly, symmetric-triangle upload, zero-alloc value updates), `BlockSchurEliminator`, dense direct/eigen/SVD/rank-updates/strided- & variable-batched solvers (`potrf`/`potrs`, `geqrf`/`geqp3`/`gelsd`, `DenseLu`, `sytrf`, `syevd`, `sygvd`, `gesvd`, `geev`, `gees`, `cholupdate`, `qrupdate`, batched LU/QR/Cholesky/eigen/SVD), 32-bit & 64-bit sparse direct solvers (`SparseCholesky{,64}`, `SparseLdlt{,64}`, `SparseLu{,64}`, `SparseQr{,64}`), mixed-precision `f32`→`f64` iterative refinement, AMG/BSR/ParIC/ParILU/IC(k)/ILU(k)/ILUT/SPAI/AINV preconditioners, MC64/Ruiz equilibration & RCM ordering, sparse eigensolvers & randomized SVD (`LOBPCG`, Lanczos, Arnoldi, Shift-and-Invert, `rSVD`), full Tier 12 Complex BLAS/dense/spectral/sparse/Krylov stack, Tier 13 matrix functions (`expm`, `zexpm`, `sqrtm`, `zsqrtm`, `polar`, `expmv`, `zexpmv`), Krylov solvers (`PCG`, `CGNR`, `LSQR`, `LSMR`, `BiCGSTAB`, `GMRES`, `FGMRES`, `IDR(s)`, `FCG`, `MINRES`) with zero-copy C callbacks, and zero-copy external CUDA device pointer interop (`ls_vec_get_cuda_ptr`, `ls_vec_from_cuda_ptr`, `ls_vec_copy_to_cuda_ptr`).
 
 ```bash
 # Build shared & static C libraries (CUDA + Vulkan/WGPU-SPIRV)

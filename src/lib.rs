@@ -122,6 +122,7 @@ mod complex_krylov;
 mod complex_sparse;
 mod complex_spectral;
 mod context;
+mod csr64;
 mod dense;
 mod descriptors;
 mod eigen;
@@ -129,6 +130,7 @@ mod equilibration;
 mod error;
 mod geev;
 mod geqp3;
+mod gpu_interop;
 mod ilu_fill;
 mod interop;
 mod krylov;
@@ -136,6 +138,7 @@ mod krylov_eigen;
 mod krylov_ext;
 mod lobpcg;
 mod lu;
+mod matfun;
 mod ordering;
 mod par_ilu;
 mod pcg;
@@ -355,6 +358,36 @@ pub use complex_sparse::{
 pub use complex_spectral::{ComplexEigenResult, ComplexSvdResult, zgesvd, zheevd, zhegvd};
 
 // ----------------------------------------------------------------------------
+// Matrix Functions, 64-bit Sparse Pipeline & Zero-Copy GPU Interop (Tier 13)
+// ----------------------------------------------------------------------------
+pub use csr64::{
+    CsrTriangularAnalysis64, SparseCholesky64, SparseLdlt64, SparseLu64, SparseQr64,
+    csr_geam_i64, csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64, csr_sptrsv_i64, csr_transpose_i64,
+};
+pub use gpu_interop::{GpuBufferDesc, GpuMemoryKind};
+#[cfg(feature = "cuda")]
+pub use gpu_interop::{
+    CudaBufferView, complex_dense_as_cuda_views, complex_vec_as_cuda_views,
+    csr_update_values_from_cuda_ptr, csr_values_as_cuda_view, csr64_update_values_from_cuda_ptr,
+    csr64_values_as_cuda_view, cuda_ctx_synchronize, cuda_device_alloc, cuda_device_free,
+    cuda_memcpy_dtod, cuda_memcpy_dtoh, cuda_memcpy_htod, dense_as_cuda_view,
+    dense_copy_from_cuda_ptr, dense_copy_to_cuda_ptr, dense_from_cuda_ptr, vec_as_cuda_view,
+    vec_copy_from_cuda_ptr, vec_copy_to_cuda_ptr, vec_from_cuda_ptr,
+};
+#[cfg(feature = "wgpu")]
+pub use gpu_interop::{
+    WgpuBufferView, csr_values_as_wgpu_view, csr64_values_as_wgpu_view, dense_as_wgpu_view,
+    dense_copy_to_wgpu_buffer, dense_from_wgpu_buffer, vec_as_wgpu_view, vec_copy_to_wgpu_buffer,
+    vec_from_wgpu_buffer,
+};
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+pub use gpu_interop::{adopt_vk_buffer_as_wgpu, vec_from_vk_buffer};
+pub use matfun::{
+    ComplexExpmvResult, ComplexSqrtmResult, ExpmvConfig, ExpmvResult, PolarConfig, PolarResult,
+    SqrtmConfig, SqrtmResult, expm, expmv, expmv_symmetric, polar, sqrtm, zexpm, zexpmv, zsqrtm,
+};
+
+// ----------------------------------------------------------------------------
 // Curated Prelude & Low-Level Escape Hatch
 // ----------------------------------------------------------------------------
 
@@ -362,9 +395,9 @@ pub use complex_spectral::{ComplexEigenResult, ComplexSvdResult, zgesvd, zheevd,
 pub mod prelude {
     pub use crate::context::{Backend, GpuContext, Scalar, sync_device};
     #[cfg(feature = "cuda")]
-    pub use crate::{CudaDevice, CudaRuntime};
+    pub use crate::{CudaBufferView, CudaDevice, CudaRuntime};
     #[cfg(feature = "wgpu")]
-    pub use crate::{WgpuDevice, WgpuRuntime};
+    pub use crate::{WgpuBufferView, WgpuDevice, WgpuRuntime};
 
     pub use crate::{
         AinvConfig, AinvPreconditioner, AmgConfig, AmgCycle, AmgHierarchyStats, AmgMethod,
@@ -374,52 +407,57 @@ pub mod prelude {
         ChebyshevConfig, ChebyshevSmoother, CoarseSolverKind, Complex, Complex32, Complex64,
         ComplexBiCgStabSolver, ComplexCocgSolver, ComplexCsrMatrix, ComplexCsymSolver,
         ComplexDenseCholesky, ComplexDenseLu, ComplexDenseMatrix, ComplexDenseQr, ComplexDeviceVec,
-        ComplexEigenResult, ComplexGmresSolver, ComplexIc0Preconditioner,
+        ComplexEigenResult, ComplexExpmvResult, ComplexGmresSolver, ComplexIc0Preconditioner,
         ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
         ComplexLinearOperator, ComplexMinresSolver, ComplexOp, ComplexPcgSolver,
         ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu,
-        ComplexSparseQr, ComplexSvdResult, ComplexSymmetry, CsrMatrix, CsrTransposePair,
-        DenseCholesky, DenseLdlt, DenseLu, DenseMatrix, DenseView, DenseViewMut, DeviceScalar,
-        DeviceVec, Diag, DirectSolver, EigenTarget, EquilibrationConfig, EquilibrationMethod,
-        EquilibrationResult, FcgConfig, FcgSolver, FgmresSolver, GeevJob, GeevResult, GehrdResult,
+        ComplexSparseQr, ComplexSqrtmResult, ComplexSvdResult, ComplexSymmetry, CsrMatrix,
+        CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, DenseCholesky, DenseLdlt, DenseLu,
+        DenseMatrix, DenseView, DenseViewMut, DeviceScalar, DeviceVec, Diag, DirectSolver,
+        EigenTarget, EquilibrationConfig, EquilibrationMethod, EquilibrationResult, ExpmvConfig,
+        ExpmvResult, FcgConfig, FcgSolver, FgmresSolver, GeevJob, GeevResult, GehrdResult,
         GelsdMatResult, GelsdResult, GenEigType, Geqp3Result, GmresConfig, GmresSolver,
-        GraphColoring, Ic0Preconditioner, IckConfig, IckPreconditioner, IdentityPreconditioner,
-        IdrsConfig, IdrsSolver, Ilu0Preconditioner, IlukConfig, IlukPreconditioner, IlutConfig,
-        IlutPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, L1JacobiSmoother,
-        LanczosConfig, LdltConfig, LibreSparseError, LinearOperator, LobpcgConfig, LsmrSolver,
-        LsqrSolver, MatrixMarketSymmetry, Mc64Result, MinresSolver, MulticolorGsConfig,
-        MulticolorGsSmoother, NonSymEigenResult, NonSymEigenTarget, Ordering, ParIc0Preconditioner,
-        ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PcgSolver, Preconditioner,
+        GpuBufferDesc, GpuMemoryKind, GraphColoring, Ic0Preconditioner, IckConfig,
+        IckPreconditioner, IdentityPreconditioner, IdrsConfig, IdrsSolver, Ilu0Preconditioner,
+        IlukConfig, IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, IterativeConfig,
+        JacobiPreconditioner, L1JacobiSmoother, LanczosConfig, LdltConfig, LibreSparseError,
+        LinearOperator, LobpcgConfig, LsmrSolver, LsqrSolver, MatrixMarketSymmetry, Mc64Result,
+        MinresSolver, MulticolorGsConfig, MulticolorGsSmoother, NonSymEigenResult,
+        NonSymEigenTarget, Ordering, ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode,
+        ParIluConfig, PcgSolver, PolarConfig, PolarResult, Preconditioner,
         QrPivotedSolveMatResult, QrPivotedSolveResult, RectangularOperator, RefinementConfig,
         RefinementReport, Result, RsvdConfig, SchurCsrPlan, SchurJob, SchurLinearOperator,
         SchurResult, ShiftInvertNonSymConfig, ShiftInvertNonSymOperator, ShiftInvertSymConfig,
         ShiftInvertSymOperator, Side, Smoother, SolveReport, SpaiConfig, SpaiPattern,
-        SpaiPreconditioner, SparseCholesky, SparseEigenResult, SparseLdlt, SparseLu,
-        SparseLuConfig, SparseQr, SweepDirection, SymbolicLu, SymbolicQr, SytrfPivots, Transpose,
+        SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseEigenResult, SparseLdlt,
+        SparseLdlt64, SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SqrtmConfig,
+        SqrtmResult, SweepDirection, SymbolicLu, SymbolicQr, SytrfPivots, Transpose,
         TruncatedSvdResult, UpdateSign, Uplo, VariableBatchedMatrix, VariableBatchedPivots,
         VariableBatchedStatus, VariableBatchedTau, VbsrMatrix, arnoldi_eig, bicgstab_solve,
         bsr_gram, bsr_spgemm, bsr_spmm, bsr_spmv, bsr_spmv_op, bsr_sptrsv, bsr_transpose,
-        cgnr_solve, cholupdate, cholupdate_rank_k, csr_bandwidth_and_profile, csr_permute,
-        csr_permute_symmetric, equilibrate_csr, estimate_spectral_radius, fcg_solve, fgmres_solve,
-        gees, geev, gehrd, gelsd, gelsd_mat, gemm_vbatched, gemm_view, geqp3, geqrf_vbatched,
-        gesvd_strided_batched, getrf_vbatched, getrf_vbatched_device_status, getrs_vbatched,
-        gmres_solve, gpu_graph_coloring, idrs_solve, lanczos_eig, lanczos_eig_b_inner,
-        lobpcg_solve, lobpcg_solve_generalized, lsmr_solve, lsqr_solve, mc64_matching,
-        mc64_matching_csr, minres_solve, mixed_precision_dense_lu_solve,
-        mixed_precision_gmres_ir_refine, mixed_precision_sparse_ldlt_refine,
-        mixed_precision_sparse_ldlt_solve, mixed_precision_sparse_lu_refine,
-        mixed_precision_sparse_lu_solve, multicolor_order, orghr, ormqr_vbatched, pcg_solve,
-        potrf_vbatched, potrf_vbatched_device_status, potrs_vbatched, qr_append_row,
-        qr_delete_col, qr_delete_row, qr_insert_col, qr_pivoted_solve, qr_pivoted_solve_mat,
-        qr_solve_vbatched, qrupdate_rank1, rcm_order, rcm_order_csr, rsvd_csr, rsvd_csr_pair,
-        rsvd_dense, rsvd_operator, shift_invert_nonsym_eig, shift_invert_nonsym_eig_with_operator,
-        shift_invert_sym_eig, shift_invert_sym_eig_with_operator, syevd_strided_batched, sygvd,
-        syrk_view, sytrf, sytrf_solve, sytrf_solve_mat, sytrs, sytrs_vec, trsm_vbatched,
-        trsm_view, vbsr_spmv, vbsr_spmv_op, zaxpby, zaxpy, zbicgstab_solve, zcocg_solve, zconj,
-        zcsr_spmm, zcsr_spmv, zcsr_spmv_op, zcsr_sptrsv, zcsym_solve, zdotc, zdotu, zdscal,
-        zgemm, zgemv, zgeqrf, zgesvd, zgetrf, zgetrs, zgetrs_vec, zgmres_solve, zheevd, zhegvd,
-        zherk, ziamax, zlu_solve, zlu_solve_mat, zminres_solve, znrm2, zormqr, zpcg_solve, zpotrf,
-        zpotrs, zpotrs_vec, zqr_solve, zqr_solve_mat, zscal, zsyrk, ztrsm, ztrsv, zunmqr,
+        cgnr_solve, cholupdate, cholupdate_rank_k, csr_bandwidth_and_profile, csr_geam_i64,
+        csr_permute, csr_permute_symmetric, csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64,
+        csr_sptrsv_i64, csr_transpose_i64, equilibrate_csr, estimate_spectral_radius, expm, expmv,
+        expmv_symmetric, fcg_solve, fgmres_solve, gees, geev, gehrd, gelsd, gelsd_mat,
+        gemm_vbatched, gemm_view, geqp3, geqrf_vbatched, gesvd_strided_batched, getrf_vbatched,
+        getrf_vbatched_device_status, getrs_vbatched, gmres_solve, gpu_graph_coloring, idrs_solve,
+        lanczos_eig, lanczos_eig_b_inner, lobpcg_solve, lobpcg_solve_generalized, lsmr_solve,
+        lsqr_solve, mc64_matching, mc64_matching_csr, minres_solve,
+        mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
+        mixed_precision_sparse_ldlt_refine, mixed_precision_sparse_ldlt_solve,
+        mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, multicolor_order, orghr,
+        ormqr_vbatched, pcg_solve, polar, potrf_vbatched, potrf_vbatched_device_status,
+        potrs_vbatched, qr_append_row, qr_delete_col, qr_delete_row, qr_insert_col,
+        qr_pivoted_solve, qr_pivoted_solve_mat, qr_solve_vbatched, qrupdate_rank1, rcm_order,
+        rcm_order_csr, rsvd_csr, rsvd_csr_pair, rsvd_dense, rsvd_operator,
+        shift_invert_nonsym_eig, shift_invert_nonsym_eig_with_operator, shift_invert_sym_eig,
+        shift_invert_sym_eig_with_operator, sqrtm, syevd_strided_batched, sygvd, syrk_view, sytrf,
+        sytrf_solve, sytrf_solve_mat, sytrs, sytrs_vec, trsm_vbatched, trsm_view, vbsr_spmv,
+        vbsr_spmv_op, zaxpby, zaxpy, zbicgstab_solve, zcocg_solve, zconj, zcsr_spmm, zcsr_spmv,
+        zcsr_spmv_op, zcsr_sptrsv, zcsym_solve, zdotc, zdotu, zdscal, zexpm, zexpmv, zgemm, zgemv,
+        zgeqrf, zgesvd, zgetrf, zgetrs, zgetrs_vec, zgmres_solve, zheevd, zhegvd, zherk, ziamax,
+        zlu_solve, zlu_solve_mat, zminres_solve, znrm2, zormqr, zpcg_solve, zpotrf, zpotrs,
+        zpotrs_vec, zqr_solve, zqr_solve_mat, zscal, zsqrtm, zsyrk, ztrsm, ztrsv, zunmqr,
     };
 }
 

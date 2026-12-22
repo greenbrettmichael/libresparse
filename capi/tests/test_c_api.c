@@ -708,6 +708,218 @@ static void test_iterative_and_callbacks_f64(const ls_context_t* ctx) {
     ls_vec_destroy(x);
 }
 
+static void test_tier13_interop_f32(const ls_context_t* ctx) {
+    /* Zero-copy GPU buffer export view (works on CUDA and WGPU) */
+    const float v_host[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    ls_vec_t* v = NULL;
+    ls_gpu_buf_view_t* view = NULL;
+    ls_gpu_buffer_desc_t desc;
+    ls_gpu_buffer_desc_t desc2;
+    CHECK_OK(ls_vec_from_f32(ctx, v_host, 4, &v));
+    CHECK_OK(ls_vec_export_gpu_buf(ctx, v, &view, &desc));
+    CHECK_OK(ls_gpu_buf_view_desc(view, &desc2));
+    CHECK_TRUE(desc.size_bytes == 4 * sizeof(float));
+    CHECK_TRUE(desc.handle == desc2.handle);
+    CHECK_TRUE(desc.handle != 0);
+    ls_gpu_buf_view_destroy(view);
+    ls_vec_destroy(v);
+}
+
+static void test_tiers_7_to_13_f64(const ls_context_t* ctx) {
+    /* 1. Tier 8/11: AMG + FCG on 4x4 SPD tridiagonal & Dense LDL^T */
+    const int32_t rp32[5] = {0, 2, 5, 8, 10};
+    const int32_t ci32[10] = {0, 1, 0, 1, 2, 1, 2, 3, 2, 3};
+    const double vals[10] = {4.0, -1.0, -1.0, 4.0, -1.0, -1.0, 4.0, -1.0, -1.0, 4.0};
+    const double b_host[4] = {3.0, 2.0, 2.0, 3.0};
+    const double zeros[4] = {0.0, 0.0, 0.0, 0.0};
+    double x_host[4] = {0.0, 0.0, 0.0, 0.0};
+
+    ls_csr_t* a32 = NULL;
+    ls_vec_t* b = NULL;
+    ls_vec_t* x = NULL;
+    ls_precond_t* amg = NULL;
+    ls_solve_report_t rep;
+    CHECK_OK(ls_csr_from_host_f64(ctx, 4, 4, rp32, ci32, vals, 10, &a32));
+    CHECK_OK(ls_vec_from_f64(ctx, b_host, 4, &b));
+    CHECK_OK(ls_vec_from_f64(ctx, zeros, 4, &x));
+
+    ls_amg_config_t amg_cfg = ls_amg_config_default();
+    CHECK_OK(ls_precond_amg(ctx, a32, &amg_cfg, &amg));
+    ls_fcg_config_t fcg_cfg = ls_fcg_config_default();
+    CHECK_OK(ls_fcg_solve(ctx, a32, amg, b, x, &fcg_cfg, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-7);
+    CHECK_NEAR(x_host[3], 1.0, 1e-7);
+    ls_precond_destroy(amg);
+
+    /* Dense LDL^T on symmetric indefinite 2x2: [1, 2; 2, 1] (eigs 3, -1) */
+    const double sym_indef[4] = {1.0, 2.0, 2.0, 1.0};
+    const double bi_host[2] = {5.0, 4.0};
+    ls_dense_t* a_indef = NULL;
+    ls_dense_ldlt_t* dldlt = NULL;
+    ls_vec_t* bi = NULL;
+    ls_vec_t* xi = NULL;
+    ls_inertia_t iner;
+    double xi_host[2] = {0.0, 0.0};
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, sym_indef, &a_indef));
+    CHECK_OK(ls_dense_ldlt_factor(ctx, LS_LOWER, a_indef, &dldlt));
+    CHECK_OK(ls_dense_ldlt_inertia(dldlt, &iner));
+    CHECK_TRUE(iner.positive == 1 && iner.negative == 1 && iner.zero == 0);
+    CHECK_OK(ls_vec_from_f64(ctx, bi_host, 2, &bi));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 2, &xi));
+    CHECK_OK(ls_dense_ldlt_solve(ctx, dldlt, bi, xi));
+    CHECK_OK(ls_vec_to_f64(ctx, xi, xi_host, 2));
+    CHECK_NEAR(xi_host[0], 1.0, 1e-10);
+    CHECK_NEAR(xi_host[1], 2.0, 1e-10);
+    ls_dense_ldlt_destroy(dldlt);
+    ls_dense_destroy(a_indef);
+    ls_vec_destroy(bi);
+    ls_vec_destroy(xi);
+
+    /* 2. Tier 12: Complex Dense LU + Complex Sparse Cholesky + ZPCG */
+    const double c_re[4] = {4.0, 0.0, 0.0, 4.0};
+    const double c_im[4] = {0.0, 1.0, -1.0, 0.0};
+    const double cb_re[2] = {4.0, 4.0};
+    const double cb_im[2] = {-1.0, 1.0};
+    ls_complex_dense_t* cd = NULL;
+    ls_complex_vec_t* cb = NULL;
+    ls_complex_vec_t* cx = NULL;
+    double cx_re[2] = {0.0, 0.0}, cx_im[2] = {0.0, 0.0};
+    CHECK_OK(ls_complex_dense_create_f64(ctx, 2, 2, c_re, c_im, &cd));
+    CHECK_OK(ls_complex_vec_create_f64(ctx, cb_re, cb_im, 2, &cb));
+    CHECK_OK(ls_zlu_solve(ctx, cd, cb, &cx));
+    CHECK_OK(ls_complex_vec_download_f64(ctx, cx, cx_re, cx_im, 2));
+    CHECK_NEAR(cx_re[0], 1.0, 1e-10);
+    CHECK_NEAR(cx_im[0], 0.0, 1e-10);
+    CHECK_NEAR(cx_re[1], 1.0, 1e-10);
+    CHECK_NEAR(cx_im[1], 0.0, 1e-10);
+    ls_complex_dense_destroy(cd);
+    ls_complex_vec_destroy(cx);
+
+    const int32_t crp[3] = {0, 2, 4};
+    const int32_t cci[4] = {0, 1, 0, 1};
+    const double cval_re[4] = {4.0, 0.0, 0.0, 4.0};
+    const double cval_im[4] = {0.0, -1.0, 1.0, 0.0};
+    ls_complex_csr_t* ccsr = NULL;
+    ls_complex_sparse_cholesky_t* cchol = NULL;
+    ls_complex_vec_t* csol = NULL;
+    CHECK_OK(ls_complex_csr_create_f64(ctx, 2, 2, crp, cci, cval_re, cval_im, &ccsr));
+    CHECK_OK(ls_complex_vec_zeros(ctx, LS_DTYPE_F64, 2, &csol));
+    CHECK_OK(ls_complex_sparse_cholesky_analyze_csr(ctx, ccsr, LS_ORDERING_NATURAL, &cchol));
+    CHECK_OK(ls_complex_sparse_cholesky_factorize(ctx, cchol, ccsr));
+    CHECK_OK(ls_complex_sparse_cholesky_solve(ctx, cchol, cb, csol));
+    CHECK_OK(ls_complex_vec_download_f64(ctx, csol, cx_re, cx_im, 2));
+    CHECK_NEAR(cx_re[0], 1.0, 1e-10);
+    CHECK_NEAR(cx_re[1], 1.0, 1e-10);
+    ls_complex_sparse_cholesky_destroy(cchol);
+    ls_complex_csr_destroy(ccsr);
+    ls_complex_vec_destroy(cb);
+    ls_complex_vec_destroy(csol);
+
+    /* 3. Tier 13 Pillar 1: expm, sqrtm, polar, expmv */
+    const double diag_spd[4] = {4.0, 0.0, 0.0, 9.0};
+    ls_dense_t* dmat = NULL;
+    ls_dense_t* dexp = NULL;
+    ls_dense_t* dsqrt = NULL;
+    ls_dense_t* dinvsqrt = NULL;
+    ls_dense_t* pu = NULL;
+    ls_dense_t* ph = NULL;
+    double out4[4] = {0.0, 0.0, 0.0, 0.0};
+    size_t iters = 0;
+    double resid = 0.0, orth_err = 0.0, recon_err = 0.0;
+    int conv = 0;
+
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, 2, 2, diag_spd, &dmat));
+    CHECK_OK(ls_expm(ctx, dmat, &dexp));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, dexp, out4, 4));
+    CHECK_NEAR(out4[0], exp(4.0), 1e-9);
+    CHECK_NEAR(out4[3], exp(9.0), 1e-6);
+
+    ls_sqrtm_config_t scfg = ls_sqrtm_config_default();
+    CHECK_OK(ls_sqrtm(ctx, dmat, &scfg, &dsqrt, &dinvsqrt, &iters, &resid, &conv));
+    CHECK_TRUE(conv != 0);
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, dsqrt, out4, 4));
+    CHECK_NEAR(out4[0], 2.0, 1e-9);
+    CHECK_NEAR(out4[3], 3.0, 1e-9);
+
+    ls_polar_config_t pcfg = ls_polar_config_default();
+    CHECK_OK(ls_polar(ctx, dmat, &pcfg, &pu, &ph, &iters, &orth_err, &recon_err, &conv));
+    CHECK_TRUE(conv != 0);
+    CHECK_TRUE(orth_err < 1e-10);
+    CHECK_TRUE(recon_err < 1e-10);
+
+    ls_dense_destroy(dmat);
+    ls_dense_destroy(dexp);
+    ls_dense_destroy(dsqrt);
+    ls_dense_destroy(dinvsqrt);
+    ls_dense_destroy(pu);
+    ls_dense_destroy(ph);
+
+    ls_vec_t* w_exp = NULL;
+    ls_expmv_report_t erep;
+    ls_expmv_config_t ecfg = ls_expmv_config_default();
+    CHECK_OK(ls_expmv_symmetric_csr(ctx, a32, -0.1, b, &ecfg, &w_exp, &erep));
+    CHECK_TRUE(erep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, w_exp, x_host, 4));
+    CHECK_TRUE(x_host[0] > 0.0 && x_host[0] < 3.0);
+    ls_vec_destroy(w_exp);
+
+    /* 4. Tier 13 Pillar 2: CsrMatrix64 (SpMV, SpGEMM, SpTRSV, SparseCholesky64) */
+    const int64_t rp64[5] = {0, 2, 5, 8, 10};
+    const int64_t ci64[10] = {0, 1, 0, 1, 2, 1, 2, 3, 2, 3};
+    ls_csr64_t* a64 = NULL;
+    ls_csr64_t* sq64 = NULL;
+    ls_sparse_cholesky64_t* chol64 = NULL;
+    CHECK_OK(ls_csr64_create_f64(ctx, 4, 4, 10, rp64, ci64, vals, &a64));
+    CHECK_TRUE(ls_csr64_nrows(a64) == 4 && ls_csr64_ncols(a64) == 4 && ls_csr64_nnz(a64) == 10);
+
+    CHECK_OK(ls_vec_write_f64(ctx, x, zeros, 4));
+    CHECK_OK(ls_csr64_spmv(ctx, LS_NO_TRANS, 1.0, a64, b, 0.0, x));
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 10.0, 1e-10); /* 4*3 - 1*2 = 10 */
+
+    CHECK_OK(ls_csr64_spgemm(ctx, a64, a64, &sq64));
+    CHECK_TRUE(ls_csr64_nnz(sq64) > 10);
+    ls_csr64_destroy(sq64);
+
+    /* Lower triangular 64-bit SpTRSV */
+    const int64_t lrp64[5] = {0, 1, 3, 5, 7};
+    const int64_t lci64[7] = {0, 0, 1, 1, 2, 2, 3};
+    const double lvals[7] = {2.0, -1.0, 2.0, -1.0, 2.0, -1.0, 2.0};
+    ls_csr64_t* l64 = NULL;
+    ls_tri_analysis64_t* lan64 = NULL;
+    CHECK_OK(ls_csr64_create_f64(ctx, 4, 4, 7, lrp64, lci64, lvals, &l64));
+    CHECK_OK(ls_tri_analysis64_create(ctx, l64, LS_LOWER, &lan64));
+    CHECK_OK(ls_csr64_sptrsv(ctx, l64, lan64, LS_NON_UNIT, b, x));
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.5, 1e-10);
+    ls_tri_analysis64_destroy(lan64);
+    ls_csr64_destroy(l64);
+
+    /* SparseCholesky64 solve A64 * x = b -> x = [1, 1, 1, 1] */
+    CHECK_OK(ls_sparse_cholesky64_analyze(ctx, a64, LS_ORDERING_AMD, &chol64));
+    CHECK_OK(ls_sparse_cholesky64_factorize(ctx, chol64, a64));
+    CHECK_OK(ls_sparse_cholesky64_solve(ctx, chol64, b, x));
+    CHECK_OK(ls_vec_to_f64(ctx, x, x_host, 4));
+    CHECK_NEAR(x_host[0], 1.0, 1e-10);
+    CHECK_NEAR(x_host[3], 1.0, 1e-10);
+    ls_sparse_cholesky64_destroy(chol64);
+
+    /* 5. Tier 13 Pillar 3: Zero-copy GPU buffer export on CsrMatrix64 */
+    ls_gpu_buf_view_t* v64 = NULL;
+    ls_gpu_buffer_desc_t d64;
+    CHECK_OK(ls_csr64_export_values_gpu_buf(ctx, a64, &v64, &d64));
+    CHECK_TRUE(d64.size_bytes == 10 * sizeof(double));
+    CHECK_TRUE(d64.handle != 0);
+    ls_gpu_buf_view_destroy(v64);
+
+    ls_csr64_destroy(a64);
+    ls_csr_destroy(a32);
+    ls_vec_destroy(b);
+    ls_vec_destroy(x);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -717,12 +929,14 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
 
     test_errors_and_diagnostics(ctx);
     test_blas_and_containers_f32(ctx);
+    test_tier13_interop_f32(ctx);
 
     if (ls_context_supports_f64(ctx)) {
         test_dense_blas_and_solvers_f64(ctx);
         test_batched_solvers_f64(ctx);
         test_sparse_direct_and_refinement_f64(ctx);
         test_iterative_and_callbacks_f64(ctx);
+        test_tiers_7_to_13_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));

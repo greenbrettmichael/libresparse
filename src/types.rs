@@ -1123,18 +1123,40 @@ pub fn csr_cast_values<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeEl
     )
 }
 
-/// 0-based Compressed Sparse Row (CSR) sparse matrix with **64-bit (`i64`) indices** stored on the
-/// GPU (`cuSPARSE` / `cuDSS` `INT64` equivalent).
-///
-/// The device buffers store raw little-endian `i64` index arrays (`row_ptr` of length `nrows + 1`,
-/// `col_ind` of length `nnz`), enabling matrices whose `nnz` or dimensions exceed `i32::MAX` on
-/// 64-bit GPU backends (CUDA / Vulkan) while remaining 100% portable on WebGPU/WGSL via
-/// split-`u32` buffer views.
+fn hash_csr_pattern_i64(nrows: usize, ncols: usize, row_ptr: &[i64], col_ind: &[i64]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, nrows as u64);
+    mix(&mut h, ncols as u64);
+    mix(&mut h, col_ind.len() as u64);
+    for &rp in row_ptr {
+        mix(&mut h, rp as u64);
+    }
+    for &ci in col_ind {
+        mix(&mut h, ci as u64);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let id = h & !DEVICE_PATTERN_BIT;
+    if id == 0 { 1 } else { id }
+}
+
+/// 64-bit-index CSR matrix on GPU (`row_ptr` of length `nrows + 1`, `col_ind` of length `nnz`),
+/// enabling matrices whose `nnz` or dimensions exceed `i32::MAX` on 64-bit GPU backends
+/// (CUDA / Vulkan) while remaining 100% portable on WebGPU/WGSL via split-`u32` buffer views.
 #[derive(Debug)]
 pub struct CsrMatrix64<R: Runtime, F: Float + CubeElement> {
     nrows: usize,
     ncols: usize,
     nnz: usize,
+    is_sorted: bool,
+    pattern_id: u64,
     row_ptr: Handle,
     col_ind: Handle,
     values: Handle,
@@ -1178,21 +1200,28 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
                 row_ptr[nrows]
             )));
         }
+        let mut is_sorted = true;
+        let ncols_i64 = ncols as i64;
         for i in 0..nrows {
-            if row_ptr[i + 1] < row_ptr[i] {
+            let start = row_ptr[i];
+            let end = row_ptr[i + 1];
+            if end < start {
                 return Err(LibreSparseError::InvalidCsr(format!(
-                    "row_ptr is not monotonic at row {i}: {} > {}",
-                    row_ptr[i],
-                    row_ptr[i + 1]
+                    "row_ptr is not monotonic at row {i}: {start} > {end}"
                 )));
             }
-        }
-        let ncols_i64 = ncols as i64;
-        for (idx, &col) in col_ind.iter().enumerate() {
-            if col < 0 || col >= ncols_i64 {
-                return Err(LibreSparseError::InvalidCsr(format!(
-                    "col_ind[{idx}] = {col} out of bounds [0, {ncols})"
-                )));
+            let mut prev_col = -1i64;
+            for (offset, &col) in col_ind[(start as usize)..(end as usize)].iter().enumerate() {
+                let k = (start as usize) + offset;
+                if col < 0 || col >= ncols_i64 {
+                    return Err(LibreSparseError::InvalidCsr(format!(
+                        "col_ind[{k}] = {col} out of bounds [0, {ncols})"
+                    )));
+                }
+                if col <= prev_col {
+                    is_sorted = false;
+                }
+                prev_col = col;
             }
         }
 
@@ -1212,11 +1241,38 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
             nrows,
             ncols,
             nnz,
+            is_sorted,
+            pattern_id: hash_csr_pattern_i64(nrows, ncols, row_ptr, col_ind),
             row_ptr: row_ptr_handle,
             col_ind: col_ind_handle,
             values: values_handle,
             _marker: PhantomData,
         })
+    }
+
+    /// Construct a `CsrMatrix64` directly from device handles (internal / GPU-interop helper).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn from_raw_parts(
+        nrows: usize,
+        ncols: usize,
+        nnz: usize,
+        is_sorted: bool,
+        pattern_id: u64,
+        row_ptr: Handle,
+        col_ind: Handle,
+        values: Handle,
+    ) -> Self {
+        Self {
+            nrows,
+            ncols,
+            nnz,
+            is_sorted,
+            pattern_id,
+            row_ptr,
+            col_ind,
+            values,
+            _marker: PhantomData,
+        }
     }
 
     /// Promote a 32-bit [`CsrMatrix`] to a 64-bit [`CsrMatrix64`].
@@ -1225,6 +1281,157 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
         let rp64: Vec<i64> = rp32.into_iter().map(i64::from).collect();
         let ci64: Vec<i64> = ci32.into_iter().map(i64::from).collect();
         Self::from_host(client, a.nrows(), a.ncols(), &rp64, &ci64, &vals)
+    }
+
+    /// Checked downcast from [`CsrMatrix64`] to a 32-bit [`CsrMatrix`], returning
+    /// [`LibreSparseError::InvalidCsr`] if `nrows`, `ncols`, or `nnz` exceed `i32::MAX`.
+    pub fn to_csr32(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
+        let max_i32 = i32::MAX as usize;
+        if self.nrows > max_i32 || self.ncols > max_i32 || self.nnz > max_i32 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "CsrMatrix64 ({}x{}, nnz={}) exceeds 32-bit CSR index limit ({max_i32})",
+                self.nrows, self.ncols, self.nnz
+            )));
+        }
+        let (rp64, ci64, vals) = self.to_host(client)?;
+        let rp32: Vec<i32> = rp64.into_iter().map(|v| v as i32).collect();
+        let ci32: Vec<i32> = ci64.into_iter().map(|v| v as i32).collect();
+        CsrMatrix::from_host(client, self.nrows, self.ncols, &rp32, &ci32, &vals)
+    }
+
+    /// Assemble a sorted, duplicate-summed [`CsrMatrix64`] from 64-bit COO triplets.
+    pub fn from_coo_i64(
+        client: &ComputeClient<R>,
+        nrows: usize,
+        ncols: usize,
+        rows: &[i64],
+        cols: &[i64],
+        values: &[F],
+    ) -> Result<Self>
+    where
+        F: num_traits::Float,
+    {
+        if rows.len() != cols.len() || rows.len() != values.len() {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "COO arrays must have equal length: rows={}, cols={}, values={}",
+                rows.len(),
+                cols.len(),
+                values.len()
+            )));
+        }
+        let nrows_i64 = nrows as i64;
+        let ncols_i64 = ncols as i64;
+        let mut entries: Vec<(i64, i64, F)> = Vec::with_capacity(rows.len());
+        for idx in 0..rows.len() {
+            let r = rows[idx];
+            let c = cols[idx];
+            if r < 0 || r >= nrows_i64 || c < 0 || c >= ncols_i64 {
+                return Err(LibreSparseError::InvalidCsr(format!(
+                    "COO entry {idx} ({r}, {c}) out of bounds for {nrows}x{ncols}"
+                )));
+            }
+            entries.push((r, c, values[idx]));
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut row_ptr = vec![0i64; nrows + 1];
+        let mut col_ind: Vec<i64> = Vec::with_capacity(entries.len());
+        let mut out_vals: Vec<F> = Vec::with_capacity(entries.len());
+
+        let mut i = 0usize;
+        while i < entries.len() {
+            let r = entries[i].0 as usize;
+            let c = entries[i].1;
+            let mut sum = entries[i].2;
+            i += 1;
+            while i < entries.len() && entries[i].0 as usize == r && entries[i].1 == c {
+                sum += entries[i].2;
+                i += 1;
+            }
+            row_ptr[r + 1] += 1;
+            col_ind.push(c);
+            out_vals.push(sum);
+        }
+        for r in 0..nrows {
+            row_ptr[r + 1] += row_ptr[r];
+        }
+        Self::from_host(client, nrows, ncols, &row_ptr, &col_ind, &out_vals)
+    }
+
+    /// Expand a host 64-bit triangular-only CSR matrix (`Uplo::Lower` or `Uplo::Upper`) into a
+    /// full symmetric sorted [`CsrMatrix64`].
+    pub fn from_symmetric_triangle_i64(
+        client: &ComputeClient<R>,
+        n: usize,
+        uplo: Uplo,
+        row_ptr: &[i64],
+        col_ind: &[i64],
+        values: &[F],
+    ) -> Result<Self>
+    where
+        F: num_traits::Float,
+    {
+        if row_ptr.len() != n + 1 {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "row_ptr length {} != n + 1 ({})",
+                row_ptr.len(),
+                n + 1
+            )));
+        }
+        if col_ind.len() != values.len() {
+            return Err(LibreSparseError::InvalidCsr(format!(
+                "col_ind length {} != values length {}",
+                col_ind.len(),
+                values.len()
+            )));
+        }
+        let mut rows = Vec::with_capacity(values.len() * 2);
+        let mut cols = Vec::with_capacity(values.len() * 2);
+        let mut vals = Vec::with_capacity(values.len() * 2);
+        for i in 0..n {
+            let start = row_ptr[i] as usize;
+            let end = row_ptr[i + 1] as usize;
+            for k in start..end {
+                let j = col_ind[k] as usize;
+                if j >= n {
+                    return Err(LibreSparseError::InvalidCsr(format!(
+                        "col_ind[{k}] = {j} out of bounds [0, {n})"
+                    )));
+                }
+                let in_tri = match uplo {
+                    Uplo::Lower => j <= i,
+                    Uplo::Upper => j >= i,
+                };
+                if !in_tri {
+                    continue;
+                }
+                rows.push(i as i64);
+                cols.push(j as i64);
+                vals.push(values[k]);
+                if i != j {
+                    rows.push(j as i64);
+                    cols.push(i as i64);
+                    vals.push(values[k]);
+                }
+            }
+        }
+        Self::from_coo_i64(client, n, n, &rows, &cols, &vals)
+    }
+
+    /// Replace only the nonzero numerical values while preserving the sparsity pattern and
+    /// `pattern_id` (enabling zero-reanalysis refactorization).
+    pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
+        if values.len() != self.nnz {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "CsrMatrix64::update_values",
+                expected: self.nnz,
+                actual: values.len(),
+            });
+        }
+        if self.nnz > 0 {
+            self.values = client.create_from_slice(F::as_bytes(values));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1243,6 +1450,33 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     }
 
     #[inline]
+    pub fn is_sorted(&self) -> bool {
+        self.is_sorted
+    }
+
+    #[inline]
+    pub fn pattern_id(&self) -> u64 {
+        self.pattern_id
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn row_ptr_handle(&self) -> &Handle {
+        &self.row_ptr
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn col_ind_handle(&self) -> &Handle {
+        &self.col_ind
+    }
+
+    #[inline]
+    pub(crate) fn values_handle(&self) -> &Handle {
+        &self.values
+    }
+
+    #[inline]
     pub(crate) fn row_ptr_u32_arg(&self) -> ArrayArg<R> {
         unsafe { ArrayArg::from_raw_parts(self.row_ptr.clone(), (self.nrows + 1) * 2) }
     }
@@ -1257,27 +1491,32 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
         unsafe { ArrayArg::from_raw_parts(self.values.clone(), self.nnz.max(1)) }
     }
 
-    /// Download `(row_ptr, col_ind, values)` back to the host.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i64>, Vec<i64>, Vec<F>)> {
+    /// Download only `(row_ptr, col_ind)` back to the host.
+    pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i64>, Vec<i64>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
         let row_ptr = i64::from_bytes(&rp_bytes)[..self.nrows + 1].to_vec();
-
         if self.nnz == 0 {
-            return Ok((row_ptr, Vec::new(), Vec::new()));
+            return Ok((row_ptr, Vec::new()));
         }
-
         let ci_bytes = client
             .read_one(self.col_ind.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
         let col_ind = i64::from_bytes(&ci_bytes)[..self.nnz].to_vec();
+        Ok((row_ptr, col_ind))
+    }
 
+    /// Download `(row_ptr, col_ind, values)` back to the host.
+    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i64>, Vec<i64>, Vec<F>)> {
+        let (row_ptr, col_ind) = self.pattern_to_host(client)?;
+        if self.nnz == 0 {
+            return Ok((row_ptr, col_ind, Vec::new()));
+        }
         let val_bytes = client
             .read_one(self.values.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
         let values = F::from_bytes(&val_bytes)[..self.nnz].to_vec();
-
         Ok((row_ptr, col_ind, values))
     }
 }
