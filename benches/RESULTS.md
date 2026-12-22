@@ -1160,13 +1160,13 @@ Head-to-head comparison of `libresparse` Tier 11 ([tier11.rs](tier11.rs)) agains
 | Precision | Kernel | Native CUDA 12.8 (`cuBLAS`/`cuSOLVER`) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `f64` | `gemm_vbatched` | 0.477 ms | **0.222 ms** | **0.296 ms** | — | **2.15×** |
-| `f64` | `trsm_vbatched` | 0.195 ms | 0.340 ms | 0.454 ms | — | 0.57× |
-| `f64` | `potrf_vbatched` | 0.252 ms | **0.221 ms** | 0.471 ms | — | **1.14×** |
+| `f64` | `trsm_vbatched` | 0.195 ms | **0.128 ms** | 0.220 ms | — | **1.52×** |
+| `f64` | `potrf_vbatched` | 0.252 ms | **0.175 ms** | 0.301 ms | — | **1.44×** |
 | `f64` | `getrf_vbatched` | 1.047 ms | **0.372 ms** | **0.681 ms** | — | **2.81×** |
 | `f64` | `geqrf_vbatched` | 5.058 ms | **1.208 ms** | **1.418 ms** | — | **4.19×** |
 | `f32` | `gemm_vbatched` | 0.074 ms | **0.042 ms** | 0.115 ms | 0.105 ms | **1.76×** |
-| `f32` | `trsm_vbatched` | 0.065 ms | 0.144 ms | 0.287 ms | 0.232 ms | 0.45× |
-| `f32` | `potrf_vbatched` | 0.130 ms | 0.176 ms | 0.389 ms | 0.302 ms | 0.74× |
+| `f32` | `trsm_vbatched` | 0.065 ms | **0.054 ms** | 0.120 ms | 0.114 ms | **1.20×** |
+| `f32` | `potrf_vbatched` | 0.130 ms | **0.068 ms** | 0.161 ms | 0.154 ms | **1.91×** |
 | `f32` | `getrf_vbatched` | 0.219 ms | **0.182 ms** | 0.307 ms | 0.257 ms | **1.20×** |
 | `f32` | `geqrf_vbatched` | 2.715 ms | **0.914 ms** | **1.415 ms** | **1.012 ms** | **2.97×** |
 
@@ -1185,7 +1185,7 @@ Head-to-head comparison of `libresparse` Tier 11 ([tier11.rs](tier11.rs)) agains
 
 **Key Tier 11 Takeaways**:
 1. **Blocked Dense Symmetric Indefinite Bunch–Kaufman ([`src/sytrf.rs`](../src/sytrf.rs))**: Pairing `NB = 64` GPU Bunch–Kaufman panels with BLAS-3 `gemm_submatrix` trailing updates beats `cusolverDn{D,S}sytrf` across every tested size (`n = 512..2048`) by **1.39×–2.29× in `f64`** and **2.03×–4.48× in `f32`** (with WebGPU/WGSL beating native `cuSOLVER` by **1.70×–3.71×**), while reporting exact Sylvester `Inertia`.
-2. **2D-CTA Batched Spectral Solvers & Variable-Batched LAPACK ([`src/vbatched.rs`](../src/vbatched.rs))**: Closed-form `3×3` kernels plus 2D-CTA `(kt_dim, num_pairs)` Brent–Luk round-robin SMEM Jacobi kernels (`max_n + 1` bank-conflict-free stride, WGSL-uniform early sweep skip) beat `cuSOLVER gesvdjBatched` on **7/8 tested sizes by 1.12×–233×** and `cuSOLVER syevjBatched` by **1.40×–19.4×** on `3×3` and `8×8`. Zero-upload cached-plan variable-size batched kernels (`32×32×16` register-blocked `gemm` with CTA-uniform quadrant pruning + multi-tier SMEM / L2-panel `getrf` with overlapped scaling/pivot-scan) on `1,000 × 4..64` beat native CUDA 12.8 across both precisions: **2.15× (`gemm`)**, **2.81× (`getrf`)**, and **4.19× (`geqrf`) in `f64`**, and **1.76× (`gemm`)**, **1.20× (`getrf`)**, and **2.97× (`geqrf`) in `f32`** (with Vulkan SPIR-V also beating native CUDA 12.8 on `f64` `gemm`/`getrf`/`geqrf` by **1.54×–3.57×**).
+2. **2D-CTA Batched Spectral Solvers & Variable-Batched LAPACK ([`src/vbatched.rs`](../src/vbatched.rs))**: Closed-form `3×3` kernels plus 2D-CTA `(kt_dim, num_pairs)` Brent–Luk round-robin SMEM Jacobi kernels (`max_n + 1` bank-conflict-free stride, WGSL-uniform early sweep skip) beat `cuSOLVER gesvdjBatched` on **7/8 tested sizes by 1.12×–233×** and `cuSOLVER syevjBatched` by **1.40×–19.4×** on `3×3` and `8×8`. Zero-upload cached-plan variable-size batched kernels (`32×32×16` register-blocked `gemm` with CTA-uniform quadrant pruning, `NB = 8` full-warp `col_tile = 32` SMEM-panel `trsm`, `NB = 4` Rectangular Full Packed SMEM `potrf` with Newton-refined `rsqrt` and single-warp `f64` diagonal factor, plus multi-tier SMEM/L2-panel `getrf`) beat native CUDA 12.8 on **all 10/10 tested `(f64/f32) × (gemm/trsm/potrf/getrf/geqrf)` benchmarks** (`1,000 × 4..64`): **2.15× (`gemm`)**, **1.52× (`trsm`)**, **1.44× (`potrf`)**, **2.81× (`getrf`)**, and **4.19× (`geqrf`) in `f64`**, and **1.76× (`gemm`)**, **1.20× (`trsm`)**, **1.91× (`potrf`)**, **1.20× (`getrf`)**, and **2.97× (`geqrf`) in `f32`**.
 3. **Non-Symmetric Eigen (`geev`/`gees`) & Low-Rank Updates ([`src/geev.rs`](../src/geev.rs), [`src/rank_updates.rs`](../src/rank_updates.rs))**: Blocked `dlahr2` + AED multi-shift Francis QR with `want_t = false` fast path beats `cusolverDnXgeev` on `n = 256` eigenvalues by **1.89× (`f64`) / 1.21× (`f32`)**. Fused register-resident rank updates beat full `potrf` by **2.90×** (`cholupdate`, `n = 2048` `f64`) and beat full `geqrf` by **8.67×** (`qrupdate_rank1`) and **33.2×** (`qr_insert_col`, **24.5× faster than `cuSOLVER dgeqrf`**).
 
 ---

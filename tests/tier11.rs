@@ -20,9 +20,9 @@ use libresparse::{
     Inertia, SchurJob, Side, SvdJob, Transpose, UpdateSign, Uplo, VariableBatchedMatrix,
     cholupdate, cholupdate_rank_k, gees, geev, gehrd, gemm_vbatched, geqrf, geqrf_vbatched,
     gesvd_strided_batched, getrf_vbatched, getrs_vbatched, orghr, ormqr, ormqr_vbatched,
-    potrf_uplo, potrf_vbatched, potrs_vbatched, qr_append_row, qr_delete_col, qr_delete_row,
-    qr_insert_col, qr_solve_vbatched, qrupdate_rank1, syevd_strided_batched, sytrf, sytrf_solve,
-    sytrf_solve_mat, sytrs, sytrs_vec, trsm_vbatched,
+    potrf_uplo, potrf_vbatched, potrf_vbatched_device_status, potrs_vbatched, qr_append_row,
+    qr_delete_col, qr_delete_row, qr_insert_col, qr_solve_vbatched, qrupdate_rank1,
+    syevd_strided_batched, sytrf, sytrf_solve, sytrf_solve_mat, sytrs, sytrs_vec, trsm_vbatched,
 };
 
 trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -972,67 +972,144 @@ fn check_vbatched<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         }
     }
 
-    // 2. trsm_vbatched across Left/Right x Lower/Upper x NoTrans/Trans x Unit/NonUnit
-    let trsm_sizes: &[(usize, usize)] = &[(4, 3), (9, 7), (18, 12), (36, 20)];
-    let trsm_modes = [
-        (Side::Left, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit),
-        (Side::Left, Uplo::Lower, Transpose::Trans, Diag::Unit),
-        (Side::Left, Uplo::Upper, Transpose::NoTrans, Diag::NonUnit),
-        (Side::Left, Uplo::Upper, Transpose::Trans, Diag::NonUnit),
-        (Side::Right, Uplo::Lower, Transpose::NoTrans, Diag::NonUnit),
-        (Side::Right, Uplo::Upper, Transpose::Trans, Diag::Unit),
+    // 2. trsm_vbatched across ALL 16 Side x Uplo x Transpose x Diag modes, spanning Smem16,
+    //    Panel32, Panel64 (including multi-col-tile n > 32), and General (m > 64), plus
+    //    alpha = 1.0, alpha != 1.0, and alpha == 0.0.
+    let trsm_sizes: &[(usize, usize)] = &[
+        (4, 3),
+        (9, 7),
+        (16, 35),
+        (17, 12),
+        (33, 40),
+        (54, 36),
+        (64, 18),
+        (72, 20),
     ];
-    for &(side, uplo, trans, diag) in &trsm_modes {
-        let mut a_blocks_f = Vec::new();
-        let mut b_blocks_f = Vec::new();
-        let mut x_true_all = Vec::new();
-        for (bi, &(m, n)) in trsm_sizes.iter().enumerate() {
-            let k_dim = if side == Side::Left { m } else { n };
-            let mut a = vec![0.0f64; k_dim * k_dim];
-            for j in 0..k_dim {
-                for i in 0..k_dim {
-                    if i == j {
-                        a[i + j * k_dim] = if diag == Diag::Unit { 1.0 } else { 3.5 };
-                    } else if (uplo == Uplo::Lower && i > j) || (uplo == Uplo::Upper && i < j) {
-                        a[i + j * k_dim] = 0.08 * det_val(210000 + (bi * 2000 + i * k_dim + j) as u64);
+    let mut mode_idx = 0usize;
+    for &side in &[Side::Left, Side::Right] {
+        for &uplo in &[Uplo::Lower, Uplo::Upper] {
+            for &trans in &[Transpose::NoTrans, Transpose::Trans] {
+                for &diag in &[Diag::NonUnit, Diag::Unit] {
+                    let alpha = if mode_idx.is_multiple_of(2) {
+                        1.0f64
+                    } else {
+                        1.75f64
+                    };
+                    mode_idx += 1;
+                    let mut a_blocks_f = Vec::new();
+                    let mut b_blocks_f = Vec::new();
+                    let mut x_true_all = Vec::new();
+                    for (bi, &(m, n)) in trsm_sizes.iter().enumerate() {
+                        let k_dim = if side == Side::Left { m } else { n };
+                        let mut a = vec![0.0f64; k_dim * k_dim];
+                        for j in 0..k_dim {
+                            for i in 0..k_dim {
+                                if i == j {
+                                    a[i + j * k_dim] = if diag == Diag::Unit { 1.0 } else { 3.5 };
+                                } else if (uplo == Uplo::Lower && i > j)
+                                    || (uplo == Uplo::Upper && i < j)
+                                {
+                                    a[i + j * k_dim] = 0.05
+                                        * det_val(
+                                            210000 + (bi * 6000 + i * k_dim + j) as u64,
+                                        );
+                                }
+                            }
+                        }
+                        let x: Vec<f64> = (0..(m * n))
+                            .map(|i| det_val(250000 + (bi * 4000 + i) as u64))
+                            .collect();
+                        let a_op = if trans == Transpose::NoTrans {
+                            a.clone()
+                        } else {
+                            transpose_col_major(k_dim, k_dim, &a)
+                        };
+                        let ax = if side == Side::Left {
+                            matmul_col_major(m, n, m, &a_op, &x)
+                        } else {
+                            matmul_col_major(m, n, n, &x, &a_op)
+                        };
+                        let b: Vec<f64> = ax.iter().map(|&v| v / alpha).collect();
+                        a_blocks_f.push((
+                            k_dim,
+                            k_dim,
+                            a.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                        ));
+                        b_blocks_f.push((
+                            m,
+                            n,
+                            b.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                        ));
+                        x_true_all.push(x);
+                    }
+                    let a_refs: Vec<(usize, usize, &[F])> = a_blocks_f
+                        .iter()
+                        .map(|(r, c, v)| (*r, *c, v.as_slice()))
+                        .collect();
+                    let b_refs: Vec<(usize, usize, &[F])> = b_blocks_f
+                        .iter()
+                        .map(|(r, c, v)| (*r, *c, v.as_slice()))
+                        .collect();
+                    let va = VariableBatchedMatrix::from_host_blocks(client, &a_refs).unwrap();
+                    let mut vb = VariableBatchedMatrix::from_host_blocks(client, &b_refs).unwrap();
+                    trsm_vbatched(
+                        client,
+                        side,
+                        uplo,
+                        trans,
+                        diag,
+                        F::from_f64(alpha),
+                        &va,
+                        &mut vb,
+                    )
+                    .unwrap();
+                    let got_blocks = vb.to_host_blocks(client).unwrap();
+                    for (bi, x_true) in x_true_all.iter().enumerate() {
+                        let got: Vec<f64> = got_blocks[bi].2.iter().map(|v| v.to_f64_val()).collect();
+                        let rel = frob_diff(&got, x_true) / frob_norm(x_true);
+                        assert!(
+                            rel < tol * 60.0,
+                            "trsm_vbatched ({side:?},{uplo:?},{trans:?},{diag:?},alpha={alpha}) block {bi} ({:?}) failed: {rel}",
+                            trsm_sizes[bi]
+                        );
+                    }
+
+                    // Verify alpha == 0.0 zeroes B cleanly across all tiers on both Left and Right.
+                    if uplo == Uplo::Lower && trans == Transpose::NoTrans && diag == Diag::NonUnit {
+                        let mut vb_zero =
+                            VariableBatchedMatrix::from_host_blocks(client, &b_refs).unwrap();
+                        trsm_vbatched(
+                            client,
+                            side,
+                            uplo,
+                            trans,
+                            diag,
+                            F::from_f64(0.0),
+                            &va,
+                            &mut vb_zero,
+                        )
+                        .unwrap();
+                        for (bi, (_, _, vals)) in
+                            vb_zero.to_host_blocks(client).unwrap().iter().enumerate()
+                        {
+                            let norm = frob_norm(
+                                &vals.iter().map(|v| v.to_f64_val()).collect::<Vec<_>>(),
+                            );
+                            assert_eq!(
+                                norm, 0.0,
+                                "trsm_vbatched alpha=0 ({side:?}) block {bi} not zero: {norm}"
+                            );
+                        }
                     }
                 }
             }
-            let x: Vec<f64> = (0..(m * n))
-                .map(|i| det_val(250000 + (bi * 2000 + i) as u64))
-                .collect();
-            let a_op = if trans == Transpose::NoTrans {
-                a.clone()
-            } else {
-                transpose_col_major(k_dim, k_dim, &a)
-            };
-            let b = if side == Side::Left {
-                matmul_col_major(m, n, m, &a_op, &x)
-            } else {
-                matmul_col_major(m, n, n, &x, &a_op)
-            };
-            a_blocks_f.push((k_dim, k_dim, a.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>()));
-            b_blocks_f.push((m, n, b.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>()));
-            x_true_all.push(x);
-        }
-        let a_refs: Vec<(usize, usize, &[F])> = a_blocks_f.iter().map(|(r, c, v)| (*r, *c, v.as_slice())).collect();
-        let b_refs: Vec<(usize, usize, &[F])> = b_blocks_f.iter().map(|(r, c, v)| (*r, *c, v.as_slice())).collect();
-        let va = VariableBatchedMatrix::from_host_blocks(client, &a_refs).unwrap();
-        let mut vb = VariableBatchedMatrix::from_host_blocks(client, &b_refs).unwrap();
-        trsm_vbatched(client, side, uplo, trans, diag, F::from_f64(1.0), &va, &mut vb).unwrap();
-        let got_blocks = vb.to_host_blocks(client).unwrap();
-        for (bi, x_true) in x_true_all.iter().enumerate() {
-            let got: Vec<f64> = got_blocks[bi].2.iter().map(|v| v.to_f64_val()).collect();
-            let rel = frob_diff(&got, x_true) / frob_norm(x_true);
-            assert!(
-                rel < tol * 40.0,
-                "trsm_vbatched ({side:?},{uplo:?},{trans:?},{diag:?}) block {bi} failed: {rel}"
-            );
         }
     }
 
-    // 3. potrf_vbatched + potrs_vbatched (Lower & Upper) on heterogeneous SPD sizes
-    let sq_sizes: &[usize] = &[3, 8, 17, 32, 54];
+    // 3. potrf_vbatched + potrs_vbatched (Lower & Upper) across Smem16, Smem32, Smem48, Smem64
+    //    (RFP half-crossing + tail remainders 1/2/3), and General (n > 64), plus non-SPD 1-based
+    //    failure detection across every tier.
+    let sq_sizes: &[usize] = &[3, 8, 16, 17, 32, 33, 48, 54, 63, 64, 72];
     for &uplo in &[Uplo::Lower, Uplo::Upper] {
         let mut a_blocks_f = Vec::new();
         let mut b_blocks_f = Vec::new();
@@ -1044,12 +1121,26 @@ fn check_vbatched<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
                 .map(|i| det_val(360000 + (bi * 1000 + i) as u64))
                 .collect();
             let b64 = matmul_col_major(n, nrhs, n, &a64, &x64);
-            a_blocks_f.push((n, n, a64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>()));
-            b_blocks_f.push((n, nrhs, b64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>()));
+            a_blocks_f.push((
+                n,
+                n,
+                a64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+            ));
+            b_blocks_f.push((
+                n,
+                nrhs,
+                b64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+            ));
             x_true_all.push(x64);
         }
-        let a_refs: Vec<(usize, usize, &[F])> = a_blocks_f.iter().map(|(r, c, v)| (*r, *c, v.as_slice())).collect();
-        let b_refs: Vec<(usize, usize, &[F])> = b_blocks_f.iter().map(|(r, c, v)| (*r, *c, v.as_slice())).collect();
+        let a_refs: Vec<(usize, usize, &[F])> = a_blocks_f
+            .iter()
+            .map(|(r, c, v)| (*r, *c, v.as_slice()))
+            .collect();
+        let b_refs: Vec<(usize, usize, &[F])> = b_blocks_f
+            .iter()
+            .map(|(r, c, v)| (*r, *c, v.as_slice()))
+            .collect();
         let mut va = VariableBatchedMatrix::from_host_blocks(client, &a_refs).unwrap();
         let mut vb = VariableBatchedMatrix::from_host_blocks(client, &b_refs).unwrap();
         potrf_vbatched(client, uplo, &mut va).unwrap();
@@ -1060,7 +1151,102 @@ fn check_vbatched<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             let rel = frob_diff(&got, x_true) / frob_norm(x_true);
             assert!(
                 rel < tol * (sq_sizes[bi] as f64),
-                "potrf/potrs_vbatched ({uplo:?}) block {bi} failed: {rel}"
+                "potrf/potrs_vbatched ({uplo:?}) block {bi} (n={}) failed: {rel}",
+                sq_sizes[bi]
+            );
+        }
+
+        // Dedicated Smem48-only batch (no 49..64 blocks) to exercise unmerged VbatPotrfTier::Smem48.
+        {
+            let s48_sizes = [37usize, 45usize, 48usize];
+            let mut a48_f = Vec::new();
+            let mut b48_f = Vec::new();
+            let mut x48_all = Vec::new();
+            for (bi, &n) in s48_sizes.iter().enumerate() {
+                let (_, a64) = make_spd::<R, F>(client, n, 380000 + bi as u64 * 10000, 4.0);
+                let x64: Vec<f64> = (0..(n * 2))
+                    .map(|i| det_val(390000 + (bi * 1000 + i) as u64))
+                    .collect();
+                let b64 = matmul_col_major(n, 2, n, &a64, &x64);
+                a48_f.push((
+                    n,
+                    n,
+                    a64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                ));
+                b48_f.push((
+                    n,
+                    2,
+                    b64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                ));
+                x48_all.push(x64);
+            }
+            let a_r: Vec<(usize, usize, &[F])> = a48_f
+                .iter()
+                .map(|(r, c, v)| (*r, *c, v.as_slice()))
+                .collect();
+            let b_r: Vec<(usize, usize, &[F])> = b48_f
+                .iter()
+                .map(|(r, c, v)| (*r, *c, v.as_slice()))
+                .collect();
+            let mut va48 = VariableBatchedMatrix::from_host_blocks(client, &a_r).unwrap();
+            let mut vb48 = VariableBatchedMatrix::from_host_blocks(client, &b_r).unwrap();
+            potrf_vbatched(client, uplo, &mut va48).unwrap();
+            potrs_vbatched(client, uplo, &va48, &mut vb48).unwrap();
+            let got48 = vb48.to_host_blocks(client).unwrap();
+            for (bi, x_true) in x48_all.iter().enumerate() {
+                let got: Vec<f64> = got48[bi].2.iter().map(|v| v.to_f64_val()).collect();
+                let rel = frob_diff(&got, x_true) / frob_norm(x_true);
+                assert!(
+                    rel < tol * (s48_sizes[bi] as f64),
+                    "potrf/potrs_vbatched Smem48 ({uplo:?}) block {bi} failed: {rel}"
+                );
+            }
+        }
+
+        // Exact 1-based non-SPD failure detection across Smem16, Smem32, Smem64, and General.
+        {
+            // (n, fail_1based_or_0)
+            let fail_specs: &[(usize, i32)] = &[
+                (6, 5),   // Smem16 tail failure
+                (12, 0),  // Smem16 valid SPD in same warp
+                (20, 11), // Smem32 mid-block failure
+                (40, 35), // Smem64/48 past RFP half boundary
+                (58, 57), // Smem64 tail failure (rem = 2)
+                (70, 42), // General n > 64 failure
+            ];
+            let mut blocks_f = Vec::new();
+            for &(n, fail_idx) in fail_specs {
+                let mut mat = vec![0.0f64; n * n];
+                for i in 0..n {
+                    mat[i + i * n] = if fail_idx > 0 && i + 1 == fail_idx as usize {
+                        -1.0
+                    } else {
+                        4.0
+                    };
+                }
+                blocks_f.push((
+                    n,
+                    n,
+                    mat.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                ));
+            }
+            let refs: Vec<(usize, usize, &[F])> = blocks_f
+                .iter()
+                .map(|(r, c, v)| (*r, *c, v.as_slice()))
+                .collect();
+            let mut va_fail = VariableBatchedMatrix::from_host_blocks(client, &refs).unwrap();
+            let status = potrf_vbatched_device_status(client, uplo, &mut va_fail).unwrap();
+            let info = status.read_info(client).unwrap();
+            for (bi, &(n, expected)) in fail_specs.iter().enumerate() {
+                assert_eq!(
+                    info[bi], expected,
+                    "potrf_vbatched_device_status ({uplo:?}) block {bi} (n={n}) expected info={expected}, got {}",
+                    info[bi]
+                );
+            }
+            assert!(
+                status.check_spd(client).is_err(),
+                "expected check_spd to return Err for non-SPD batch ({uplo:?})"
             );
         }
     }
