@@ -1818,6 +1818,114 @@ static void test_tier17_f64(const ls_context_t* ctx) {
     ls_csr_destroy(p_mat);
 }
 
+static ls_status_t nystrom_diag_cb(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_vec_t*           y,
+    void*               user_data
+) {
+    const double* diag = (const double*)user_data;
+    double hx[32], hy[32];
+    ls_status_t st = ls_vec_to_f64(ctx, x, hx, 32);
+    if (st != LS_OK) return st;
+    for (int i = 0; i < 32; ++i) {
+        hy[i] = diag[i] * hx[i];
+    }
+    return ls_vec_write_f64(ctx, y, hy, 32);
+}
+
+static void test_nystrom_f64(ls_context_t* ctx) {
+    /* 1. Dense RBF kernel matrix (n = 64) */
+    const size_t n = 64;
+    double k_host[64 * 64];
+    for (size_t c = 0; c < n; ++c) {
+        for (size_t r = 0; r < n; ++r) {
+            double d = ((double)r - (double)c) / (double)n;
+            k_host[r + c * n] = exp(-d * d / (2.0 * 0.15 * 0.15));
+        }
+    }
+    ls_dense_t* k_mat = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, n, n, k_host, &k_mat));
+
+    /* Test Gaussian and SRHT nystrom_approx_dense */
+    ls_nystrom_config_t cfg = ls_nystrom_config_default(16);
+    cfg.oversampling = 4;
+    ls_vec_t* evals = NULL;
+    ls_dense_t* evecs = NULL;
+    double tail = -1.0, shift_used = -1.0;
+    CHECK_OK(ls_nystrom_approx_dense(ctx, k_mat, &cfg, &evals, &evecs, &tail, &shift_used));
+    double ev_host[16];
+    CHECK_OK(ls_vec_to_f64(ctx, evals, ev_host, 16));
+    CHECK_TRUE(ev_host[0] > 10.0);
+    CHECK_TRUE(ev_host[0] >= ev_host[15] && ev_host[15] >= 0.0);
+    CHECK_TRUE(tail >= 0.0 && shift_used > 0.0);
+    ls_vec_destroy(evals);
+    ls_dense_destroy(evecs);
+
+    cfg.sketch = LS_NYSTROM_SRHT;
+    CHECK_OK(ls_nystrom_approx_dense(ctx, k_mat, &cfg, &evals, &evecs, &tail, &shift_used));
+    double ev_srht[16];
+    CHECK_OK(ls_vec_to_f64(ctx, evals, ev_srht, 16));
+    CHECK_NEAR(ev_srht[0], ev_host[0], 1e-4 * ev_host[0]);
+    ls_vec_destroy(evals);
+    ls_dense_destroy(evecs);
+
+    /* 2. Nystrom-PCG solve on (K + mu * I) x = b */
+    const double mu = 1e-5;
+    double x_true[64], b_host[64], x_got[64];
+    for (size_t i = 0; i < n; ++i) {
+        x_true[i] = cos((double)i * 0.21);
+    }
+    for (size_t r = 0; r < n; ++r) {
+        double acc = mu * x_true[r];
+        for (size_t c = 0; c < n; ++c) {
+            acc += k_host[r + c * n] * x_true[c];
+        }
+        b_host[r] = acc;
+    }
+    ls_vec_t* b_vec = NULL;
+    ls_vec_t* x_vec = NULL;
+    CHECK_OK(ls_vec_from_f64(ctx, b_host, n, &b_vec));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &x_vec));
+
+    ls_nystrom_config_t pcfg = ls_nystrom_config_default(20);
+    ls_iterative_config_t icfg = ls_iterative_config_default();
+    icfg.rtol = 1e-10;
+    icfg.max_iters = 200;
+    ls_solve_report_t rep;
+    CHECK_OK(ls_nystrom_pcg_solve_dense(ctx, k_mat, mu, b_vec, x_vec, &pcfg, &icfg, &rep));
+    CHECK_TRUE(rep.converged == 1);
+    CHECK_TRUE(rep.iterations <= 20);
+    CHECK_OK(ls_vec_to_f64(ctx, x_vec, x_got, n));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_NEAR(x_got[i], x_true[i], 1e-6);
+    }
+
+    /* 3. Preconditioner handle + update_regularization */
+    ls_precond_t* pre = NULL;
+    CHECK_OK(ls_precond_nystrom_from_dense(ctx, k_mat, 1e-3, &pcfg, &pre));
+    CHECK_OK(ls_precond_nystrom_update_regularization(ctx, pre, 1e-5));
+    ls_precond_destroy(pre);
+
+    /* 4. Matrix-free callback Nystrom approximation */
+    double diag[32];
+    for (int i = 0; i < 32; ++i) {
+        diag[i] = 100.0 / (double)(i + 1);
+    }
+    ls_nystrom_config_t cb_cfg = ls_nystrom_config_default(8);
+    cb_cfg.oversampling = 4;
+    CHECK_OK(ls_nystrom_approx_op(ctx, LS_DTYPE_F64, 32, nystrom_diag_cb, diag, &cb_cfg, &evals, &evecs, NULL, NULL));
+    double cb_ev[8];
+    CHECK_OK(ls_vec_to_f64(ctx, evals, cb_ev, 8));
+    CHECK_TRUE(cb_ev[0] > 80.0 && cb_ev[0] <= 100.1);
+    ls_vec_destroy(evals);
+    ls_dense_destroy(evecs);
+
+    ls_vec_destroy(x_vec);
+    ls_vec_destroy(b_vec);
+    ls_dense_destroy(k_mat);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -1839,6 +1947,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
         test_tier15_f64(ctx);
         test_tier16_f64(ctx);
         test_tier17_f64(ctx);
+        test_nystrom_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));

@@ -1821,6 +1821,37 @@ LS_API ls_status_t ls_admm_qp_update_q(const ls_context_t* ctx, ls_admm_qp_t* ha
 LS_API ls_status_t ls_admm_qp_update_bounds(const ls_context_t* ctx, ls_admm_qp_t* handle, const ls_vec_t* new_l, const ls_vec_t* new_u);
 LS_API void        ls_admm_qp_destroy(ls_admm_qp_t* handle);
 
+/* ============================================================================
+ * Randomized Nystrom Approximation & Nystrom-PCG Preconditioner
+ * ========================================================================== */
+
+typedef int32_t ls_nystrom_sketch_t;
+#define LS_NYSTROM_GAUSSIAN ((ls_nystrom_sketch_t)0)
+#define LS_NYSTROM_SRHT     ((ls_nystrom_sketch_t)1)
+
+typedef struct ls_nystrom_config {
+    size_t              rank;
+    size_t              oversampling;
+    double              shift;       /* < 0.0 selects adaptive machine-precision shift */
+    size_t              power_iters;
+    ls_nystrom_sketch_t sketch;
+    uint64_t            seed;
+} ls_nystrom_config_t;
+
+LS_API ls_nystrom_config_t ls_nystrom_config_default(size_t rank);
+
+LS_API ls_status_t ls_nystrom_approx_csr(const ls_context_t* ctx, const ls_csr_t* a, const ls_nystrom_config_t* config, ls_vec_t** out_eigenvalues, ls_dense_t** out_eigenvectors, double* out_tail_eigenvalue, double* out_shift_used);
+LS_API ls_status_t ls_nystrom_approx_dense(const ls_context_t* ctx, const ls_dense_t* a, const ls_nystrom_config_t* config, ls_vec_t** out_eigenvalues, ls_dense_t** out_eigenvectors, double* out_tail_eigenvalue, double* out_shift_used);
+LS_API ls_status_t ls_nystrom_approx_op(const ls_context_t* ctx, ls_dtype_t dtype, size_t dim, ls_apply_fn apply_fn, void* user_data, const ls_nystrom_config_t* config, ls_vec_t** out_eigenvalues, ls_dense_t** out_eigenvectors, double* out_tail_eigenvalue, double* out_shift_used);
+
+LS_API ls_status_t ls_precond_nystrom_from_csr(const ls_context_t* ctx, const ls_csr_t* a, double mu, const ls_nystrom_config_t* config, ls_precond_t** out_precond);
+LS_API ls_status_t ls_precond_nystrom_from_dense(const ls_context_t* ctx, const ls_dense_t* a, double mu, const ls_nystrom_config_t* config, ls_precond_t** out_precond);
+LS_API ls_status_t ls_precond_nystrom_from_op(const ls_context_t* ctx, ls_dtype_t dtype, size_t dim, ls_apply_fn apply_fn, void* user_data, double mu, const ls_nystrom_config_t* config, ls_precond_t** out_precond);
+LS_API ls_status_t ls_precond_nystrom_update_regularization(const ls_context_t* ctx, ls_precond_t* precond, double new_mu);
+
+LS_API ls_status_t ls_nystrom_pcg_solve_csr(const ls_context_t* ctx, const ls_csr_t* a, double mu, const ls_vec_t* b, ls_vec_t* x, const ls_nystrom_config_t* nystrom_config, const ls_iterative_config_t* pcg_config, ls_solve_report_t* out_report);
+LS_API ls_status_t ls_nystrom_pcg_solve_dense(const ls_context_t* ctx, const ls_dense_t* a, double mu, const ls_vec_t* b, ls_vec_t* x, const ls_nystrom_config_t* nystrom_config, const ls_iterative_config_t* pcg_config, ls_solve_report_t* out_report);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

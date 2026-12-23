@@ -113,3 +113,7 @@ harness = false
 [[bench]]
 name = "tier17"
 harness = false
+
+[[bench]]
+name = "nystrom"
+harness = false

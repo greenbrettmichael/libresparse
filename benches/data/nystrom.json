@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "category": "nystrom",
+  "modules": [
+    "nystrom"
+  ],
+  "hardware": "NVIDIA GeForce RTX 4090 Laptop GPU (CUDA 12.8)",
+  "source": "cargo bench --bench nystrom --features cuda",
+  "benchmarks": [
+    {
+      "name": "rbf_krr_n2048",
+      "module": "nystrom",
+      "workload": "Dense 3D RBF kernel (sigma=1.2) n=2048, mu=1e-4, rank=64, oversampling=16",
+      "metrics": {
+        "cuda_f32_unprecond_ms": 36.16,
+        "cuda_f32_unprecond_iters": 1000,
+        "cuda_f32_unprecond_converged": false,
+        "cuda_f32_gaussian_setup_ms": 2.46,
+        "cuda_f32_gaussian_solve_ms": 1.31,
+        "cuda_f32_gaussian_total_ms": 3.77,
+        "cuda_f32_gaussian_iters": 30,
+        "cuda_f32_srht_setup_ms": 1.99,
+        "cuda_f32_srht_solve_ms": 1.34,
+        "cuda_f32_srht_total_ms": 3.33,
+        "cuda_f32_srht_iters": 30,
+        "cuda_f64_unprecond_ms": 38.16,
+        "cuda_f64_unprecond_iters": 1000,
+        "cuda_f64_unprecond_converged": false,
+        "cuda_f64_gaussian_setup_ms": 4.61,
+        "cuda_f64_gaussian_solve_ms": 2.11,
+        "cuda_f64_gaussian_total_ms": 6.72,
+        "cuda_f64_gaussian_iters": 40,
+        "cuda_f64_srht_setup_ms": 3.88,
+        "cuda_f64_srht_solve_ms": 2.27,
+        "cuda_f64_srht_total_ms": 6.15,
+        "cuda_f64_srht_iters": 40
+      },
+      "comparison": {
+        "reference": "Unpreconditioned PCG (1000-iter cap)",
+        "cuda_f32_gaussian_speedup": 9.59,
+        "cuda_f32_srht_speedup": 10.86,
+        "cuda_f64_gaussian_speedup": 5.68,
+        "cuda_f64_srht_speedup": 6.21
+      }
+    },
+    {
+      "name": "rbf_krr_n4096",
+      "module": "nystrom",
+      "workload": "Dense 3D RBF kernel (sigma=1.2) n=4096, mu=1e-4, rank=64, oversampling=16",
+      "metrics": {
+        "cuda_f32_unprecond_ms": 58.72,
+        "cuda_f32_unprecond_iters": 1000,
+        "cuda_f32_unprecond_converged": false,
+        "cuda_f32_gaussian_setup_ms": 2.52,
+        "cuda_f32_gaussian_solve_ms": 4.21,
+        "cuda_f32_gaussian_total_ms": 6.74,
+        "cuda_f32_gaussian_iters": 40,
+        "cuda_f32_srht_setup_ms": 2.10,
+        "cuda_f32_srht_solve_ms": 5.00,
+        "cuda_f32_srht_total_ms": 7.11,
+        "cuda_f32_srht_iters": 50,
+        "cuda_f64_unprecond_ms": 270.98,
+        "cuda_f64_unprecond_iters": 1000,
+        "cuda_f64_unprecond_converged": false,
+        "cuda_f64_gaussian_setup_ms": 10.61,
+        "cuda_f64_gaussian_solve_ms": 18.02,
+        "cuda_f64_gaussian_total_ms": 28.63,
+        "cuda_f64_gaussian_iters": 60,
+        "cuda_f64_srht_setup_ms": 9.79,
+        "cuda_f64_srht_solve_ms": 17.93,
+        "cuda_f64_srht_total_ms": 27.72,
+        "cuda_f64_srht_iters": 60,
+        "cuda_f32_4mu_reg_sweep_ms": 66.16,
+        "cuda_f32_4mu_reg_sweep_iters": [10, 20, 40, 610],
+        "cuda_f64_4mu_reg_sweep_ms": 68.97,
+        "cuda_f64_4mu_reg_sweep_iters": [10, 20, 60, 140]
+      },
+      "comparison": {
+        "reference": "Unpreconditioned PCG (1000-iter cap)",
+        "cuda_f32_gaussian_speedup": 8.72,
+        "cuda_f32_srht_speedup": 8.26,
+        "cuda_f64_gaussian_speedup": 9.46,
+        "cuda_f64_srht_speedup": 9.77
+      }
+    },
+    {
+      "name": "spiked_2d_laplacian_64x64",
+      "module": "nystrom",
+      "workload": "Matrix-free 2D Laplacian 64x64 (n=4096) + rank-24 spike (amp=5e4), mu=1e-2, rank=48+16",
+      "metrics": {
+        "cuda_f32_unprecond_ms": 21.55,
+        "cuda_f32_unprecond_iters": 610,
+        "cuda_f32_nystrom_setup_ms": 2.73,
+        "cuda_f32_nystrom_solve_ms": 5.60,
+        "cuda_f32_nystrom_total_ms": 8.33,
+        "cuda_f32_nystrom_iters": 120,
+        "cuda_f64_unprecond_ms": 26.68,
+        "cuda_f64_unprecond_iters": 750,
+        "cuda_f64_nystrom_setup_ms": 3.02,
+        "cuda_f64_nystrom_solve_ms": 8.88,
+        "cuda_f64_nystrom_total_ms": 11.90,
+        "cuda_f64_nystrom_iters": 190
+      },
+      "comparison": {
+        "reference": "Unpreconditioned PCG",
+        "cuda_f32_speedup": 2.59,
+        "cuda_f64_speedup": 2.24
+      }
+    }
+  ]
+}

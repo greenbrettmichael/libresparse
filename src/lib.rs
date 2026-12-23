@@ -171,6 +171,7 @@ mod mat_eq;
 mod matfun;
 mod nlls;
 mod nonlinear;
+mod nystrom;
 mod ordering;
 mod par_ilu;
 mod pcg;
@@ -345,6 +346,10 @@ pub use krylov_eigen::{
     ArnoldiConfig, LanczosConfig, arnoldi_eig, lanczos_eig, lanczos_eig_b_inner,
 };
 pub use lobpcg::{LobpcgConfig, lobpcg_solve, lobpcg_solve_generalized};
+pub use nystrom::{
+    NystromApprox, NystromConfig, NystromPreconditioner, NystromSketch, ShiftedOperator,
+    nystrom_approx, nystrom_approx_csr, nystrom_approx_dense, nystrom_pcg_solve,
+};
 pub use rsvd::{RsvdConfig, TruncatedSvdResult, rsvd_csr, rsvd_csr_pair, rsvd_dense, rsvd_operator};
 pub use shift_invert::{
     ShiftInvertNonSymConfig, ShiftInvertNonSymOperator, ShiftInvertSymConfig,
@@ -537,16 +542,17 @@ pub mod prelude {
         LowRankLyapResult, LowRankSylvesterResult, LsmrSolver, LsqrSolver, MatrixMarketSymmetry,
         Mc64Result, MemoryEstimate, MinresSolver, MulticolorGsConfig, MulticolorGsSmoother,
         NllsJacobian, NllsLinearSolver, NllsProblem, NllsReport, NllsTermination,
-        NonSymEigenResult, NonSymEigenTarget, NonlinearSystem, Ordering, ParIc0Preconditioner,
+        NonSymEigenResult, NonSymEigenTarget, NonlinearSystem, NystromApprox, NystromConfig,
+        NystromPreconditioner, NystromSketch, Ordering, ParIc0Preconditioner,
         ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PcgSolver, PolarConfig, PolarResult,
         PowmConfig, PowmResult, Preconditioner, QP_INFTY, QpStatus, QrPivotedSolveMatResult,
         QrPivotedSolveResult, RectangularOperator, RefinementConfig, RefinementReport, Result,
         RiccatiConfig, RiccatiResult, RobustLoss, RsvdConfig, SchurCsrPlan, SchurFactorKind,
         SchurJob, SchurLinearOperator, SchurResult, SchwarzConfig, SchwarzVariant, SellCsConfig,
         SellCsMatrix, ShiftInvertNonSymConfig, ShiftInvertNonSymOperator, ShiftInvertSymConfig,
-        ShiftInvertSymOperator, Side, Smoother, SolveReport, SpaiConfig, SpaiPattern,
-        SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseEigenResult, SparseLdlt,
-        SparseLdlt64, SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64,
+        ShiftInvertSymOperator, ShiftedOperator, Side, Smoother, SolveReport, SpaiConfig,
+        SpaiPattern, SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseEigenResult,
+        SparseLdlt, SparseLdlt64, SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64,
         SparseSchurSolver, SparseVec, SqrtmConfig, SqrtmResult, SweepDirection, SymbolicLu,
         SymbolicQr, SytrfPivots, Transpose, TruncatedSvdResult, UpdateSign, Uplo,
         VariableBatchedMatrix, VariableBatchedPivots, VariableBatchedStatus, VariableBatchedTau,
@@ -569,7 +575,8 @@ pub mod prelude {
         lyap, lyap_chol, lyap_low_rank_adi, lyap_low_rank_eksm, mc64_matching, mc64_matching_csr,
         minres_solve, mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
         mixed_precision_sparse_ldlt_refine, mixed_precision_sparse_ldlt_solve,
-        mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, multicolor_order, orghr,
+        mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, multicolor_order,
+        nystrom_approx, nystrom_approx_csr, nystrom_approx_dense, nystrom_pcg_solve, orghr,
         ormqr_vbatched, pcg_solve, polar, potrf_vbatched, potrf_vbatched_device_status,
         potrs_vbatched, powm, qr_append_row, qr_delete_col, qr_delete_row, qr_insert_col,
         qr_pivoted_solve, qr_pivoted_solve_mat, qr_solve_vbatched, qrupdate_rank1, rcm_order,

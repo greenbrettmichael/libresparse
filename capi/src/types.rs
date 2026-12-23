@@ -22,7 +22,8 @@ use libresparse_core::{
     IlutPreconditioner, Inertia, IrConfig, IrReport, IterativeConfig, JacobiPreconditioner,
     JfnkConfig, JfnkKrylovMethod, JfnkReport, LanczosConfig, LdltConfig, LibreSparseError,
     LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult, LogmConfig, LowRankAdiConfig,
-    MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination, NonSymEigenTarget, Ordering,
+    MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination, NonSymEigenTarget,
+    NystromConfig, NystromPreconditioner, NystromSketch, Ordering,
     ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig,
     Preconditioner, QpStatus, RefinementConfig, RefinementReport, Result as CoreResult,
     RiccatiConfig, RobustLoss, RsvdConfig, Scalar, SchurFactorKind, SchurJob, SchwarzConfig,
@@ -2600,6 +2601,59 @@ pub struct CallbackOp {
     pub user_data: *mut c_void,
 }
 
+pub type LsNystromSketch = i32;
+pub const LS_NYSTROM_GAUSSIAN: LsNystromSketch = 0;
+pub const LS_NYSTROM_SRHT: LsNystromSketch = 1;
+
+pub fn parse_nystrom_sketch(v: LsNystromSketch) -> FfiResult<NystromSketch> {
+    match v {
+        LS_NYSTROM_GAUSSIAN => Ok(NystromSketch::Gaussian),
+        LS_NYSTROM_SRHT => Ok(NystromSketch::Srht),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_nystrom_sketch_t value: {v}"
+        ))),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsNystromConfig {
+    pub rank: usize,
+    pub oversampling: usize,
+    /// Negative value (< 0.0) selects the adaptive machine-precision shift.
+    pub shift: f64,
+    pub power_iters: usize,
+    pub sketch: LsNystromSketch,
+    pub seed: u64,
+}
+
+impl TryFrom<LsNystromConfig> for NystromConfig {
+    type Error = FfiError;
+    fn try_from(c: LsNystromConfig) -> FfiResult<Self> {
+        Ok(Self {
+            rank: c.rank,
+            oversampling: c.oversampling,
+            shift: if c.shift < 0.0 { None } else { Some(c.shift) },
+            power_iters: c.power_iters,
+            sketch: parse_nystrom_sketch(c.sketch)?,
+            seed: c.seed,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_nystrom_config_default(rank: usize) -> LsNystromConfig {
+    let d = NystromConfig::new(rank);
+    LsNystromConfig {
+        rank: d.rank,
+        oversampling: d.oversampling,
+        shift: -1.0,
+        power_iters: d.power_iters,
+        sketch: LS_NYSTROM_GAUSSIAN,
+        seed: d.seed,
+    }
+}
+
 pub enum PrecondInner<R: Backend, F: Scalar> {
     Identity(IdentityPreconditioner),
     Jacobi(JacobiPreconditioner<R, F>),
@@ -2615,6 +2669,7 @@ pub enum PrecondInner<R: Backend, F: Scalar> {
     Spai(Box<SpaiPreconditioner<R, F>>),
     Ainv(Box<AinvPreconditioner<R, F>>),
     Schwarz(Box<AdditiveSchwarzPreconditioner<R, F>>),
+    Nystrom(Box<NystromPreconditioner<R, F>>),
     Callback(CallbackOp),
 }
 
@@ -2646,6 +2701,7 @@ where
             Self::Spai(p) => p.apply(client, r, z),
             Self::Ainv(p) => p.apply(client, r, z),
             Self::Schwarz(p) => p.apply(client, r, z),
+            Self::Nystrom(p) => p.apply(client, r, z),
             Self::Callback(cb) => {
                 let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
                 let r_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(r);

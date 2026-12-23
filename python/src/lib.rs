@@ -1,6 +1,7 @@
 //! PyO3 + DLPack v1.0 Python bindings for `libresparse`.
 
 mod dlpack;
+mod nystrom;
 mod tier17;
 
 use std::sync::Arc;
@@ -117,7 +118,7 @@ impl Dtype {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::F32 => "float32",
             Self::F64 => "float64",
@@ -686,7 +687,7 @@ pub struct PyDenseMatrix {
 }
 
 impl PyDenseMatrix {
-    fn dtype_enum(&self) -> Dtype {
+    pub(crate) fn dtype_enum(&self) -> Dtype {
         match &self.inner {
             #[cfg(feature = "cuda")]
             DenseInner::CudaF32(_) => Dtype::F32,
@@ -697,6 +698,10 @@ impl PyDenseMatrix {
             #[cfg(feature = "wgpu-spirv")]
             DenseInner::WgpuF64(_) => Dtype::F64,
         }
+    }
+
+    pub(crate) fn shape_tuple(&self) -> (usize, usize) {
+        self.dims()
     }
 
     fn dims(&self) -> (usize, usize) {
@@ -1201,7 +1206,7 @@ impl PyCsrMatrix {
         })
     }
 
-    fn shape_nnz(&self) -> (usize, usize, usize, Dtype) {
+    pub(crate) fn shape_nnz(&self) -> (usize, usize, usize, Dtype) {
         match &self.inner {
             #[cfg(feature = "cuda")]
             CsrInner::CudaF32(a) => (a.nrows(), a.ncols(), a.nnz(), Dtype::F32),
@@ -2197,6 +2202,24 @@ pub struct PyPreconditioner {
     pub(crate) inner: PrecondInner,
 }
 
+impl PyPreconditioner {
+    pub(crate) fn from_parts(
+        ctx: PyContext,
+        n: usize,
+        dtype: Dtype,
+        kind: &'static str,
+        inner: PrecondInner,
+    ) -> Self {
+        Self {
+            ctx,
+            n,
+            dtype,
+            kind,
+            inner,
+        }
+    }
+}
+
 #[pymethods]
 impl PyPreconditioner {
     /// Build an Algebraic Multigrid (`AmgPreconditioner`) on GPU.
@@ -2390,6 +2413,41 @@ impl PyPreconditioner {
             kind: "jacobi",
             inner,
         })
+    }
+
+    /// Build a GPU Frangella–Tropp–Udell Randomized Nyström preconditioner for `(A + mu * I)`.
+    #[staticmethod]
+    #[pyo3(signature = (
+        a,
+        mu=0.0,
+        rank=16,
+        oversampling=0,
+        shift=None,
+        power_iters=0,
+        sketch="gaussian",
+        seed=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn nystrom(
+        a: &Bound<'_, PyAny>,
+        mu: f64,
+        rank: usize,
+        oversampling: usize,
+        shift: Option<f64>,
+        power_iters: usize,
+        sketch: &str,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
+        crate::nystrom::build_nystrom_precond(
+            a,
+            mu,
+            rank,
+            oversampling,
+            shift,
+            power_iters,
+            sketch,
+            seed,
+        )
     }
 
     /// Apply preconditioner `z = M^{-1} r` on GPU.
@@ -2883,5 +2941,6 @@ fn _libresparse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lobpcg, m)?)?;
     m.add_function(wrap_pyfunction!(rsvd, m)?)?;
     tier17::register(m)?;
+    nystrom::register(m)?;
     Ok(())
 }

@@ -12,6 +12,7 @@ from libresparse._libresparse import (
     DeviceVec,
     JfnkReport,
     NllsReport,
+    NystromResult,
     Preconditioner,
     SellCsMatrix,
     SolveReport,
@@ -27,6 +28,8 @@ from libresparse._libresparse import (
     minres,
     nlls_dogleg_solve,
     nlls_lm_solve,
+    nystrom_approx,
+    nystrom_pcg,
     pcg,
     rsvd,
 )
@@ -60,6 +63,7 @@ __all__ = [
     "DeviceVec",
     "JfnkReport",
     "NllsReport",
+    "NystromResult",
     "Preconditioner",
     "SellCsMatrix",
     "SolveReport",
@@ -76,6 +80,8 @@ __all__ = [
     "minres",
     "nlls_dogleg_solve",
     "nlls_lm_solve",
+    "nystrom_approx",
+    "nystrom_pcg",
     "pcg",
     "rsvd",
 ]

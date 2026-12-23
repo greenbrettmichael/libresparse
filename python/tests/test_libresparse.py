@@ -483,3 +483,86 @@ def test_admm_qp(ctx, dtype):
     assert rep2.status == "solved"
     assert len(x2) == 2
 
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_nystrom_approx_and_pcg(ctx, dtype):
+    if dtype is np.float64 and not ctx.supports_f64:
+        pytest.skip("backend does not support float64")
+    n = 128
+    # Smooth 1D RBF kernel matrix K_{ij} = exp(-(t_i - t_j)^2 / (2 * 0.25^2))
+    t = np.linspace(0.0, 1.0, n, dtype=dtype)
+    diff = t[:, None] - t[None, :]
+    k_host = np.exp(-0.5 * (diff / dtype(0.25)) ** 2).astype(dtype)
+    k_gpu = ls.DenseMatrix.from_numpy(ctx, k_host)
+
+    # 1. Gaussian & SRHT Nyström approximation on DenseMatrix
+    for sketch in ("gaussian", "srht"):
+        res = ls.nystrom_approx(k_gpu, rank=16, oversampling=8, sketch=sketch, seed=42)
+        assert res.nrows == n
+        assert res.rank == 16
+        assert res.eigenvalues.to_numpy().shape == (16,)
+        assert res.eigenvectors.shape == (n, 16)
+        k_hat = res.reconstruct_dense().to_numpy()
+        rel_err = np.linalg.norm(k_host - k_hat, "fro") / np.linalg.norm(k_host, "fro")
+        assert rel_err < (1e-4 if dtype is np.float64 else 5e-3), f"{sketch} rel_err={rel_err}"
+
+        # Effective dimension & apply
+        x_np = np.sin(np.arange(n, dtype=dtype) * dtype(0.1))
+        x_gpu = ls.DeviceVec.from_numpy(ctx, x_np)
+        y_gpu = res.apply(x_gpu)
+        np.testing.assert_allclose(
+            y_gpu.to_numpy(),
+            k_hat @ x_np,
+            rtol=1e-4 if dtype is np.float64 else 1e-2,
+            atol=1e-5 if dtype is np.float64 else 1e-2,
+        )
+        assert res.effective_dimension(1e-2) > 0.0
+
+    # 2. Nyström-PCG on (K + mu*I) x = b
+    mu = 1e-3
+    x_true = np.cos(np.linspace(0.0, 3.0, n, dtype=dtype)).astype(dtype)
+    b_host = (k_host @ x_true + dtype(mu) * x_true).astype(dtype)
+    b_gpu = ls.DeviceVec.from_numpy(ctx, b_host)
+    tol = 1e-9 if dtype is np.float64 else 1e-4
+    x_sol, rep = ls.nystrom_pcg(k_gpu, b_gpu, mu=mu, rank=24, oversampling=8, seed=7, tol=tol, max_iters=100)
+    assert rep.converged
+    assert rep.iterations < 25
+    np.testing.assert_allclose(
+        x_sol.to_numpy(),
+        x_true,
+        rtol=1e-5 if dtype is np.float64 else 5e-2,
+        atol=1e-5 if dtype is np.float64 else 5e-2,
+    )
+
+    # 3. Preconditioner.nystrom with CsrMatrix + pcg
+    diags = [-np.ones(n - 1, dtype=dtype), 2.5 * np.ones(n, dtype=dtype), -np.ones(n - 1, dtype=dtype)]
+    a_sp = sp.diags(diags, [-1, 0, 1], format="csr", dtype=dtype)
+    a_gpu = ls.CsrMatrix.from_scipy(ctx, a_sp)
+    precond = ls.Preconditioner.nystrom(a_gpu, mu=0.0, rank=24, oversampling=8, seed=11)
+    assert precond.kind == "nystrom"
+    b_sp = ls.DeviceVec.from_numpy(ctx, (a_sp @ x_true).astype(dtype))
+    x_sp, rep_sp = ls.pcg(a_gpu, b_sp, precond=precond, rtol=tol, max_iters=100)
+    assert rep_sp.converged
+    np.testing.assert_allclose(
+        x_sp.to_numpy(),
+        x_true,
+        rtol=1e-5 if dtype is np.float64 else 5e-3,
+        atol=1e-5 if dtype is np.float64 else 5e-3,
+    )
+
+    # 4. Matrix-free Python callable Nyström approximation
+    dt_str = "float64" if dtype is np.float64 else "float32"
+
+    def matvec_fn(v_dev):
+        v = v_dev.to_numpy()
+        return (k_host @ v).astype(dtype)
+
+    res_mf = ls.nystrom_approx(
+        matvec_fn, rank=16, oversampling=8, seed=42, ctx=ctx, dim=n, dtype=dt_str
+    )
+    k_hat_mf = res_mf.reconstruct_dense().to_numpy()
+    rel_err_mf = np.linalg.norm(k_host - k_hat_mf, "fro") / np.linalg.norm(k_host, "fro")
+    assert rel_err_mf < (1e-4 if dtype is np.float64 else 5e-3)
+    p_mf = res_mf.to_preconditioner(mu)
+    assert p_mf.kind == "nystrom"
+

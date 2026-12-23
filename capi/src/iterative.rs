@@ -275,7 +275,8 @@ where
         | PrecondInner::ParIc0(_)
         | PrecondInner::Spai(_)
         | PrecondInner::Ainv(_)
-        | PrecondInner::Schwarz(_) => Err(FfiError::invalid(
+        | PrecondInner::Schwarz(_)
+        | PrecondInner::Nystrom(_) => Err(FfiError::invalid(
             "ls_precond_refactorize is only supported for Jacobi, IC(0), ILU(0), and BlockJacobi preconditioners",
         )),
     }
