@@ -923,6 +923,48 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     }
 
     #[inline]
+    pub(crate) fn row_ptr_handle(&self) -> &Handle {
+        &self.row_ptr
+    }
+
+    #[inline]
+    pub(crate) fn col_ind_handle(&self) -> &Handle {
+        &self.col_ind
+    }
+
+    #[inline]
+    pub(crate) fn val_re_handle(&self) -> &Handle {
+        &self.val_re
+    }
+
+    #[inline]
+    pub(crate) fn val_im_handle(&self) -> &Handle {
+        &self.val_im
+    }
+
+    pub(crate) fn from_raw_parts_unchecked(
+        row_ptr: Handle,
+        col_ind: Handle,
+        val_re: Handle,
+        val_im: Handle,
+        nrows: usize,
+        ncols: usize,
+        nnz: usize,
+    ) -> Self {
+        Self {
+            nrows,
+            ncols,
+            nnz,
+            pattern_id: next_pattern_id(),
+            row_ptr,
+            col_ind,
+            val_re,
+            val_im,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
     pub(crate) fn row_ptr_arg(&self) -> ArrayArg<R> {
         unsafe { ArrayArg::from_raw_parts(self.row_ptr.clone(), self.nrows + 1) }
     }

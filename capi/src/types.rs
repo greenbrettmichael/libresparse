@@ -5,23 +5,26 @@ use core::ffi::{c_int, c_void};
 use libresparse_core::{
     AinvConfig, AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod, AmgPreconditioner,
     AmgSmootherKind, ArnoldiConfig, Backend, BatchedDenseMatrix, BatchedLuPivots,
-    BlockJacobiPreconditioner, BsrMatrix, CareMethod, Complex, ComplexCsrMatrix,
-    ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
-    ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexPreconditioner,
-    ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry,
-    ComputeClient, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt,
-    DenseLu, DenseMatrix, DeviceVec, Diag, EigJob, EigenTarget, EksmConfig, EquilibrationConfig,
-    EquilibrationMethod, ExpmvConfig, FcgConfig, GeevJob, GenEigType, GmresConfig, GpuBufferDesc,
-    GpuContext, GpuMemoryKind, Ic0Preconditioner, IckConfig, IckPreconditioner,
-    IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner,
-    IlutConfig, IlutPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LanczosConfig,
-    LdltConfig, LibreSparseError, LobpcgConfig, LogmConfig, LowRankAdiConfig, NonSymEigenTarget,
+    BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu, BlockJacobiPreconditioner,
+    BsrMatrix, CareMethod, Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix,
+    ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner,
+    ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
+    ComplexOp, ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu,
+    ComplexSparseQr, ComplexSymmetry, ComputeClient, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64,
+    CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt, DenseLu, DenseMatrix, DeviceVec, Diag,
+    EigJob, EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod, ExpmvConfig,
+    FcgConfig, GeevJob, GenEigType, GmresConfig, GpuBufferDesc, GpuContext, GpuMemoryKind,
+    HybridMemoryConfig, HybridSparseCholesky, HybridStats, Ic0Preconditioner, IckConfig,
+    IckPreconditioner, IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig,
+    IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, IrConfig, IrReport,
+    IterativeConfig, JacobiPreconditioner, LanczosConfig, LdltConfig, LibreSparseError,
+    LobpcgConfig, LogDetResult, LogmConfig, LowRankAdiConfig, MemoryEstimate, NonSymEigenTarget,
     Ordering, ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig,
     PolarConfig, Preconditioner, RefinementConfig, RefinementReport, Result as CoreResult,
-    RiccatiConfig, RsvdConfig, Scalar, SchurJob, Side, SolveReport, SpaiConfig, SpaiPattern,
-    SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64, SparseLu,
-    SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SqrtmConfig, SvdJob, Transpose, UpdateSign,
-    Uplo,
+    RiccatiConfig, RsvdConfig, Scalar, SchurFactorKind, SchurJob, Side, SolveReport, SpaiConfig,
+    SpaiPattern, SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64,
+    SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SparseSchurSolver, SparseVec,
+    SqrtmConfig, SvdJob, Transpose, UpdateSign, Uplo,
 };
 
 #[cfg(feature = "cuda")]
@@ -1347,6 +1350,150 @@ impl From<GpuBufferDesc> for LsGpuBufferDesc {
     }
 }
 
+// --- Tier 15 POD structs & enums ---
+
+pub type LsSchurFactorKind = i32;
+pub const LS_SCHUR_CHOLESKY: LsSchurFactorKind = 0;
+pub const LS_SCHUR_LDLT: LsSchurFactorKind = 1;
+pub const LS_SCHUR_LU: LsSchurFactorKind = 2;
+
+pub fn parse_schur_factor_kind(v: LsSchurFactorKind) -> FfiResult<SchurFactorKind> {
+    match v {
+        LS_SCHUR_CHOLESKY => Ok(SchurFactorKind::Cholesky),
+        LS_SCHUR_LDLT => Ok(SchurFactorKind::Ldlt),
+        LS_SCHUR_LU => Ok(SchurFactorKind::Lu),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_schur_factor_kind_t value: {v}"
+        ))),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsMemoryEstimate {
+    pub host_bytes: usize,
+    pub device_bytes: usize,
+    pub factor_bytes: usize,
+    pub workspace_bytes: usize,
+}
+
+impl From<MemoryEstimate> for LsMemoryEstimate {
+    fn from(m: MemoryEstimate) -> Self {
+        Self {
+            host_bytes: m.host_bytes,
+            device_bytes: m.device_bytes,
+            factor_bytes: m.factor_bytes,
+            workspace_bytes: m.workspace_bytes,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsLogDetResult {
+    pub sign: f64,
+    pub log_abs_det: f64,
+}
+
+impl From<LogDetResult> for LsLogDetResult {
+    fn from(r: LogDetResult) -> Self {
+        Self {
+            sign: r.sign,
+            log_abs_det: r.log_abs_det,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsIrConfig {
+    pub max_steps: usize,
+    pub rtol: f64,
+}
+
+impl LsIrConfig {
+    pub fn to_core(&self) -> IrConfig {
+        IrConfig {
+            max_steps: self.max_steps,
+            rtol: self.rtol,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_ir_config_default() -> LsIrConfig {
+    let d = IrConfig::default();
+    LsIrConfig {
+        max_steps: d.max_steps,
+        rtol: d.rtol,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsIrReport {
+    pub steps: usize,
+    pub initial_rel_residual: f64,
+    pub final_rel_residual: f64,
+    pub converged: c_int,
+}
+
+impl From<IrReport> for LsIrReport {
+    fn from(r: IrReport) -> Self {
+        Self {
+            steps: r.steps,
+            initial_rel_residual: r.initial_rel_residual,
+            final_rel_residual: r.final_rel_residual,
+            converged: c_int::from(r.converged),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsHybridMemoryConfig {
+    pub device_memory_limit_bytes: usize,
+    pub enable_hybrid_mode: c_int,
+}
+
+impl LsHybridMemoryConfig {
+    pub fn to_core(&self) -> HybridMemoryConfig {
+        HybridMemoryConfig {
+            device_memory_limit_bytes: self.device_memory_limit_bytes,
+            enable_hybrid_mode: self.enable_hybrid_mode != 0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_hybrid_memory_config_default() -> LsHybridMemoryConfig {
+    let d = HybridMemoryConfig::default();
+    LsHybridMemoryConfig {
+        device_memory_limit_bytes: d.device_memory_limit_bytes,
+        enable_hybrid_mode: c_int::from(d.enable_hybrid_mode),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsHybridStats {
+    pub used_hybrid_mode: c_int,
+    pub num_slabs: usize,
+    pub peak_device_bytes: usize,
+    pub host_staged_bytes: usize,
+}
+
+impl From<HybridStats> for LsHybridStats {
+    fn from(s: HybridStats) -> Self {
+        Self {
+            used_hybrid_mode: c_int::from(s.used_hybrid_mode),
+            num_slabs: s.num_slabs,
+            peak_device_bytes: s.peak_device_bytes,
+            host_staged_bytes: s.host_staged_bytes,
+        }
+    }
+}
+
 /// C function pointer for custom matrix-free linear operators (`y <- A * x`) and preconditioners
 /// (`z <- M^{-1} * r`). Must return `LS_OK` (`0`) on success.
 pub type LsApplyFn = extern "C" fn(
@@ -2086,6 +2233,50 @@ define_typed_handle!(
 define_typed_handle!(
     /// Opaque 64-bit-index sparse direct QR solver handle (`ls_sparse_qr64_t`).
     pub struct LsSparseQr64 / SparseQr64Inner(SparseQr64);
+);
+define_typed_handle!(
+    /// Opaque sparse vector handle (`ls_sparse_vec_t`).
+    pub struct LsSparseVec / SparseVecInner(SparseVec);
+);
+define_typed_handle!(
+    /// Opaque 0-based CSC sparse GPU matrix handle (`ls_csc_t`).
+    pub struct LsCsc / CscInner(CscMatrix);
+);
+define_typed_handle!(
+    /// Opaque 0-based COO sparse GPU matrix handle (`ls_coo_t`).
+    pub struct LsCoo / CooInner(CooMatrix);
+);
+define_typed_handle!(
+    /// Opaque 0-based complex CSC sparse GPU matrix handle (`ls_complex_csc_t`).
+    pub struct LsComplexCsc / ComplexCscInner(ComplexCscMatrix);
+);
+define_typed_handle!(
+    /// Opaque 0-based complex BSR block-sparse GPU matrix handle (`ls_complex_bsr_t`).
+    pub struct LsComplexBsr / ComplexBsrInner(ComplexBsrMatrix);
+);
+define_typed_handle!(
+    /// Opaque 64-bit-index complex CSR sparse GPU matrix handle (`ls_complex_csr64_t`).
+    pub struct LsComplexCsr64 / ComplexCsr64Inner(ComplexCsrMatrix64);
+);
+define_typed_handle!(
+    /// Opaque sparse Schur complement direct solver handle (`ls_sparse_schur_t`).
+    pub struct LsSparseSchur / SparseSchurInner(SparseSchurSolver);
+);
+define_typed_handle!(
+    /// Opaque batched sparse Cholesky direct solver handle (`ls_batched_sparse_cholesky_t`).
+    pub struct LsBatchedSparseCholesky / BatchedSparseCholeskyInner(BatchedSparseCholesky);
+);
+define_typed_handle!(
+    /// Opaque batched sparse LDL^T direct solver handle (`ls_batched_sparse_ldlt_t`).
+    pub struct LsBatchedSparseLdlt / BatchedSparseLdltInner(BatchedSparseLdlt);
+);
+define_typed_handle!(
+    /// Opaque batched sparse LU direct solver handle (`ls_batched_sparse_lu_t`).
+    pub struct LsBatchedSparseLu / BatchedSparseLuInner(BatchedSparseLu);
+);
+define_typed_handle!(
+    /// Opaque hybrid host-device / out-of-core sparse Cholesky solver handle (`ls_hybrid_sparse_cholesky_t`).
+    pub struct LsHybridSparseCholesky / HybridSparseCholeskyInner(HybridSparseCholesky);
 );
 
 /// Pinned zero-copy external GPU buffer view guard (`ls_gpu_buf_view_t`).

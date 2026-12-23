@@ -1345,24 +1345,24 @@ struct LuLevelDev {
 /// and solves $A x = b$ or $A^T x = b$ (single or multiple right-hand sides) on GPU with zero
 /// allocations during refactorization and solve.
 pub struct SparseLu<R: Runtime, F: Float> {
-    symbolic: SymbolicLu,
-    pivot_perturbation: f64,
+    pub(crate) symbolic: SymbolicLu,
+    pub(crate) pivot_perturbation: f64,
     equilibration: EquilibrationMethod,
-    pattern_id: Option<u64>,
-    factorized: bool,
+    pub(crate) pattern_id: Option<u64>,
+    pub(crate) factorized: bool,
 
     // Optional GPU equilibration state (allocated lazily only when equilibration != None).
-    eq_row_scale: Option<DeviceVec<R, F>>,
-    eq_col_scale: Option<DeviceVec<R, F>>,
+    pub(crate) eq_row_scale: Option<DeviceVec<R, F>>,
+    pub(crate) eq_col_scale: Option<DeviceVec<R, F>>,
     eq_scaled_vals: Option<Handle>,
     eq_rhs_work: Option<Handle>,
     eq_rhs_cap: usize,
 
     // Numeric factor & workspace buffers (allocated once).
-    l_values: Handle,
-    u_values: Handle,
+    pub(crate) l_values: Handle,
+    pub(crate) u_values: Handle,
     cb_workspace: Handle,
-    pivots: Handle,
+    pub(crate) pivots: Handle,
     status_buf: Handle,
     y_work: Handle,
     fwd_work: Handle,

@@ -2206,8 +2206,8 @@ struct DeviceLevelSchedule {
 /// Separates symbolic analysis (once per sparsity pattern) from numeric factorization (repeatable
 /// with zero workspace allocations or host synchronization) and triangular solves.
 pub struct SparseCholesky<R: Runtime, F: Float + CubeElement> {
-    symbolic: SymbolicCholesky,
-    expected_pattern_id: Option<u64>,
+    pub(crate) symbolic: SymbolicCholesky,
+    pub(crate) expected_pattern_id: Option<u64>,
     // Static device metadata
     snode_meta: Handle,
     snode_rows: Handle,
@@ -2219,12 +2219,12 @@ pub struct SparseCholesky<R: Runtime, F: Float + CubeElement> {
     inv_perm_dev: Handle,
     levels: Vec<DeviceLevelSchedule>,
     // Pre-allocated mutable factor & workspace buffers (reused across factorizations & solves)
-    l_values: Handle,
+    pub(crate) l_values: Handle,
     cb_workspace: Handle,
     perm_vec: Handle,
     fwd_work: Handle,
     status: CholeskyStatus<R>,
-    factorized: bool,
+    pub(crate) factorized: bool,
     _marker: PhantomData<F>,
 }
 

@@ -325,5 +325,127 @@ Brings full SLICOT / `scipy.linalg` / MATLAB Control Systems Toolbox & `M-M.E.S.
   - 15 new C99 ABI functions in [`capi/include/libresparse.h`](capi/include/libresparse.h) (`ls_sylvester`, `ls_dsylvester`, `ls_lyap`, `ls_lyap_chol`, `ls_dlyap`, `ls_care`, `ls_dare`, `ls_logm`, `ls_zlogm`, `ls_powm`, `ls_zpowm`, `ls_expm_frechet`, `ls_lyap_low_rank_eksm`, `ls_lyap_low_rank_adi`, `ls_sylvester_low_rank_eksm`) with default config constructors and strict C99/C++17 `ctest` coverage on CUDA and Vulkan SPIR-V.
   - Full 3-backend integration test coverage (20/20 passing across CUDA `f32`/`f64`, WGPU-SPIRV `f32`/`f64`, and WGPU-WGSL `f32`), zero `clippy -D warnings` across all 4 feature sets, and head-to-head benchmarks against native CUDA 12.8 (`cuBLAS` + `cuSOLVER` + `cuSPARSE` + `cuDSS 0.7.0`).
 
+---
+
+## Tier 15 — Complete `cuSPARSE` & `cuDSS` Drop-In Parity [Implemented]
+
+Closes the remaining high-impact gaps needed for `libresparse` to act as a comprehensive, portable drop-in replacement for NVIDIA `cuSPARSE` 12.x and `cuDSS` 0.7.x across CUDA, Vulkan (`wgpu-spirv`), WebGPU/WGSL (`wgpu`), and the C99/C++11 ABI:
+
+- **Missing `cuSPARSE` Generic Core Operations (`src/sparse_ops.rs`)**
+  - **Sparse Triangular Solve with Multiple Dense RHS (`SpSM` / `cusparseSpSM`)**: Level-scheduled GPU `csr_spsm`, `csr_spsm_i64`, `zcsr_spsm`, and `bsr_spsm` solving $\operatorname{op}(A) X = \alpha B$ with multi-RHS column tiling — **beating native `cuSPARSE SpSM` by 1.06× on `2D-256²` (`nrhs = 32`, `f64`: `1.694 ms` vs `1.788 ms`)**.
+  - **Sampled Dense-Dense Matrix Multiplication (`SDDMM` / `cusparseSDDMM`)**: GPU `csr_sddmm` / `zcsr_sddmm` computing $C_{\text{sparse}} \leftarrow \alpha (\operatorname{op}(A)\operatorname{op}(B)) \odot \operatorname{spy}(C) + \beta C$ via a zero-expansion coalesced `16 × 64` SMEM row-tiled kernel — reaching **`104.1 GF/s` (`f64`, 0.95× native `cuSPARSE`) / `106.2 GF/s` (`f32`)** on `65K × 65K` (`1.05M` nnz, `k = 64`).
+  - **Sparse Vector Primitives (`SpVec` / `cusparseSpVV`, `Gather`, `Scatter`, `Axpby`, `Rot`)**: `SparseVec<R, F>` and `ComplexSparseVec<R, F>` containers with fused 2-pass GPU `spvv_dot` / `zspvv_dot`, `gather_vec`, `scatter_vec`, `spvec_axpby`, and sparse Givens `spvec_rot`.
+- **Sparse Format Conversions, Pruning & Complex Sparse Parity (`src/sparse_ops.rs`)**
+  - **CSC & COO Ecosystem**: `CscMatrix<R, F>` / `ComplexCscMatrix<R, F>` containers with zero-copy CSR-transpose duality (`csr_to_csc`, `csc_to_csr`, `csc_spmv`, `csc_spmm`) for SciPy / MATLAB / SuiteSparse / Julia compatibility, plus `csr_to_coo`, `coo_spmv`, `coo_to_csr_i64`, and `zcoo_to_csr`.
+  - **Sparse ↔ Dense & GPU Pruning (`cusparseSparseToDense`, `cusparseDenseToSparse`, `pruneCsr2csr`)**: GPU `csr_to_dense`, `dense_to_csr` (with drop tolerance $\tau$), `csr_prune`, `csr_sort_indices`, and `csr_merge_duplicates`.
+  - **Full Complex Sparse Parity**: `ComplexCsrMatrix64<R, F>`, `ComplexBsrMatrix<R, F>`, `zcsr_transpose`, `zcsr_geam`, `zcsr_spgemm` (**1.24× faster than native `cuSPARSE` in `f64`**: `2.160 ms` vs `2.686 ms`), and 64-bit complex direct solver wrappers (`ComplexSparseCholesky64`, `ComplexSparseLdlt64`, `ComplexSparseLu64`, `ComplexSparseQr64`).
+- **GPU Tridiagonal & Pentadiagonal Banded Solvers (`src/banded.rs`)**
+  - **Tridiagonal Solvers (`gtsv2`, `gtsv2_nopivot`, `gtsv2_strided_batch`, `gtsv2_nopivot_strided_batch`, `zgtsv2*`)**: Zero-allocation 1-CTA-per-system 2-sided register-Thomas + SMEM-PCR (`gtsv2_nopivot_batch` `1024 × 1024`: **3,026 Meq/s `f64` — 1.52× faster than `cuSPARSE`**; **14,988 Meq/s `f32`, 0.93× parity**; **9,593–10,883 Meq/s** on Vulkan/WGSL) plus boundary-only 2-sided register Parallel Separator Partitioning beating `cuSPARSE` on single-system `gtsv2_nopivot` (`m = 262,144`: **1.33× `f64` / 1.16× `f32`**) and accelerating pivoted `gtsv2` (`m = 65,536`) by **199×** over sequential pivoting (`0.201 ms f64 / 0.125 ms f32`, zero mid-pipeline host syncs).
+  - **Batched Pentadiagonal Solvers (`gpsv_strided_batch`, `zgpsv_strided_batch`)**: Single-launch coalesced `16 × 16` SMEM-tiled GPU pentadiagonal LU solver — **8.01× faster than native `cuSPARSE gpsvInterleavedBatch` in `f64`** (`0.825 ms` vs `6.605 ms`; **6.18×** on Vulkan SPIR-V) and **1.37× faster in `f32`** (`0.289 ms` vs `0.396 ms`; **1.14×** on Vulkan SPIR-V).
+- **`cuDSS` Production Capabilities (`src/sparse_direct.rs`)**
+  - **Batched Sparse Direct Solvers (`CUDSS_BATCH`)**: `BatchedSparseCholesky`, `BatchedSparseLdlt`, and `BatchedSparseLu` supporting GPU-uniform batches (shared symbolic analysis, SMEM + unlimited-width global supernode kernels, and single-launch 32-thread CTA batched solves) and non-uniform batches — **beating native `cuDSS 0.7.0` by 2.10×–2.43× on factorization (1.36×–1.38× end-to-end) on `64 × 32²` and 1.60×–1.66× on `32 × 64²` (with WebGPU/WGSL also beating native `cuDSS`!)**.
+  - **General Sparse Schur Complement Mode (`CUDSS_CONFIG_SCHUR_MODE`)**: `SparseSchurSolver` (Cholesky / $LDL^T$ / LU) extracting exact boundary Schur complements $S = A_{22} - A_{21} A_{11}^{-1} A_{12}$ (dense or sparse CSR) for arbitrary Schur index sets, with split `forward_eliminate` and `back_substitute` hooks.
+  - **Built-In Iterative Refinement, Factor Introspection, `logdet`, Shifted Refactor & Takahashi Selected Inversion**:
+    - Configurable same-precision GPU iterative refinement (`IrConfig`, `solve_refined`, `solve_mat_refined`) across `SparseCholesky`, `SparseLdlt`, and `SparseLu`.
+    - `cuDSS`-style diagnostics (`FactorDiagnostics`, `memory_estimates()`, `factor_nnz()`, `perm_row()`/`perm_col()`, `extract_diag()`, `num_perturbed_pivots()`, `set_pivot_epsilon()`, and exact `logdet()`).
+    - **Takahashi Selected Inversion (`selected_diag_inv`)**: $O(\operatorname{nnz}(L))$ exact $\operatorname{diag}(A^{-1})$ extraction from supernodal $L$ / $LDL^T$ factors.
+    - **Zero-Reanalysis Shifted Refactorization (`factorize_shifted`, `factorize_diag_shifted`)** across `SparseCholesky`, `SparseLdlt`, and `SparseLu`.
+  - **Hybrid Host–Device / Out-of-Core Supernode Mode (`HybridSparseCholesky`, `HybridMemoryConfig`)**: Strict VRAM-budget slab staging enabling `3D-24³` factorizations within a **2.0–2.5 MB** VRAM cap (**15×–16×** tighter than `cuDSS`'s 32–37 MB floor) with **1.20× faster OOC solve** than `cuDSS` in `f64` (`3.031 ms` vs `3.627 ms`).
+- **Full C99 / C++11 ABI Parity, Verification & Benchmarks (`capi/src/tier15.rs`, `tests/tier15.rs`, `benches/tier15.rs`, `benches/tier15_cuda_baseline.cpp`)**
+  - 34 new C99 ABI functions in [`capi/include/libresparse.h`](capi/include/libresparse.h) covering `SpVec`, `SpSM`, `SDDMM`, `CSC`/`CSR`/Dense/Prune conversions, `gtsv2`/`gpsv` banded solvers, `cuDSS` diagnostics/IR/`logdet`/shifted refactor/Takahashi, `SparseSchur`, `BatchedSparseCholesky`, and `HybridSparseCholesky`, passing strict C99 (`-Wall -Wextra -Werror -pedantic`) and C++17 `ctest` across CUDA and Vulkan SPIR-V.
+  - 25/25 multi-backend integration tests passing across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU/WGSL (`f32`), zero `clippy -D warnings` across all 4 feature sets, and head-to-head benchmarks against native CUDA 12.8 (`cuSPARSE 12.8`) + `cuDSS 0.7.0`.
+
+---
+
+## Tier 16 — Specialized GPU Sparse Formats, Domain Decomposition & Python/DLPack Interop [Planned]
+
+Completes `cuSPARSE`'s high-throughput GPU-native matrix formats (`Blocked-ELL` / `SELL-C-σ`), adds scalable overlapping domain-decomposition preconditioning, and opens zero-copy Python/ML ecosystem access:
+
+- **Specialized GPU Sparse Formats (`SELL-C-σ` & `Blocked-ELL`)**
+  - `SellCsMatrix<R, F>` (`SELL-C-σ` sliced ELLPACK with configurable slice height `C = 32` and local row-length sorting window `σ`) and `BlockedEllMatrix<R, F>` (`CUSPARSE_FORMAT_BLOCKED_ELL` parity).
+  - GPU `csr_to_sellcs`, `csr_to_blocked_ell`, coalesced zero-divergence `sellcs_spmv` / `sellcs_spmm`, and `blocked_ell_spmv` / `blocked_ell_spmm` targeting power-law graphs, unstructured FEM meshes, and pruned deep-learning weights.
+- **Domain Decomposition Preconditioners (RAS & Two-Level Schwarz)**
+  - `AdditiveSchwarzPreconditioner<R, F>` implementing **Overlapping Restricted Additive Schwarz (`RAS`)** and symmetric Additive Schwarz (`AS`) built on multilevel graph partitioning (`nested_dissection` subdomains), configurable overlap depth $\delta \ge 1$, GPU batched local direct subdomain solves (reusing Tier 15 `BatchedSparseLu` / `BatchedSparseCholesky`), and optional **two-level coarse space correction** (Nicolaides / spectral coarse grid or Tier 15 `SchurMode` interface condensation) for high-contrast, indefinite, and anisotropic PDEs where standard AMG degrades.
+- **Zero-Copy Python (`PyO3`) + DLPack Bindings (`python/`)**
+  - Native Python package (`libresparse`) built with `PyO3` + `maturin` implementing the **DLPack v1.0 protocol (`__dlpack__` / `__dlpack_device__`)** for zero-copy GPU tensor/buffer exchange with **PyTorch**, **CuPy**, and **JAX** (building directly on Tier 13's `gpu_interop` CUDA/Vulkan views).
+  - First-class `scipy.sparse` (`csr_matrix`, `csc_matrix`, `bsr_matrix`, `coo_matrix`) ingestion and export, exposing `SparseCholesky`/`SparseLdlt`/`SparseLu`/`SparseQr`, `AmgPreconditioner`, Krylov solvers, `SDDMM`/`SpMM`/`SpSM`, eigensolvers, and `rSVD` as drop-in Python APIs.
+
+---
+
+## Tier 17 — GPU Optimization & Nonlinear Solvers [Planned]
+
+Provides turnkey, GPU-resident nonlinear optimization and quadratic programming solvers built directly on top of `libresparse`'s sparse direct, Schur complement, Krylov, and equilibration infrastructure:
+
+- **GPU Nonlinear Least-Squares (`Levenberg–Marquardt` & `Trust-Region Dogleg`)**
+  - High-level `LevenbergMarquardtSolver` and `DoglegSolver` supporting pluggable linear subproblem backends: `DenseCholesky` / `DenseQr`, `SparseCholesky` / `SparseQr` (using Tier 15 zero-reanalysis `factorize_shifted`), `BlockSchurEliminator` (`DENSE_SCHUR` / `SPARSE_SCHUR` / `ITERATIVE_SCHUR`), and matrix-free `LSQR` / `LSMR`.
+  - Built-in GPU IRLS **robust loss kernels** (`Trivial`, `Huber`, `Cauchy`, `SoftL1`, `Arctan`, `Tukey`), Jacobi column scaling, adaptive trust-region radius updates, and zero-sync acceptance evaluation.
+- **Jacobian-Free Newton–Krylov (`JFNK`) & Anderson Acceleration**
+  - `JfnkSolver`: Newton–Krylov nonlinear root-finder $F(x) = 0$ with directional finite-difference Jacobian-vector products, Eisenstat–Walker adaptive forcing tolerances, Armijo/cubic backtracking line search, and pluggable right preconditioners (`AmgPreconditioner`, `ParIlu0`, `Ilut`, `RAS`, lagging `SparseLu`).
+  - `AndersonAccelerator`: GPU-resident Anderson mixing `AA(m)` with periodic QR/Cholesky history updates (`cholupdate` / `qrupdate`) and safeguarding for fixed-point PDE, SCF/DFT, and proximal splitting loops.
+- **GPU ADMM / Primal-Dual Quadratic Programming Solver (OSQP-Style)**
+  - `AdmmQpSolver` solving convex QPs $\min \frac{1}{2} x^T P x + q^T x$ s.t. $l \le A x \le u$ using GPU Ruiz equilibration, a single KKT `SparseLdlt` factorization (with Tier 15 `factorize_shifted` on adaptive $\rho$ updates), over-relaxed ADMM iterations with zero per-iteration host sync, infeasibility detection, warm-starting, and optional active-set solution polishing.
+
+---
+
+## Tier 18 — Randomized NLA & Tensor Decompositions [Planned]
+
+Completes modern randomized numerical linear algebra and multilinear tensor compression for kernel methods, uncertainty quantification, and high-dimensional scientific computing:
+
+- **Randomized Nyström & Nyström-PCG Preconditioner**
+  - `nystrom_approx` (shifted & truncated Nyström low-rank approximation of large SPD sparse/matrix-free operators using GPU Gaussian/SRHT sketching + Cholesky-QR2 stabilization) and `NystromPreconditioner` (Frangella–Tropp–Udell Nyström-PCG) accelerating kernel ridge regression, Gaussian Processes, and regularized inverse problems.
+- **Interpolative (`ID`) & `CUR` Decompositions**
+  - `interpolative_decomp` and `cur_decomp` built on GPU `geqp3` and randomized sketching to compute structure-preserving column/row subset factorizations $A \approx C U R$.
+- **Stochastic Trace & Diagonal Estimation (`Hutch++` / `XTrace`)**
+  - `hutchpp_trace` and `xtrace_diag`: variance-reduced randomized estimators combining randomized range finding (`rSVD` / sketching) with Rademacher/Gaussian Hutchinson probes for $\operatorname{tr}(A)$, $\operatorname{tr}(f(A))$ (via Lanczos quadrature / `expmv`), and matrix-free $\operatorname{diag}(A)$ estimation.
+- **GPU Tensor Decompositions (`Tucker / HOSVD`, `CP-ALS`, `TT-SVD`)**
+  - `DenseTensor<R, F>` container with GPU mode-$n$ unfolding/folding and mode-$n$ tensor-matrix product (`ttm`).
+  - **Tucker / HOSVD & HOOI (`hosvd`, `tucker_hooi`)**: Sequentially truncated higher-order SVD and alternating orthogonal iteration reusing GPU `gesvd` / `rSVD`.
+  - **CP-ALS (`cp_als`)**: Canonical polyadic decomposition via GPU MTTKRP (Matricized Tensor Times Khatri–Rao Product) and batched normal equations.
+  - **Tensor-Train SVD (`tt_svd`, `tt_round`)**: Sequential SVD compression and rounding for high-order scientific tensors.
+
+---
+
+## Phase V1 — Package Architecture, Modularization & Release Engineering [Planned]
+
+Once the feature roadmap above is complete, focus shifts fully to packaging, API polish, build ergonomics, documentation, and production distribution for `v1.0.0`:
+
+- **Workspace & Feature-Flag Modularization**
+  - Organize domain modules behind clean Cargo feature flags (with sensible presets like `default`, `cusparse-compat`, `cudss-compat`, `dense`, `spectral`, `complex`, `control`, `optim`, `tensor`, `full`) so downstream users only compile the subsystems they need, drastically cutting compile times and binary footprint.
+- **API Ergonomics & Consistency Audit**
+  - Unify `GpuContext` convenience methods, builder/config conventions, `#[must_use]` annotations, workspace reuse patterns, and error taxonomy across Tiers 1–18; enforce strict semver visibility (`pub` vs `pub(crate)` vs `low_level`).
+- **Documentation, Examples & `cuSPARSE`/`cuDSS` Migration Guides**
+  - Complete `rustdoc` with runnable doctests, end-to-end cookbook examples (FEM elasticity, Ceres-style BA, Helmholtz acoustics, GNN SDDMM, LQR/MPC, OSQP QP), and side-by-side **"Migrating from NVIDIA `cuSPARSE` & `cuDSS` to `libresparse`"** reference tables.
+- **Distribution, ABI Versioning & Multi-Backend CI**
+  - Publish `libresparse` on `crates.io`; ship versioned `libresparse-capi` C99/C++17 packages (`.so`/`.dylib`/`.dll`, `pkg-config`, CMake `find_package(libresparse)`); publish `maturin`-built Python wheels to PyPI.
+  - Automated CI matrix covering CUDA, Vulkan (Lavapipe/RADV), WebGPU, macOS Metal, strict C99/C++17 `ctest`, Python/DLPack tests, and automated benchmark regression tracking.
+
+---
+
+## Post-v1.0 Horizon [Future]
+
+Items intentionally scoped beyond `v1.0.0` so single-node packaging stays focused and clean:
+
+- **Multi-Stream Async Execution**: Tracking upstream CubeCL multi-stream / async GEMM support (`libresparse #1`) to unlock true concurrent supernode streams and overlapped host-device transfers.
+- **Multi-GPU & Distributed Linear Algebra (`cuDSS MG` / `cuSPARSE Mg`)**: Multi-device distributed `SpMV`/`SpMM`, Krylov solvers, and distributed multifrontal direct solvers across NVLink/PCIe/MPI.
+- **Low-Precision Tensor Core Mixed-Precision (`f16` / `bf16` / `tf32`)**: Hardware Tensor Core acceleration for `gemm`, `spmm`, `sddmm`, and mixed-precision iterative refinement.
+
+---
+
+## `cuSPARSE` & `cuDSS` Replacement Coverage Summary
+
+| Capability Area | NVIDIA Reference | Status in `libresparse` |
+|---|---|---|
+| CSR32 / CSR64 `SpMV`, `SpMM`, `SpGEMM`, `GeAM`, `Transpose`, `SpSV` | `cuSPARSE` 12.x | **Implemented** (Tiers 1, 4, 5, 13; `SpGEMM 64I` exceeds `cuSPARSE`) |
+| BSR & VBSR `SpMV`, `SpMM`, `SpSV`, `SpGEMM`, `IC(0)`, `ILU(0)` | `cuSPARSE` 12.x | **Implemented** (Tiers 5, 7, 8) |
+| Complex CSR/Dense BLAS L1–L3, `SpMV`, `SpMM`, `SpSV`, `SpGEMM`, `GeAM`, `64I`, `BSR`, `IC(0)`/`ILU(0)` | `cuSPARSE` / `cuBLAS` | **Implemented** (Tiers 12, 15) |
+| `SpSM` (multi-RHS `SpTRSV`), `SDDMM`, `SpVec` L1, `CSC`, Sparse↔Dense, Prune | `cuSPARSE` 12.x | **Implemented** (Tier 15) |
+| Batched Tridiagonal (`gtsv2`) & Pentadiagonal (`gpsv`) | `cuSPARSE` 12.x | **Implemented** (Tier 15) |
+| `Blocked-ELL` / `SELL-C-σ` Formats | `cuSPARSE` 12.x | **Planned (Tier 16)** |
+| Sparse Direct Cholesky, Indefinite $LDL^T$ (Real/Hermitian/Complex-Sym), Unsymmetric LU, Multifrontal QR (`i32` & `i64`) | `cuDSS` 0.7.x (`+ QR`) | **Implemented** (Tiers 3, 5, 6, 10, 12, 13, 15) |
+| Fill-Reducing Orderings (`AMD`, `NestedDissection`, `COLAMD`, `RCM`) & `MC64`/Ruiz Equilibration | `cuDSS` 0.7.x | **Implemented** (Tiers 3, 5, 6, 10) |
+| Batched Sparse Direct (`CUDSS_BATCH`), General `SchurMode`, Built-In IR, Diagnostics/`logdet`/Takahashi $\operatorname{diag}(A^{-1})$, Shifted Refactorization, Hybrid Memory | `cuDSS` 0.7.x | **Implemented** (Tier 15) |
+| Multi-GPU Distributed (`cuDSS MG` / `cuSPARSE Mg`) | `cuDSS MG` | **Post-v1.0 Horizon** |
+
+
 
 

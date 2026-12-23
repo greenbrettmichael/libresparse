@@ -1201,7 +1201,7 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 const BSR_FUSED_LEVEL_MAX_WIDTH: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
-enum BsrWaveGroup {
+pub(crate) enum BsrWaveGroup {
     Fused {
         lvl_start: usize,
         lvl_end: usize,
@@ -1638,13 +1638,13 @@ fn bsr_sptrsv_fused_kernel<F: Float>(
 /// Precomputed DAG wavefront schedule for level-scheduled GPU BSR sparse triangular solve
 /// ([`bsr_sptrsv`]).
 pub struct BsrTriangularAnalysis<R: Runtime> {
-    mb: usize,
-    block_size: usize,
-    uplo: Uplo,
-    num_levels: usize,
-    level_rows: Handle,
-    level_offsets_dev: Handle,
-    groups: Vec<BsrWaveGroup>,
+    pub(crate) mb: usize,
+    pub(crate) block_size: usize,
+    pub(crate) uplo: Uplo,
+    pub(crate) num_levels: usize,
+    pub(crate) level_rows: Handle,
+    pub(crate) level_offsets_dev: Handle,
+    pub(crate) groups: Vec<BsrWaveGroup>,
     _marker: PhantomData<R>,
 }
 

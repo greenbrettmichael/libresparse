@@ -909,6 +909,17 @@ typedef struct ls_sparse_ldlt64           ls_sparse_ldlt64_t;
 typedef struct ls_sparse_lu64             ls_sparse_lu64_t;
 typedef struct ls_sparse_qr64             ls_sparse_qr64_t;
 typedef struct ls_gpu_buf_view            ls_gpu_buf_view_t;
+typedef struct ls_sparse_vec              ls_sparse_vec_t;
+typedef struct ls_csc                     ls_csc_t;
+typedef struct ls_coo                     ls_coo_t;
+typedef struct ls_complex_csc             ls_complex_csc_t;
+typedef struct ls_complex_bsr             ls_complex_bsr_t;
+typedef struct ls_complex_csr64           ls_complex_csr64_t;
+typedef struct ls_sparse_schur            ls_sparse_schur_t;
+typedef struct ls_batched_sparse_cholesky ls_batched_sparse_cholesky_t;
+typedef struct ls_batched_sparse_ldlt     ls_batched_sparse_ldlt_t;
+typedef struct ls_batched_sparse_lu       ls_batched_sparse_lu_t;
+typedef struct ls_hybrid_sparse_cholesky  ls_hybrid_sparse_cholesky_t;
 
 typedef struct ls_amg_config {
     ls_amg_method_t method;
@@ -1115,6 +1126,50 @@ LS_API ls_riccati_config_t       ls_riccati_config_default(void);
 LS_API ls_logm_config_t          ls_logm_config_default(void);
 LS_API ls_eksm_config_t          ls_eksm_config_default(void);
 LS_API ls_adi_config_t           ls_adi_config_default(void);
+
+typedef int32_t ls_schur_factor_kind_t;
+#define LS_SCHUR_CHOLESKY ((ls_schur_factor_kind_t)0)
+#define LS_SCHUR_LDLT     ((ls_schur_factor_kind_t)1)
+#define LS_SCHUR_LU       ((ls_schur_factor_kind_t)2)
+
+typedef struct ls_memory_estimate {
+    size_t host_bytes;
+    size_t device_bytes;
+    size_t factor_bytes;
+    size_t workspace_bytes;
+} ls_memory_estimate_t;
+
+typedef struct ls_logdet_result {
+    double sign;
+    double log_abs_det;
+} ls_logdet_result_t;
+
+typedef struct ls_ir_config {
+    size_t max_steps;
+    double rtol;
+} ls_ir_config_t;
+
+typedef struct ls_ir_report {
+    size_t steps;
+    double initial_rel_residual;
+    double final_rel_residual;
+    int    converged;
+} ls_ir_report_t;
+
+typedef struct ls_hybrid_memory_config {
+    size_t device_memory_limit_bytes;
+    int    enable_hybrid_mode;
+} ls_hybrid_memory_config_t;
+
+typedef struct ls_hybrid_stats {
+    int    used_hybrid_mode;
+    size_t num_slabs;
+    size_t peak_device_bytes;
+    size_t host_staged_bytes;
+} ls_hybrid_stats_t;
+
+LS_API ls_ir_config_t            ls_ir_config_default(void);
+LS_API ls_hybrid_memory_config_t ls_hybrid_memory_config_default(void);
 
 /* ============================================================================
  * Tiers 7-11: BSR, QRCP/GELSD, Advanced Preconditioners, Krylov, Eigensolvers,
@@ -1328,6 +1383,135 @@ LS_API ls_status_t ls_expm_frechet(const ls_context_t* ctx, const ls_dense_t* a,
 LS_API ls_status_t ls_lyap_low_rank_eksm(const ls_context_t* ctx, const ls_csr_t* a, const ls_dense_t* b, const ls_eksm_config_t* config, ls_dense_t** out_z, ls_low_rank_report_t* out_report);
 LS_API ls_status_t ls_lyap_low_rank_adi(const ls_context_t* ctx, const ls_csr_t* a, const ls_dense_t* b, const double* shifts, size_t num_shifts, const ls_adi_config_t* config, ls_dense_t** out_z, ls_low_rank_report_t* out_report);
 LS_API ls_status_t ls_sylvester_low_rank_eksm(const ls_context_t* ctx, const ls_csr_t* a, const ls_csr_t* b, const ls_dense_t* e, const ls_dense_t* f, const ls_eksm_config_t* config, ls_dense_t** out_za, ls_dense_t** out_y, ls_dense_t** out_zb, ls_low_rank_report_t* out_report);
+
+/* ============================================================================
+ * Tier 15: Complete cuSPARSE 12.x & cuDSS 0.7.x Drop-In Parity
+ * ============================================================================ */
+
+/* Pillar 1: SparseVec, Multi-RHS SpSM & SDDMM */
+LS_API ls_status_t ls_sparse_vec_create_f32(const ls_context_t* ctx, size_t size, size_t nnz, const int32_t* indices, const float* values, ls_sparse_vec_t** out_vec);
+LS_API ls_status_t ls_sparse_vec_create_f64(const ls_context_t* ctx, size_t size, size_t nnz, const int32_t* indices, const double* values, ls_sparse_vec_t** out_vec);
+LS_API void        ls_sparse_vec_destroy(ls_sparse_vec_t* vec);
+LS_API ls_status_t ls_gather_vec(const ls_context_t* ctx, const ls_vec_t* y, ls_sparse_vec_t* x);
+LS_API ls_status_t ls_scatter_vec(const ls_context_t* ctx, const ls_sparse_vec_t* x, ls_vec_t* y);
+LS_API ls_status_t ls_spvv(const ls_context_t* ctx, const ls_sparse_vec_t* x, const ls_vec_t* y, double* out_val);
+LS_API ls_status_t ls_spvec_axpby(const ls_context_t* ctx, double alpha, const ls_sparse_vec_t* x, double beta, ls_vec_t* y);
+LS_API ls_status_t ls_spvec_rot(const ls_context_t* ctx, ls_sparse_vec_t* x, ls_vec_t* y, double c, double s);
+
+LS_API ls_status_t ls_csr_spsm_op(const ls_context_t* ctx, const ls_csr_t* a, ls_uplo_t uplo, ls_diag_t diag, ls_transpose_t trans, double alpha, const ls_dense_t* b, ls_dense_t* x);
+LS_API ls_status_t ls_zcsr_spsm(const ls_context_t* ctx, const ls_complex_csr_t* a, ls_uplo_t uplo, ls_diag_t diag, ls_complex64_t alpha, const ls_complex_dense_t* b, ls_complex_dense_t* x);
+LS_API ls_status_t ls_csr_sddmm(const ls_context_t* ctx, ls_transpose_t trans_a, ls_transpose_t trans_b, double alpha, const ls_dense_t* a, const ls_dense_t* b, double beta, ls_csr_t* c);
+LS_API ls_status_t ls_zcsr_sddmm(const ls_context_t* ctx, ls_complex_op_t op_a, ls_complex_op_t op_b, ls_complex64_t alpha, const ls_complex_dense_t* a, const ls_complex_dense_t* b, ls_complex64_t beta, ls_complex_csr_t* c);
+
+/* Pillar 2: Format Ecosystem (CSC / COO / Dense / Prune / Sort) & Complex Parity */
+LS_API ls_status_t ls_csr_to_csc(const ls_context_t* ctx, const ls_csr_t* a, ls_csc_t** out_csc);
+LS_API ls_status_t ls_csc_to_csr(const ls_context_t* ctx, const ls_csc_t* a, ls_csr_t** out_csr);
+LS_API void        ls_csc_destroy(ls_csc_t* a);
+LS_API ls_status_t ls_csc_spmv(const ls_context_t* ctx, ls_transpose_t trans, double alpha, const ls_csc_t* a, const ls_vec_t* x, double beta, ls_vec_t* y);
+LS_API ls_status_t ls_csc_spmm(const ls_context_t* ctx, ls_transpose_t trans, double alpha, const ls_csc_t* a, const ls_dense_t* b, double beta, ls_dense_t* c);
+
+LS_API ls_status_t ls_csr_to_coo(const ls_context_t* ctx, const ls_csr_t* a, ls_coo_t** out_coo);
+LS_API ls_status_t ls_coo_to_csr(const ls_context_t* ctx, const ls_coo_t* a, ls_csr_t** out_csr);
+LS_API void        ls_coo_destroy(ls_coo_t* a);
+LS_API ls_status_t ls_coo_spmv(const ls_context_t* ctx, double alpha, const ls_coo_t* a, const ls_vec_t* x, double beta, ls_vec_t* y);
+
+LS_API ls_status_t ls_csr_to_dense(const ls_context_t* ctx, const ls_csr_t* a, ls_dense_t** out_dense);
+LS_API ls_status_t ls_dense_to_csr(const ls_context_t* ctx, const ls_dense_t* a, double tol, ls_csr_t** out_csr);
+LS_API ls_status_t ls_zcsr_to_dense(const ls_context_t* ctx, const ls_complex_csr_t* a, ls_complex_dense_t** out_dense);
+LS_API ls_status_t ls_zdense_to_csr(const ls_context_t* ctx, const ls_complex_dense_t* a, double tol, ls_complex_csr_t** out_csr);
+LS_API ls_status_t ls_csr_prune(const ls_context_t* ctx, const ls_csr_t* a, double tol, ls_csr_t** out_csr);
+LS_API ls_status_t ls_csr_sorted_copy(const ls_context_t* ctx, const ls_csr_t* a, ls_csr_t** out_csr);
+
+LS_API ls_status_t ls_zcsr_transpose(const ls_context_t* ctx, const ls_complex_csr_t* a, int conj, ls_complex_csr_t** out_at);
+LS_API ls_status_t ls_zcsr_geam(const ls_context_t* ctx, ls_complex64_t alpha, const ls_complex_csr_t* a, ls_complex64_t beta, const ls_complex_csr_t* b, ls_complex_csr_t** out_c);
+LS_API ls_status_t ls_zcsr_spgemm(const ls_context_t* ctx, const ls_complex_csr_t* a, const ls_complex_csr_t* b, ls_complex_csr_t** out_c);
+
+LS_API ls_status_t ls_complex_csc_from_csr(const ls_context_t* ctx, const ls_complex_csr_t* a, ls_complex_csc_t** out_csc);
+LS_API void        ls_complex_csc_destroy(ls_complex_csc_t* a);
+LS_API ls_status_t ls_zcsc_spmv(const ls_context_t* ctx, ls_complex_op_t op, ls_complex64_t alpha, const ls_complex_csc_t* a, const ls_complex_vec_t* x, ls_complex64_t beta, ls_complex_vec_t* y);
+LS_API ls_status_t ls_zcsc_spmm(const ls_context_t* ctx, ls_complex_op_t op, ls_complex64_t alpha, const ls_complex_csc_t* a, const ls_complex_dense_t* b, ls_complex64_t beta, ls_complex_dense_t* c);
+
+LS_API ls_status_t ls_complex_bsr_create_f32(const ls_context_t* ctx, size_t mb, size_t nb, size_t block_size, const int32_t* row_ptr, const int32_t* col_ind, const float* re, const float* im, ls_complex_bsr_t** out_bsr);
+LS_API ls_status_t ls_complex_bsr_create_f64(const ls_context_t* ctx, size_t mb, size_t nb, size_t block_size, const int32_t* row_ptr, const int32_t* col_ind, const double* re, const double* im, ls_complex_bsr_t** out_bsr);
+LS_API void        ls_complex_bsr_destroy(ls_complex_bsr_t* a);
+LS_API ls_status_t ls_zbsr_spmv(const ls_context_t* ctx, ls_complex_op_t op, ls_complex64_t alpha, const ls_complex_bsr_t* a, const ls_complex_vec_t* x, ls_complex64_t beta, ls_complex_vec_t* y);
+LS_API ls_status_t ls_zbsr_spmm(const ls_context_t* ctx, ls_complex_op_t op, ls_complex64_t alpha, const ls_complex_bsr_t* a, const ls_complex_dense_t* b, ls_complex64_t beta, ls_complex_dense_t* c);
+
+LS_API ls_status_t ls_complex_csr64_create_f32(const ls_context_t* ctx, size_t nrows, size_t ncols, size_t nnz, const int64_t* row_ptr, const int64_t* col_ind, const float* re, const float* im, ls_complex_csr64_t** out_csr);
+LS_API ls_status_t ls_complex_csr64_create_f64(const ls_context_t* ctx, size_t nrows, size_t ncols, size_t nnz, const int64_t* row_ptr, const int64_t* col_ind, const double* re, const double* im, ls_complex_csr64_t** out_csr);
+LS_API void        ls_complex_csr64_destroy(ls_complex_csr64_t* a);
+LS_API ls_status_t ls_zcsr64_spmv(const ls_context_t* ctx, ls_complex_op_t op, ls_complex64_t alpha, const ls_complex_csr64_t* a, const ls_complex_vec_t* x, ls_complex64_t beta, ls_complex_vec_t* y);
+LS_API ls_status_t ls_zcsr64_spmm(const ls_context_t* ctx, ls_complex_op_t op, ls_complex64_t alpha, const ls_complex_csr64_t* a, const ls_complex_dense_t* b, ls_complex64_t beta, ls_complex_dense_t* c);
+
+/* Pillar 3: GPU Banded Direct Solvers (Tridiagonal & Pentadiagonal) */
+LS_API ls_status_t ls_gtsv2_nopivot(const ls_context_t* ctx, size_t m, const ls_vec_t* dl, const ls_vec_t* d, const ls_vec_t* du, ls_vec_t* x);
+LS_API ls_status_t ls_gtsv2_nopivot_strided_batch(const ls_context_t* ctx, size_t m, const ls_vec_t* dl, const ls_vec_t* d, const ls_vec_t* du, ls_vec_t* x, size_t batch_count, size_t batch_stride);
+LS_API ls_status_t ls_gtsv2(const ls_context_t* ctx, size_t m, const ls_vec_t* dl, const ls_vec_t* d, const ls_vec_t* du, ls_vec_t* x);
+LS_API ls_status_t ls_gtsv2_strided_batch(const ls_context_t* ctx, size_t m, const ls_vec_t* dl, const ls_vec_t* d, const ls_vec_t* du, ls_vec_t* x, size_t batch_count, size_t batch_stride);
+LS_API ls_status_t ls_zgtsv2_nopivot(const ls_context_t* ctx, size_t m, const ls_complex_vec_t* dl, const ls_complex_vec_t* d, const ls_complex_vec_t* du, ls_complex_vec_t* x);
+LS_API ls_status_t ls_zgtsv2_nopivot_strided_batch(const ls_context_t* ctx, size_t m, const ls_complex_vec_t* dl, const ls_complex_vec_t* d, const ls_complex_vec_t* du, ls_complex_vec_t* x, size_t batch_count, size_t batch_stride);
+LS_API ls_status_t ls_zgtsv2(const ls_context_t* ctx, size_t m, const ls_complex_vec_t* dl, const ls_complex_vec_t* d, const ls_complex_vec_t* du, ls_complex_vec_t* x);
+LS_API ls_status_t ls_zgtsv2_strided_batch(const ls_context_t* ctx, size_t m, const ls_complex_vec_t* dl, const ls_complex_vec_t* d, const ls_complex_vec_t* du, ls_complex_vec_t* x, size_t batch_count, size_t batch_stride);
+LS_API ls_status_t ls_gpsv_strided_batch(const ls_context_t* ctx, size_t m, const ls_vec_t* ds, const ls_vec_t* dl, const ls_vec_t* d, const ls_vec_t* du, const ls_vec_t* dw, ls_vec_t* x, size_t batch_count, size_t batch_stride);
+LS_API ls_status_t ls_zgpsv_strided_batch(const ls_context_t* ctx, size_t m, const ls_complex_vec_t* ds, const ls_complex_vec_t* dl, const ls_complex_vec_t* d, const ls_complex_vec_t* du, const ls_complex_vec_t* dw, ls_complex_vec_t* x, size_t batch_count, size_t batch_stride);
+
+/* Pillar 4: cuDSS Diagnostics, Shifted Refactor, Built-in IR & Takahashi Selected Inv */
+LS_API ls_status_t ls_sparse_cholesky_memory_estimates(const ls_context_t* ctx, const ls_sparse_cholesky_t* solver, ls_memory_estimate_t* out_est);
+LS_API ls_status_t ls_sparse_cholesky_factor_nnz(const ls_context_t* ctx, const ls_sparse_cholesky_t* solver, size_t* out_nnz);
+LS_API ls_status_t ls_sparse_cholesky_extract_diag(const ls_context_t* ctx, const ls_sparse_cholesky_t* solver, ls_vec_t** out_diag);
+LS_API ls_status_t ls_sparse_cholesky_logdet(const ls_context_t* ctx, const ls_sparse_cholesky_t* solver, ls_logdet_result_t* out_logdet);
+LS_API ls_status_t ls_sparse_cholesky_selected_diag_inv(const ls_context_t* ctx, const ls_sparse_cholesky_t* solver, ls_vec_t** out_diag_inv);
+LS_API ls_status_t ls_sparse_cholesky_factorize_shifted(const ls_context_t* ctx, ls_sparse_cholesky_t* solver, const ls_csr_t* a, double sigma);
+LS_API ls_status_t ls_sparse_cholesky_factorize_shifted_diag(const ls_context_t* ctx, ls_sparse_cholesky_t* solver, const ls_csr_t* a, const ls_vec_t* d_shift);
+LS_API ls_status_t ls_sparse_cholesky_solve_refined(const ls_context_t* ctx, ls_sparse_cholesky_t* solver, const ls_csr_t* a, const ls_vec_t* b, ls_vec_t* x, const ls_ir_config_t* config, ls_ir_report_t* out_report);
+LS_API ls_status_t ls_sparse_cholesky_solve_mat_refined(const ls_context_t* ctx, ls_sparse_cholesky_t* solver, const ls_csr_t* a, const ls_dense_t* b, ls_dense_t* x, const ls_ir_config_t* config, ls_ir_report_t* out_report);
+
+LS_API ls_status_t ls_sparse_ldlt_memory_estimates(const ls_context_t* ctx, const ls_sparse_ldlt_t* solver, ls_memory_estimate_t* out_est);
+LS_API ls_status_t ls_sparse_ldlt_factor_nnz(const ls_context_t* ctx, const ls_sparse_ldlt_t* solver, size_t* out_nnz);
+LS_API ls_status_t ls_sparse_ldlt_logdet(const ls_context_t* ctx, const ls_sparse_ldlt_t* solver, ls_logdet_result_t* out_logdet);
+LS_API ls_status_t ls_sparse_ldlt_selected_diag_inv(const ls_context_t* ctx, const ls_sparse_ldlt_t* solver, ls_vec_t** out_diag_inv);
+LS_API ls_status_t ls_sparse_ldlt_factorize_shifted(const ls_context_t* ctx, ls_sparse_ldlt_t* solver, const ls_csr_t* a, double sigma, ls_inertia_t* out_inertia);
+LS_API ls_status_t ls_sparse_ldlt_solve_refined(const ls_context_t* ctx, ls_sparse_ldlt_t* solver, const ls_csr_t* a, const ls_vec_t* b, ls_vec_t* x, const ls_ir_config_t* config, ls_ir_report_t* out_report);
+
+LS_API ls_status_t ls_sparse_lu_memory_estimates(const ls_context_t* ctx, const ls_sparse_lu_t* solver, ls_memory_estimate_t* out_est);
+LS_API ls_status_t ls_sparse_lu_factor_nnz(const ls_context_t* ctx, const ls_sparse_lu_t* solver, size_t* out_nnz);
+LS_API ls_status_t ls_sparse_lu_extract_diag(const ls_context_t* ctx, const ls_sparse_lu_t* solver, ls_vec_t** out_diag);
+LS_API ls_status_t ls_sparse_lu_logdet(const ls_context_t* ctx, const ls_sparse_lu_t* solver, ls_logdet_result_t* out_logdet);
+LS_API ls_status_t ls_sparse_lu_factorize_shifted(const ls_context_t* ctx, ls_sparse_lu_t* solver, const ls_csr_t* a, double sigma);
+LS_API ls_status_t ls_sparse_lu_solve_refined(const ls_context_t* ctx, ls_sparse_lu_t* solver, const ls_csr_t* a, const ls_vec_t* b, ls_vec_t* x, const ls_ir_config_t* config, ls_ir_report_t* out_report);
+
+/* Pillar 5: Schur Complement, Batched Direct Solvers & Hybrid Out-of-Core */
+LS_API ls_status_t ls_sparse_schur_analyze(const ls_context_t* ctx, const ls_csr_t* a, const size_t* schur_indices, size_t num_schur, ls_schur_factor_kind_t kind, ls_ordering_t ordering, ls_sparse_schur_t** out_solver);
+LS_API ls_status_t ls_sparse_schur_factorize(const ls_context_t* ctx, ls_sparse_schur_t* solver, const ls_csr_t* a);
+LS_API ls_status_t ls_sparse_schur_complement_dense(const ls_context_t* ctx, const ls_sparse_schur_t* solver, ls_dense_t** out_schur);
+LS_API ls_status_t ls_sparse_schur_complement_csr(const ls_context_t* ctx, const ls_sparse_schur_t* solver, double tol, ls_csr_t** out_schur);
+LS_API ls_status_t ls_sparse_schur_forward_eliminate(const ls_context_t* ctx, ls_sparse_schur_t* solver, const ls_vec_t* b, ls_vec_t** out_rhs_s);
+LS_API ls_status_t ls_sparse_schur_back_substitute(const ls_context_t* ctx, ls_sparse_schur_t* solver, const ls_vec_t* b, const ls_vec_t* x_s, ls_vec_t* x_full);
+LS_API void        ls_sparse_schur_destroy(ls_sparse_schur_t* solver);
+
+LS_API ls_status_t ls_batched_sparse_cholesky_analyze_uniform(const ls_context_t* ctx, const ls_csr_t* template_mat, size_t batch_size, ls_ordering_t ordering, ls_batched_sparse_cholesky_t** out_solver);
+LS_API ls_status_t ls_batched_sparse_cholesky_is_gpu_uniform(const ls_context_t* ctx, const ls_batched_sparse_cholesky_t* solver, int* out_flag);
+LS_API ls_status_t ls_batched_sparse_cholesky_factorize_batch(const ls_context_t* ctx, ls_batched_sparse_cholesky_t* solver, const ls_csr_t* const* matrices, size_t batch_size);
+LS_API ls_status_t ls_batched_sparse_cholesky_factorize_packed(const ls_context_t* ctx, ls_batched_sparse_cholesky_t* solver, const ls_vec_t* packed_values);
+LS_API ls_status_t ls_batched_sparse_cholesky_solve_packed(const ls_context_t* ctx, ls_batched_sparse_cholesky_t* solver, const ls_vec_t* packed_b, ls_vec_t* packed_x);
+LS_API ls_status_t ls_batched_sparse_cholesky_solve_batch(const ls_context_t* ctx, ls_batched_sparse_cholesky_t* solver, const ls_vec_t* const* rhs, ls_vec_t* const* x, size_t batch_size);
+LS_API void        ls_batched_sparse_cholesky_destroy(ls_batched_sparse_cholesky_t* solver);
+
+LS_API ls_status_t ls_batched_sparse_ldlt_analyze_uniform(const ls_context_t* ctx, const ls_csr_t* template_mat, size_t batch_size, ls_ordering_t ordering, const ls_ldlt_config_t* config, ls_batched_sparse_ldlt_t** out_solver);
+LS_API ls_status_t ls_batched_sparse_ldlt_factorize_batch(const ls_context_t* ctx, ls_batched_sparse_ldlt_t* solver, const ls_csr_t* const* matrices, size_t batch_size);
+LS_API ls_status_t ls_batched_sparse_ldlt_solve_batch(const ls_context_t* ctx, ls_batched_sparse_ldlt_t* solver, const ls_vec_t* const* rhs, ls_vec_t* const* x, size_t batch_size);
+LS_API void        ls_batched_sparse_ldlt_destroy(ls_batched_sparse_ldlt_t* solver);
+
+LS_API ls_status_t ls_batched_sparse_lu_analyze_uniform(const ls_context_t* ctx, const ls_csr_t* template_mat, size_t batch_size, const ls_sparse_lu_config_t* config, ls_batched_sparse_lu_t** out_solver);
+LS_API ls_status_t ls_batched_sparse_lu_factorize_batch(const ls_context_t* ctx, ls_batched_sparse_lu_t* solver, const ls_csr_t* const* matrices, size_t batch_size);
+LS_API ls_status_t ls_batched_sparse_lu_solve_batch(const ls_context_t* ctx, ls_batched_sparse_lu_t* solver, const ls_vec_t* const* rhs, ls_vec_t* const* x, size_t batch_size);
+LS_API void        ls_batched_sparse_lu_destroy(ls_batched_sparse_lu_t* solver);
+
+LS_API ls_status_t ls_hybrid_sparse_cholesky_analyze(const ls_context_t* ctx, const ls_csr_t* a, ls_ordering_t ordering, const ls_hybrid_memory_config_t* config, ls_hybrid_sparse_cholesky_t** out_solver);
+LS_API ls_status_t ls_hybrid_sparse_cholesky_factorize(const ls_context_t* ctx, ls_hybrid_sparse_cholesky_t* solver, const ls_csr_t* a);
+LS_API ls_status_t ls_hybrid_sparse_cholesky_solve(const ls_context_t* ctx, ls_hybrid_sparse_cholesky_t* solver, const ls_vec_t* b, ls_vec_t* x);
+LS_API ls_status_t ls_hybrid_sparse_cholesky_stats(const ls_context_t* ctx, const ls_hybrid_sparse_cholesky_t* solver, ls_hybrid_stats_t* out_stats);
+LS_API void        ls_hybrid_sparse_cholesky_destroy(ls_hybrid_sparse_cholesky_t* solver);
 
 #ifdef __cplusplus
 } /* extern "C" */
