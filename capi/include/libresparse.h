@@ -2093,6 +2093,123 @@ LS_API ls_status_t ls_xtrace_diag_op(const ls_context_t* ctx, ls_dtype_t dtype, 
 LS_API ls_status_t ls_xtrace_diag_nonsym_dense(const ls_context_t* ctx, const ls_dense_t* a, const ls_xtrace_config_t* config, ls_trace_result_t* out_result, ls_vec_t** out_diag, ls_vec_t** out_diag_se);
 LS_API ls_status_t ls_xtrace_diag_nonsym_csr(const ls_context_t* ctx, const ls_csr_t* a, const ls_xtrace_config_t* config, ls_trace_result_t* out_result, ls_vec_t** out_diag, ls_vec_t** out_diag_se);
 
+/* ============================================================================
+ * Hardware Tensor Core & Low-Precision Mixed-Precision (f16 / bf16 / tf32)
+ * ========================================================================== */
+
+typedef int32_t ls_low_precision_t;
+#define LS_LOWP_NONE ((ls_low_precision_t)-1)
+#define LS_LOWP_F16  ((ls_low_precision_t)0)
+#define LS_LOWP_BF16 ((ls_low_precision_t)1)
+#define LS_LOWP_TF32 ((ls_low_precision_t)2)
+
+typedef int32_t ls_refinement_strategy_t;
+#define LS_REFINEMENT_CLASSICAL ((ls_refinement_strategy_t)0)
+#define LS_REFINEMENT_GMRES_IR  ((ls_refinement_strategy_t)1)
+
+typedef struct ls_tensor_core_capabilities {
+    int f16_f32;
+    int bf16_f32;
+    int tf32_f32;
+    int f16_f16;
+} ls_tensor_core_capabilities_t;
+
+typedef struct ls_lowp_refinement_config {
+    ls_low_precision_t       precision;
+    ls_refinement_strategy_t strategy;
+    int                      equilibrate;
+    size_t                   max_iters;
+    size_t                   gmres_restart;
+    double                   rtol;
+    double                   atol;
+} ls_lowp_refinement_config_t;
+
+LS_API ls_lowp_refinement_config_t ls_lowp_refinement_config_for_f64(ls_low_precision_t precision);
+LS_API ls_lowp_refinement_config_t ls_lowp_refinement_config_for_f32(ls_low_precision_t precision);
+
+/* Hardware capability queries */
+LS_API ls_status_t ls_tensor_core_capabilities(const ls_context_t* ctx, ls_tensor_core_capabilities_t* out_caps);
+LS_API int         ls_supports_tensor_core(const ls_context_t* ctx, ls_low_precision_t precision);
+
+/* Mixed-precision Tensor Core GEMM / SpMM / SDDMM (f32 matrices, on-the-fly low-precision tiles) */
+LS_API ls_status_t ls_gemm_mixed(
+    const ls_context_t* ctx,
+    ls_low_precision_t  precision,
+    ls_transpose_t      trans_a,
+    ls_transpose_t      trans_b,
+    float               alpha,
+    const ls_dense_t*   a,
+    const ls_dense_t*   b,
+    float               beta,
+    ls_dense_t*         c
+);
+
+LS_API ls_status_t ls_csr_spmm_mixed(
+    const ls_context_t* ctx,
+    ls_low_precision_t  precision,
+    ls_transpose_t      trans_a,
+    float               alpha,
+    const ls_csr_t*     a,
+    const ls_dense_t*   b,
+    float               beta,
+    ls_dense_t*         c
+);
+
+LS_API ls_status_t ls_csr_sddmm_mixed(
+    const ls_context_t* ctx,
+    ls_low_precision_t  precision,
+    ls_transpose_t      trans_a,
+    ls_transpose_t      trans_b,
+    float               alpha,
+    const ls_dense_t*   a,
+    const ls_dense_t*   b,
+    float               beta,
+    ls_csr_t*           c
+);
+
+/* Optional Tensor Core Schur-complement low-precision hook on f32 sparse direct solvers */
+LS_API ls_status_t ls_sparse_cholesky_set_low_precision(ls_sparse_cholesky_t* solver, ls_low_precision_t precision);
+LS_API ls_status_t ls_sparse_lu_set_low_precision(ls_sparse_lu_t* solver, ls_low_precision_t precision);
+
+/* Low-precision mixed-precision iterative refinement (f16 / bf16 / tf32 -> f32 or f64) */
+LS_API ls_status_t ls_mixed_precision_dense_cholesky_lowp_solve(
+    const ls_context_t*                ctx,
+    const ls_dense_t*                  a,
+    const ls_vec_t*                    b,
+    ls_vec_t*                          x,
+    const ls_lowp_refinement_config_t* config,
+    ls_refinement_report_t*            out_report
+);
+
+LS_API ls_status_t ls_mixed_precision_dense_lu_lowp_solve(
+    const ls_context_t*                ctx,
+    const ls_dense_t*                  a,
+    const ls_vec_t*                    b,
+    ls_vec_t*                          x,
+    const ls_lowp_refinement_config_t* config,
+    ls_refinement_report_t*            out_report
+);
+
+LS_API ls_status_t ls_mixed_precision_sparse_cholesky_lowp_solve(
+    const ls_context_t*                ctx,
+    const ls_csr_t*                    a,
+    ls_sparse_cholesky_t*              solver_f32,
+    const ls_vec_t*                    b,
+    ls_vec_t*                          x,
+    const ls_lowp_refinement_config_t* config,
+    ls_refinement_report_t*            out_report
+);
+
+LS_API ls_status_t ls_mixed_precision_sparse_lu_lowp_solve(
+    const ls_context_t*                ctx,
+    const ls_csr_t*                    a,
+    ls_sparse_lu_t*                    solver_f32,
+    const ls_vec_t*                    b,
+    ls_vec_t*                          x,
+    const ls_lowp_refinement_config_t* config,
+    ls_refinement_report_t*            out_report
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

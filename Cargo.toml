@@ -26,6 +26,7 @@ all-interop = ["nalgebra-interop", "sprs-interop", "faer-interop"]
 
 [dependencies]
 cubecl = { version = "0.10", default-features = false, features = ["std", "stdlib"] }
+half = "2.7"
 num-traits = "0.2"
 thiserror = "2"
 wgpu = { version = "29", optional = true }
@@ -128,4 +129,8 @@ harness = false
 
 [[bench]]
 name = "trace"
+harness = false
+
+[[bench]]
+name = "tensor_core"
 harness = false

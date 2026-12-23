@@ -808,3 +808,104 @@ def test_trace_and_diag(ctx, dtype):
 
     res_sp_xd = ls.xtrace_diag(csr_gpu, num_samples=24, symmetric=False)
     assert abs(res_sp_xd.trace - 4.0 * n_sp) / (4.0 * n_sp) < 1e-1
+
+
+def test_tensor_core_mixed_ops(ctx):
+    caps = ls.tensor_core_capabilities(ctx)
+    assert ls.supports_tensor_core(ctx, "f16") == caps.f16_f32
+    assert ls.supports_tensor_core(ctx, "bf16") == caps.bf16_f32
+    assert ls.supports_tensor_core(ctx, "tf32") == caps.tf32_f32
+    assert caps.any() == (caps.f16_f32 or caps.bf16_f32 or caps.tf32_f32 or caps.f16_f16)
+
+    rng = np.random.default_rng(77)
+    m, n, k = 48, 32, 40
+    a_np = (rng.integers(-4, 5, size=(m, k)) * 0.25).astype(np.float32)
+    b_np = (rng.integers(-4, 5, size=(k, n)) * 0.25).astype(np.float32)
+    c_ref = 1.5 * (a_np @ b_np)
+
+    a_gpu = ls.DenseMatrix.from_numpy(ctx, a_np)
+    b_gpu = ls.DenseMatrix.from_numpy(ctx, b_np)
+
+    for prec in ("f16", "bf16", "tf32"):
+        c_gpu = ls.gemm_mixed(a_gpu, b_gpu, precision=prec, alpha=1.5)
+        err = np.linalg.norm(c_gpu.to_numpy() - c_ref) / np.linalg.norm(c_ref)
+        assert err < 1e-2
+
+    # Mixed-precision CSR SpMM & SDDMM
+    sp_a = sp.diags(
+        [-0.5 * np.ones(m - 1), 4.0 * np.ones(m), -0.5 * np.ones(m - 1)],
+        [-1, 0, 1],
+        format="csr",
+    ).astype(np.float32)
+    b_sq = (rng.integers(-4, 5, size=(m, n)) * 0.25).astype(np.float32)
+    sp_gpu = ls.CsrMatrix.from_scipy(ctx, sp_a)
+    bsq_gpu = ls.DenseMatrix.from_numpy(ctx, b_sq)
+    spmm_ref = sp_a @ b_sq
+    for prec in ("f16", "bf16", "tf32"):
+        out = ls.csr_spmm_mixed(sp_gpu, bsq_gpu, precision=prec)
+        err = np.linalg.norm(out.to_numpy() - spmm_ref) / np.linalg.norm(spmm_ref)
+        assert err < 1e-2
+
+    sdd_pat = sp.diags(
+        [1.0, 1.0, 1.0],
+        [-1, 0, 1],
+        shape=(m, n),
+        format="csr",
+    ).astype(np.float32)
+    sdd_gpu = ls.CsrMatrix.from_scipy(ctx, sdd_pat)
+    ls.csr_sddmm_mixed(a_gpu, b_gpu, sdd_gpu, precision="f16", alpha=1.5)
+    sdd_out = sdd_gpu.to_scipy()
+    sdd_ref = sdd_pat.multiply(c_ref)
+    assert np.linalg.norm(sdd_out.data - sdd_ref.data) / np.linalg.norm(sdd_ref.data) < 1e-2
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_tensor_core_lowp_refinement(ctx, dtype):
+    if dtype is np.float64 and not ctx.supports_f64:
+        pytest.skip("backend does not support f64")
+
+    n = 48
+    sp_mat = sp.diags(
+        [-1.0 * np.ones(n - 1), 5.0 * np.ones(n), -1.0 * np.ones(n - 1)],
+        [-1, 0, 1],
+        format="csr",
+    ).astype(dtype)
+    a_np = sp_mat.toarray().astype(dtype)
+    x_true = np.sin(np.arange(1, n + 1, dtype=np.float64) * 0.31).astype(dtype)
+    b_np = (a_np @ x_true).astype(dtype)
+
+    a_dense = ls.DenseMatrix.from_numpy(ctx, a_np)
+    a_csr = ls.CsrMatrix.from_scipy(ctx, sp_mat)
+    b_vec = ls.DeviceVec.from_numpy(ctx, b_np)
+    tol = 1e-10 if dtype is np.float64 else 1e-4
+
+    # Test reusable f32 solver + set_low_precision hook
+    a_csr32 = ls.CsrMatrix.from_scipy(ctx, sp_mat.astype(np.float32))
+    chol32 = ls.SparseCholesky.factorize(a_csr32)
+    chol32.set_low_precision("tf32")
+    chol32.set_low_precision(None)
+    lu32 = ls.SparseLu.factorize(a_csr32)
+    lu32.set_low_precision("f16")
+    lu32.set_low_precision(None)
+
+    for prec in ("f16", "bf16", "tf32"):
+        x1, rep1 = ls.mixed_precision_dense_cholesky_lowp_solve(a_dense, b_vec, precision=prec)
+        assert rep1.converged
+        assert np.linalg.norm(x1.to_numpy() - x_true) / np.linalg.norm(x_true) < tol
+
+        x2, rep2 = ls.mixed_precision_dense_lu_lowp_solve(a_dense, b_vec, precision=prec)
+        assert rep2.converged
+        assert np.linalg.norm(x2.to_numpy() - x_true) / np.linalg.norm(x_true) < tol
+
+        x3, rep3 = ls.mixed_precision_sparse_cholesky_lowp_solve(
+            a_csr, b_vec, precision=prec, solver=chol32
+        )
+        assert rep3.converged
+        assert np.linalg.norm(x3.to_numpy() - x_true) / np.linalg.norm(x_true) < tol
+
+        x4, rep4 = ls.mixed_precision_sparse_lu_lowp_solve(
+            a_csr, b_vec, precision=prec, solver=lu32
+        )
+        assert rep4.converged
+        assert np.linalg.norm(x4.to_numpy() - x_true) / np.linalg.norm(x_true) < tol
+

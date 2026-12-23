@@ -2409,6 +2409,278 @@ static void test_trace_and_diag_f64(const ls_context_t* ctx) {
     ls_dense_destroy(a);
 }
 
+static void test_tensor_core_f32(ls_context_t* ctx) {
+    /* 1. Capabilities query */
+    ls_tensor_core_capabilities_t caps;
+    CHECK_OK(ls_tensor_core_capabilities(ctx, &caps));
+    CHECK_TRUE(ls_supports_tensor_core(ctx, LS_LOWP_F16) == caps.f16_f32);
+    CHECK_TRUE(ls_supports_tensor_core(ctx, LS_LOWP_BF16) == caps.bf16_f32);
+    CHECK_TRUE(ls_supports_tensor_core(ctx, LS_LOWP_TF32) == caps.tf32_f32);
+    CHECK_TRUE(ls_supports_tensor_core(ctx, 99) == 0);
+
+    /* 2. Mixed-precision GEMM (f16, bf16, tf32) */
+    const size_t m = 32, n = 32, k = 32;
+    float a_host[32 * 32];
+    float b_host[32 * 32];
+    float c_ref[32 * 32];
+    float c_out[32 * 32];
+    for (size_t j = 0; j < k; ++j) {
+        for (size_t i = 0; i < m; ++i) {
+            a_host[i + j * m] = (float)(((int)((i * 7 + j * 13) % 11) - 5)) * 0.25f;
+        }
+    }
+    for (size_t j = 0; j < n; ++j) {
+        for (size_t i = 0; i < k; ++i) {
+            b_host[i + j * k] = (float)(((int)((i * 5 + j * 3) % 9) - 4)) * 0.25f;
+        }
+    }
+    for (size_t j = 0; j < n; ++j) {
+        for (size_t i = 0; i < m; ++i) {
+            float s = 0.0f;
+            for (size_t p = 0; p < k; ++p) {
+                s += a_host[i + p * m] * b_host[p + j * k];
+            }
+            c_ref[i + j * m] = 1.5f * s;
+        }
+    }
+    ls_dense_t* da = NULL;
+    ls_dense_t* db = NULL;
+    ls_dense_t* dc = NULL;
+    CHECK_OK(ls_dense_from_col_major_f32(ctx, m, k, a_host, &da));
+    CHECK_OK(ls_dense_from_col_major_f32(ctx, k, n, b_host, &db));
+    CHECK_OK(ls_dense_create_zeros(ctx, LS_DTYPE_F32, m, n, &dc));
+
+    const ls_low_precision_t precs[3] = { LS_LOWP_F16, LS_LOWP_BF16, LS_LOWP_TF32 };
+    for (size_t pi = 0; pi < 3; ++pi) {
+        CHECK_OK(ls_gemm_mixed(ctx, precs[pi], LS_NO_TRANS, LS_NO_TRANS, 1.5f, da, db, 0.0f, dc));
+        CHECK_OK(ls_dense_to_col_major_f32(ctx, dc, c_out, m * n));
+        for (size_t idx = 0; idx < m * n; ++idx) {
+            CHECK_NEAR((double)c_out[idx], (double)c_ref[idx], 1e-2);
+        }
+    }
+
+    /* 3. Mixed-precision CSR SpMM & SDDMM */
+    int32_t row_ptr[33];
+    int32_t col_ind[96];
+    float svals[96];
+    size_t nnz = 0;
+    row_ptr[0] = 0;
+    for (size_t i = 0; i < m; ++i) {
+        if (i > 0) {
+            col_ind[nnz] = (int32_t)(i - 1);
+            svals[nnz] = -0.5f;
+            nnz++;
+        }
+        col_ind[nnz] = (int32_t)i;
+        svals[nnz] = 4.0f;
+        nnz++;
+        if (i + 1 < m) {
+            col_ind[nnz] = (int32_t)(i + 1);
+            svals[nnz] = -0.5f;
+            nnz++;
+        }
+        row_ptr[i + 1] = (int32_t)nnz;
+    }
+    ls_csr_t* sp = NULL;
+    CHECK_OK(ls_csr_from_host_f32(ctx, m, m, row_ptr, col_ind, svals, nnz, &sp));
+    CHECK_OK(ls_csr_spmm_mixed(ctx, LS_LOWP_F16, LS_NO_TRANS, 1.0f, sp, db, 0.0f, dc));
+    CHECK_OK(ls_dense_to_col_major_f32(ctx, dc, c_out, m * n));
+    for (size_t j = 0; j < n; ++j) {
+        for (size_t i = 0; i < m; ++i) {
+            float ref = 4.0f * b_host[i + j * m];
+            if (i > 0) ref -= 0.5f * b_host[(i - 1) + j * m];
+            if (i + 1 < m) ref -= 0.5f * b_host[(i + 1) + j * m];
+            CHECK_NEAR((double)c_out[i + j * m], (double)ref, 1e-2);
+        }
+    }
+
+    ls_csr_t* sdd = NULL;
+    CHECK_OK(ls_csr_from_host_f32(ctx, m, n, row_ptr, col_ind, svals, nnz, &sdd));
+    CHECK_OK(ls_csr_sddmm_mixed(ctx, LS_LOWP_F16, LS_NO_TRANS, LS_NO_TRANS, 1.5f, da, db, 0.0f, sdd));
+    int32_t out_rp[33];
+    int32_t out_ci[96];
+    float out_v[96];
+    CHECK_OK(ls_csr_to_host_f32(ctx, sdd, out_rp, out_ci, out_v));
+    for (size_t i = 0; i < m; ++i) {
+        for (int32_t p = out_rp[i]; p < out_rp[i + 1]; ++p) {
+            size_t j = (size_t)out_ci[p];
+            CHECK_NEAR((double)out_v[p], (double)c_ref[i + j * m], 1e-2);
+        }
+    }
+
+    /* 4. Low-precision iterative refinement targeting f32 (dense & sparse Cholesky + LU) */
+    float spd_host[32 * 32];
+    float b_vec[32];
+    float x_true[32];
+    float x_out[32];
+    for (size_t j = 0; j < m; ++j) {
+        x_true[j] = (float)(j + 1) * 0.1f;
+        for (size_t i = 0; i < m; ++i) {
+            spd_host[i + j * m] = (i == j) ? 6.0f : ((i + 1 == j || j + 1 == i) ? -1.0f : 0.0f);
+        }
+    }
+    for (size_t i = 0; i < m; ++i) {
+        float s = 0.0f;
+        for (size_t j = 0; j < m; ++j) {
+            s += spd_host[i + j * m] * x_true[j];
+        }
+        b_vec[i] = s;
+    }
+    ls_dense_t* dspd = NULL;
+    ls_vec_t* vb = NULL;
+    ls_vec_t* vx = NULL;
+    CHECK_OK(ls_dense_from_col_major_f32(ctx, m, m, spd_host, &dspd));
+    CHECK_OK(ls_vec_from_f32(ctx, b_vec, m, &vb));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F32, m, &vx));
+
+    ls_lowp_refinement_config_t cfg32 = ls_lowp_refinement_config_for_f32(LS_LOWP_F16);
+    ls_refinement_report_t rep;
+    CHECK_OK(ls_mixed_precision_dense_cholesky_lowp_solve(ctx, dspd, vb, vx, &cfg32, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f32(ctx, vx, x_out, m));
+    for (size_t i = 0; i < m; ++i) {
+        CHECK_NEAR((double)x_out[i], (double)x_true[i], 1e-4);
+    }
+
+    CHECK_OK(ls_mixed_precision_dense_lu_lowp_solve(ctx, dspd, vb, vx, &cfg32, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f32(ctx, vx, x_out, m));
+    for (size_t i = 0; i < m; ++i) {
+        CHECK_NEAR((double)x_out[i], (double)x_true[i], 1e-4);
+    }
+
+    /* Sparse lowp hook + refinement */
+    for (size_t i = 0; i < m; ++i) {
+        float s = 4.0f * x_true[i];
+        if (i > 0) s -= 0.5f * x_true[i - 1];
+        if (i + 1 < m) s -= 0.5f * x_true[i + 1];
+        b_vec[i] = s;
+    }
+    CHECK_OK(ls_vec_write_f32(ctx, vb, b_vec, m));
+
+    ls_sparse_cholesky_t* chol32 = NULL;
+    CHECK_OK(ls_sparse_cholesky_analyze_csr(ctx, LS_DTYPE_F32, sp, LS_ORDERING_AMD, &chol32));
+    CHECK_OK(ls_sparse_cholesky_set_low_precision(chol32, LS_LOWP_TF32));
+    CHECK_OK(ls_sparse_cholesky_set_low_precision(chol32, LS_LOWP_NONE));
+    CHECK_OK(ls_mixed_precision_sparse_cholesky_lowp_solve(ctx, sp, chol32, vb, vx, &cfg32, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f32(ctx, vx, x_out, m));
+    for (size_t i = 0; i < m; ++i) {
+        CHECK_NEAR((double)x_out[i], (double)x_true[i], 1e-4);
+    }
+
+    ls_sparse_lu_t* lu32 = NULL;
+    ls_sparse_lu_config_t lucfg = ls_sparse_lu_config_default();
+    CHECK_OK(ls_sparse_lu_analyze_csr(ctx, sp, &lucfg, &lu32));
+    CHECK_OK(ls_sparse_lu_set_low_precision(lu32, LS_LOWP_F16));
+    CHECK_OK(ls_sparse_lu_set_low_precision(lu32, LS_LOWP_NONE));
+    CHECK_OK(ls_mixed_precision_sparse_lu_lowp_solve(ctx, sp, lu32, vb, vx, &cfg32, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f32(ctx, vx, x_out, m));
+    for (size_t i = 0; i < m; ++i) {
+        CHECK_NEAR((double)x_out[i], (double)x_true[i], 1e-4);
+    }
+
+    ls_sparse_lu_destroy(lu32);
+    ls_sparse_cholesky_destroy(chol32);
+    ls_vec_destroy(vx);
+    ls_vec_destroy(vb);
+    ls_dense_destroy(dspd);
+    ls_csr_destroy(sdd);
+    ls_csr_destroy(sp);
+    ls_dense_destroy(dc);
+    ls_dense_destroy(db);
+    ls_dense_destroy(da);
+}
+
+static void test_tensor_core_f64(ls_context_t* ctx) {
+    const size_t n = 32;
+    double a_host[32 * 32];
+    double x_true[32];
+    double b_host[32];
+    double x_out[32];
+    int32_t row_ptr[33];
+    int32_t col_ind[96];
+    double svals[96];
+    size_t nnz = 0;
+    row_ptr[0] = 0;
+    for (size_t j = 0; j < n; ++j) {
+        x_true[j] = sin((double)(j + 1) * 0.37);
+        for (size_t i = 0; i < n; ++i) {
+            a_host[i + j * n] = (i == j) ? 5.0 : ((i + 1 == j || j + 1 == i) ? -1.0 : 0.0);
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        double s = 0.0;
+        if (i > 0) {
+            col_ind[nnz] = (int32_t)(i - 1);
+            svals[nnz] = -1.0;
+            nnz++;
+            s -= x_true[i - 1];
+        }
+        col_ind[nnz] = (int32_t)i;
+        svals[nnz] = 5.0;
+        nnz++;
+        s += 5.0 * x_true[i];
+        if (i + 1 < n) {
+            col_ind[nnz] = (int32_t)(i + 1);
+            svals[nnz] = -1.0;
+            nnz++;
+            s -= x_true[i + 1];
+        }
+        row_ptr[i + 1] = (int32_t)nnz;
+        b_host[i] = s;
+    }
+
+    ls_dense_t* ad = NULL;
+    ls_csr_t* ac = NULL;
+    ls_vec_t* vb = NULL;
+    ls_vec_t* vx = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, n, n, a_host, &ad));
+    CHECK_OK(ls_csr_from_host_f64(ctx, n, n, row_ptr, col_ind, svals, nnz, &ac));
+    CHECK_OK(ls_vec_from_f64(ctx, b_host, n, &vb));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &vx));
+
+    ls_sparse_cholesky_t* chol32 = NULL;
+    ls_sparse_lu_t* lu32 = NULL;
+    ls_sparse_lu_config_t lucfg = ls_sparse_lu_config_default();
+    CHECK_OK(ls_sparse_cholesky_analyze_csr(ctx, LS_DTYPE_F32, ac, LS_ORDERING_AMD, &chol32));
+    CHECK_OK(ls_sparse_lu_analyze(ctx, LS_DTYPE_F32, n, row_ptr, col_ind, &lucfg, &lu32));
+
+    const ls_low_precision_t precs[3] = { LS_LOWP_F16, LS_LOWP_BF16, LS_LOWP_TF32 };
+    for (size_t pi = 0; pi < 3; ++pi) {
+        ls_lowp_refinement_config_t cfg = ls_lowp_refinement_config_for_f64(precs[pi]);
+        ls_refinement_report_t rep;
+
+        CHECK_OK(ls_mixed_precision_dense_cholesky_lowp_solve(ctx, ad, vb, vx, &cfg, &rep));
+        CHECK_TRUE(rep.converged != 0 && rep.relative_residual < 1e-11);
+        CHECK_OK(ls_vec_to_f64(ctx, vx, x_out, n));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(x_out[i], x_true[i], 1e-10);
+
+        CHECK_OK(ls_mixed_precision_dense_lu_lowp_solve(ctx, ad, vb, vx, &cfg, &rep));
+        CHECK_TRUE(rep.converged != 0 && rep.relative_residual < 1e-11);
+        CHECK_OK(ls_vec_to_f64(ctx, vx, x_out, n));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(x_out[i], x_true[i], 1e-10);
+
+        CHECK_OK(ls_mixed_precision_sparse_cholesky_lowp_solve(ctx, ac, chol32, vb, vx, &cfg, &rep));
+        CHECK_TRUE(rep.converged != 0 && rep.relative_residual < 1e-11);
+        CHECK_OK(ls_vec_to_f64(ctx, vx, x_out, n));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(x_out[i], x_true[i], 1e-10);
+
+        CHECK_OK(ls_mixed_precision_sparse_lu_lowp_solve(ctx, ac, lu32, vb, vx, &cfg, &rep));
+        CHECK_TRUE(rep.converged != 0 && rep.relative_residual < 1e-11);
+        CHECK_OK(ls_vec_to_f64(ctx, vx, x_out, n));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(x_out[i], x_true[i], 1e-10);
+    }
+
+    ls_sparse_lu_destroy(lu32);
+    ls_sparse_cholesky_destroy(chol32);
+    ls_vec_destroy(vx);
+    ls_vec_destroy(vb);
+    ls_csr_destroy(ac);
+    ls_dense_destroy(ad);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -2419,6 +2691,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     test_errors_and_diagnostics(ctx);
     test_blas_and_containers_f32(ctx);
     test_tier13_interop_f32(ctx);
+    test_tensor_core_f32(ctx);
 
     if (ls_context_supports_f64(ctx)) {
         test_dense_blas_and_solvers_f64(ctx);
@@ -2434,6 +2707,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
         test_tensor_f64(ctx);
         test_id_and_cur_f64(ctx);
         test_trace_and_diag_f64(ctx);
+        test_tensor_core_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));

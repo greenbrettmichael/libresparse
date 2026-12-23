@@ -4,6 +4,7 @@ mod dlpack;
 mod id_cur;
 mod nystrom;
 mod tensor;
+mod tensor_core;
 mod tier17;
 mod trace;
 
@@ -387,7 +388,7 @@ impl PyDeviceVec {
         })
     }
 
-    fn zeros_typed(ctx: &PyContext, len: usize, dtype: Dtype) -> PyResult<Self> {
+    pub(crate) fn zeros_typed(ctx: &PyContext, len: usize, dtype: Dtype) -> PyResult<Self> {
         let inner = match (ctx.handle.as_ref(), dtype) {
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
@@ -772,14 +773,13 @@ impl PyDenseMatrix {
             inner,
         })
     }
-}
 
-#[pymethods]
-impl PyDenseMatrix {
-    #[staticmethod]
-    #[pyo3(signature = (ctx, nrows, ncols, dtype="float64"))]
-    fn zeros(ctx: &PyContext, nrows: usize, ncols: usize, dtype: &str) -> PyResult<Self> {
-        let dt = Dtype::parse(dtype)?;
+    pub(crate) fn zeros_typed(
+        ctx: &PyContext,
+        nrows: usize,
+        ncols: usize,
+        dt: Dtype,
+    ) -> PyResult<Self> {
         let inner = match (ctx.handle.as_ref(), dt) {
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
@@ -812,6 +812,15 @@ impl PyDenseMatrix {
             ctx: ctx.clone(),
             inner,
         })
+    }
+}
+
+#[pymethods]
+impl PyDenseMatrix {
+    #[staticmethod]
+    #[pyo3(signature = (ctx, nrows, ncols, dtype="float64"))]
+    fn zeros(ctx: &PyContext, nrows: usize, ncols: usize, dtype: &str) -> PyResult<Self> {
+        Self::zeros_typed(ctx, nrows, ncols, Dtype::parse(dtype)?)
     }
 
     /// Upload a 2D NumPy `float32` or `float64` array (either C- or F-contiguous) to GPU.
@@ -2023,8 +2032,8 @@ impl PyBlockedEllMatrix {
 // ============================================================================
 
 macro_rules! define_direct_solver {
-    ($py_name:ident, $py_str:literal, $enum_name:ident, $rust_ty:ident, $analyze_expr:expr, $solve_method:ident) => {
-        enum $enum_name {
+    ($py_name:ident, $py_str:literal, $enum_name:ident, $rust_ty:ident, $analyze_expr:expr, $solve_method:ident $(, lowp = $has_lowp:tt)?) => {
+        pub(crate) enum $enum_name {
             #[cfg(feature = "cuda")]
             CudaF32($rust_ty<CudaRuntime, f32>),
             #[cfg(feature = "cuda")]
@@ -2040,7 +2049,7 @@ macro_rules! define_direct_solver {
             ctx: PyContext,
             n_out: usize,
             dtype: Dtype,
-            inner: $enum_name,
+            pub(crate) inner: $enum_name,
         }
 
         #[pymethods]
@@ -2137,6 +2146,30 @@ macro_rules! define_direct_solver {
                 }
                 Ok(x)
             }
+
+            $(
+                /// Configure optional Tensor Core low-precision (`'f16'`, `'bf16'`, `'tf32'`, or `None`)
+                /// for frontal Schur updates on `float32` factorizations.
+                #[pyo3(signature = (precision=None))]
+                fn set_low_precision(&mut self, precision: Option<&str>) -> PyResult<()> {
+                    let _ = $has_lowp;
+                    let opt = match precision {
+                        Some(p) => Some(crate::tensor_core::parse_low_precision(p)?),
+                        None => None,
+                    };
+                    match &mut self.inner {
+                        #[cfg(feature = "cuda")]
+                        $enum_name::CudaF32(s) => s.set_low_precision(opt),
+                        #[cfg(feature = "cuda")]
+                        $enum_name::CudaF64(s) => s.set_low_precision(opt),
+                        #[cfg(feature = "wgpu")]
+                        $enum_name::WgpuF32(s) => s.set_low_precision(opt),
+                        #[cfg(feature = "wgpu-spirv")]
+                        $enum_name::WgpuF64(s) => s.set_low_precision(opt),
+                    }
+                    Ok(())
+                }
+            )?
         }
     };
 }
@@ -2147,7 +2180,8 @@ define_direct_solver!(
     CholInner,
     SparseCholesky,
     SparseCholesky::analyze_csr,
-    solve
+    solve,
+    lowp = true
 );
 define_direct_solver!(
     PySparseLdlt,
@@ -2169,7 +2203,8 @@ define_direct_solver!(
         };
         SparseLu::analyze_csr_with_config(client, m, &cfg)
     },
-    solve
+    solve,
+    lowp = true
 );
 define_direct_solver!(
     PySparseQr,
@@ -2946,6 +2981,7 @@ fn _libresparse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     tier17::register(m)?;
     nystrom::register(m)?;
     tensor::register(m)?;
+    tensor_core::register(m)?;
     id_cur::register(m)?;
     trace::register(m)?;
     Ok(())

@@ -18,6 +18,7 @@ use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::stream::StreamPool;
+use crate::tensor_core::{LowPrecision, gemm_submatrix_lowp};
 use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
 /// Outer macro-panel width for two-level blocked right-looking LU (saturates Tier 2 BLAS-3
@@ -1220,6 +1221,28 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
 ) -> Result<(LuPivots<R>, LuStatus<R>)> {
+    getrf_device_status_impl(client, a, None)
+}
+
+/// Internal `f32` dense LU factorization with optional low-precision Tensor Core trailing GEMM.
+pub(crate) fn getrf_f32_with_lowp<R: Runtime>(
+    client: &ComputeClient<R>,
+    a: &mut DenseMatrix<R, f32>,
+    lowp: Option<LowPrecision>,
+) -> Result<(LuPivots<R>, LuStatus<R>)> {
+    getrf_device_status_impl(client, a, lowp)
+}
+
+fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &mut DenseMatrix<R, F>,
+    lowp: Option<LowPrecision>,
+) -> Result<(LuPivots<R>, LuStatus<R>)> {
+    let active_lowp = if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
+        lowp
+    } else {
+        None
+    };
     let m = a.nrows();
     let n = a.ncols();
     let k_min = m.min(n);
@@ -1470,25 +1493,48 @@ pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
         if rem_rows > 0 {
             let a21_off = (j0 + jb) + j0 * lda;
             let a22_off = (j0 + jb) + col_start * lda;
-            gemm_submatrix(
-                c,
-                Transpose::NoTrans,
-                Transpose::NoTrans,
-                rem_rows,
-                ncols,
-                jb,
-                F::new(-1.0),
-                a_buf,
-                a21_off,
-                lda,
-                a_buf,
-                a12_off,
-                lda,
-                F::new(1.0),
-                a_buf,
-                a22_off,
-                lda,
-            );
+            if let Some(prec) = active_lowp {
+                gemm_submatrix_lowp(
+                    c,
+                    prec,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    rem_rows,
+                    ncols,
+                    jb,
+                    -1.0f32,
+                    a_buf,
+                    a21_off,
+                    lda,
+                    a_buf,
+                    a12_off,
+                    lda,
+                    1.0f32,
+                    a_buf,
+                    a22_off,
+                    lda,
+                );
+            } else {
+                gemm_submatrix(
+                    c,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    rem_rows,
+                    ncols,
+                    jb,
+                    F::new(-1.0),
+                    a_buf,
+                    a21_off,
+                    lda,
+                    a_buf,
+                    a12_off,
+                    lda,
+                    F::new(1.0),
+                    a_buf,
+                    a22_off,
+                    lda,
+                );
+            }
         }
     };
 

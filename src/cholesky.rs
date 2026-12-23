@@ -15,6 +15,7 @@ use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
+use crate::tensor_core::{LowPrecision, gemm_submatrix_lowp, syrk_submatrix_lowp};
 use crate::types::DeviceVec;
 
 /// Sub-panel tile size inside the single-CTA Cholesky kernel (`32 * 33 * 8 = 8.4 KB` in `f64`).
@@ -2568,9 +2569,26 @@ pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     global_col_base: usize,
     info_buf: RawBuf<'_>,
 ) {
+    potrf_submatrix_with_lowp::<R, F>(client, n, a_buf, a_offset, lda, global_col_base, info_buf, None);
+}
+
+/// Same as [`potrf_submatrix`], optionally accelerating `f32` trailing SYRK / GEMM Schur updates
+/// via low-precision Tensor Cores (`f16` / `bf16` / `tf32` inputs, `f32` accumulation).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    n: usize,
+    a_buf: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    global_col_base: usize,
+    info_buf: RawBuf<'_>,
+    lowp: Option<LowPrecision>,
+) {
     let (use_plane_raw, num_warps) = plane_reduce_params(client);
     let use_plane = use_plane_raw && num_warps == 8;
-    let is_f32 = core::mem::size_of::<F>() == 4;
+    let is_f32 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>();
+    let active_lowp = if is_f32 { lowp } else { None };
     let hw = &client.properties().hardware;
     let use_smem64 = is_f32 || hw.max_shared_memory_size >= 28 * 1024;
     let use_smem128 = is_f32 && use_plane && hw.max_shared_memory_size >= 44 * 1024;
@@ -2649,41 +2667,83 @@ pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
             }
 
             // Stage 2: A11 -= L10 * L10^T (lower only), A21 -= L20 * L10^T.
-            syrk_submatrix(
-                client,
-                Uplo::Lower,
-                Transpose::NoTrans,
-                128,
-                128,
-                F::new(-1.0),
-                a_buf,
-                a10_full_off,
-                lda,
-                F::new(1.0),
-                a_buf,
-                a11_off,
-                lda,
-            );
-            if rem > 0 {
-                gemm_submatrix(
+            if let Some(prec) = active_lowp {
+                syrk_submatrix_lowp(
                     client,
+                    prec,
+                    Uplo::Lower,
                     Transpose::NoTrans,
-                    Transpose::Trans,
-                    rem,
+                    128,
+                    128,
+                    -1.0f32,
+                    a_buf,
+                    a10_full_off,
+                    lda,
+                    1.0f32,
+                    a_buf,
+                    a11_off,
+                    lda,
+                );
+            } else {
+                syrk_submatrix(
+                    client,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
                     128,
                     128,
                     F::new(-1.0),
-                    a_buf,
-                    sub_panel_off,
-                    lda,
                     a_buf,
                     a10_full_off,
                     lda,
                     F::new(1.0),
                     a_buf,
-                    a21_off,
+                    a11_off,
                     lda,
                 );
+            }
+            if rem > 0 {
+                if let Some(prec) = active_lowp {
+                    gemm_submatrix_lowp(
+                        client,
+                        prec,
+                        Transpose::NoTrans,
+                        Transpose::Trans,
+                        rem,
+                        128,
+                        128,
+                        -1.0f32,
+                        a_buf,
+                        sub_panel_off,
+                        lda,
+                        a_buf,
+                        a10_full_off,
+                        lda,
+                        1.0f32,
+                        a_buf,
+                        a21_off,
+                        lda,
+                    );
+                } else {
+                    gemm_submatrix(
+                        client,
+                        Transpose::NoTrans,
+                        Transpose::Trans,
+                        rem,
+                        128,
+                        128,
+                        F::new(-1.0),
+                        a_buf,
+                        sub_panel_off,
+                        lda,
+                        a_buf,
+                        a10_full_off,
+                        lda,
+                        F::new(1.0),
+                        a_buf,
+                        a21_off,
+                        lda,
+                    );
+                }
             }
 
             // Stage 3: L11 = chol(A11) + inv(L11), then L21 = A21 * inv(L11)^T.
@@ -2717,21 +2777,40 @@ pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 }
 
                 // Stage 4: Monolithic k=256 trailing Schur complement: A22 -= [L20 L21] * [L20 L21]^T.
-                syrk_submatrix(
-                    client,
-                    Uplo::Lower,
-                    Transpose::NoTrans,
-                    rem,
-                    256,
-                    F::new(-1.0),
-                    a_buf,
-                    sub_panel_off,
-                    lda,
-                    F::new(1.0),
-                    a_buf,
-                    a22_off,
-                    lda,
-                );
+                if let Some(prec) = active_lowp {
+                    syrk_submatrix_lowp(
+                        client,
+                        prec,
+                        Uplo::Lower,
+                        Transpose::NoTrans,
+                        rem,
+                        256,
+                        -1.0f32,
+                        a_buf,
+                        sub_panel_off,
+                        lda,
+                        1.0f32,
+                        a_buf,
+                        a22_off,
+                        lda,
+                    );
+                } else {
+                    syrk_submatrix(
+                        client,
+                        Uplo::Lower,
+                        Transpose::NoTrans,
+                        rem,
+                        256,
+                        F::new(-1.0),
+                        a_buf,
+                        sub_panel_off,
+                        lda,
+                        F::new(1.0),
+                        a_buf,
+                        a22_off,
+                        lda,
+                    );
+                }
             }
 
             j0 = j1;
@@ -2747,7 +2826,7 @@ pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 
         // 1. Factor diagonal block L11 = chol(A11), optionally fusing `inv(L11)` in SMEM.
         if jb > single_cta_max {
-            potrf_submatrix::<R, F>(
+            potrf_submatrix_with_lowp::<R, F>(
                 client,
                 jb,
                 a_buf,
@@ -2755,6 +2834,7 @@ pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 lda,
                 global_col_base + j0,
                 info_buf,
+                active_lowp,
             );
         } else if use_smem64 && jb <= 64 {
             unsafe {
@@ -2860,21 +2940,40 @@ pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
             }
 
             // 3. Trailing Schur complement update: A22 <- A22 - L21 * L21^T (lower triangle only).
-            syrk_submatrix(
-                client,
-                Uplo::Lower,
-                Transpose::NoTrans,
-                rem,
-                jb,
-                F::new(-1.0),
-                a_buf,
-                sub_panel_off,
-                lda,
-                F::new(1.0),
-                a_buf,
-                trailing_off,
-                lda,
-            );
+            if let Some(prec) = active_lowp {
+                syrk_submatrix_lowp(
+                    client,
+                    prec,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    rem,
+                    jb,
+                    -1.0f32,
+                    a_buf,
+                    sub_panel_off,
+                    lda,
+                    1.0f32,
+                    a_buf,
+                    trailing_off,
+                    lda,
+                );
+            } else {
+                syrk_submatrix(
+                    client,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    rem,
+                    jb,
+                    F::new(-1.0),
+                    a_buf,
+                    sub_panel_off,
+                    lda,
+                    F::new(1.0),
+                    a_buf,
+                    trailing_off,
+                    lda,
+                );
+            }
         }
 
         j0 = j1;
@@ -2912,6 +3011,40 @@ pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
         a.ld(),
         0,
         RawBuf::new(status.handle(), 1),
+    );
+
+    Ok(status)
+}
+
+/// Internal `f32` Cholesky factorization with optional low-precision Tensor Core Schur updates.
+pub(crate) fn potrf_f32_with_lowp<R: Runtime>(
+    client: &ComputeClient<R>,
+    a: &mut DenseMatrix<R, f32>,
+    lowp: Option<LowPrecision>,
+) -> Result<CholeskyStatus<R>> {
+    if a.nrows() != a.ncols() {
+        return Err(LibreSparseError::DimensionMismatch {
+            context: "potrf (matrix A must be square)",
+            expected: a.nrows(),
+            actual: a.ncols(),
+        });
+    }
+
+    let status = CholeskyStatus::zero(client);
+    let n = a.nrows();
+    if n == 0 {
+        return Ok(status);
+    }
+
+    potrf_submatrix_with_lowp::<R, f32>(
+        client,
+        n,
+        a.raw_buf(),
+        0,
+        a.ld(),
+        0,
+        RawBuf::new(status.handle(), 1),
+        lowp,
     );
 
     Ok(status)

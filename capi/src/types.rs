@@ -23,17 +23,18 @@ use libresparse_core::{
     IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, InterpolativeDecomp, IrConfig,
     IrReport, IterativeConfig, JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport,
     LanczosConfig, LdltConfig, LibreSparseError, LmConfig, LobpcgConfig, LocalSolverKind,
-    LogDetResult, LogmConfig, LowRankAdiConfig, MatrixFunTraceConfig, MatrixFunction,
-    MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination, NonSymEigenTarget,
-    NystromConfig, NystromPreconditioner, NystromSketch, Ordering, ParIc0Preconditioner,
-    ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig, Preconditioner,
-    ProbeDistribution, QpStatus, RefinementConfig, RefinementReport, Result as CoreResult,
-    RiccatiConfig, RobustLoss, RsvdConfig, Scalar, SchurFactorKind, SchurJob, SchwarzConfig,
-    SchwarzVariant, SellCsConfig, SellCsMatrix, Side, SolveReport, SpaiConfig, SpaiPattern,
-    SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64, SparseLu,
-    SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SparseSchurSolver, SparseVec, SqrtmConfig,
-    SvdJob, TraceResult, Transpose, TtConfig, TtTensor, TuckerConfig, TuckerDecomposition,
-    UpdateSign, Uplo, XTraceConfig,
+    LogDetResult, LogmConfig, LowPrecision, LowPrecisionRefinementConfig, LowRankAdiConfig,
+    MatrixFunTraceConfig, MatrixFunction, MemoryEstimate, NllsLinearSolver, NllsReport,
+    NllsTermination, NonSymEigenTarget, NystromConfig, NystromPreconditioner, NystromSketch,
+    Ordering, ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig,
+    PolarConfig, Preconditioner, ProbeDistribution, QpStatus, RefinementConfig, RefinementReport,
+    RefinementStrategy, Result as CoreResult, RiccatiConfig, RobustLoss, RsvdConfig, Scalar,
+    SchurFactorKind, SchurJob, SchwarzConfig, SchwarzVariant, SellCsConfig, SellCsMatrix, Side,
+    SolveReport, SpaiConfig, SpaiPattern, SpaiPreconditioner, SparseCholesky, SparseCholesky64,
+    SparseLdlt, SparseLdlt64, SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64,
+    SparseSchurSolver, SparseVec, SqrtmConfig, SvdJob, TensorCoreCapabilities, TraceResult,
+    Transpose, TtConfig, TtTensor, TuckerConfig, TuckerDecomposition, UpdateSign, Uplo,
+    XTraceConfig,
 };
 
 #[cfg(feature = "cuda")]
@@ -506,6 +507,130 @@ impl From<RefinementReport> for LsRefinementReport {
             converged: i32::from(r.converged),
         }
     }
+}
+
+// ---- Low-Precision Tensor Core (f16 / bf16 / tf32) C-ABI Types ----
+
+pub type LsLowPrecision = i32;
+pub const LS_LOWP_NONE: LsLowPrecision = -1;
+pub const LS_LOWP_F16: LsLowPrecision = 0;
+pub const LS_LOWP_BF16: LsLowPrecision = 1;
+pub const LS_LOWP_TF32: LsLowPrecision = 2;
+
+pub type LsRefinementStrategy = i32;
+pub const LS_REFINEMENT_CLASSICAL: LsRefinementStrategy = 0;
+pub const LS_REFINEMENT_GMRES_IR: LsRefinementStrategy = 1;
+
+pub fn parse_low_precision(v: LsLowPrecision) -> FfiResult<LowPrecision> {
+    match v {
+        LS_LOWP_F16 => Ok(LowPrecision::F16),
+        LS_LOWP_BF16 => Ok(LowPrecision::Bf16),
+        LS_LOWP_TF32 => Ok(LowPrecision::Tf32),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_low_precision_t value: {v} (expected LS_LOWP_F16, LS_LOWP_BF16, or LS_LOWP_TF32)"
+        ))),
+    }
+}
+
+pub fn parse_optional_low_precision(v: LsLowPrecision) -> FfiResult<Option<LowPrecision>> {
+    match v {
+        LS_LOWP_NONE => Ok(None),
+        other => Ok(Some(parse_low_precision(other)?)),
+    }
+}
+
+pub fn parse_refinement_strategy(v: LsRefinementStrategy) -> FfiResult<RefinementStrategy> {
+    match v {
+        LS_REFINEMENT_CLASSICAL => Ok(RefinementStrategy::Classical),
+        LS_REFINEMENT_GMRES_IR => Ok(RefinementStrategy::GmresIr),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_refinement_strategy_t value: {v}"
+        ))),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LsTensorCoreCapabilities {
+    pub f16_f32: c_int,
+    pub bf16_f32: c_int,
+    pub tf32_f32: c_int,
+    pub f16_f16: c_int,
+}
+
+impl From<TensorCoreCapabilities> for LsTensorCoreCapabilities {
+    fn from(c: TensorCoreCapabilities) -> Self {
+        Self {
+            f16_f32: i32::from(c.f16_f32),
+            bf16_f32: i32::from(c.bf16_f32),
+            tf32_f32: i32::from(c.tf32_f32),
+            f16_f16: i32::from(c.f16_f16),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsLowpRefinementConfig {
+    pub precision: LsLowPrecision,
+    pub strategy: LsRefinementStrategy,
+    pub equilibrate: c_int,
+    pub max_iters: usize,
+    pub gmres_restart: usize,
+    pub rtol: f64,
+    pub atol: f64,
+}
+
+impl TryFrom<LsLowpRefinementConfig> for LowPrecisionRefinementConfig {
+    type Error = FfiError;
+    fn try_from(c: LsLowpRefinementConfig) -> FfiResult<Self> {
+        Ok(Self {
+            precision: parse_low_precision(c.precision)?,
+            strategy: parse_refinement_strategy(c.strategy)?,
+            equilibrate: c.equilibrate != 0,
+            max_iters: c.max_iters,
+            gmres_restart: c.gmres_restart,
+            rtol: c.rtol,
+            atol: c.atol,
+        })
+    }
+}
+
+fn lowp_cfg_to_ffi(c: LowPrecisionRefinementConfig) -> LsLowpRefinementConfig {
+    let precision = match c.precision {
+        LowPrecision::F16 => LS_LOWP_F16,
+        LowPrecision::Bf16 => LS_LOWP_BF16,
+        LowPrecision::Tf32 => LS_LOWP_TF32,
+    };
+    let strategy = match c.strategy {
+        RefinementStrategy::Classical => LS_REFINEMENT_CLASSICAL,
+        RefinementStrategy::GmresIr => LS_REFINEMENT_GMRES_IR,
+    };
+    LsLowpRefinementConfig {
+        precision,
+        strategy,
+        equilibrate: i32::from(c.equilibrate),
+        max_iters: c.max_iters,
+        gmres_restart: c.gmres_restart,
+        rtol: c.rtol,
+        atol: c.atol,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_lowp_refinement_config_for_f64(
+    precision: LsLowPrecision,
+) -> LsLowpRefinementConfig {
+    let p = parse_low_precision(precision).unwrap_or(LowPrecision::Tf32);
+    lowp_cfg_to_ffi(LowPrecisionRefinementConfig::for_f64(p))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_lowp_refinement_config_for_f32(
+    precision: LsLowPrecision,
+) -> LsLowpRefinementConfig {
+    let p = parse_low_precision(precision).unwrap_or(LowPrecision::Tf32);
+    lowp_cfg_to_ffi(LowPrecisionRefinementConfig::for_f32(p))
 }
 
 #[repr(C)]

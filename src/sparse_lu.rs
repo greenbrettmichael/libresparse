@@ -41,6 +41,7 @@ use crate::symbolic::{
     SupernodeConfig, SymbolicCholesky, invert_permutation, validate_csr_pattern,
     validate_permutation,
 };
+use crate::tensor_core::{LowPrecision, gemm_submatrix_lowp};
 use crate::traits::DirectSolver;
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
@@ -1382,6 +1383,7 @@ pub struct SparseLu<R: Runtime, F: Float> {
     levels: Vec<LuLevelDev>,
 
     streams: StreamPool<R>,
+    lowp: Option<LowPrecision>,
     _marker: PhantomData<(R, F)>,
 }
 
@@ -1654,8 +1656,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             a_to_u_dst_dev,
             levels,
             streams,
+            lowp: None,
             _marker: PhantomData,
         }
+    }
+
+    /// Enable or disable low-precision Tensor Core acceleration (`f16` / `bf16` / `tf32` inputs,
+    /// `f32` accumulation) for large supernode Schur updates during `f32` factorization.
+    ///
+    /// Has no effect when `F = f64`. Pair with [`mixed_precision_sparse_lu_lowp_solve`](crate::mixed_precision_sparse_lu_lowp_solve)
+    /// to refine the resulting approximate factor back to full `f32` or `f64` accuracy.
+    pub fn set_low_precision(&mut self, lowp: Option<LowPrecision>) {
+        self.lowp = lowp;
+    }
+
+    /// Currently configured low-precision Tensor Core mode for `f32` Schur updates, if any.
+    #[inline]
+    pub fn low_precision(&self) -> Option<LowPrecision> {
+        self.lowp
     }
 
     /// Borrow the underlying [`SymbolicLu`] analysis plan.
@@ -1782,25 +1800,54 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
                 if rem_rows > 0 {
                     let a21_off = l_off + (j0 + jb) + j0 * m_s;
                     let a22_off = l_off + (j0 + jb) + (j0 + jb) * m_s;
-                    gemm_submatrix(
-                        c,
-                        Transpose::NoTrans,
-                        Transpose::NoTrans,
-                        rem_rows,
-                        right_cols,
-                        jb,
-                        F::new(-1.0),
-                        l_buf,
-                        a21_off,
-                        m_s,
-                        l_buf,
-                        a12_off,
-                        m_s,
-                        F::new(1.0),
-                        l_buf,
-                        a22_off,
-                        m_s,
-                    );
+                    let active_lowp =
+                        if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
+                            self.lowp
+                        } else {
+                            None
+                        };
+                    if let Some(prec) = active_lowp {
+                        gemm_submatrix_lowp(
+                            c,
+                            prec,
+                            Transpose::NoTrans,
+                            Transpose::NoTrans,
+                            rem_rows,
+                            right_cols,
+                            jb,
+                            -1.0f32,
+                            l_buf,
+                            a21_off,
+                            m_s,
+                            l_buf,
+                            a12_off,
+                            m_s,
+                            1.0f32,
+                            l_buf,
+                            a22_off,
+                            m_s,
+                        );
+                    } else {
+                        gemm_submatrix(
+                            c,
+                            Transpose::NoTrans,
+                            Transpose::NoTrans,
+                            rem_rows,
+                            right_cols,
+                            jb,
+                            F::new(-1.0),
+                            l_buf,
+                            a21_off,
+                            m_s,
+                            l_buf,
+                            a12_off,
+                            m_s,
+                            F::new(1.0),
+                            l_buf,
+                            a22_off,
+                            m_s,
+                        );
+                    }
                 }
             }
             j0 += jb;
@@ -1862,25 +1909,53 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             );
 
             // 4. Schur complement C_s -= L_21 * U_12.
-            gemm_submatrix(
-                c,
-                Transpose::NoTrans,
-                Transpose::NoTrans,
-                m_off,
-                m_off,
-                k_s,
-                F::new(-1.0),
-                l_buf,
-                l_off + k_s,
-                m_s,
-                u_buf,
-                u_off,
-                k_s,
-                F::new(1.0),
-                cb_buf,
-                cb_off,
-                m_off,
-            );
+            let active_lowp = if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
+                self.lowp
+            } else {
+                None
+            };
+            if let Some(prec) = active_lowp {
+                gemm_submatrix_lowp(
+                    c,
+                    prec,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    m_off,
+                    m_off,
+                    k_s,
+                    -1.0f32,
+                    l_buf,
+                    l_off + k_s,
+                    m_s,
+                    u_buf,
+                    u_off,
+                    k_s,
+                    1.0f32,
+                    cb_buf,
+                    cb_off,
+                    m_off,
+                );
+            } else {
+                gemm_submatrix(
+                    c,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    m_off,
+                    m_off,
+                    k_s,
+                    F::new(-1.0),
+                    l_buf,
+                    l_off + k_s,
+                    m_s,
+                    u_buf,
+                    u_off,
+                    k_s,
+                    F::new(1.0),
+                    cb_buf,
+                    cb_off,
+                    m_off,
+                );
+            }
         }
     }
 
@@ -2115,28 +2190,57 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
                     }
                 }
 
+                let active_lowp = if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>()
+                {
+                    self.lowp
+                } else {
+                    None
+                };
                 for &s in &lvl.large_schur_snodes {
                     let m = &sym.snodes[s];
                     let m_off = m.nrows - m.ncols;
-                    gemm_submatrix(
-                        client,
-                        Transpose::NoTrans,
-                        Transpose::NoTrans,
-                        m_off,
-                        m_off,
-                        m.ncols,
-                        F::new(-1.0),
-                        l_buf,
-                        m.val_offset + m.ncols,
-                        m.nrows,
-                        u_buf,
-                        self.symbolic.u_offsets[s],
-                        m.ncols,
-                        F::new(1.0),
-                        cb_buf,
-                        m.cb_offset,
-                        m_off,
-                    );
+                    if let Some(prec) = active_lowp {
+                        gemm_submatrix_lowp(
+                            client,
+                            prec,
+                            Transpose::NoTrans,
+                            Transpose::NoTrans,
+                            m_off,
+                            m_off,
+                            m.ncols,
+                            -1.0f32,
+                            l_buf,
+                            m.val_offset + m.ncols,
+                            m.nrows,
+                            u_buf,
+                            self.symbolic.u_offsets[s],
+                            m.ncols,
+                            1.0f32,
+                            cb_buf,
+                            m.cb_offset,
+                            m_off,
+                        );
+                    } else {
+                        gemm_submatrix(
+                            client,
+                            Transpose::NoTrans,
+                            Transpose::NoTrans,
+                            m_off,
+                            m_off,
+                            m.ncols,
+                            F::new(-1.0),
+                            l_buf,
+                            m.val_offset + m.ncols,
+                            m.nrows,
+                            u_buf,
+                            self.symbolic.u_offsets[s],
+                            m.ncols,
+                            F::new(1.0),
+                            cb_buf,
+                            m.cb_offset,
+                            m_off,
+                        );
+                    }
                 }
             }
 

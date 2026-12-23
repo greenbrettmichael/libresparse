@@ -24,6 +24,7 @@ pub mod iterative;
 pub mod nystrom;
 pub mod sparse_solvers;
 pub mod tensor;
+pub mod tensor_core;
 pub mod tier13;
 pub mod tier14;
 pub mod tier15;

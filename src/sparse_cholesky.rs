@@ -33,7 +33,7 @@ use crate::blas2::trsv_submatrix;
 use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
 use crate::cholesky::{
     CholeskyStatus, POTRF_BLOCK_SIZE, potrf_64_smem_impl, potrf_128_smem_noinv_impl,
-    potrf_cta_impl, potrf_submatrix,
+    potrf_cta_impl, potrf_submatrix_with_lowp,
 };
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
@@ -41,6 +41,7 @@ use crate::error::{LibreSparseError, Result};
 use crate::ordering::Ordering;
 use crate::stream::StreamPool;
 use crate::symbolic::{SupernodeConfig, SymbolicCholesky};
+use crate::tensor_core::{LowPrecision, syrk_submatrix_lowp};
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
 /// Maximum supernode width handled by the fused shared-memory panel kernel (`32 * 33 * 8 = 8.4 KB`).
@@ -2225,6 +2226,7 @@ pub struct SparseCholesky<R: Runtime, F: Float + CubeElement> {
     fwd_work: Handle,
     status: CholeskyStatus<R>,
     pub(crate) factorized: bool,
+    lowp: Option<LowPrecision>,
     _marker: PhantomData<F>,
 }
 
@@ -2736,8 +2738,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             fwd_work,
             status,
             factorized: false,
+            lowp: None,
             _marker: PhantomData,
         }
+    }
+
+    /// Enable or disable low-precision Tensor Core acceleration (`f16` / `bf16` / `tf32` inputs,
+    /// `f32` accumulation) for large supernode Schur updates during `f32` factorization.
+    ///
+    /// Has no effect when `F = f64`. Pair with [`mixed_precision_sparse_cholesky_lowp_solve`](crate::mixed_precision_sparse_cholesky_lowp_solve)
+    /// to refine the resulting approximate factor back to full `f32` or `f64` accuracy.
+    pub fn set_low_precision(&mut self, lowp: Option<LowPrecision>) {
+        self.lowp = lowp;
+    }
+
+    /// Currently configured low-precision Tensor Core mode for `f32` Schur updates, if any.
+    #[inline]
+    pub fn low_precision(&self) -> Option<LowPrecision> {
+        self.lowp
     }
 
     /// Underlying symbolic factorization plan.
@@ -2874,9 +2892,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         let worker_count = if has_parallel_fallback { 7 } else { 0 };
         let streams = StreamPool::new(client, worker_count);
 
+        let active_lowp = if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
+            self.lowp
+        } else {
+            None
+        };
+
         let run_full_supernode = |c: &ComputeClient<R>, s: usize| {
             let sm = &self.symbolic.snodes[s];
-            potrf_submatrix::<R, F>(
+            potrf_submatrix_with_lowp::<R, F>(
                 c,
                 sm.ncols,
                 l_buf,
@@ -2884,6 +2908,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 sm.nrows,
                 sm.col_start,
                 status_buf,
+                active_lowp,
             );
             let m_off = sm.nrows - sm.ncols;
             if m_off > 0 {
@@ -2903,21 +2928,40 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                     sm.val_offset + sm.ncols,
                     sm.nrows,
                 );
-                syrk_submatrix(
-                    c,
-                    Uplo::Lower,
-                    Transpose::NoTrans,
-                    m_off,
-                    sm.ncols,
-                    F::new(-1.0),
-                    l_buf,
-                    sm.val_offset + sm.ncols,
-                    sm.nrows,
-                    F::new(1.0),
-                    cb_buf,
-                    sm.cb_offset,
-                    m_off,
-                );
+                if let Some(prec) = active_lowp {
+                    syrk_submatrix_lowp(
+                        c,
+                        prec,
+                        Uplo::Lower,
+                        Transpose::NoTrans,
+                        m_off,
+                        sm.ncols,
+                        -1.0f32,
+                        l_buf,
+                        sm.val_offset + sm.ncols,
+                        sm.nrows,
+                        1.0f32,
+                        cb_buf,
+                        sm.cb_offset,
+                        m_off,
+                    );
+                } else {
+                    syrk_submatrix(
+                        c,
+                        Uplo::Lower,
+                        Transpose::NoTrans,
+                        m_off,
+                        sm.ncols,
+                        F::new(-1.0),
+                        l_buf,
+                        sm.val_offset + sm.ncols,
+                        sm.nrows,
+                        F::new(1.0),
+                        cb_buf,
+                        sm.cb_offset,
+                        m_off,
+                    );
+                }
             }
         };
 
@@ -3150,7 +3194,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                     } else {
                         let s = lvl.potrf_fallback[idx];
                         let sm = &self.symbolic.snodes[s];
-                        potrf_submatrix::<R, F>(
+                        potrf_submatrix_with_lowp::<R, F>(
                             c,
                             sm.ncols,
                             l_buf,
@@ -3158,6 +3202,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                             sm.nrows,
                             sm.col_start,
                             status_buf,
+                            active_lowp,
                         );
                     }
                 });
@@ -3165,7 +3210,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 launch_batched_potrf(client, lvl);
                 for &s in &lvl.potrf_fallback {
                     let sm = &self.symbolic.snodes[s];
-                    potrf_submatrix::<R, F>(
+                    potrf_submatrix_with_lowp::<R, F>(
                         client,
                         sm.ncols,
                         l_buf,
@@ -3173,6 +3218,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                         sm.nrows,
                         sm.col_start,
                         status_buf,
+                        active_lowp,
                     );
                 }
             }
@@ -3244,8 +3290,67 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                         let s = lvl.syrk_fallback[idx];
                         let sm = &self.symbolic.snodes[s];
                         let m_off = sm.nrows - sm.ncols;
+                        if let Some(prec) = active_lowp {
+                            syrk_submatrix_lowp(
+                                c,
+                                prec,
+                                Uplo::Lower,
+                                Transpose::NoTrans,
+                                m_off,
+                                sm.ncols,
+                                -1.0f32,
+                                l_buf,
+                                sm.val_offset + sm.ncols,
+                                sm.nrows,
+                                1.0f32,
+                                cb_buf,
+                                sm.cb_offset,
+                                m_off,
+                            );
+                        } else {
+                            syrk_submatrix(
+                                c,
+                                Uplo::Lower,
+                                Transpose::NoTrans,
+                                m_off,
+                                sm.ncols,
+                                F::new(-1.0),
+                                l_buf,
+                                sm.val_offset + sm.ncols,
+                                sm.nrows,
+                                F::new(1.0),
+                                cb_buf,
+                                sm.cb_offset,
+                                m_off,
+                            );
+                        }
+                    }
+                });
+            } else {
+                launch_batched_syrk(client, lvl);
+                for &s in &lvl.syrk_fallback {
+                    let sm = &self.symbolic.snodes[s];
+                    let m_off = sm.nrows - sm.ncols;
+                    if let Some(prec) = active_lowp {
+                        syrk_submatrix_lowp(
+                            client,
+                            prec,
+                            Uplo::Lower,
+                            Transpose::NoTrans,
+                            m_off,
+                            sm.ncols,
+                            -1.0f32,
+                            l_buf,
+                            sm.val_offset + sm.ncols,
+                            sm.nrows,
+                            1.0f32,
+                            cb_buf,
+                            sm.cb_offset,
+                            m_off,
+                        );
+                    } else {
                         syrk_submatrix(
-                            c,
+                            client,
                             Uplo::Lower,
                             Transpose::NoTrans,
                             m_off,
@@ -3260,27 +3365,6 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                             m_off,
                         );
                     }
-                });
-            } else {
-                launch_batched_syrk(client, lvl);
-                for &s in &lvl.syrk_fallback {
-                    let sm = &self.symbolic.snodes[s];
-                    let m_off = sm.nrows - sm.ncols;
-                    syrk_submatrix(
-                        client,
-                        Uplo::Lower,
-                        Transpose::NoTrans,
-                        m_off,
-                        sm.ncols,
-                        F::new(-1.0),
-                        l_buf,
-                        sm.val_offset + sm.ncols,
-                        sm.nrows,
-                        F::new(1.0),
-                        cb_buf,
-                        sm.cb_offset,
-                        m_off,
-                    );
                 }
             }
 
