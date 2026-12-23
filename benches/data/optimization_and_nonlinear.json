@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "category": "optimization_and_nonlinear",
+  "modules": [
+    "nlls",
+    "nonlinear",
+    "admm_qp"
+  ],
+  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "benchmarks": [
+    {
+      "name": "irls_robust_loss_cauchy",
+      "module": "nlls",
+      "workload": "m=1M, bs=4",
+      "metrics": {
+        "cuda_f32_gb_s": 321.6,
+        "cuda_f64_gb_s": 180.5
+      }
+    },
+    {
+      "name": "jfnk_bratu_64x64",
+      "module": "nonlinear",
+      "workload": "2D Bratu 64x64",
+      "metrics": {
+        "amg_cuda_f64_ms": 5.14,
+        "amg_cuda_f32_ms": 4.1
+      },
+      "comparison": {
+        "reference": "native CUDA unpreconditioned JFNK",
+        "unprec_speedup_range": [3.35, 3.67],
+        "amg_speedup_max": 55.3
+      }
+    },
+    {
+      "name": "admm_qp_optimal_control",
+      "module": "admm_qp",
+      "workload": "64x64 and 128x128",
+      "metrics": {
+        "polished_primal_res": 0.0,
+        "polished_dual_res": 1.78e-15
+      },
+      "comparison": {
+        "reference": "native CUDA 12.8 cuDSS 0.7.0 ADMM",
+        "setup_speedup_range": [1.84, 2.18],
+        "cold_solve_speedup_range": [1.1, 1.7],
+        "warm_start_speedup_range": [1.21, 2.74]
+      }
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "category": "matrix_functions_and_control",
+  "modules": [
+    "matfun",
+    "mat_eq",
+    "riccati",
+    "sparse_lyap"
+  ],
+  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "benchmarks": [
+    {
+      "name": "expm",
+      "module": "matfun",
+      "workload": "n=512",
+      "precision": "f64",
+      "metrics": {
+        "cuda_ms": 7.602,
+        "native_ms": 7.866
+      },
+      "comparison": {
+        "reference": "cuBLAS+cuSOLVER",
+        "cuda_speedup": 1.03
+      }
+    },
+    {
+      "name": "polar_qdwh",
+      "module": "matfun",
+      "workload": "256x256 and 512x256",
+      "metrics": {
+        "cuda_f64_ms": [8.8, 10.84],
+        "native_f64_ms": [23.84, 23.3],
+        "cuda_f32_ms": [2.69, 3.08],
+        "native_f32_ms": [10.68, 11.81]
+      },
+      "comparison": {
+        "reference": "cuSOLVER gesvd",
+        "cuda_f64_speedup_range": [2.15, 2.71],
+        "wgpu_spirv_f64_speedup_range": [1.83, 2.26],
+        "cuda_f32_speedup_range": [3.83, 3.97],
+        "wgpu_wgsl_f32_speedup_range": [2.35, 2.42]
+      }
+    },
+    {
+      "name": "expm_frechet",
+      "module": "matfun",
+      "workload": "n=128 and n=512",
+      "precision": "f64",
+      "metrics": {
+        "n128_cuda_ms": 0.867,
+        "n128_native_ms": 1.217,
+        "n512_cuda_ms": 12.481,
+        "n512_native_ms": 13.597
+      },
+      "comparison": {
+        "reference": "cuBLAS+cuSOLVER",
+        "n128_speedup": 1.4,
+        "n512_speedup": 1.09
+      }
+    },
+    {
+      "name": "care_sign_function",
+      "module": "riccati",
+      "workload": "n=128 and n=256",
+      "precision": "f64",
+      "metrics": {
+        "n256_residual": 1.16e-15
+      },
+      "comparison": {
+        "n128_vs_hamiltonian_schur_speedup": 6.3,
+        "n256_vs_cublas_cusolver_ratio": 0.92
+      }
+    },
+    {
+      "name": "dare_sda",
+      "module": "riccati",
+      "workload": "n=128 and n=256",
+      "precision": "f64",
+      "metrics": {
+        "iters": 6,
+        "residual_range": [2.0e-16, 3.5e-16],
+        "n128_cuda_ms": 6.571,
+        "n128_native_ms": 6.564
+      },
+      "comparison": {
+        "reference": "cuBLAS+cuSOLVER",
+        "n128_ratio": 1.0,
+        "n256_ratio": 0.94
+      }
+    },
+    {
+      "name": "lyap_low_rank_eksm",
+      "module": "sparse_lyap",
+      "workload": "10000-state 2D Laplacian",
+      "metrics": {
+        "cuda_f64_ms": 71.3,
+        "cuda_f64_residual": 4.4e-7,
+        "cuda_f32_ms": 31.9
+      },
+      "comparison": {
+        "reference": "cuDSS 0.7.0 + cuSPARSE + cuBLAS core",
+        "cuda_f32_e2e_speedup": 1.13
+      }
+    },
+    {
+      "name": "lyap_low_rank_adi",
+      "module": "sparse_lyap",
+      "workload": "10000-state 2D Laplacian",
+      "metrics": {
+        "cuda_f64_ms": 64.3,
+        "cuda_f64_residual": 7.9e-7,
+        "cuda_f32_ms": 38.8
+      },
+      "comparison": {
+        "reference": "cuDSS 0.7.0 core",
+        "cuda_f32_speedup": 1.01
+      }
+    }
+  ]
+}

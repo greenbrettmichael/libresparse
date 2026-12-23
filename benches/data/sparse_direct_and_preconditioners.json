@@ -1,0 +1,197 @@
+{
+  "schema_version": 1,
+  "category": "sparse_direct_and_preconditioners",
+  "modules": [
+    "smoothers",
+    "amg",
+    "ordering",
+    "equilibration",
+    "par_ilu",
+    "ilu_fill",
+    "spai",
+    "schwarz",
+    "sparse_direct",
+    "krylov_ext",
+    "refinement"
+  ],
+  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "benchmarks": [
+    {
+      "name": "fgmres_400_sq",
+      "module": "krylov_ext",
+      "workload": "400^2",
+      "precision": "f64",
+      "comparison": {
+        "reference": "cuSPARSE+cuBLAS",
+        "cuda_speedup": 1.54
+      }
+    },
+    {
+      "name": "mixed_precision_sparse_ldlt",
+      "module": "refinement",
+      "workload": "3D 24^3",
+      "comparison": {
+        "speedup_vs_own_f64": 2.06,
+        "speedup_vs_cudss_f64": 1.61
+      }
+    },
+    {
+      "name": "gpu_graph_coloring",
+      "module": "smoothers",
+      "workload": "512^2 2D Poisson",
+      "metrics": {
+        "cuda_ms": 2.03,
+        "wgpu_spirv_ms": 2.67,
+        "wgpu_wgsl_ms": 3.16
+      }
+    },
+    {
+      "name": "smoothers_512_sq",
+      "module": "smoothers",
+      "workload": "512^2",
+      "metrics": {
+        "l1_jacobi_f64_us": 15.0,
+        "l1_jacobi_f32_us": 11.0,
+        "chebyshev_f64_us": 65.0,
+        "chebyshev_f32_us": 41.0,
+        "multicolor_gs_sym_f64_us": 97.0
+      }
+    },
+    {
+      "name": "amg_preconditioner",
+      "module": "amg",
+      "workload": "2D 256^2/512^2/768^2 and 3D 64^3",
+      "metrics": {
+        "operator_complexity": 1.34,
+        "pcg_iters_f64_256_512_768": [12, 12, 14],
+        "pcg_iters_f32_256_512_768": [6, 6, 6],
+        "refactorize_768_sq_f64_ms": 11.66,
+        "refactorize_768_sq_f32_ms": 8.99,
+        "pcg_768_sq_f64_cuda_ms": 10.62,
+        "pcg_768_sq_f64_cusparse_ic0_ms": 3230.0,
+        "setup_plus_solve_3d_64_cubed_f64_cuda_ms": 33.1,
+        "factor_plus_solve_3d_64_cubed_f64_cudss_ms": 675.0
+      },
+      "comparison": {
+        "2d_512_768_vs_cusparse_ic0_pcg_speedup_range": [264.0, 304.0],
+        "3d_64_cubed_vs_cudss_factor_solve_speedup": 20.4,
+        "3d_64_cubed_vs_cudss_e2e_speedup": 75.7
+      }
+    },
+    {
+      "name": "rcm_bandwidth_reduction",
+      "module": "ordering",
+      "metrics": {
+        "2d_256_sq_bw_before": 65135,
+        "2d_256_sq_bw_after": 256,
+        "2d_256_sq_bw_reduction": 254.4,
+        "2d_256_sq_profile_reduction": 127.6,
+        "3d_48_cubed_bw_before": 110489,
+        "3d_48_cubed_bw_after": 1752,
+        "3d_48_cubed_bw_reduction": 63.1,
+        "3d_48_cubed_profile_reduction": 32.2
+      }
+    },
+    {
+      "name": "gpu_equilibration_and_direct_solves",
+      "module": "equilibration",
+      "metrics": {
+        "ruiz_2d_512_sq_f64_ms": 2.86,
+        "ruiz_2d_512_sq_f32_ms": 1.38,
+        "ruiz_2d_512_sq_iters": 7,
+        "ruiz_2d_512_sq_imbalance": 0.0002
+      },
+      "comparison": {
+        "zero_diag_128_sq_vs_cudss_f64_speedup": 1.56,
+        "zero_diag_128_sq_vs_cudss_f32_speedup": 1.68,
+        "kkt_96_sq_vs_cudss_f64_speedup": 1.93,
+        "kkt_96_sq_vs_cudss_f32_speedup": 2.31,
+        "kkt_96_sq_residual_improvement_range": [5.2, 11.6]
+      }
+    },
+    {
+      "name": "par_ic0_and_par_ilu0",
+      "module": "par_ilu",
+      "workload": "2D 256^2",
+      "metrics": {
+        "par_ic0_refac_f64_ms": 0.169,
+        "cusparse_ic0_refac_f64_ms": 1.945,
+        "par_ic0_refac_f32_ms": 0.078,
+        "cusparse_ic0_refac_f32_ms": 1.024,
+        "par_ilu0_refac_f64_ms": 0.152,
+        "cusparse_ilu0_refac_f64_ms": 1.225,
+        "par_ilu0_refac_f32_ms": 0.104,
+        "cusparse_ilu0_refac_f32_ms": 1.097,
+        "par_ic0_jacobi4_pcg_f64_ms": 14.94,
+        "cusparse_ic0_pcg_f64_ms": 583.9,
+        "par_ic0_jacobi4_pcg_f32_ms": 8.3,
+        "cusparse_ic0_pcg_f32_ms": 155.3
+      },
+      "comparison": {
+        "ic0_refac_speedup_range": [11.0, 13.1],
+        "ilu0_refac_speedup_range": [8.06, 10.5],
+        "pcg_solve_f64_speedup": 39.1,
+        "pcg_solve_f32_speedup": 18.7
+      }
+    },
+    {
+      "name": "ilu_fill_and_ilut",
+      "module": "ilu_fill",
+      "workload": "2D 256^2",
+      "metrics": {
+        "par_ilu1_refac_f64_ms": 0.192,
+        "par_ilu1_refac_f32_ms": 0.136,
+        "ilut_gmres_iters_f64_before_after": [163, 23],
+        "ilut_gmres_iters_f32_before_after": [80, 16]
+      },
+      "comparison": {
+        "par_ilu1_vs_wavefront_ilu1_speedup_range": [14.4, 17.1],
+        "par_ilu1_vs_cusparse_ilu0_speedup_range": [6.38, 8.07],
+        "ilut_iter_reduction_f64": 7.1
+      }
+    },
+    {
+      "name": "spai_and_ainv",
+      "module": "spai",
+      "workload": "2D 256^2",
+      "metrics": {
+        "spai_apply_us_range": [12.0, 13.0]
+      },
+      "comparison": {
+        "spai_vs_cusparse_ic0_pcg_f64_speedup": 44.1,
+        "spai_vs_cusparse_ic0_pcg_f32_speedup": 27.1,
+        "spai_vs_cusparse_ilu0_gmres_f64_speedup": 8.53,
+        "spai_vs_cusparse_ilu0_gmres_f32_speedup": 4.51,
+        "sainv_vs_cusparse_ic0_pcg_speedup_range": [29.3, 29.6],
+        "ainv_vs_cusparse_ilu0_gmres_speedup_range": [11.0, 11.7]
+      }
+    },
+    {
+      "name": "batched_and_hybrid_sparse_direct",
+      "module": "sparse_direct",
+      "metrics": {
+        "hybrid_3d_24_cubed_vram_cap_mb_range": [2.0, 2.5],
+        "cudss_ooc_vram_floor_mb_range": [32.0, 37.0],
+        "hybrid_3d_24_cubed_f64_solve_ms": 3.031,
+        "cudss_ooc_3d_24_cubed_f64_solve_ms": 3.627
+      },
+      "comparison": {
+        "batched_64x32_sq_factor_vs_cudss_speedup_range": [2.1, 2.43],
+        "batched_64x32_sq_e2e_vs_cudss_speedup_range": [1.36, 1.38],
+        "batched_32x64_sq_vs_cudss_speedup_range": [1.6, 1.66],
+        "hybrid_vram_reduction_range": [15.0, 16.0],
+        "hybrid_ooc_solve_f64_speedup": 1.2
+      }
+    },
+    {
+      "name": "additive_schwarz",
+      "module": "schwarz",
+      "workload": "128x128 high-contrast kappa=1e3 and 1e6",
+      "metrics": {
+        "kappa_1e3_pcg_iter_reduction": 3.0,
+        "kappa_1e3_ras_gmres_iter_reduction": 5.45,
+        "kappa_1e6_f64_iters_before_after": [790, 425]
+      }
+    }
+  ]
+}

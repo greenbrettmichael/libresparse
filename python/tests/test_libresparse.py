@@ -367,7 +367,7 @@ def test_lobpcg_and_rsvd(ctx):
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_tier17_nlls(ctx, dtype):
+def test_nlls(ctx, dtype):
     if dtype is np.float64 and not ctx.supports_f64:
         pytest.skip("backend does not support float64")
     tol = 1e-7 if dtype is np.float64 else 1e-3
@@ -410,7 +410,7 @@ def test_tier17_nlls(ctx, dtype):
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_tier17_jfnk_and_anderson(ctx, dtype):
+def test_jfnk_and_anderson(ctx, dtype):
     if dtype is np.float64 and not ctx.supports_f64:
         pytest.skip("backend does not support float64")
     tol = 1e-7 if dtype is np.float64 else 1e-3
@@ -452,7 +452,7 @@ def test_tier17_jfnk_and_anderson(ctx, dtype):
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_tier17_admm_qp(ctx, dtype):
+def test_admm_qp(ctx, dtype):
     if dtype is np.float64 and not ctx.supports_f64:
         pytest.skip("backend does not support float64")
     tol = 1e-6 if dtype is np.float64 else 1e-3

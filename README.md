@@ -94,8 +94,6 @@ Portable GPU dense and sparse matrix linear solver library built on [CubeCL](htt
 - **Extended Matrix Functions & Fréchet Derivatives**: Inverse scaling-and-squaring Gauss–Legendre Padé principal matrix logarithm (`logm`, `zlogm`), arbitrary real matrix powers (`powm`, `zpowm`), and 100% GPU **Al-Mohy & Higham (2009) coupled Padé Fréchet derivative `expm_frechet`** (**1.40× faster at `n = 128` and 1.09× faster at `n = 512` than native `cuBLAS + cuSOLVER` in `f64`**).
 - **Large-Scale Sparse Low-Rank Lyapunov & Sylvester Solvers**: GPU Extended Krylov Subspace Method (`lyap_low_rank_eksm`, `sylvester_low_rank_eksm`) and Low-Rank ADI (`lyap_low_rank_adi` with automatic Wachspress shifts, symbolic analysis reuse, exact $O(p^2 n)$ residuals, and QR+SVD compression) — solving `10,000`-state 2D Laplacians in **64–71 ms (`f64`, `4.4e-7`–`7.9e-7`)** and **31.9 ms (`f32`, 1.13× faster end-to-end than the bare `cuDSS 0.7.0 + cuSPARSE + cuBLAS` GPU kernel core)**, with full C99 ABI parity (`ls_sylvester`..`ls_sylvester_low_rank_eksm`).
 
-See [ROADMAP.md](ROADMAP.md) for full architectural details across all fourteen implemented tiers.
-
 ## Feature Flags
 
 | Feature | Description |

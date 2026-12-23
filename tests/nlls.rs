@@ -1,22 +1,14 @@
-//! Comprehensive Tier 17 integration tests for `libresparse`:
-//! - Pillar 1: GPU Nonlinear Least-Squares (`LevenbergMarquardtSolver`, `DoglegSolver`,
-//!   `eval_robust_loss_and_weights`, all 6 `RobustLoss` kernels, `DenseCholesky`/`DenseQr`/
-//!   `SparseCholesky`/`SparseQr`/`Lsqr`/`Lsmr`, matrix-free `RectangularOperator` Jacobians,
-//!   and Ceres-style `BlockSchurProblem` with `DenseSchur`/`SparseSchur`/`IterativeSchur`).
-//! - Pillar 2: Jacobian-Free Newton–Krylov (`JfnkSolver` with `Choice1`/`Choice2`/`Fixed`,
-//!   `Forward`/`Central` FD, analytic JVP override, `Gmres`/`Fgmres`/`BiCgStab`, and pluggable
-//!   GPU preconditioners `AmgPreconditioner`, `ParIlu0Preconditioner`,
-//!   `AdditiveSchwarzPreconditioner`, lagging `SparseLu`) & GPU Anderson Acceleration
-//!   (`AndersonAccelerator` `.step()` & `.solve()`).
-//! - Pillar 3: GPU ADMM Quadratic Programming Solver (`AdmmQpSolver` — box & equality QPs,
-//!   sparse 2D optimal-control QP, `polish: true` active-set KKT polishing, `warm_start`,
-//!   zero-refactorization `update_q`/`update_bounds`, and `PrimalInfeasible`/`DualInfeasible`
-//!   Farkas certificate detection).
+//! Integration tests for GPU Nonlinear Least-Squares (`nlls`: `LevenbergMarquardtSolver`,
+//! `DoglegSolver`, `eval_robust_loss_and_weights`, and `BlockSchurProblem`).
 //!
 //! Runs across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU (`f32`).
 
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
+mod common;
+
+#[allow(dead_code, unused_imports)]
+mod suite {
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -32,7 +24,7 @@ use libresparse::{
     SparseLu, VbsrMatrix, eval_robust_loss_and_weights,
 };
 
-trait TestFloat: Float + CubeElement + num_traits::Float {
+pub trait TestFloat: Float + CubeElement + num_traits::Float {
     fn from_f64(v: f64) -> Self;
     fn to_f64_val(self) -> f64;
     fn is_f64() -> bool;
@@ -537,203 +529,6 @@ impl<R: Runtime, F: TestFloat> BlockSchurProblem<R, F> for SyntheticBaProblem {
 }
 
 // ============================================================================
-// Pillar 2 Helpers: 2D Nonlinear Bratu PDE & Lagging SparseLu Preconditioner
-// ============================================================================
-
-/// 2D 5-point Dirichlet Laplacian CSR on `nx x ny` grid (with `h = 1 / (nx + 1)` scaling).
-fn laplacian_2d_host(nx: usize, ny: usize) -> (Vec<i32>, Vec<i32>, Vec<f64>) {
-    let n = nx * ny;
-    let h = 1.0 / ((nx + 1) as f64);
-    let inv_h2 = 1.0 / (h * h);
-    let mut rp = Vec::with_capacity(n + 1);
-    let mut ci = Vec::new();
-    let mut vals = Vec::new();
-    rp.push(0i32);
-    for iy in 0..ny {
-        for ix in 0..nx {
-            let row = iy * nx + ix;
-            if iy > 0 {
-                ci.push((row - nx) as i32);
-                vals.push(-inv_h2);
-            }
-            if ix > 0 {
-                ci.push((row - 1) as i32);
-                vals.push(-inv_h2);
-            }
-            ci.push(row as i32);
-            vals.push(4.0 * inv_h2);
-            if ix + 1 < nx {
-                ci.push((row + 1) as i32);
-                vals.push(-inv_h2);
-            }
-            if iy + 1 < ny {
-                ci.push((row + nx) as i32);
-                vals.push(-inv_h2);
-            }
-            rp.push(ci.len() as i32);
-        }
-    }
-    (rp, ci, vals)
-}
-
-/// 2D Nonlinear Bratu PDE: $F(u) = A u - \lambda e^u - f = 0$ with known manufactured solution
-/// $u^*(x, y) = \sin(\pi x)\sin(\pi y)$ on an `nx x ny` interior grid.
-struct Bratu2dSystem<R: Runtime, F: TestFloat> {
-    nx: usize,
-    ny: usize,
-    lambda: f64,
-    rp: Vec<i32>,
-    ci: Vec<i32>,
-    a_vals: Vec<f64>,
-    rhs_f: Vec<f64>,
-    u_true: Vec<f64>,
-    use_analytic_jvp: bool,
-    /// Optional lagging `SparseLu` updated via `update_preconditioner` hook.
-    lagging_lu: Option<Rc<RefCell<SparseLu<R, F>>>>,
-    precond_refreshes: usize,
-}
-
-impl<R: Runtime, F: TestFloat> Bratu2dSystem<R, F> {
-    fn new(nx: usize, ny: usize, lambda: f64) -> Self {
-        let (rp, ci, a_vals) = laplacian_2d_host(nx, ny);
-        let n = nx * ny;
-        let h = 1.0 / ((nx + 1) as f64);
-        let mut u_true = vec![0.0_f64; n];
-        for iy in 0..ny {
-            let y = ((iy + 1) as f64) * h;
-            for ix in 0..nx {
-                let x = ((ix + 1) as f64) * h;
-                u_true[iy * nx + ix] = (std::f64::consts::PI * x).sin()
-                    * (std::f64::consts::PI * y).sin();
-            }
-        }
-        // Compute f = A u_true - lambda * exp(u_true)
-        let mut rhs_f = vec![0.0_f64; n];
-        for i in 0..n {
-            let mut sum = 0.0;
-            for k in (rp[i] as usize)..(rp[i + 1] as usize) {
-                sum += a_vals[k] * u_true[ci[k] as usize];
-            }
-            rhs_f[i] = sum - lambda * u_true[i].exp();
-        }
-        Self {
-            nx,
-            ny,
-            lambda,
-            rp,
-            ci,
-            a_vals,
-            rhs_f,
-            u_true,
-            use_analytic_jvp: false,
-            lagging_lu: None,
-            precond_refreshes: 0,
-        }
-    }
-
-    fn build_jacobian_csr(
-        &self,
-        client: &ComputeClient<R>,
-        u_host: &[f64],
-    ) -> Result<CsrMatrix<R, F>> {
-        let n = self.nx * self.ny;
-        let mut vals = Vec::with_capacity(self.a_vals.len());
-        for (i, &ui) in u_host.iter().enumerate().take(n) {
-            for k in (self.rp[i] as usize)..(self.rp[i + 1] as usize) {
-                let col = self.ci[k] as usize;
-                let mut v = self.a_vals[k];
-                if col == i {
-                    v -= self.lambda * ui.exp();
-                }
-                vals.push(F::from_f64(v));
-            }
-        }
-        CsrMatrix::from_host(client, n, n, &self.rp, &self.ci, &vals)
-    }
-}
-
-impl<R: Runtime, F: TestFloat> NonlinearSystem<R, F> for Bratu2dSystem<R, F> {
-    fn dim(&self) -> usize {
-        self.nx * self.ny
-    }
-    fn eval_residual(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        f_out: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
-        let n = self.dim();
-        let xh = vec_to_f64(client, x);
-        let mut fh = vec![F::from_f64(0.0); n];
-        for i in 0..n {
-            let mut sum = 0.0;
-            for k in (self.rp[i] as usize)..(self.rp[i + 1] as usize) {
-                sum += self.a_vals[k] * xh[self.ci[k] as usize];
-            }
-            fh[i] = F::from_f64(sum - self.lambda * xh[i].clamp(-20.0, 20.0).exp() - self.rhs_f[i]);
-        }
-        let tmp = DeviceVec::from_slice(client, &fh);
-        f_out.copy_from(client, &tmp)
-    }
-    fn eval_jvp(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        v: &DeviceVec<R, F>,
-        jv_out: &mut DeviceVec<R, F>,
-    ) -> Result<bool> {
-        if !self.use_analytic_jvp {
-            return Ok(false);
-        }
-        let n = self.dim();
-        let xh = vec_to_f64(client, x);
-        let vh = vec_to_f64(client, v);
-        let mut out = vec![F::from_f64(0.0); n];
-        for i in 0..n {
-            let mut sum = 0.0;
-            for k in (self.rp[i] as usize)..(self.rp[i + 1] as usize) {
-                sum += self.a_vals[k] * vh[self.ci[k] as usize];
-            }
-            out[i] = F::from_f64(sum - self.lambda * xh[i].clamp(-20.0, 20.0).exp() * vh[i]);
-        }
-        let tmp = DeviceVec::from_slice(client, &out);
-        jv_out.copy_from(client, &tmp)?;
-        Ok(true)
-    }
-    fn update_preconditioner(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        _f: &DeviceVec<R, F>,
-        _iter: usize,
-    ) -> Result<()> {
-        self.precond_refreshes += 1;
-        if let Some(lu_rc) = &self.lagging_lu {
-            let xh = vec_to_f64(client, x);
-            let j_csr = self.build_jacobian_csr(client, &xh)?;
-            lu_rc.borrow_mut().factorize(client, &j_csr)?;
-        }
-        Ok(())
-    }
-}
-
-/// Thin `Preconditioner` adapter around a lagging `Rc<RefCell<SparseLu>>`.
-struct LaggingSparseLuPrecond<R: Runtime, F: TestFloat> {
-    lu: Rc<RefCell<SparseLu<R, F>>>,
-}
-
-impl<R: Runtime, F: TestFloat> Preconditioner<R, F> for LaggingSparseLuPrecond<R, F> {
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
-        self.lu.borrow_mut().solve(client, r, z)
-    }
-}
-
-// ============================================================================
 // Pillar 1 Test Suite: NLLS (LM, Dogleg, Robust Losses, Block-Schur)
 // ============================================================================
 
@@ -978,505 +773,30 @@ fn check_pillar1_nlls<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     }
 }
 
-// ============================================================================
-// Pillar 2 Test Suite: JFNK & Anderson Acceleration
-// ============================================================================
 
-fn check_pillar2_nonlinear<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let nx = 10;
-    let ny = 10;
-    let n = nx * ny;
-    let lambda = 1.5;
-    let sol_tol = if F::is_f64() { 1e-6 } else { 5e-3 };
-    let atol = if F::is_f64() { 1e-9 } else { 1e-4 };
-    let rtol = if F::is_f64() { 1e-8 } else { 1e-4 };
-
-    // 1. Unpreconditioned JFNK (Choice2, Forward FD, GMRES)
-    let mut sys = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
-    let mut u = DeviceVec::<R, F>::zeros(client, n);
-    let cfg_unprec = JfnkConfig {
-        max_iters: 30,
-        atol,
-        rtol,
-        forcing: ForcingStrategy::default(),
-        krylov: JfnkKrylovMethod::Gmres { restart: 30 },
-        max_krylov_iters: 250,
-        fd_scheme: FiniteDiffScheme::Forward,
-        ..JfnkConfig::default()
-    };
-    let rep_unprec = JfnkSolver::solve_unpreconditioned(client, &mut sys, &mut u, &cfg_unprec).unwrap();
-    assert!(rep_unprec.converged, "Unpreconditioned JFNK failed: {rep_unprec:?}");
-    let err_unprec = rel_l2_err(&vec_to_f64(client, &u), &sys.u_true);
-    assert!(err_unprec < sol_tol, "Unpreconditioned JFNK err={err_unprec}");
-
-    // 2. Choice1 + Central FD + FGMRES + AMG Preconditioner (should use far fewer Krylov iters)
-    let mut sys_amg = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
-    let j0_csr = sys_amg.build_jacobian_csr(client, &vec![0.0; n]).unwrap();
-    let amg = AmgPreconditioner::from_csr(client, &j0_csr).unwrap();
-    let mut u_amg = DeviceVec::<R, F>::zeros(client, n);
-    let cfg_amg = JfnkConfig {
-        max_iters: 30,
-        atol,
-        rtol,
-        forcing: ForcingStrategy::Choice1 {
-            eta_max: 0.9,
-            eta_0: 0.5,
-        },
-        krylov: JfnkKrylovMethod::Fgmres { restart: 25 },
-        max_krylov_iters: 100,
-        fd_scheme: FiniteDiffScheme::Central,
-        ..JfnkConfig::default()
-    };
-    let rep_amg = JfnkSolver::solve(client, &mut sys_amg, &amg, &mut u_amg, &cfg_amg).unwrap();
-    assert!(rep_amg.converged, "AMG-preconditioned JFNK failed: {rep_amg:?}");
-    assert!(
-        rel_l2_err(&vec_to_f64(client, &u_amg), &sys_amg.u_true) < sol_tol,
-        "AMG JFNK accuracy failed"
-    );
-    assert!(
-        rep_amg.linear_iters < rep_unprec.linear_iters,
-        "AMG should reduce JFNK linear iters: amg={} vs unprec={}",
-        rep_amg.linear_iters,
-        rep_unprec.linear_iters
-    );
-
-    // 3. ParILU(0) Preconditioner + BiCGSTAB + Analytic JVP override
-    let mut sys_ilu = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
-    sys_ilu.use_analytic_jvp = true;
-    let par_ilu = ParIlu0Preconditioner::from_csr(client, &j0_csr).unwrap();
-    let mut u_ilu = DeviceVec::<R, F>::zeros(client, n);
-    let cfg_ilu = JfnkConfig {
-        max_iters: 30,
-        atol,
-        rtol,
-        forcing: ForcingStrategy::Fixed(1e-3),
-        krylov: JfnkKrylovMethod::BiCgStab,
-        max_krylov_iters: 150,
-        ..JfnkConfig::default()
-    };
-    let rep_ilu = JfnkSolver::solve(client, &mut sys_ilu, &par_ilu, &mut u_ilu, &cfg_ilu).unwrap();
-    assert!(rep_ilu.converged, "ParILU0+BiCGSTAB JFNK failed: {rep_ilu:?}");
-    assert!(rel_l2_err(&vec_to_f64(client, &u_ilu), &sys_ilu.u_true) < sol_tol);
-
-    // 4. Additive Schwarz (2-level RAS) Preconditioner
-    let mut sys_ras = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
-    let ras = AdditiveSchwarzPreconditioner::build(
-        client,
-        &j0_csr,
-        SchwarzConfig {
-            num_subdomains: 4,
-            overlap: 1,
-            variant: SchwarzVariant::Restricted,
-            local_solver: LocalSolverKind::Auto,
-            coarse_space: CoarseSpaceKind::Nicolaides,
-            coarse_modes_per_subdomain: 1,
-            multiplicative_coarse: false,
-            use_gpu_batched: true,
-        },
-    )
-    .unwrap();
-    let mut u_ras = DeviceVec::<R, F>::zeros(client, n);
-    let rep_ras = JfnkSolver::solve(client, &mut sys_ras, &ras, &mut u_ras, &cfg_unprec).unwrap();
-    assert!(rep_ras.converged, "RAS-preconditioned JFNK failed: {rep_ras:?}");
-    assert!(rel_l2_err(&vec_to_f64(client, &u_ras), &sys_ras.u_true) < sol_tol);
-
-    // 5. Lagging SparseLu Preconditioner refreshed via update_preconditioner hook
-    let mut sys_lu = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
-    let mut lu = SparseLu::analyze_csr(client, &j0_csr, Ordering::Amd).unwrap();
-    lu.factorize(client, &j0_csr).unwrap();
-    let lu_rc = Rc::new(RefCell::new(lu));
-    sys_lu.lagging_lu = Some(Rc::clone(&lu_rc));
-    let lu_prec = LaggingSparseLuPrecond { lu: lu_rc };
-    let mut u_lu = DeviceVec::<R, F>::zeros(client, n);
-    let cfg_lu = JfnkConfig {
-        max_iters: 20,
-        atol,
-        rtol,
-        precond_refresh_interval: 2,
-        krylov: JfnkKrylovMethod::Gmres { restart: 15 },
-        max_krylov_iters: 40,
-        ..JfnkConfig::default()
-    };
-    let rep_lu = JfnkSolver::solve(client, &mut sys_lu, &lu_prec, &mut u_lu, &cfg_lu).unwrap();
-    assert!(rep_lu.converged, "Lagging SparseLu JFNK failed: {rep_lu:?}");
-    assert!(sys_lu.precond_refreshes >= 1, "Expected update_preconditioner hook to fire");
-    assert!(rel_l2_err(&vec_to_f64(client, &u_lu), &sys_lu.u_true) < sol_tol);
-
-    // 6. GPU Anderson Acceleration on fixed-point Bratu map: u = g(u) = A^{-1}(lambda * exp(u) + f)
-    // Use lambda = 4.0 (stronger nonlinearity where Picard is slow and AA shines!)
-    let bratu_fp = Bratu2dSystem::<R, F>::new(nx, ny, 4.0);
-    let a_vals_f: Vec<F> = bratu_fp.a_vals.iter().map(|&v| F::from_f64(v)).collect();
-    let a_csr = CsrMatrix::from_host(client, n, n, &bratu_fp.rp, &bratu_fp.ci, &a_vals_f).unwrap();
-    let mut a_chol = SparseCholesky::analyze_csr(client, &a_csr, Ordering::Amd).unwrap();
-    a_chol.factorize(client, &a_csr).unwrap();
-
-    let mut eval_g = |cl: &ComputeClient<R>, x: &DeviceVec<R, F>, g_out: &mut DeviceVec<R, F>| -> Result<()> {
-        let xh = vec_to_f64(cl, x);
-        let rhs_f: Vec<F> = (0..n)
-            .map(|i| F::from_f64(bratu_fp.lambda * xh[i].clamp(-20.0, 20.0).exp() + bratu_fp.rhs_f[i]))
-            .collect();
-        let rhs_dev = DeviceVec::from_slice(cl, &rhs_f);
-        a_chol.solve(cl, &rhs_dev, g_out)
-    };
-
-    // Pure Picard (history = 0, beta = 0.5)
-    let mut picard = AndersonAccelerator::<R, F>::new(
-        client,
-        n,
-        AndersonConfig {
-            history: 0,
-            beta: 0.5,
-            max_iters: 200,
-            atol,
-            rtol,
-            ..AndersonConfig::default()
-        },
-    )
-    .unwrap();
-    let mut u_picard = DeviceVec::<R, F>::zeros(client, n);
-    let rep_pic = picard.solve(client, &mut eval_g, &mut u_picard).unwrap();
-    assert!(rep_pic.converged, "Picard baseline failed: {rep_pic:?}");
-
-    // Anderson AA(8)
-    let mut aa = AndersonAccelerator::<R, F>::new(
-        client,
-        n,
-        AndersonConfig {
-            history: 8,
-            beta: 1.0,
-            reg: if F::is_f64() { 1e-12 } else { 1e-7 },
-            max_iters: 100,
-            atol,
-            rtol,
-            restart_interval: Some(25),
-            ..AndersonConfig::default()
-        },
-    )
-    .unwrap();
-    let mut u_aa = DeviceVec::<R, F>::zeros(client, n);
-    let rep_aa = aa.solve(client, &mut eval_g, &mut u_aa).unwrap();
-    assert!(rep_aa.converged, "Anderson AA(8) failed: {rep_aa:?}");
-    assert!(
-        rel_l2_err(&vec_to_f64(client, &u_aa), &bratu_fp.u_true) < sol_tol,
-        "Anderson solution mismatch"
-    );
-    assert!(
-        rep_aa.iterations < rep_pic.iterations,
-        "Anderson AA(8) should converge faster than Picard: aa={} vs picard={}",
-        rep_aa.iterations,
-        rep_pic.iterations
-    );
-
-    // Test incremental .step() & .reset()
-    aa.reset();
-    assert_eq!(aa.depth(), 0);
-    let mut x_inc = DeviceVec::<R, F>::zeros(client, n);
-    let mut g_inc = DeviceVec::<R, F>::zeros(client, n);
-    let mut x_next = DeviceVec::<R, F>::zeros(client, n);
-    let mut last_res = f64::INFINITY;
-    for _ in 0..30 {
-        eval_g(client, &x_inc, &mut g_inc).unwrap();
-        last_res = aa.step(client, &x_inc, &g_inc, &mut x_next).unwrap();
-        x_inc.copy_from(client, &x_next).unwrap();
-        if last_res <= atol {
-            break;
-        }
+    pub fn check_nlls<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_pillar1_nlls::<R, F>(client);
     }
-    assert!(
-        last_res < if F::is_f64() { 1e-6 } else { 1e-3 },
-        "Incremental AA.step() did not converge: last_res={last_res}"
-    );
 }
 
-// ============================================================================
-// Pillar 3 Test Suite: GPU ADMM QP Solver (OSQP-Style)
-// ============================================================================
-
-fn check_pillar3_admm_qp<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let sol_tol = if F::is_f64() { 1e-4 } else { 3e-3 };
-
-    // 1. Classic OSQP benchmark problem:
-    // min 0.5 * x^T [[4, 1], [1, 2]] x + [1, 1]^T x
-    // s.t. x1 + x2 = 1, 0 <= x1 <= 0.7, 0 <= x2 <= 0.7
-    // Exact optimum: x* = (0.3, 0.7), obj* = 1.88
-    let p_csr = CsrMatrix::from_host(
-        client,
-        2,
-        2,
-        &[0, 2, 4],
-        &[0, 1, 0, 1],
-        &[
-            F::from_f64(4.0),
-            F::from_f64(1.0),
-            F::from_f64(1.0),
-            F::from_f64(2.0),
-        ],
-    )
-    .unwrap();
-    let a_csr = CsrMatrix::from_host(
-        client,
-        3,
-        2,
-        &[0, 2, 3, 4],
-        &[0, 1, 0, 1],
-        &[
-            F::from_f64(1.0),
-            F::from_f64(1.0),
-            F::from_f64(1.0),
-            F::from_f64(1.0),
-        ],
-    )
-    .unwrap();
-    let q_dev = DeviceVec::from_slice(client, &[F::from_f64(1.0), F::from_f64(1.0)]);
-    let l_dev = DeviceVec::from_slice(
-        client,
-        &[F::from_f64(1.0), F::from_f64(0.0), F::from_f64(0.0)],
-    );
-    let u_dev = DeviceVec::from_slice(
-        client,
-        &[F::from_f64(1.0), F::from_f64(0.7), F::from_f64(0.7)],
-    );
-
-    let cfg_small = AdmmQpConfig {
-        eps_abs: if F::is_f64() { 1e-7 } else { 1e-4 },
-        eps_rel: if F::is_f64() { 1e-7 } else { 1e-4 },
-        polish: F::is_f64(),
-        ..AdmmQpConfig::default()
-    };
-    let mut qp = AdmmQpSolver::setup(client, &p_csr, &q_dev, &a_csr, &l_dev, &u_dev, cfg_small).unwrap();
-    let sol = qp.solve(client).unwrap();
-    assert_eq!(sol.report.status, QpStatus::Solved, "Small QP report: {:?}", sol.report);
-    let xh = vec_to_f64(client, &sol.x);
-    assert!(
-        max_abs_diff(&xh, &[0.3, 0.7]) < sol_tol,
-        "Small QP x={xh:?}, expected [0.3, 0.7]"
-    );
-    assert!(
-        (sol.report.obj_val - 1.88).abs() < sol_tol,
-        "Small QP obj={}, expected 1.88",
-        sol.report.obj_val
-    );
-    if F::is_f64() {
-        assert!(sol.report.polished, "Expected active-set KKT polish to succeed in f64");
-        assert!(
-            sol.report.prim_res < 1e-9 && sol.report.dual_res < 1e-9,
-            "Polished KKT residuals not machine-tight: prim={} dual={}",
-            sol.report.prim_res,
-            sol.report.dual_res
-        );
-    }
-
-    // 2. Sparse 2D Poisson optimal-control QP (N = 12x12 = 144, box constraints + polishing +
-    //    warm-start + zero-refactorization update_q / update_bounds)
-    let nx = 12;
-    let ny = 12;
-    let n = nx * ny;
-    let (p_rp, p_ci, p_v_raw) = laplacian_2d_host(nx, ny);
-    // Scale P down by h^2 so eigenvalues are O(1) and add 0.1*I
-    let h = 1.0 / ((nx + 1) as f64);
-    let h2 = h * h;
-    let mut p_vals = Vec::with_capacity(p_v_raw.len());
-    for i in 0..n {
-        for k in (p_rp[i] as usize)..(p_rp[i + 1] as usize) {
-            let mut v = p_v_raw[k] * h2;
-            if p_ci[k] as usize == i {
-                v += 0.1;
-            }
-            p_vals.push(F::from_f64(v));
-        }
-    }
-    let p_2d = CsrMatrix::from_host(client, n, n, &p_rp, &p_ci, &p_vals).unwrap();
-    // Constraint matrix A = I_n (box constraints l <= x <= u)
-    let a_rp: Vec<i32> = (0..=n).map(|i| i as i32).collect();
-    let a_ci: Vec<i32> = (0..n).map(|i| i as i32).collect();
-    let a_vals: Vec<F> = vec![F::from_f64(1.0); n];
-    let a_2d = CsrMatrix::from_host(client, n, n, &a_rp, &a_ci, &a_vals).unwrap();
-
-    let q_2d_h: Vec<F> = (0..n)
-        .map(|i| F::from_f64(-((i as f64) / (n as f64) * 6.0 - 3.0)))
-        .collect();
-    let l_2d_h: Vec<F> = vec![F::from_f64(-0.5); n];
-    let u_2d_h: Vec<F> = vec![F::from_f64(0.5); n];
-    let q_2d = DeviceVec::from_slice(client, &q_2d_h);
-    let l_2d = DeviceVec::from_slice(client, &l_2d_h);
-    let u_2d = DeviceVec::from_slice(client, &u_2d_h);
-
-    let cfg_2d = AdmmQpConfig {
-        max_iters: 3000,
-        eps_abs: if F::is_f64() { 1e-6 } else { 1e-4 },
-        eps_rel: if F::is_f64() { 1e-6 } else { 1e-4 },
-        check_interval: 10,
-        polish: F::is_f64(),
-        ..AdmmQpConfig::default()
-    };
-    let mut qp_2d = AdmmQpSolver::setup(client, &p_2d, &q_2d, &a_2d, &l_2d, &u_2d, cfg_2d).unwrap();
-    let sol_cold = qp_2d.solve(client).unwrap();
-    assert_eq!(
-        sol_cold.report.status,
-        QpStatus::Solved,
-        "2D QP cold solve failed: {:?}",
-        sol_cold.report
-    );
-    let x_cold_h = vec_to_f64(client, &sol_cold.x);
-    for &xi in &x_cold_h {
-        assert!(
-            (-0.5 - 1e-3..=0.5 + 1e-3).contains(&xi),
-            "Box constraint violated: {xi}"
-        );
-    }
-    if F::is_f64() {
-        assert!(sol_cold.report.polished, "Expected 2D QP polish to succeed");
-        assert!(
-            sol_cold.report.prim_res < 1e-9 && sol_cold.report.dual_res < 1e-9,
-            "2D QP polished residuals too large: {:?}",
-            sol_cold.report
-        );
-    }
-
-    // Zero-refactorization parametric MPC update (small perturbation in q and u) + warm_start
-    let q_2d_new_h: Vec<F> = (0..n)
-        .map(|i| F::from_f64(-((i as f64) / (n as f64) * 6.0 - 3.0) + 0.01))
-        .collect();
-    let u_2d_new_h: Vec<F> = vec![F::from_f64(0.505); n];
-    let q_2d_new = DeviceVec::from_slice(client, &q_2d_new_h);
-    let u_2d_new = DeviceVec::from_slice(client, &u_2d_new_h);
-
-    qp_2d.update_q(client, &q_2d_new).unwrap();
-    qp_2d.update_bounds(client, &l_2d, &u_2d_new).unwrap();
-    qp_2d.warm_start(client, Some(&sol_cold.x), Some(&sol_cold.y)).unwrap();
-    let sol_warm = qp_2d.solve(client).unwrap();
-    assert_eq!(
-        sol_warm.report.status,
-        QpStatus::Solved,
-        "Warm-started parametric QP failed: {:?}",
-        sol_warm.report
-    );
-    // Compare against a cold solve of the exact same perturbed QP
-    qp_2d.reset_state(client);
-    let sol_perturbed_cold = qp_2d.solve(client).unwrap();
-    assert_eq!(sol_perturbed_cold.report.status, QpStatus::Solved);
-    assert!(
-        sol_warm.report.iterations <= sol_perturbed_cold.report.iterations,
-        "Warm-started solve should not exceed cold iters on same perturbed QP: warm={} cold={}",
-        sol_warm.report.iterations,
-        sol_perturbed_cold.report.iterations
-    );
-    assert!(
-        max_abs_diff(&vec_to_f64(client, &sol_warm.x), &vec_to_f64(client, &sol_perturbed_cold.x))
-            < sol_tol,
-        "Warm and cold solutions on perturbed QP should match"
-    );
-
-    // 3. Primal infeasibility certificate: x1 + x2 >= 2 and x1 + x2 <= 1
-    let p_id = CsrMatrix::from_host(
-        client,
-        2,
-        2,
-        &[0, 1, 2],
-        &[0, 1],
-        &[F::from_f64(1.0), F::from_f64(1.0)],
-    )
-    .unwrap();
-    let a_pinf = CsrMatrix::from_host(
-        client,
-        2,
-        2,
-        &[0, 2, 4],
-        &[0, 1, 0, 1],
-        &[
-            F::from_f64(1.0),
-            F::from_f64(1.0),
-            F::from_f64(1.0),
-            F::from_f64(1.0),
-        ],
-    )
-    .unwrap();
-    let q_zero = DeviceVec::from_slice(client, &[F::from_f64(0.0), F::from_f64(0.0)]);
-    let l_pinf = DeviceVec::from_slice(client, &[F::from_f64(2.0), F::from_f64(-1e30)]);
-    let u_pinf = DeviceVec::from_slice(client, &[F::from_f64(1e30), F::from_f64(1.0)]);
-    let mut qp_pinf = AdmmQpSolver::setup(
-        client,
-        &p_id,
-        &q_zero,
-        &a_pinf,
-        &l_pinf,
-        &u_pinf,
-        AdmmQpConfig::default(),
-    )
-    .unwrap();
-    let sol_pinf = qp_pinf.solve(client).unwrap();
-    assert_eq!(
-        sol_pinf.report.status,
-        QpStatus::PrimalInfeasible,
-        "Expected PrimalInfeasible, got {:?}",
-        sol_pinf.report
-    );
-
-    // 4. Dual infeasibility (unbounded below): min -x1 - x2 s.t. x1 >= 0, x2 >= 0, P = 0
-    let p_zero = CsrMatrix::from_host(client, 2, 2, &[0, 0, 0], &[], &[] as &[F]).unwrap();
-    let a_dinf = CsrMatrix::from_host(
-        client,
-        2,
-        2,
-        &[0, 1, 2],
-        &[0, 1],
-        &[F::from_f64(1.0), F::from_f64(1.0)],
-    )
-    .unwrap();
-    let q_neg = DeviceVec::from_slice(client, &[F::from_f64(-1.0), F::from_f64(-1.0)]);
-    let l_dinf = DeviceVec::from_slice(client, &[F::from_f64(0.0), F::from_f64(0.0)]);
-    let u_dinf = DeviceVec::from_slice(client, &[F::from_f64(1e30), F::from_f64(1e30)]);
-    let mut qp_dinf = AdmmQpSolver::setup(
-        client,
-        &p_zero,
-        &q_neg,
-        &a_dinf,
-        &l_dinf,
-        &u_dinf,
-        AdmmQpConfig::default(),
-    )
-    .unwrap();
-    let sol_dinf = qp_dinf.solve(client).unwrap();
-    assert_eq!(
-        sol_dinf.report.status,
-        QpStatus::DualInfeasible,
-        "Expected DualInfeasible, got {:?}",
-        sol_dinf.report
-    );
-}
-
-// ============================================================================
-// Multi-Backend Test Harness
-// ============================================================================
-
-macro_rules! tier17_suite {
+macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
+            #[allow(unused_imports)]
+            use cubecl::Runtime;
             use super::*;
 
             #[test]
-            fn pillar1_nlls() {
+            fn nlls_lm_dogleg_robust_and_block_schur() {
                 let client = $get_client;
-                check_pillar1_nlls::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn pillar2_nonlinear() {
-                let client = $get_client;
-                check_pillar2_nonlinear::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn pillar3_admm_qp() {
-                let client = $get_client;
-                check_pillar3_admm_qp::<$runtime, $float>(&client);
+                suite::check_nlls::<$runtime, $float>(&client);
             }
         }
     };
 }
 
 #[cfg(feature = "cuda")]
-tier17_suite!(
+backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
@@ -1484,7 +804,7 @@ tier17_suite!(
 );
 
 #[cfg(feature = "cuda")]
-tier17_suite!(
+backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
@@ -1492,17 +812,17 @@ tier17_suite!(
 );
 
 #[cfg(feature = "wgpu-spirv")]
-tier17_suite!(
+backend_suite!(
     wgpu_spirv_f64,
     cubecl::wgpu::WgpuRuntime,
-    shared_wgpu_client(),
+    common::shared_wgpu_client(),
     f64
 );
 
 #[cfg(feature = "wgpu")]
-tier17_suite!(
+backend_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
-    shared_wgpu_client(),
+    common::shared_wgpu_client(),
     f32
 );

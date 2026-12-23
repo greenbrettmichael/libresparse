@@ -1,14 +1,15 @@
-//! Comprehensive Tier 14 integration tests for `libresparse`:
-//! - Pillar 1: Dense Linear Matrix Equations (`sylvester`, `dsylvester`, `lyap`, `lyap_chol`, `dlyap`)
-//! - Pillar 2: Continuous & Discrete Algebraic Riccati Equations (`care` Schur & SignFunction, `dare` SDA)
-//! - Pillar 3: Extended Matrix Functions & Fréchet Derivatives (`logm`, `zlogm`, `powm`, `zpowm`, `expm_frechet`)
-//! - Pillar 4: Large-Scale Sparse Low-Rank Lyapunov & Sylvester Solvers
-//!   (`lyap_low_rank_eksm`, `lyap_low_rank_adi`, `sylvester_low_rank_eksm`)
+//! Integration tests for dense linear matrix equations (`mat_eq`), continuous & discrete
+//! algebraic Riccati equations (`riccati`), and sparse low-rank Lyapunov/Sylvester solvers
+//! (`sparse_lyap`).
 //!
 //! Runs across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU (`f32`).
 
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
+mod common;
+
+#[allow(dead_code, unused_imports)]
+mod suite {
 use cubecl::prelude::*;
 use libresparse::{
     CareMethod, Complex, ComplexDenseMatrix, CsrMatrix, DenseMatrix, EksmConfig, GeevJob,
@@ -17,7 +18,7 @@ use libresparse::{
     lyap_low_rank_eksm, powm, sylvester, sylvester_low_rank_eksm, zexpm, zgemm, zlogm, zpowm,
 };
 
-trait TestFloat: Float + CubeElement + num_traits::Float {
+pub trait TestFloat: Float + CubeElement + num_traits::Float {
     fn from_f64(v: f64) -> Self;
     fn to_f64_val(self) -> f64;
     fn is_f64() -> bool;
@@ -549,252 +550,6 @@ fn check_pillar2_riccati<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 }
 
 // ============================================================================
-// Pillar 3 Tests: logm, zlogm, powm, zpowm, expm_frechet
-// ============================================================================
-
-fn check_pillar3_matfun_ext<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
-    let mut rng = 0x1403_0003u64;
-
-    // 1. Real logm: exp(log(A)) = A for nonsymmetric right-half-plane A (n=12).
-    {
-        let n = 12;
-        let mut a_h = vec![0.0; n * n];
-        for j in 0..n {
-            for i in 0..n {
-                a_h[i + j * n] = 0.25 * lcg_next(&mut rng);
-            }
-            a_h[j + j * n] += 3.5;
-        }
-        for i in 0..n - 1 {
-            a_h[i + (i + 1) * n] += 0.7;
-            a_h[(i + 1) + i * n] -= 0.7;
-        }
-        let a = dense_from_f64::<R, F>(client, n, n, &a_h);
-        let lr = logm(client, &a, &LogmConfig::default()).unwrap();
-        let rec = expm(client, &lr.log).unwrap();
-        let rec_h = dense_to_f64(client, &rec);
-        let rel = fro_diff(&rec_h, &a_h) / fro_norm(&a_h);
-        assert!(rel < tol, "logm roundtrip exp(log(A)) rel_err={rel:.3e}");
-
-        // 2. Real powm: p = 0, 3, -2, 0.5, -0.5, 1/3, 2.7
-        let pcfg = PowmConfig::default();
-
-        // p = 1/3 => (A^{1/3})^3 == A
-        let p_third = powm(client, &a, 1.0 / 3.0, &pcfg).unwrap();
-        let mut sq = DenseMatrix::<R, F>::zeros(client, n, n);
-        let mut cube = DenseMatrix::<R, F>::zeros(client, n, n);
-        gemm(
-            client,
-            Transpose::NoTrans,
-            Transpose::NoTrans,
-            F::from_f64(1.0),
-            &p_third.power,
-            &p_third.power,
-            F::from_f64(0.0),
-            &mut sq,
-        )
-        .unwrap();
-        gemm(
-            client,
-            Transpose::NoTrans,
-            Transpose::NoTrans,
-            F::from_f64(1.0),
-            &sq,
-            &p_third.power,
-            F::from_f64(0.0),
-            &mut cube,
-        )
-        .unwrap();
-        let cube_h = dense_to_f64(client, &cube);
-        let rel_third = fro_diff(&cube_h, &a_h) / fro_norm(&a_h);
-        assert!(
-            rel_third < tol * 5.0,
-            "powm(1/3)^3 rel_err={rel_third:.3e}"
-        );
-
-        // p = 2.7 and p = -0.7 => A^{2.7} * A^{-0.7} == A^2
-        let p_27 = powm(client, &a, 2.7, &pcfg).unwrap();
-        let p_m07 = powm(client, &a, -0.7, &pcfg).unwrap();
-        let p_2 = powm(client, &a, 2.0, &pcfg).unwrap();
-        let mut prod = DenseMatrix::<R, F>::zeros(client, n, n);
-        gemm(
-            client,
-            Transpose::NoTrans,
-            Transpose::NoTrans,
-            F::from_f64(1.0),
-            &p_27.power,
-            &p_m07.power,
-            F::from_f64(0.0),
-            &mut prod,
-        )
-        .unwrap();
-        let prod_h = dense_to_f64(client, &prod);
-        let p2_h = dense_to_f64(client, &p_2.power);
-        let rel_27 = fro_diff(&prod_h, &p2_h) / fro_norm(&p2_h);
-        assert!(
-            rel_27 < tol * 20.0,
-            "powm(2.7)*powm(-0.7) vs powm(2) rel_err={rel_27:.3e}"
-        );
-
-        // p = -2 => A^{-2} * A^2 == I
-        let p_m2 = powm(client, &a, -2.0, &pcfg).unwrap();
-        gemm(
-            client,
-            Transpose::NoTrans,
-            Transpose::NoTrans,
-            F::from_f64(1.0),
-            &p_m2.power,
-            &p_2.power,
-            F::from_f64(0.0),
-            &mut prod,
-        )
-        .unwrap();
-        let mut eye_h = vec![0.0; n * n];
-        for i in 0..n {
-            eye_h[i + i * n] = 1.0;
-        }
-        let prod_h = dense_to_f64(client, &prod);
-        let rel_m2 = fro_diff(&prod_h, &eye_h) / (n as f64).sqrt();
-        assert!(rel_m2 < tol * 20.0, "powm(-2)*powm(2) rel_err={rel_m2:.3e}");
-
-        // p = 0.5 and p = -0.5 => A^{0.5} * A^{-0.5} == I
-        let p_half = powm(client, &a, 0.5, &pcfg).unwrap();
-        let p_mhalf = powm(client, &a, -0.5, &pcfg).unwrap();
-        gemm(
-            client,
-            Transpose::NoTrans,
-            Transpose::NoTrans,
-            F::from_f64(1.0),
-            &p_half.power,
-            &p_mhalf.power,
-            F::from_f64(0.0),
-            &mut prod,
-        )
-        .unwrap();
-        let prod_h = dense_to_f64(client, &prod);
-        let rel_half = fro_diff(&prod_h, &eye_h) / (n as f64).sqrt();
-        assert!(rel_half < tol * 5.0, "powm(0.5)*powm(-0.5) rel_err={rel_half:.3e}");
-    }
-
-    // 3. Complex zlogm & zpowm (n=8)
-    {
-        let n = 8;
-        let mut a_c = Vec::with_capacity(n * n);
-        for j in 0..n {
-            for i in 0..n {
-                let re = 0.2 * lcg_next(&mut rng) + if i == j { 3.0 } else { 0.0 };
-                let im = 0.2 * lcg_next(&mut rng) + if i == j { 0.5 } else { 0.0 };
-                a_c.push(Complex::new(F::from_f64(re), F::from_f64(im)));
-            }
-        }
-        let a_dev = ComplexDenseMatrix::from_col_major(client, n, n, &a_c).unwrap();
-        let zlr = zlogm(client, &a_dev, &LogmConfig::default()).unwrap();
-        let zrec = zexpm(client, &zlr.log).unwrap();
-        let zrec_h = zrec.to_col_major(client).unwrap();
-        let mut err2 = 0.0_f64;
-        let mut norm2 = 0.0_f64;
-        for (u, v) in zrec_h.iter().zip(a_c.iter()) {
-            let dr = u.re.to_f64_val() - v.re.to_f64_val();
-            let di = u.im.to_f64_val() - v.im.to_f64_val();
-            err2 += dr * dr + di * di;
-            norm2 += v.re.to_f64_val().powi(2) + v.im.to_f64_val().powi(2);
-        }
-        let rel = (err2 / norm2).sqrt();
-        assert!(rel < tol, "zlogm roundtrip rel_err={rel:.3e}");
-
-        // zpowm(1/3)^3 == A
-        let zp = zpowm(client, &a_dev, 1.0 / 3.0, &PowmConfig::default()).unwrap();
-        let mut zsq = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-        let mut zcube = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-        zgemm(
-            client,
-            libresparse::ComplexOp::NoTrans,
-            libresparse::ComplexOp::NoTrans,
-            Complex::one(),
-            &zp.power,
-            &zp.power,
-            Complex::zero(),
-            &mut zsq,
-        )
-        .unwrap();
-        zgemm(
-            client,
-            libresparse::ComplexOp::NoTrans,
-            libresparse::ComplexOp::NoTrans,
-            Complex::one(),
-            &zsq,
-            &zp.power,
-            Complex::zero(),
-            &mut zcube,
-        )
-        .unwrap();
-        let zcube_h = zcube.to_col_major(client).unwrap();
-        let mut err2 = 0.0_f64;
-        for (u, v) in zcube_h.iter().zip(a_c.iter()) {
-            let dr = u.re.to_f64_val() - v.re.to_f64_val();
-            let di = u.im.to_f64_val() - v.im.to_f64_val();
-            err2 += dr * dr + di * di;
-        }
-        let rel_zp = (err2 / norm2).sqrt();
-        assert!(rel_zp < tol * 5.0, "zpowm(1/3)^3 rel_err={rel_zp:.3e}");
-    }
-
-    // 4. expm_frechet verified against exact 2n x 2n block-triangular exponential identity
-    //    exp([A, E; 0, A]) = [exp(A), L_exp(A, E); 0, exp(A)] across multiple norm regimes.
-    for &scale in &[0.15_f64, 1.8_f64, 7.5_f64] {
-        let n = 10;
-        let mut a_h = vec![0.0; n * n];
-        let mut e_h = vec![0.0; n * n];
-        for j in 0..n {
-            for i in 0..n {
-                a_h[i + j * n] = (scale / (n as f64).sqrt()) * lcg_next(&mut rng);
-                e_h[i + j * n] = 0.5 * lcg_next(&mut rng);
-            }
-        }
-        let a = dense_from_f64::<R, F>(client, n, n, &a_h);
-        let e = dense_from_f64::<R, F>(client, n, n, &e_h);
-        let res = expm_frechet(client, &a, &e).unwrap();
-
-        // Build 2n x 2n block-triangular M = [A, E; 0, A]
-        let n2 = 2 * n;
-        let mut m_h = vec![0.0; n2 * n2];
-        for c in 0..n {
-            for r in 0..n {
-                m_h[r + c * n2] = a_h[r + c * n];
-                m_h[r + (c + n) * n2] = e_h[r + c * n];
-                m_h[(r + n) + (c + n) * n2] = a_h[r + c * n];
-            }
-        }
-        let m_dev = dense_from_f64::<R, F>(client, n2, n2, &m_h);
-        let exp_m = expm(client, &m_dev).unwrap();
-        let exp_m_h = dense_to_f64(client, &exp_m);
-
-        let mut ref_exp = vec![0.0; n * n];
-        let mut ref_frechet = vec![0.0; n * n];
-        for c in 0..n {
-            for r in 0..n {
-                ref_exp[r + c * n] = exp_m_h[r + c * n2];
-                ref_frechet[r + c * n] = exp_m_h[r + (c + n) * n2];
-            }
-        }
-
-        let got_exp = dense_to_f64(client, &res.expm);
-        let got_frechet = dense_to_f64(client, &res.frechet);
-        let rel_e = fro_diff(&got_exp, &ref_exp) / fro_norm(&ref_exp);
-        let rel_l = fro_diff(&got_frechet, &ref_frechet) / fro_norm(&ref_frechet);
-        assert!(
-            rel_e < tol * 5.0,
-            "expm_frechet(scale={scale}) expm rel_err={rel_e:.3e}"
-        );
-        assert!(
-            rel_l < tol * 10.0,
-            "expm_frechet(scale={scale}) frechet rel_err={rel_l:.3e}"
-        );
-    }
-}
-
-// ============================================================================
 // Pillar 4 Tests: Large-Scale Sparse Low-Rank Lyapunov & Sylvester
 // ============================================================================
 
@@ -984,49 +739,48 @@ fn check_pillar4_sparse_lyap<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
     }
 }
 
-// ============================================================================
-// Multi-Backend Test Harness (CUDA, WGPU-SPIRV, WGPU/WGSL)
-// ============================================================================
 
-#[cfg(feature = "wgpu")]
-fn shared_wgpu_client() -> ComputeClient<cubecl::wgpu::WgpuRuntime> {
-    cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default())
+    pub fn check_mat_eq<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_pillar1_mat_eq::<R, F>(client);
+    }
+    pub fn check_riccati<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_pillar2_riccati::<R, F>(client);
+    }
+    pub fn check_sparse_lyap<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_pillar4_sparse_lyap::<R, F>(client);
+    }
 }
 
-macro_rules! tier14_suite {
+macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
+            #[allow(unused_imports)]
+            use cubecl::Runtime;
             use super::*;
 
             #[test]
-            fn pillar1_dense_matrix_equations() {
+            fn dense_matrix_equations() {
                 let client = $get_client;
-                check_pillar1_mat_eq::<$runtime, $float>(&client);
+                suite::check_mat_eq::<$runtime, $float>(&client);
             }
 
             #[test]
-            fn pillar2_algebraic_riccati() {
+            fn algebraic_riccati() {
                 let client = $get_client;
-                check_pillar2_riccati::<$runtime, $float>(&client);
+                suite::check_riccati::<$runtime, $float>(&client);
             }
 
             #[test]
-            fn pillar3_extended_matfun_and_frechet() {
+            fn sparse_low_rank_lyap_sylvester() {
                 let client = $get_client;
-                check_pillar3_matfun_ext::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn pillar4_sparse_low_rank_lyap_sylvester() {
-                let client = $get_client;
-                check_pillar4_sparse_lyap::<$runtime, $float>(&client);
+                suite::check_sparse_lyap::<$runtime, $float>(&client);
             }
         }
     };
 }
 
 #[cfg(feature = "cuda")]
-tier14_suite!(
+backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
@@ -1034,7 +788,7 @@ tier14_suite!(
 );
 
 #[cfg(feature = "cuda")]
-tier14_suite!(
+backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
@@ -1042,17 +796,17 @@ tier14_suite!(
 );
 
 #[cfg(feature = "wgpu-spirv")]
-tier14_suite!(
+backend_suite!(
     wgpu_spirv_f64,
     cubecl::wgpu::WgpuRuntime,
-    shared_wgpu_client(),
+    common::shared_wgpu_client(),
     f64
 );
 
 #[cfg(feature = "wgpu")]
-tier14_suite!(
+backend_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
-    shared_wgpu_client(),
+    common::shared_wgpu_client(),
     f32
 );

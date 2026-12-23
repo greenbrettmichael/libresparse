@@ -1,16 +1,14 @@
-//! Comprehensive Tier 8 integration tests for `libresparse`:
-//! - GPU Parallel Graph Multi-Coloring (`gpu_graph_coloring`) & Spectral Radius (`estimate_spectral_radius`)
-//! - GPU-Native Smoothers (`L1JacobiSmoother`, `ChebyshevSmoother`, `MulticolorGsSmoother`)
-//! - Smoothed-Aggregation & Classical PMIS Algebraic Multigrid (`AmgPreconditioner`, V/W/K cycles,
-//!   Chebyshev / L1-Jacobi / Multicolor-GS smoothers, DenseCholesky & SparseCholesky coarse solves,
-//!   `refactorize`, mesh-independent convergence)
-//! - BSR Algebra & Preconditioner Completeness (`bsr_spmm`, `BsrTriangularAnalysis` + `bsr_sptrsv`,
-//!   `BsrIc0Preconditioner`, `BsrIlu0Preconditioner`, `BsrSpgemmPlan` + `bsr_spgemm` + `bsr_gram`)
+//! Integration tests for parallel graph coloring, GPU smoothers (`smoothers`), and algebraic
+//! multigrid (`amg`: Smoothed Aggregation & Classical PMIS).
 //!
 //! Runs across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU (`f32`).
 
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
+mod common;
+
+#[allow(dead_code, unused_imports)]
+mod suite {
 use cubecl::prelude::*;
 use libresparse::{
     AmgConfig, AmgCycle, AmgPreconditioner, AmgSmootherKind, BsrIc0Preconditioner,
@@ -23,7 +21,7 @@ use libresparse::{
     gpu_graph_coloring, nrm2, pcg_solve,
 };
 
-trait TestFloat: Float + CubeElement + num_traits::Float {
+pub trait TestFloat: Float + CubeElement + num_traits::Float {
     fn from_f64_lossy(v: f64) -> Self;
     fn to_f64_val(self) -> f64;
     fn is_f64() -> bool;
@@ -715,503 +713,83 @@ fn check_amg_classical<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     assert!(rel_err(&x3.to_vec(client).unwrap(), &x3_true) < tol * 200.0);
 }
 
-// ============================================================================
-// 5. BSR SpMM Tests
-// ============================================================================
 
-fn check_bsr_spmm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
-
-    for &b_sz in &[1usize, 3, 4, 6, 10] {
-        let a = build_block_2d_nonsym::<R, F>(client, 5, 4, b_sz, 0.25);
-        let a_csr = a.to_csr(client).unwrap();
-        let m = a.nrows();
-        let k = a.ncols();
-
-        for &nrhs in &[1usize, 3, 4, 7] {
-            let b_host: Vec<F> = (0..k * nrhs)
-                .map(|i| F::from_f64_lossy(det_val(800 + (b_sz * 100 + i) as u64)))
-                .collect();
-            let b_mat = DenseMatrix::from_col_major(client, k, nrhs, &b_host).unwrap();
-
-            // Test NoTrans with beta = 0 overwriting NaN!
-            let nan_host = vec![F::from_f64_lossy(f64::NAN); m * nrhs];
-            let mut c_bsr = DenseMatrix::from_col_major(client, m, nrhs, &nan_host).unwrap();
-            let mut c_csr = DenseMatrix::zeros(client, m, nrhs);
-
-            let alpha = F::from_f64_lossy(1.75);
-            bsr_spmm(
-                client,
-                Transpose::NoTrans,
-                alpha,
-                &a,
-                &b_mat,
-                F::new(0.0),
-                &mut c_bsr,
-            )
-            .unwrap();
-            libresparse::csr_spmm(
-                client,
-                Transpose::NoTrans,
-                alpha,
-                &a_csr,
-                &b_mat,
-                F::new(0.0),
-                &mut c_csr,
-            )
-            .unwrap();
-
-            let got = c_bsr.to_col_major_vec(client).unwrap();
-            let exp = c_csr.to_col_major_vec(client).unwrap();
-            assert!(
-                rel_err(&got, &exp) < tol,
-                "bsr_spmm NoTrans b={b_sz} nrhs={nrhs} err={}",
-                rel_err(&got, &exp)
-            );
-
-            // Test Trans with non-zero beta!
-            let beta = F::from_f64_lossy(-0.6);
-            bsr_spmm(
-                client,
-                Transpose::Trans,
-                alpha,
-                &a,
-                &b_mat,
-                beta,
-                &mut c_bsr,
-            )
-            .unwrap();
-            libresparse::csr_spmm(
-                client,
-                Transpose::Trans,
-                alpha,
-                &a_csr,
-                &b_mat,
-                beta,
-                &mut c_csr,
-            )
-            .unwrap();
-            let got_t = c_bsr.to_col_major_vec(client).unwrap();
-            let exp_t = c_csr.to_col_major_vec(client).unwrap();
-            assert!(
-                rel_err(&got_t, &exp_t) < tol,
-                "bsr_spmm Trans b={b_sz} nrhs={nrhs} err={}",
-                rel_err(&got_t, &exp_t)
-            );
-        }
+    pub fn check_coloring<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_graph_coloring_and_spectral::<R, F>(client);
+    }
+    pub fn check_sm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_smoothers::<R, F>(client);
+    }
+    pub fn check_sa<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_amg_smoothed_aggregation::<R, F>(client);
+    }
+    pub fn check_pmis<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_amg_classical::<R, F>(client);
     }
 }
 
-// ============================================================================
-// 6. BSR SpTRSV Tests (All 4 Uplo x Diag combinations)
-// ============================================================================
-
-fn check_bsr_sptrsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
-
-    for &b_sz in &[1usize, 3, 4, 6] {
-        let base = build_block_2d_spd::<R, F>(client, 10, 10, b_sz, 1.0);
-        let (rp, ci, vals) = base.to_host(client).unwrap();
-        let mb = base.num_block_rows();
-        let b2 = b_sz * b_sz;
-        let n = base.nrows();
-
-        let x_true_host: Vec<F> = (0..n)
-            .map(|i| F::from_f64_lossy(det_val(900 + i as u64)))
-            .collect();
-        let x_true = DeviceVec::from_slice(client, &x_true_host);
-
-        for &uplo in &[Uplo::Lower, Uplo::Upper] {
-            for &diag in &[Diag::NonUnit, Diag::Unit] {
-                // Extract exact triangular BSR matrix matching (uplo, diag).
-                let mut t_rp = Vec::with_capacity(mb + 1);
-                let mut t_ci = Vec::new();
-                let mut t_vals = Vec::new();
-                t_rp.push(0i32);
-
-                for brow in 0..mb {
-                    for blk in rp[brow] as usize..rp[brow + 1] as usize {
-                        let bcol = ci[blk] as usize;
-                        let keep = match uplo {
-                            Uplo::Lower => bcol <= brow,
-                            Uplo::Upper => bcol >= brow,
-                        };
-                        if !keep {
-                            continue;
-                        }
-                        t_ci.push(bcol as i32);
-                        let src = &vals[blk * b2..(blk + 1) * b2];
-                        let off_scale = if diag == Diag::Unit {
-                            F::from_f64_lossy(0.2)
-                        } else {
-                            F::from_f64_lossy(1.0)
-                        };
-                        if bcol == brow {
-                            for r in 0..b_sz {
-                                for c in 0..b_sz {
-                                    let v = if r == c {
-                                        if diag == Diag::Unit {
-                                            F::from_f64_lossy(1.0)
-                                        } else {
-                                            src[r * b_sz + c]
-                                        }
-                                    } else if (uplo == Uplo::Lower && c < r)
-                                        || (uplo == Uplo::Upper && c > r)
-                                    {
-                                        src[r * b_sz + c] * off_scale
-                                    } else {
-                                        F::new(0.0)
-                                    };
-                                    t_vals.push(v);
-                                }
-                            }
-                        } else {
-                            for &v in src {
-                                t_vals.push(v * off_scale);
-                            }
-                        }
-                    }
-                    t_rp.push(t_ci.len() as i32);
-                }
-
-                let t_mat = BsrMatrix::from_host(client, mb, mb, b_sz, &t_rp, &t_ci, &t_vals).unwrap();
-                let mut rhs = DeviceVec::zeros(client, n);
-                bsr_spmv(client, F::new(1.0), &t_mat, &x_true, F::new(0.0), &mut rhs).unwrap();
-
-                let analysis = BsrTriangularAnalysis::analyze_bsr(client, &t_mat, uplo).unwrap();
-                let mut x = DeviceVec::zeros(client, n);
-                bsr_sptrsv(client, &analysis, diag, &t_mat, &rhs, &mut x).unwrap();
-
-                let err = rel_err(&x.to_vec(client).unwrap(), &x_true_host);
-                assert!(
-                    err < tol,
-                    "bsr_sptrsv b={b_sz} {uplo:?} {diag:?} err={err}"
-                );
-            }
-        }
-    }
-}
-
-// ============================================================================
-// 7. BSR-IC(0) & BSR-ILU(0) Preconditioner Tests
-// ============================================================================
-
-fn check_bsr_preconditioners<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let tol = if F::is_f64() { 1e-9 } else { 1e-4 };
-    let pcg_cfg = IterativeConfig {
-        max_iters: 300,
-        rtol: tol,
-        atol: 0.0,
-        check_interval: 2,
-    };
-
-    for &b_sz in &[3usize, 4] {
-        // --- BSR-IC(0) with PCG ---
-        let a_spd = build_block_2d_spd::<R, F>(client, 16, 16, b_sz, 1.0);
-        let n = a_spd.nrows();
-        let x_true_host: Vec<F> = (0..n)
-            .map(|i| F::from_f64_lossy(det_val(1100 + i as u64)))
-            .collect();
-        let x_true = DeviceVec::from_slice(client, &x_true_host);
-        let mut rhs = DeviceVec::zeros(client, n);
-        bsr_spmv(client, F::new(1.0), &a_spd, &x_true, F::new(0.0), &mut rhs).unwrap();
-
-        let mut x_id = DeviceVec::zeros(client, n);
-        let rep_id =
-            pcg_solve(client, &a_spd, &IdentityPreconditioner, &rhs, &mut x_id, &pcg_cfg).unwrap();
-
-        let mut bsr_ic0 = BsrIc0Preconditioner::from_bsr(client, &a_spd).unwrap();
-        let mut x_ic0 = DeviceVec::zeros(client, n);
-        let rep_ic0 = pcg_solve(client, &a_spd, &bsr_ic0, &rhs, &mut x_ic0, &pcg_cfg).unwrap();
-        assert!(rep_ic0.converged, "BSR-IC(0) PCG b={b_sz} failed");
-        assert!(
-            rep_ic0.iterations * 2 < rep_id.iterations,
-            "BSR-IC(0) ({}) should dramatically beat unpreconditioned ({})",
-            rep_ic0.iterations,
-            rep_id.iterations
-        );
-        assert!(rel_err(&x_ic0.to_vec(client).unwrap(), &x_true_host) < tol * 50.0);
-
-        // Refactorize with scaled SPD matrix.
-        let a_spd2 = build_block_2d_spd::<R, F>(client, 16, 16, b_sz, 2.5);
-        let mut rhs2 = DeviceVec::zeros(client, n);
-        bsr_spmv(client, F::new(1.0), &a_spd2, &x_true, F::new(0.0), &mut rhs2).unwrap();
-        bsr_ic0.refactorize(client, &a_spd2).unwrap();
-        let mut x_ic0_2 = DeviceVec::zeros(client, n);
-        let rep_ic0_2 =
-            pcg_solve(client, &a_spd2, &bsr_ic0, &rhs2, &mut x_ic0_2, &pcg_cfg).unwrap();
-        assert!(rep_ic0_2.converged);
-        assert!(rel_err(&x_ic0_2.to_vec(client).unwrap(), &x_true_host) < tol * 50.0);
-
-        // --- BSR-ILU(0) with GMRES and BiCGSTAB ---
-        let a_ns = build_block_2d_nonsym::<R, F>(client, 14, 14, b_sz, 0.35);
-        let n_ns = a_ns.nrows();
-        let xns_true_host: Vec<F> = (0..n_ns)
-            .map(|i| F::from_f64_lossy(det_val(1200 + i as u64)))
-            .collect();
-        let xns_true = DeviceVec::from_slice(client, &xns_true_host);
-        let mut rhs_ns = DeviceVec::zeros(client, n_ns);
-        bsr_spmv(client, F::new(1.0), &a_ns, &xns_true, F::new(0.0), &mut rhs_ns).unwrap();
-
-        let mut bsr_ilu0 = BsrIlu0Preconditioner::from_bsr(client, &a_ns).unwrap();
-        let mut x_gmres = DeviceVec::zeros(client, n_ns);
-        let rep_g = gmres_solve(
-            client,
-            &a_ns,
-            &bsr_ilu0,
-            &rhs_ns,
-            &mut x_gmres,
-            &GmresConfig {
-                restart: 30,
-                max_iters: 150,
-                rtol: tol,
-                atol: 0.0,
-                reorthogonalize: true,
-            },
-        )
-        .unwrap();
-        assert!(rep_g.converged, "BSR-ILU(0) GMRES b={b_sz} failed");
-        assert!(rel_err(&x_gmres.to_vec(client).unwrap(), &xns_true_host) < tol * 50.0);
-
-        let mut x_bicg = DeviceVec::zeros(client, n_ns);
-        let rep_b =
-            bicgstab_solve(client, &a_ns, &bsr_ilu0, &rhs_ns, &mut x_bicg, &pcg_cfg).unwrap();
-        assert!(rep_b.converged, "BSR-ILU(0) BiCGSTAB b={b_sz} failed");
-        assert!(rel_err(&x_bicg.to_vec(client).unwrap(), &xns_true_host) < tol * 50.0);
-
-        // Refactorize BSR-ILU(0).
-        let a_ns2 = build_block_2d_nonsym::<R, F>(client, 14, 14, b_sz, 0.55);
-        let mut rhs_ns2 = DeviceVec::zeros(client, n_ns);
-        bsr_spmv(client, F::new(1.0), &a_ns2, &xns_true, F::new(0.0), &mut rhs_ns2).unwrap();
-        bsr_ilu0.refactorize(client, &a_ns2).unwrap();
-        let mut x_g2 = DeviceVec::zeros(client, n_ns);
-        let rep_g2 = gmres_solve(
-            client,
-            &a_ns2,
-            &bsr_ilu0,
-            &rhs_ns2,
-            &mut x_g2,
-            &GmresConfig {
-                restart: 30,
-                max_iters: 150,
-                rtol: tol,
-                atol: 0.0,
-                reorthogonalize: true,
-            },
-        )
-        .unwrap();
-        assert!(rep_g2.converged);
-        assert!(rel_err(&x_g2.to_vec(client).unwrap(), &xns_true_host) < tol * 50.0);
-    }
-
-    // Non-SPD check for BsrIc0Preconditioner
-    let neg_diag = BsrMatrix::<R, F>::from_host(
-        client,
-        1,
-        1,
-        2,
-        &[0, 1],
-        &[0],
-        &[
-            F::from_f64_lossy(-2.0),
-            F::from_f64_lossy(0.0),
-            F::from_f64_lossy(0.0),
-            F::from_f64_lossy(2.0),
-        ],
-    )
-    .unwrap();
-    assert!(matches!(
-        BsrIc0Preconditioner::from_bsr(client, &neg_diag),
-        Err(LibreSparseError::NotPositiveDefinite { .. })
-    ));
-}
-
-// ============================================================================
-// 8. BSR SpGEMM & Gram Tests (Sorted, Unsorted, Plan Reuse)
-// ============================================================================
-
-fn check_bsr_spgemm_and_gram<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
-
-    for &b_sz in &[2usize, 3, 4, 6] {
-        let a = build_block_2d_nonsym::<R, F>(client, 5, 4, b_sz, 0.2);
-        let b = build_block_2d_spd::<R, F>(client, 5, 4, b_sz, 1.3);
-
-        let plan = BsrSpgemmPlan::analyze(client, &a, &b).unwrap();
-        let mut c_bsr = plan.compute(client, &a, &b).unwrap();
-
-        let a_csr = a.to_csr(client).unwrap();
-        let b_csr = b.to_csr(client).unwrap();
-        let c_csr_ref = csr_spgemm(client, &a_csr, &b_csr).unwrap();
-        let c_from_bsr = c_bsr.to_csr(client).unwrap();
-
-        // Compare via SpMV on deterministic probe vector to verify mathematical equality regardless
-        // of explicit stored zeros inside dense blocks.
-        let probe: Vec<F> = (0..b.ncols())
-            .map(|i| F::from_f64_lossy(det_val(1400 + i as u64)))
-            .collect();
-        let x = DeviceVec::from_slice(client, &probe);
-        let mut y_bsr = DeviceVec::zeros(client, a.nrows());
-        let mut y_csr = DeviceVec::zeros(client, a.nrows());
-        let mut y_from = DeviceVec::zeros(client, a.nrows());
-        bsr_spmv(client, F::new(1.0), &c_bsr, &x, F::new(0.0), &mut y_bsr).unwrap();
-        csr_spmv(client, F::new(1.0), &c_csr_ref, &x, F::new(0.0), &mut y_csr).unwrap();
-        csr_spmv(client, F::new(1.0), &c_from_bsr, &x, F::new(0.0), &mut y_from).unwrap();
-        assert!(
-            rel_err(&y_bsr.to_vec(client).unwrap(), &y_csr.to_vec(client).unwrap()) < tol,
-            "bsr_spgemm b={b_sz} mismatch"
-        );
-        assert!(
-            rel_err(&y_from.to_vec(client).unwrap(), &y_csr.to_vec(client).unwrap()) < tol
-        );
-
-        // Test zero-allocation update_values with modified B.
-        let b2 = build_block_2d_spd::<R, F>(client, 5, 4, b_sz, 2.7);
-        plan.update_values(client, &a, &b2, &mut c_bsr).unwrap();
-        let b2_csr = b2.to_csr(client).unwrap();
-        let c2_ref = csr_spgemm(client, &a_csr, &b2_csr).unwrap();
-        bsr_spmv(client, F::new(1.0), &c_bsr, &x, F::new(0.0), &mut y_bsr).unwrap();
-        csr_spmv(client, F::new(1.0), &c2_ref, &x, F::new(0.0), &mut y_csr).unwrap();
-        assert!(
-            rel_err(&y_bsr.to_vec(client).unwrap(), &y_csr.to_vec(client).unwrap()) < tol,
-            "BsrSpgemmPlan::update_values b={b_sz} mismatch"
-        );
-
-        // Test bsr_gram (A^T A).
-        let g_bsr = bsr_gram(client, &a).unwrap();
-        let g_csr = csr_gram(client, &a_csr).unwrap();
-        bsr_spmv(client, F::new(1.0), &g_bsr, &x, F::new(0.0), &mut y_bsr).unwrap();
-        csr_spmv(client, F::new(1.0), &g_csr, &x, F::new(0.0), &mut y_csr).unwrap();
-        assert!(
-            rel_err(&y_bsr.to_vec(client).unwrap(), &y_csr.to_vec(client).unwrap()) < tol,
-            "bsr_gram b={b_sz} mismatch"
-        );
-    }
-
-    // Test rectangular BSR SpGEMM with unsorted col_ind in B!
-    let b_sz = 3;
-    let b2 = b_sz * b_sz;
-    let a_vals: Vec<F> = (0..3 * b2)
-        .map(|i| F::from_f64_lossy(det_val(1500 + i as u64)))
-        .collect();
-    let a_rect = BsrMatrix::from_host(client, 2, 3, b_sz, &[0, 2, 3], &[0, 2, 1], &a_vals).unwrap();
-    // Unsorted col_ind in row 0 of B: [2, 0]
-    let b_vals: Vec<F> = (0..4 * b2)
-        .map(|i| F::from_f64_lossy(det_val(1600 + i as u64)))
-        .collect();
-    let b_unsorted =
-        BsrMatrix::from_host(client, 3, 4, b_sz, &[0, 2, 3, 4], &[2, 0, 3, 1], &b_vals).unwrap();
-    let c_rect = bsr_spgemm(client, &a_rect, &b_unsorted).unwrap();
-    assert_eq!(c_rect.num_block_rows(), 2);
-    assert_eq!(c_rect.num_block_cols(), 4);
-
-    let c_ref = csr_spgemm(
-        client,
-        &a_rect.to_csr(client).unwrap(),
-        &b_unsorted.to_csr(client).unwrap(),
-    )
-    .unwrap();
-    let x = DeviceVec::from_slice(
-        client,
-        &(0..12)
-            .map(|i| F::from_f64_lossy(det_val(1700 + i as u64)))
-            .collect::<Vec<_>>(),
-    );
-    let mut y1 = DeviceVec::zeros(client, 6);
-    let mut y2 = DeviceVec::zeros(client, 6);
-    bsr_spmv(client, F::new(1.0), &c_rect, &x, F::new(0.0), &mut y1).unwrap();
-    csr_spmv(client, F::new(1.0), &c_ref, &x, F::new(0.0), &mut y2).unwrap();
-    assert!(rel_err(&y1.to_vec(client).unwrap(), &y2.to_vec(client).unwrap()) < tol);
-}
-
-// ============================================================================
-// Backend Test Instantiations
-// ============================================================================
-
-macro_rules! tier8_suite {
-    ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
+macro_rules! backend_suite {
+    ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
+            #[allow(unused_imports)]
+            use cubecl::Runtime;
             use super::*;
 
             #[test]
             fn graph_coloring_and_spectral() {
-                let client = <$runtime>::client(&$device);
-                check_graph_coloring_and_spectral::<$runtime, $float>(&client);
+                let client = $get_client;
+                suite::check_coloring::<$runtime, $float>(&client);
             }
 
             #[test]
             fn smoothers_standalone_and_pcg() {
-                let client = <$runtime>::client(&$device);
-                check_smoothers::<$runtime, $float>(&client);
+                let client = $get_client;
+                suite::check_sm::<$runtime, $float>(&client);
             }
 
             #[test]
             fn amg_smoothed_aggregation() {
-                let client = <$runtime>::client(&$device);
-                check_amg_smoothed_aggregation::<$runtime, $float>(&client);
+                let client = $get_client;
+                suite::check_sa::<$runtime, $float>(&client);
             }
 
             #[test]
             fn amg_classical_pmis() {
-                let client = <$runtime>::client(&$device);
-                check_amg_classical::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn bsr_spmm() {
-                let client = <$runtime>::client(&$device);
-                check_bsr_spmm::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn bsr_sptrsv() {
-                let client = <$runtime>::client(&$device);
-                check_bsr_sptrsv::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn bsr_ic0_and_ilu0() {
-                let client = <$runtime>::client(&$device);
-                check_bsr_preconditioners::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn bsr_spgemm_and_gram() {
-                let client = <$runtime>::client(&$device);
-                check_bsr_spgemm_and_gram::<$runtime, $float>(&client);
+                let client = $get_client;
+                suite::check_pmis::<$runtime, $float>(&client);
             }
         }
     };
 }
 
 #[cfg(feature = "cuda")]
-tier8_suite!(
+backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaDevice::new(0),
+    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
     f64
 );
 
 #[cfg(feature = "cuda")]
-tier8_suite!(
+backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaDevice::new(0),
+    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
     f32
 );
 
 #[cfg(feature = "wgpu-spirv")]
-tier8_suite!(
+backend_suite!(
     wgpu_spirv_f64,
     cubecl::wgpu::WgpuRuntime,
-    cubecl::wgpu::WgpuDevice::default(),
+    common::shared_wgpu_client(),
     f64
 );
 
 #[cfg(feature = "wgpu")]
-tier8_suite!(
+backend_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
-    cubecl::wgpu::WgpuDevice::default(),
+    common::shared_wgpu_client(),
     f32
 );

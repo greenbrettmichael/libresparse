@@ -1,0 +1,242 @@
+{
+  "schema_version": 1,
+  "category": "sparse_ops_and_formats",
+  "modules": [
+    "spmm",
+    "spgemm",
+    "bsr",
+    "vbsr",
+    "sparse_ops",
+    "banded",
+    "sparse_formats",
+    "csr64",
+    "gpu_interop"
+  ],
+  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "benchmarks": [
+    {
+      "name": "csr_spmm",
+      "module": "spmm",
+      "metrics": {
+        "cuda_f32_tflops_gt": 1.1,
+        "cuda_f64_gflops_gt": 300.0
+      }
+    },
+    {
+      "name": "bsr_spmv",
+      "module": "bsr",
+      "workload": "b=6",
+      "precision": "f64",
+      "metrics": {
+        "cuda_bandwidth_tb_s_gt": 1.0
+      }
+    },
+    {
+      "name": "bsr_spmm",
+      "module": "bsr",
+      "metrics": {
+        "cuda_f64_gflops_max": 557.0,
+        "cuda_f32_tflops_max": 2.46,
+        "wgpu_spirv_f32_tflops_max": 1.78,
+        "wgpu_wgsl_f32_tflops_max": 1.37
+      },
+      "comparison": {
+        "reference": "cuSPARSE bsrmm",
+        "cuda_f64_speedup_range": [1.05, 1.44],
+        "cuda_f32_speedup_range": [1.7, 2.47]
+      }
+    },
+    {
+      "name": "bsr_spgemm_numeric",
+      "module": "bsr",
+      "workload": "b=3, 128x128",
+      "metrics": {
+        "cuda_f64_ms": 0.093,
+        "cuda_f32_ms": 0.075
+      }
+    },
+    {
+      "name": "vbsr_spmv",
+      "module": "vbsr",
+      "workload": "BA-320x16K and BA-800x40K",
+      "comparison": {
+        "reference": "cuSPARSE CSR",
+        "cuda_speedup_range": [1.73, 3.52]
+      }
+    },
+    {
+      "name": "csr_spsm",
+      "module": "sparse_ops",
+      "workload": "2D-256^2, nrhs=32",
+      "precision": "f64",
+      "metrics": {
+        "cuda_ms": 1.694,
+        "native_cuda_ms": 1.788
+      },
+      "comparison": {
+        "reference": "cuSPARSE SpSM",
+        "cuda_speedup": 1.06
+      }
+    },
+    {
+      "name": "csr_sddmm",
+      "module": "sparse_ops",
+      "workload": "65Kx65K, 1.05M nnz, k=64",
+      "metrics": {
+        "cuda_f64_gflops": 104.1,
+        "cuda_f32_gflops": 106.2
+      },
+      "comparison": {
+        "reference": "cuSPARSE SDDMM",
+        "cuda_f64_ratio": 0.95
+      }
+    },
+    {
+      "name": "zcsr_spgemm",
+      "module": "sparse_ops",
+      "precision": "f64",
+      "metrics": {
+        "cuda_ms": 2.16,
+        "native_cuda_ms": 2.686
+      },
+      "comparison": {
+        "reference": "cuSPARSE SpGEMM",
+        "cuda_speedup": 1.24
+      }
+    },
+    {
+      "name": "gtsv2_nopivot_strided_batch",
+      "module": "banded",
+      "workload": "1024x1024",
+      "metrics": {
+        "cuda_f64_meq_s": 3026,
+        "cuda_f32_meq_s": 14988,
+        "wgpu_f32_meq_s_range": [9593, 10883]
+      },
+      "comparison": {
+        "reference": "cuSPARSE gtsv2StridedBatch",
+        "cuda_f64_speedup": 1.52,
+        "cuda_f32_ratio": 0.93
+      }
+    },
+    {
+      "name": "gtsv2_nopivot",
+      "module": "banded",
+      "workload": "m=262144",
+      "comparison": {
+        "reference": "cuSPARSE gtsv2_nopivot",
+        "cuda_f64_speedup": 1.33,
+        "cuda_f32_speedup": 1.16
+      }
+    },
+    {
+      "name": "gtsv2_pivoted",
+      "module": "banded",
+      "workload": "m=65536",
+      "metrics": {
+        "cuda_f64_ms": 0.201,
+        "cuda_f32_ms": 0.125
+      },
+      "comparison": {
+        "reference": "sequential pivoting baseline",
+        "cuda_speedup": 199.0
+      }
+    },
+    {
+      "name": "gpsv_strided_batch",
+      "module": "banded",
+      "metrics": {
+        "cuda_f64_ms": 0.825,
+        "native_f64_ms": 6.605,
+        "cuda_f32_ms": 0.289,
+        "native_f32_ms": 0.396
+      },
+      "comparison": {
+        "reference": "cuSPARSE gpsvInterleavedBatch",
+        "cuda_f64_speedup": 8.01,
+        "wgpu_spirv_f64_speedup": 6.18,
+        "cuda_f32_speedup": 1.37,
+        "wgpu_spirv_f32_speedup": 1.14
+      }
+    },
+    {
+      "name": "sellcs_spmv_and_spmm",
+      "module": "sparse_formats",
+      "workload": "48^3 FEM and skewed power-law, K=32 SpMM",
+      "metrics": {
+        "fem_48_cubed_f64_spmv_cuda_ms": 0.03,
+        "fem_48_cubed_f64_spmv_native_ms": 0.029,
+        "skewed_fill_ratio_before": 10.54,
+        "skewed_fill_ratio_after": 2.13,
+        "skewed_spmv_speedup": 4.35
+      },
+      "comparison": {
+        "reference": "cuSPARSE CSR / SLICED_ELL",
+        "fem_spmv_vs_csr_speedup": 4.43,
+        "spmm_k32_cuda_f64_vs_csr_speedup": 5.23,
+        "spmm_k32_spirv_f64_vs_csr_speedup": 4.18,
+        "spmm_k32_cuda_f32_vs_csr_speedup": 3.76,
+        "spmm_k32_wgsl_f32_vs_csr_speedup": 1.86
+      }
+    },
+    {
+      "name": "blocked_ell_spmm",
+      "module": "sparse_formats",
+      "workload": "b=16, K=32 and K=64",
+      "metrics": {
+        "b16_k32_f64_cuda_ms": 0.274,
+        "b16_k32_f64_native_ms": 2.33
+      },
+      "comparison": {
+        "reference": "cuSPARSE BLOCKED_ELL",
+        "cuda_f64_speedup_range": [1.65, 8.5],
+        "wgpu_spirv_b16_k32_f64_speedup": 6.85,
+        "cuda_b16_k32_f32_speedup": 2.0,
+        "wgpu_wgsl_b16_k32_f32_speedup": 1.18,
+        "cuda_b16_k64_f32_speedup": 1.16
+      }
+    },
+    {
+      "name": "csr_spmm_i64",
+      "module": "csr64",
+      "comparison": {
+        "reference": "cuSPARSE CUSPARSE_INDEX_64I",
+        "cuda_f64_speedup_range": [1.88, 3.38],
+        "wgpu_spirv_f64_speedup": 1.16,
+        "cuda_f32_speedup": 1.51
+      }
+    },
+    {
+      "name": "csr_sptrsv_i64",
+      "module": "csr64",
+      "precision": "f64",
+      "comparison": {
+        "reference": "cuSPARSE SpSV 64I",
+        "cuda_speedup_range": [1.09, 1.17]
+      }
+    },
+    {
+      "name": "sparse_cholesky_64",
+      "module": "csr64",
+      "comparison": {
+        "reference": "32-bit SparseCholesky",
+        "ratio": 1.0
+      }
+    },
+    {
+      "name": "gpu_buffer_interop",
+      "module": "gpu_interop",
+      "workload": "61-122 MB D2D and view export",
+      "metrics": {
+        "view_export_ms_range": [0.016, 0.023],
+        "cuda_d2d_gb_s_range": [395.0, 509.0],
+        "wgpu_spirv_d2d_gb_s": 390.0,
+        "wgpu_wgsl_d2d_gb_s": 420.0
+      },
+      "comparison": {
+        "reference": "PCIe host round-trip",
+        "speedup_range": [187.0, 391.0]
+      }
+    }
+  ]
+}

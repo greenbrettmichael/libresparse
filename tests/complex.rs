@@ -1,4 +1,4 @@
-//! Comprehensive Tier 12 integration tests for `libresparse` Complex Arithmetic (`Complex<f32>` / `Complex<f64>`):
+//! Integration tests for complex arithmetic (`complex`, `complex_dense`, `complex_spectral`, `complex_sparse`, `complex_krylov`):
 //! - Pillar 1: Complex BLAS L1–L3 (`zdotc`, `zdotu`, `znrm2`, `zscal`, `zdscal`, `zaxpy`, `zaxpby`,
 //!   `zconj`, `ziamax`, `zgemv`, `ztrsv`, `zgemm`, `zherk`, `zsyrk`, `ztrsm`) & Complex Sparse
 //!   Algebra (`zcsr_spmv`, `zcsr_spmv_op`, `zcsr_spmm`, `zcsr_sptrsv`)
@@ -28,7 +28,7 @@ use libresparse::{
     zsyrk, ztrsm, ztrsv, zunmqr,
 };
 
-trait TestFloat: Float + CubeElement + num_traits::Float {
+pub trait TestFloat: Float + CubeElement + num_traits::Float {
     fn from_f64(v: f64) -> Self;
     fn to_f64_val(self) -> f64;
     fn is_f64() -> bool;
@@ -2132,9 +2132,11 @@ fn check_complex_krylov<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     assert!(rel_err_vec(&x_csym.to_vec(client).unwrap(), &xi_true) < rtol * 200.0);
 }
 
-macro_rules! tier12_suite {
+macro_rules! complex_suite {
     ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
         mod $mod_name {
+            #[allow(unused_imports)]
+            use cubecl::Runtime;
             use super::*;
 
             #[test]
@@ -2171,7 +2173,7 @@ macro_rules! tier12_suite {
 }
 
 #[cfg(feature = "cuda")]
-tier12_suite!(
+complex_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaDevice::new(0),
@@ -2179,7 +2181,7 @@ tier12_suite!(
 );
 
 #[cfg(feature = "cuda")]
-tier12_suite!(
+complex_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaDevice::new(0),
@@ -2187,7 +2189,7 @@ tier12_suite!(
 );
 
 #[cfg(feature = "wgpu-spirv")]
-tier12_suite!(
+complex_suite!(
     wgpu_spirv_f64,
     cubecl::wgpu::WgpuRuntime,
     cubecl::wgpu::WgpuDevice::default(),
@@ -2195,7 +2197,7 @@ tier12_suite!(
 );
 
 #[cfg(feature = "wgpu")]
-tier12_suite!(
+complex_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
     cubecl::wgpu::WgpuDevice::default(),

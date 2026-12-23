@@ -1,4 +1,4 @@
-//! Comprehensive Tier 3 integration tests for `libresparse`:
+//! Integration tests for `radix_sort`, `sptrsv`, `symbolic`, `ordering::NestedDissection`, and `sparse_cholesky`:
 //! - Portable GPU 4-bit LSD radix sort (`radix_sort_u32_pairs`)
 //! - Deterministic GPU COO-to-CSR assembly (`coo_to_csr`)
 //! - Level-scheduled GPU CSR sparse triangular solve (`CsrTriangularAnalysis`, `csr_sptrsv`)
@@ -21,7 +21,7 @@ use libresparse::{
     radix_sort_u32_pairs,
 };
 
-trait TestFloat: Float + CubeElement + num_traits::Float {
+pub trait TestFloat: Float + CubeElement + num_traits::Float {
     fn from_f64_lossy(v: f64) -> Self;
     fn to_f64_val(self) -> f64;
     fn is_f64() -> bool;
@@ -671,7 +671,7 @@ fn test_sparse_cholesky_refactorize_and_non_spd<R: Runtime, F: TestFloat>(client
     ));
 }
 
-fn run_tier3_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn run_sparse_cholesky_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     test_radix_sort::<R>(client);
     test_coo_to_csr::<R, F>(client);
     test_csr_sptrsv::<R, F>(client);
@@ -681,39 +681,268 @@ fn run_tier3_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     test_sparse_cholesky_refactorize_and_non_spd::<R, F>(client);
 }
 
-#[cfg(feature = "cuda")]
-mod cuda_tests {
-    use super::*;
-    use cubecl::cuda::{CudaDevice, CudaRuntime};
 
-    #[test]
-    fn tier3_cuda_f32() {
-        let client = CudaRuntime::client(&CudaDevice::new(0));
-        run_tier3_suite::<CudaRuntime, f32>(&client);
+mod common;
+
+#[allow(dead_code, unused_imports)]
+mod nested_dissection_suite {
+use cubecl::prelude::*;
+use libresparse::low_level::nested_dissection_order;
+use libresparse::{
+    BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec, EigJob,
+    IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig, Ordering,
+    SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv, bsr_spmv_op,
+    bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm, gesvd, getrf,
+    getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve, potrf_uplo,
+    potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
+};
+
+pub trait TestFloat: Float + CubeElement + num_traits::Float {
+    fn from_f64_lossy(v: f64) -> Self;
+    fn to_f64_val(self) -> f64;
+    fn is_f64() -> bool;
+}
+
+impl TestFloat for f32 {
+    fn from_f64_lossy(v: f64) -> Self {
+        v as f32
     }
-
-    #[test]
-    fn tier3_cuda_f64() {
-        let client = CudaRuntime::client(&CudaDevice::new(0));
-        run_tier3_suite::<CudaRuntime, f64>(&client);
+    fn to_f64_val(self) -> f64 {
+        self as f64
+    }
+    fn is_f64() -> bool {
+        false
     }
 }
+
+impl TestFloat for f64 {
+    fn from_f64_lossy(v: f64) -> Self {
+        v
+    }
+    fn to_f64_val(self) -> f64 {
+        self
+    }
+    fn is_f64() -> bool {
+        true
+    }
+}
+
+fn splitmix64(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn det_val(seed: u64) -> f64 {
+    let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    2.0 * u - 1.0
+}
+
+fn rel_err<F: TestFloat>(got: &[F], expected: &[F]) -> f64 {
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for (a, b) in got.iter().zip(expected.iter()) {
+        let d = a.to_f64_val() - b.to_f64_val();
+        num += d * d;
+        let bv = b.to_f64_val();
+        den += bv * bv;
+    }
+    num.sqrt() / den.sqrt().max(1e-30)
+}
+
+fn build_poisson_2d<F: TestFloat>(
+    nx: usize,
+    ny: usize,
+    diag_shift: f64,
+) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
+    let n = nx * ny;
+    let mut rp = Vec::with_capacity(n + 1);
+    let mut ci = Vec::new();
+    let mut vals = Vec::new();
+    rp.push(0);
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let r = iy * nx + ix;
+            let mut entries = Vec::with_capacity(5);
+            if iy > 0 {
+                entries.push((r - nx, -1.0));
+            }
+            if ix > 0 {
+                entries.push((r - 1, -1.0));
+            }
+            entries.push((r, 4.0 + diag_shift));
+            if ix + 1 < nx {
+                entries.push((r + 1, -1.0));
+            }
+            if iy + 1 < ny {
+                entries.push((r + nx, -1.0));
+            }
+            entries.sort_by_key(|&(c, _)| c);
+            for (c, v) in entries {
+                ci.push(c as i32);
+                vals.push(F::from_f64_lossy(v));
+            }
+            rp.push(ci.len() as i32);
+        }
+    }
+    (n, rp, ci, vals)
+}
+
+fn build_grid_3d_pattern(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>) {
+    let n = nx * ny * nz;
+    let mut rp = Vec::with_capacity(n + 1);
+    let mut ci = Vec::new();
+    rp.push(0);
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let r = (iz * ny + iy) * nx + ix;
+                let mut cols = vec![r];
+                if ix > 0 {
+                    cols.push(r - 1);
+                }
+                if ix + 1 < nx {
+                    cols.push(r + 1);
+                }
+                if iy > 0 {
+                    cols.push(r - nx);
+                }
+                if iy + 1 < ny {
+                    cols.push(r + nx);
+                }
+                if iz > 0 {
+                    cols.push(r - nx * ny);
+                }
+                if iz + 1 < nz {
+                    cols.push(r + nx * ny);
+                }
+                cols.sort_unstable();
+                for c in cols {
+                    ci.push(c as i32);
+                }
+                rp.push(ci.len() as i32);
+            }
+        }
+    }
+    (n, rp, ci)
+}
+
+
+// ------------------------------------------------------------------------------------------------
+// 5. Multilevel Nested Dissection ordering
+// ------------------------------------------------------------------------------------------------
+fn test_nested_dissection<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    let tol = if F::is_f64() { 1e-10 } else { 1e-3 };
+
+    // 5a. Permutation validity on disconnected graph
+    let adj = vec![
+        vec![1],
+        vec![0, 2],
+        vec![1],
+        vec![4, 5],
+        vec![3, 5],
+        vec![3, 4],
+        vec![],
+    ];
+    let perm = nested_dissection_order(7, &adj);
+    let mut seen = [false; 7];
+    for &p in &perm {
+        assert!(p < 7 && !seen[p]);
+        seen[p] = true;
+    }
+
+    // 5b. 3D grid fill reduction: NestedDissection vs Amd on 20x20x20 = 8000 vertices
+    let (n3d, rp3d, ci3d) = build_grid_3d_pattern(20, 20, 20);
+    let sym_amd = SymbolicCholesky::analyze(n3d, &rp3d, &ci3d, Ordering::Amd).unwrap();
+    let sym_nd =
+        SymbolicCholesky::analyze(n3d, &rp3d, &ci3d, Ordering::NestedDissection).unwrap();
+    assert!(
+        sym_nd.nnz_l() < sym_amd.nnz_l(),
+        "Expected NestedDissection nnz_l ({}) < AMD nnz_l ({}) on 20x20x20 3D grid",
+        sym_nd.nnz_l(),
+        sym_amd.nnz_l()
+    );
+
+    // 5c. End-to-end SparseCholesky solve with Ordering::NestedDissection
+    let (n, rp, ci, vals) = build_poisson_2d::<F>(20, 20, 0.1);
+    let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+    let mut chol =
+        SparseCholesky::<R, F>::analyze(client, n, &rp, &ci, Ordering::NestedDissection).unwrap();
+    chol.factorize(client, &a).unwrap();
+    let x_true: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 600))).collect();
+    let x_true_dev = DeviceVec::from_slice(client, &x_true);
+    let mut b_dev = DeviceVec::zeros(client, n);
+    csr_spmv(
+        client,
+        F::from_f64_lossy(1.0),
+        &a,
+        &x_true_dev,
+        F::from_f64_lossy(0.0),
+        &mut b_dev,
+    )
+    .unwrap();
+    let mut x_sol = DeviceVec::zeros(client, n);
+    chol.solve(client, &b_dev, &mut x_sol).unwrap();
+    assert!(rel_err(&x_sol.to_vec(client).unwrap(), &x_true) < tol);
+}
+
+
+    pub fn check_nested_dissection<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        test_nested_dissection::<R, F>(client);
+    }
+}
+
+macro_rules! backend_suite {
+    ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
+        mod $mod_name {
+            #[allow(unused_imports)]
+            use cubecl::Runtime;
+            use super::*;
+
+            #[test]
+            fn sparse_cholesky_and_assembly() {
+                let client = $get_client;
+                run_sparse_cholesky_suite::<$runtime, $float>(&client);
+            }
+
+            #[test]
+            fn nested_dissection_ordering() {
+                let client = $get_client;
+                nested_dissection_suite::check_nested_dissection::<$runtime, $float>(&client);
+            }
+        }
+    };
+}
+
+#[cfg(feature = "cuda")]
+backend_suite!(
+    cuda_f64,
+    cubecl::cuda::CudaRuntime,
+    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    f64
+);
+
+#[cfg(feature = "cuda")]
+backend_suite!(
+    cuda_f32,
+    cubecl::cuda::CudaRuntime,
+    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    f32
+);
+
+#[cfg(feature = "wgpu-spirv")]
+backend_suite!(
+    wgpu_spirv_f64,
+    cubecl::wgpu::WgpuRuntime,
+    common::shared_wgpu_client(),
+    f64
+);
 
 #[cfg(feature = "wgpu")]
-mod wgpu_tests {
-    use super::*;
-    use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-
-    #[test]
-    fn tier3_wgpu_f32() {
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        run_tier3_suite::<WgpuRuntime, f32>(&client);
-    }
-
-    #[cfg(feature = "wgpu-spirv")]
-    #[test]
-    fn tier3_wgpu_spirv_f64() {
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        run_tier3_suite::<WgpuRuntime, f64>(&client);
-    }
-}
+backend_suite!(
+    wgpu_f32,
+    cubecl::wgpu::WgpuRuntime,
+    common::shared_wgpu_client(),
+    f32
+);

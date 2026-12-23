@@ -1,16 +1,14 @@
-//! Comprehensive Tier 16 integration tests for `libresparse`:
-//! - Pillar 1: Specialized GPU Sparse Formats (`SellCsMatrix` / `SELL-C-σ` and `BlockedEllMatrix`)
-//!   — conversions (`CSR`/`BSR`), `SpMV` (`NoTrans`/`Trans`), `SpMM` (register-tiled & `16 × 32`
-//!   SMEM-tiled BLAS-3), and [`LinearOperator`] integration inside Krylov solvers.
-//! - Pillar 2: Multilevel `k`-way graph partitioning (`k_way_partition_csr`) and 1-level / 2-level
-//!   Overlapping Domain Decomposition (`AdditiveSchwarzPreconditioner` — `RAS`, `AS`,
-//!   `ScaledAdditive`, `BatchedDense` & `BlockSparse` local solves, `Nicolaides`, `Spectral`, and
-//!   `SchurInterface` coarse spaces) on SPD, high-contrast ($10^6\times$), and non-symmetric PDEs.
+//! Integration tests for multilevel `k`-way graph partitioning and overlapping domain
+//! decomposition preconditioners (`schwarz`: `AdditiveSchwarzPreconditioner`).
 //!
 //! Runs across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU (`f32`).
 
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
+mod common;
+
+#[allow(dead_code, unused_imports)]
+mod suite {
 use cubecl::prelude::*;
 use libresparse::{
     AdditiveSchwarzPreconditioner, BlockedEllMatrix, BsrMatrix, CoarseSpaceKind, CsrMatrix,
@@ -21,7 +19,7 @@ use libresparse::{
     pcg_solve, sellcs_spmm, sellcs_spmv, sellcs_spmv_op, sellcs_to_csr,
 };
 
-trait TestFloat: Float + CubeElement + num_traits::Float {
+pub trait TestFloat: Float + CubeElement + num_traits::Float {
     fn from_f64(v: f64) -> Self;
     fn to_f64_val(self) -> f64;
     fn is_f64() -> bool;
@@ -314,376 +312,6 @@ fn block_sparse_csr<F: TestFloat>(
     (rp, ci, vals)
 }
 
-fn check_pillar1_sellcs<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
-
-    // 1. Skewed power-law rectangular matrix: verify sigma sorting improves fill ratio and
-    //    SpMV (NoTrans/Trans) + SpMM + round-trip to_csr match CSR exactly.
-    let nrows = 260;
-    let ncols = 211;
-    let (rp, ci, vals) = skewed_powerlaw_csr::<F>(nrows, ncols, 0x5E11_C501);
-    let a_csr = CsrMatrix::from_host(client, nrows, ncols, &rp, &ci, &vals).unwrap();
-
-    let sell_unsorted = csr_to_sellcs_with_config(
-        client,
-        &a_csr,
-        SellCsConfig {
-            slice_size: 32,
-            sigma: 1,
-        },
-    )
-    .unwrap();
-    let sell_sorted = csr_to_sellcs_with_config(
-        client,
-        &a_csr,
-        SellCsConfig {
-            slice_size: 32,
-            sigma: 256,
-        },
-    )
-    .unwrap();
-    let sell_default = csr_to_sellcs(client, &a_csr).unwrap();
-
-    assert!(
-        sell_sorted.fill_ratio() < sell_unsorted.fill_ratio(),
-        "SELL-C-256 fill_ratio ({:.3}) should be strictly smaller than SELL-C-1 ({:.3}) on skewed rows",
-        sell_sorted.fill_ratio(),
-        sell_unsorted.fill_ratio()
-    );
-    assert_eq!(sell_sorted.nrows(), nrows);
-    assert_eq!(sell_sorted.ncols(), ncols);
-    assert_eq!(sell_sorted.nnz(), a_csr.nnz());
-
-    // Round-trip SELL-C-σ -> CSR matches original CSR.
-    let rt_csr = sellcs_to_csr(client, &sell_sorted).unwrap();
-    let (rt_rp, rt_ci, rt_vals) = rt_csr.to_host(client).unwrap();
-    assert_eq!(rt_rp, rp);
-    assert_eq!(rt_ci, ci);
-    let orig_f64: Vec<f64> = vals.iter().map(|v| v.to_f64_val()).collect();
-    let rt_f64: Vec<f64> = rt_vals.iter().map(|v| v.to_f64_val()).collect();
-    assert!(rel_err_slice(&rt_f64, &orig_f64) < tol);
-
-    let mut st = 0x1234_5678_9ABC_DEF0u64;
-    let x_host: Vec<F> = (0..ncols).map(|_| F::from_f64(lcg(&mut st))).collect();
-    let y0_host: Vec<F> = (0..nrows).map(|_| F::from_f64(lcg(&mut st))).collect();
-    let x_dev = DeviceVec::from_slice(client, &x_host);
-
-    for (label, sell) in [
-        ("sigma=1", &sell_unsorted),
-        ("sigma=256", &sell_sorted),
-        ("default", &sell_default),
-    ] {
-        // SpMV with alpha=1.5, beta=0.0 and alpha=-0.75, beta=0.4
-        for (alpha, beta) in [(1.5, 0.0), (-0.75, 0.4)] {
-            let mut y_ref = DeviceVec::from_slice(client, &y0_host);
-            let mut y_got = DeviceVec::from_slice(client, &y0_host);
-            csr_spmv(
-                client,
-                F::from_f64(alpha),
-                &a_csr,
-                &x_dev,
-                F::from_f64(beta),
-                &mut y_ref,
-            )
-            .unwrap();
-            sellcs_spmv(
-                client,
-                sell,
-                &x_dev,
-                &mut y_got,
-                F::from_f64(alpha),
-                F::from_f64(beta),
-            )
-            .unwrap();
-            let r_f64: Vec<f64> = y_ref
-                .to_vec(client)
-                .unwrap()
-                .into_iter()
-                .map(|v| v.to_f64_val())
-                .collect();
-            let g_f64: Vec<f64> = y_got
-                .to_vec(client)
-                .unwrap()
-                .into_iter()
-                .map(|v| v.to_f64_val())
-                .collect();
-            let err = rel_err_slice(&g_f64, &r_f64);
-            assert!(
-                err < tol,
-                "sellcs_spmv ({label}, alpha={alpha}, beta={beta}) rel_err = {err:e}"
-            );
-        }
-
-        // Transpose SpMV
-        let xt_dev = DeviceVec::from_slice(client, &y0_host);
-        let yt0_host: Vec<F> = (0..ncols).map(|_| F::from_f64(lcg(&mut st))).collect();
-        let mut yt_ref = DeviceVec::from_slice(client, &yt0_host);
-        let mut yt_got = DeviceVec::from_slice(client, &yt0_host);
-        csr_spmv_op(
-            client,
-            Transpose::Trans,
-            F::from_f64(1.2),
-            &a_csr,
-            &xt_dev,
-            F::from_f64(-0.3),
-            &mut yt_ref,
-        )
-        .unwrap();
-        sellcs_spmv_op(
-            client,
-            Transpose::Trans,
-            sell,
-            &xt_dev,
-            &mut yt_got,
-            F::from_f64(1.2),
-            F::from_f64(-0.3),
-        )
-        .unwrap();
-        let r_f64: Vec<f64> = yt_ref
-            .to_vec(client)
-            .unwrap()
-            .into_iter()
-            .map(|v| v.to_f64_val())
-            .collect();
-        let g_f64: Vec<f64> = yt_got
-            .to_vec(client)
-            .unwrap()
-            .into_iter()
-            .map(|v| v.to_f64_val())
-            .collect();
-        assert!(rel_err_slice(&g_f64, &r_f64) < tol);
-
-        // SpMM across k = 1, 5, 16
-        for k in [1usize, 5, 16] {
-            let b_data: Vec<F> = (0..ncols * k).map(|_| F::from_f64(lcg(&mut st))).collect();
-            let c0_data: Vec<F> = (0..nrows * k).map(|_| F::from_f64(lcg(&mut st))).collect();
-            let b_mat = DenseMatrix::from_col_major(client, ncols, k, &b_data).unwrap();
-            let mut c_ref = DenseMatrix::from_col_major(client, nrows, k, &c0_data).unwrap();
-            let mut c_got = DenseMatrix::from_col_major(client, nrows, k, &c0_data).unwrap();
-            csr_spmm(
-                client,
-                Transpose::NoTrans,
-                F::from_f64(1.3),
-                &a_csr,
-                &b_mat,
-                F::from_f64(0.5),
-                &mut c_ref,
-            )
-            .unwrap();
-            sellcs_spmm(
-                client,
-                sell,
-                &b_mat,
-                &mut c_got,
-                F::from_f64(1.3),
-                F::from_f64(0.5),
-            )
-            .unwrap();
-            let r_f64: Vec<f64> = c_ref
-                .to_col_major_vec(client)
-                .unwrap()
-                .into_iter()
-                .map(|v| v.to_f64_val())
-                .collect();
-            let g_f64: Vec<f64> = c_got
-                .to_col_major_vec(client)
-                .unwrap()
-                .into_iter()
-                .map(|v| v.to_f64_val())
-                .collect();
-            let err = rel_err_slice(&g_f64, &r_f64);
-            assert!(err < tol, "sellcs_spmm ({label}, k={k}) rel_err = {err:e}");
-        }
-    }
-
-    // 2. LinearOperator integration inside PCG on 2D SPD Poisson.
-    let (n, prp, pci, pvals) = poisson_2d_csr::<F>(16, 16);
-    let p_csr = CsrMatrix::from_host(client, n, n, &prp, &pci, &pvals).unwrap();
-    let p_sell = SellCsMatrix::from_csr(client, &p_csr).unwrap();
-    let x_true_host: Vec<F> = (0..n).map(|i| F::from_f64(((i % 11) as f64 - 5.0) * 0.2)).collect();
-    let x_true = DeviceVec::from_slice(client, &x_true_host);
-    let mut b_dev = DeviceVec::zeros(client, n);
-    csr_spmv(client, F::from_f64(1.0), &p_csr, &x_true, F::from_f64(0.0), &mut b_dev).unwrap();
-    let mut x_sol = DeviceVec::zeros(client, n);
-    let cfg = IterativeConfig {
-        max_iters: 300,
-        rtol: if F::is_f64() { 1e-10 } else { 1e-5 },
-        atol: 0.0,
-        ..IterativeConfig::default()
-    };
-    let report = pcg_solve(
-        client,
-        &p_sell,
-        &libresparse::IdentityPreconditioner,
-        &b_dev,
-        &mut x_sol,
-        &cfg,
-    )
-    .unwrap();
-    assert!(report.converged, "PCG with SellCsMatrix operator did not converge");
-    let got_f64: Vec<f64> = x_sol.to_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-    let exp_f64: Vec<f64> = x_true_host.iter().map(|v| v.to_f64_val()).collect();
-    assert!(rel_err_slice(&got_f64, &exp_f64) < if F::is_f64() { 1e-8 } else { 1e-3 });
-}
-
-fn check_pillar1_blocked_ell<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
-    let mut st = 0xB10C_E110_5678u64;
-
-    // Test both exact-multiple and non-multiple dimensions, and both general (b=4, 8) and
-    // SMEM-tiled16 (b=16, 32) SpMM kernels.
-    for &(nrows, ncols, b, bpr) in &[
-        (32usize, 32usize, 4usize, 3usize),
-        (48, 40, 8, 2),
-        (37, 53, 16, 2),
-        (64, 64, 16, 3),
-        (64, 96, 32, 2),
-    ] {
-        let (rp, ci, vals) = block_sparse_csr::<F>(nrows, ncols, b, bpr, 0xCAFE + nrows as u64);
-        let a_csr = CsrMatrix::from_host(client, nrows, ncols, &rp, &ci, &vals).unwrap();
-        let bell = csr_to_blocked_ell(client, &a_csr, b).unwrap();
-        assert_eq!(bell.nrows(), nrows);
-        assert_eq!(bell.ncols(), ncols);
-        assert_eq!(bell.block_size(), b);
-
-        // Round-trip BlockedEll -> CSR.
-        let rt_csr = blocked_ell_to_csr(client, &bell).unwrap();
-        let (rt_rp, rt_ci, rt_vals) = rt_csr.to_host(client).unwrap();
-        assert_eq!(rt_rp, rp, "BlockedEll round-trip row_ptr mismatch for b={b}");
-        assert_eq!(rt_ci, ci, "BlockedEll round-trip col_ind mismatch for b={b}");
-        let orig_f64: Vec<f64> = vals.iter().map(|v| v.to_f64_val()).collect();
-        let rt_f64: Vec<f64> = rt_vals.iter().map(|v| v.to_f64_val()).collect();
-        assert!(rel_err_slice(&rt_f64, &orig_f64) < tol);
-
-        // SpMV (alpha/beta)
-        let x_host: Vec<F> = (0..ncols).map(|_| F::from_f64(lcg(&mut st))).collect();
-        let y0_host: Vec<F> = (0..nrows).map(|_| F::from_f64(lcg(&mut st))).collect();
-        let x_dev = DeviceVec::from_slice(client, &x_host);
-        for (alpha, beta) in [(1.0, 0.0), (-0.8, 0.35)] {
-            let mut y_ref = DeviceVec::from_slice(client, &y0_host);
-            let mut y_got = DeviceVec::from_slice(client, &y0_host);
-            csr_spmv(
-                client,
-                F::from_f64(alpha),
-                &a_csr,
-                &x_dev,
-                F::from_f64(beta),
-                &mut y_ref,
-            )
-            .unwrap();
-            blocked_ell_spmv(
-                client,
-                &bell,
-                &x_dev,
-                &mut y_got,
-                F::from_f64(alpha),
-                F::from_f64(beta),
-            )
-            .unwrap();
-            let r_f64: Vec<f64> = y_ref.to_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-            let g_f64: Vec<f64> = y_got.to_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-            let err = rel_err_slice(&g_f64, &r_f64);
-            assert!(err < tol, "blocked_ell_spmv (b={b}, nrows={nrows}) rel_err = {err:e}");
-        }
-
-        // Transpose SpMV
-        let xt_dev = DeviceVec::from_slice(client, &y0_host);
-        let yt0_host: Vec<F> = (0..ncols).map(|_| F::from_f64(lcg(&mut st))).collect();
-        let mut yt_ref = DeviceVec::from_slice(client, &yt0_host);
-        let mut yt_got = DeviceVec::from_slice(client, &yt0_host);
-        csr_spmv_op(
-            client,
-            Transpose::Trans,
-            F::from_f64(0.9),
-            &a_csr,
-            &xt_dev,
-            F::from_f64(0.25),
-            &mut yt_ref,
-        )
-        .unwrap();
-        blocked_ell_spmv_op(
-            client,
-            Transpose::Trans,
-            &bell,
-            &xt_dev,
-            &mut yt_got,
-            F::from_f64(0.9),
-            F::from_f64(0.25),
-        )
-        .unwrap();
-        let r_f64: Vec<f64> = yt_ref.to_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-        let g_f64: Vec<f64> = yt_got.to_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-        assert!(rel_err_slice(&g_f64, &r_f64) < tol);
-
-        // SpMM across k = 1, 7, 37 (exercises tiled16 partial-tile edges and general path)
-        for k in [1usize, 7, 37] {
-            let b_data: Vec<F> = (0..ncols * k).map(|_| F::from_f64(lcg(&mut st))).collect();
-            let c0_data: Vec<F> = (0..nrows * k).map(|_| F::from_f64(lcg(&mut st))).collect();
-            let b_mat = DenseMatrix::from_col_major(client, ncols, k, &b_data).unwrap();
-            let mut c_ref = DenseMatrix::from_col_major(client, nrows, k, &c0_data).unwrap();
-            let mut c_got = DenseMatrix::from_col_major(client, nrows, k, &c0_data).unwrap();
-            csr_spmm(
-                client,
-                Transpose::NoTrans,
-                F::from_f64(1.1),
-                &a_csr,
-                &b_mat,
-                F::from_f64(-0.4),
-                &mut c_ref,
-            )
-            .unwrap();
-            blocked_ell_spmm(
-                client,
-                &bell,
-                &b_mat,
-                &mut c_got,
-                F::from_f64(1.1),
-                F::from_f64(-0.4),
-            )
-            .unwrap();
-            let r_f64: Vec<f64> = c_ref.to_col_major_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-            let g_f64: Vec<f64> = c_got.to_col_major_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-            let err = rel_err_slice(&g_f64, &r_f64);
-            assert!(
-                err < tol,
-                "blocked_ell_spmm (b={b}, nrows={nrows}, ncols={ncols}, k={k}) rel_err = {err:e}"
-            );
-        }
-    }
-
-    // Verify BsrMatrix -> BlockedEllMatrix direct GPU conversion and from_host round-trip.
-    let b = 4usize;
-    let mb = 8usize;
-    let (rp, ci, vals) = block_sparse_csr::<F>(mb * b, mb * b, b, 3, 0xB520_1234);
-    let a_csr = CsrMatrix::from_host(client, mb * b, mb * b, &rp, &ci, &vals).unwrap();
-    let a_bsr = BsrMatrix::from_csr(client, &a_csr, b).unwrap();
-    let bell_from_bsr = bsr_to_blocked_ell(client, &a_bsr).unwrap();
-    let (ell_ci, ell_vals) = bell_from_bsr.to_host(client).unwrap();
-    let bell_rebuilt = BlockedEllMatrix::from_host(
-        client,
-        bell_from_bsr.nrows(),
-        bell_from_bsr.ncols(),
-        bell_from_bsr.block_size(),
-        bell_from_bsr.ell_cols(),
-        &ell_ci,
-        &ell_vals,
-    )
-    .unwrap();
-    let x_host: Vec<F> = (0..mb * b).map(|_| F::from_f64(lcg(&mut st))).collect();
-    let x_dev = DeviceVec::from_slice(client, &x_host);
-    let mut y_ref = DeviceVec::zeros(client, mb * b);
-    let mut y_bsr = DeviceVec::zeros(client, mb * b);
-    let mut y_reb = DeviceVec::zeros(client, mb * b);
-    csr_spmv(client, F::from_f64(1.0), &a_csr, &x_dev, F::from_f64(0.0), &mut y_ref).unwrap();
-    blocked_ell_spmv(client, &bell_from_bsr, &x_dev, &mut y_bsr, F::from_f64(1.0), F::from_f64(0.0)).unwrap();
-    blocked_ell_spmv(client, &bell_rebuilt, &x_dev, &mut y_reb, F::from_f64(1.0), F::from_f64(0.0)).unwrap();
-    let r_f64: Vec<f64> = y_ref.to_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-    let b_f64: Vec<f64> = y_bsr.to_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-    let h_f64: Vec<f64> = y_reb.to_vec(client).unwrap().into_iter().map(|v| v.to_f64_val()).collect();
-    assert!(rel_err_slice(&b_f64, &r_f64) < tol);
-    assert!(rel_err_slice(&h_f64, &r_f64) < tol);
-}
-
 fn check_pillar2_schwarz<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let rtol = if F::is_f64() { 1e-9 } else { 1e-4 };
     let sol_tol = if F::is_f64() { 1e-7 } else { 5e-3 };
@@ -921,34 +549,30 @@ fn check_pillar2_schwarz<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     assert!(rel_err_slice(&got_cd, &exp_cd) < sol_tol);
 }
 
-macro_rules! tier16_suite {
+
+    pub fn check_schwarz<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        check_pillar2_schwarz::<R, F>(client);
+    }
+}
+
+macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
+            #[allow(unused_imports)]
+            use cubecl::Runtime;
             use super::*;
 
             #[test]
-            fn pillar1_sellcs() {
+            fn k_way_partition_and_additive_schwarz() {
                 let client = $get_client;
-                check_pillar1_sellcs::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn pillar1_blocked_ell() {
-                let client = $get_client;
-                check_pillar1_blocked_ell::<$runtime, $float>(&client);
-            }
-
-            #[test]
-            fn pillar2_schwarz() {
-                let client = $get_client;
-                check_pillar2_schwarz::<$runtime, $float>(&client);
+                suite::check_schwarz::<$runtime, $float>(&client);
             }
         }
     };
 }
 
 #[cfg(feature = "cuda")]
-tier16_suite!(
+backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
@@ -956,7 +580,7 @@ tier16_suite!(
 );
 
 #[cfg(feature = "cuda")]
-tier16_suite!(
+backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
@@ -964,17 +588,17 @@ tier16_suite!(
 );
 
 #[cfg(feature = "wgpu-spirv")]
-tier16_suite!(
+backend_suite!(
     wgpu_spirv_f64,
     cubecl::wgpu::WgpuRuntime,
-    shared_wgpu_client(),
+    common::shared_wgpu_client(),
     f64
 );
 
 #[cfg(feature = "wgpu")]
-tier16_suite!(
+backend_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
-    shared_wgpu_client(),
+    common::shared_wgpu_client(),
     f32
 );

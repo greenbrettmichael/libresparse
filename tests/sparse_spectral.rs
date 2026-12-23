@@ -1,4 +1,4 @@
-//! Comprehensive Tier 9 integration tests for `libresparse`:
+//! Integration tests for sparse iterative eigensolvers and randomized SVD (`lobpcg`, `krylov_eigen`, `shift_invert`, `rsvd`):
 //! - Preconditioned Block Eigensolver (`lobpcg_solve`, `lobpcg_solve_generalized` with
 //!   `IdentityPreconditioner`, `JacobiPreconditioner`, `Ic0Preconditioner`, `AmgPreconditioner`,
 //!   generalized $B$-orthonormality, deflation `constraints`, `x0` / `block_size`)
@@ -33,7 +33,7 @@ use libresparse::{
     shift_invert_sym_eig_with_operator, sygvd,
 };
 
-trait TestFloat: Float + CubeElement + num_traits::Float {
+pub trait TestFloat: Float + CubeElement + num_traits::Float {
     fn from_f64_lossy(v: f64) -> Self;
     fn to_f64_val(self) -> f64;
     fn is_f64() -> bool;
@@ -1419,9 +1419,11 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
 // Multi-Backend Test Instantiations
 // ============================================================================
 
-macro_rules! tier9_suite {
+macro_rules! sparse_spectral_suite {
     ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
         mod $mod_name {
+            #[allow(unused_imports)]
+            use cubecl::Runtime;
             use super::*;
 
             #[test]
@@ -1464,7 +1466,7 @@ macro_rules! tier9_suite {
 }
 
 #[cfg(feature = "cuda")]
-tier9_suite!(
+sparse_spectral_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaDevice::new(0),
@@ -1472,7 +1474,7 @@ tier9_suite!(
 );
 
 #[cfg(feature = "cuda")]
-tier9_suite!(
+sparse_spectral_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
     cubecl::cuda::CudaDevice::new(0),
@@ -1480,7 +1482,7 @@ tier9_suite!(
 );
 
 #[cfg(feature = "wgpu-spirv")]
-tier9_suite!(
+sparse_spectral_suite!(
     wgpu_spirv_f64,
     cubecl::wgpu::WgpuRuntime,
     cubecl::wgpu::WgpuDevice::default(),
@@ -1488,7 +1490,7 @@ tier9_suite!(
 );
 
 #[cfg(feature = "wgpu")]
-tier9_suite!(
+sparse_spectral_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
     cubecl::wgpu::WgpuDevice::default(),
