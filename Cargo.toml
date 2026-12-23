@@ -125,3 +125,7 @@ harness = false
 [[bench]]
 name = "id_cur"
 harness = false
+
+[[bench]]
+name = "trace"
+harness = false

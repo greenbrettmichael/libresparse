@@ -17,21 +17,23 @@ use libresparse_core::{
     CurCoreMethod, CurDecomposition, DenseLdlt, DenseLu, DenseMatrix, DenseTensor, DeviceVec, Diag,
     DoglegConfig, EigJob, EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod,
     ExpmvConfig, FcgConfig, FiniteDiffScheme, ForcingStrategy, GeevJob, GenEigType, GmresConfig,
-    GpuBufferDesc, GpuContext, GpuMemoryKind, HybridMemoryConfig, HybridSparseCholesky,
-    HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner, IdConfig, IdMethod, IdSide,
-    IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner,
-    IlutConfig, IlutPreconditioner, Inertia, InterpolativeDecomp, IrConfig, IrReport,
-    IterativeConfig, JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport, LanczosConfig,
-    LdltConfig, LibreSparseError, LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult,
-    LogmConfig, LowRankAdiConfig, MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination,
-    NonSymEigenTarget, NystromConfig, NystromPreconditioner, NystromSketch, Ordering,
-    ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig,
-    Preconditioner, QpStatus, RefinementConfig, RefinementReport, Result as CoreResult,
+    GpuBufferDesc, GpuContext, GpuMemoryKind, HutchppConfig, HybridMemoryConfig,
+    HybridSparseCholesky, HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner, IdConfig,
+    IdMethod, IdSide, IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig,
+    IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, InterpolativeDecomp, IrConfig,
+    IrReport, IterativeConfig, JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport,
+    LanczosConfig, LdltConfig, LibreSparseError, LmConfig, LobpcgConfig, LocalSolverKind,
+    LogDetResult, LogmConfig, LowRankAdiConfig, MatrixFunTraceConfig, MatrixFunction,
+    MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination, NonSymEigenTarget,
+    NystromConfig, NystromPreconditioner, NystromSketch, Ordering, ParIc0Preconditioner,
+    ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig, Preconditioner,
+    ProbeDistribution, QpStatus, RefinementConfig, RefinementReport, Result as CoreResult,
     RiccatiConfig, RobustLoss, RsvdConfig, Scalar, SchurFactorKind, SchurJob, SchwarzConfig,
     SchwarzVariant, SellCsConfig, SellCsMatrix, Side, SolveReport, SpaiConfig, SpaiPattern,
     SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64, SparseLu,
     SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SparseSchurSolver, SparseVec, SqrtmConfig,
-    SvdJob, Transpose, TtConfig, TtTensor, TuckerConfig, TuckerDecomposition, UpdateSign, Uplo,
+    SvdJob, TraceResult, Transpose, TtConfig, TtTensor, TuckerConfig, TuckerDecomposition,
+    UpdateSign, Uplo, XTraceConfig,
 };
 
 #[cfg(feature = "cuda")]
@@ -2932,6 +2934,205 @@ pub extern "C" fn ls_cur_config_default(rank: usize) -> LsCurConfig {
         tol: -1.0,
         rcond: -1.0,
         seed: d.seed,
+    }
+}
+
+// ============================================================================
+// Stochastic Trace & Diagonal Estimation (`Hutch++` / `XTrace` / `XDiag`)
+// ============================================================================
+
+pub type LsProbeDist = i32;
+pub const LS_PROBE_RADEMACHER: LsProbeDist = 0;
+pub const LS_PROBE_GAUSSIAN: LsProbeDist = 1;
+pub const LS_PROBE_SPHERE: LsProbeDist = 2;
+
+pub fn parse_probe_dist(d: LsProbeDist) -> FfiResult<ProbeDistribution> {
+    match d {
+        LS_PROBE_RADEMACHER => Ok(ProbeDistribution::Rademacher),
+        LS_PROBE_GAUSSIAN => Ok(ProbeDistribution::Gaussian),
+        LS_PROBE_SPHERE => Ok(ProbeDistribution::Sphere),
+        other => Err(FfiError::invalid(format!(
+            "invalid ls_probe_dist_t value: {other}"
+        ))),
+    }
+}
+
+pub type LsMatfunKind = i32;
+pub const LS_MATFUN_LOG: LsMatfunKind = 0;
+pub const LS_MATFUN_EXP: LsMatfunKind = 1;
+pub const LS_MATFUN_INV: LsMatfunKind = 2;
+pub const LS_MATFUN_SQRT: LsMatfunKind = 3;
+pub const LS_MATFUN_POW: LsMatfunKind = 4;
+pub const LS_MATFUN_ENTROPY: LsMatfunKind = 5;
+
+pub fn parse_matfun_kind(kind: LsMatfunKind, param: f64) -> FfiResult<MatrixFunction> {
+    match kind {
+        LS_MATFUN_LOG => Ok(MatrixFunction::Log),
+        LS_MATFUN_EXP => {
+            if !param.is_finite() {
+                return Err(FfiError::invalid(format!(
+                    "LS_MATFUN_EXP requires finite param t (got {param})"
+                )));
+            }
+            Ok(MatrixFunction::Exp(param))
+        }
+        LS_MATFUN_INV => Ok(MatrixFunction::Inv),
+        LS_MATFUN_SQRT => Ok(MatrixFunction::Sqrt),
+        LS_MATFUN_POW => {
+            if !param.is_finite() {
+                return Err(FfiError::invalid(format!(
+                    "LS_MATFUN_POW requires finite param p (got {param})"
+                )));
+            }
+            Ok(MatrixFunction::Pow(param))
+        }
+        LS_MATFUN_ENTROPY => Ok(MatrixFunction::Entropy),
+        other => Err(FfiError::invalid(format!(
+            "invalid ls_matfun_kind_t value: {other}"
+        ))),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsHutchppConfig {
+    pub sketch_dim: usize,
+    pub num_probes: usize,
+    pub power_iters: usize,
+    pub distribution: LsProbeDist,
+    pub seed: u64,
+}
+
+impl TryFrom<LsHutchppConfig> for HutchppConfig {
+    type Error = FfiError;
+    fn try_from(c: LsHutchppConfig) -> FfiResult<Self> {
+        Ok(Self {
+            sketch_dim: c.sketch_dim,
+            num_probes: c.num_probes,
+            power_iters: c.power_iters,
+            distribution: parse_probe_dist(c.distribution)?,
+            seed: c.seed,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_hutchpp_config_default(total_matvecs: usize) -> LsHutchppConfig {
+    let d = HutchppConfig::from_budget(total_matvecs);
+    LsHutchppConfig {
+        sketch_dim: d.sketch_dim,
+        num_probes: d.num_probes,
+        power_iters: d.power_iters,
+        distribution: LS_PROBE_RADEMACHER,
+        seed: d.seed,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsMatfunTraceConfig {
+    pub hutchpp: LsHutchppConfig,
+    pub lanczos_steps: usize,
+    /// `< 0`: auto-select based on function; `0`: sketch `A * S`; `> 0`: sketch `f(A) * S`.
+    pub sketch_function: c_int,
+}
+
+impl TryFrom<LsMatfunTraceConfig> for MatrixFunTraceConfig {
+    type Error = FfiError;
+    fn try_from(c: LsMatfunTraceConfig) -> FfiResult<Self> {
+        let sketch_function = if c.sketch_function < 0 {
+            None
+        } else {
+            Some(c.sketch_function != 0)
+        };
+        Ok(Self {
+            hutchpp: HutchppConfig::try_from(c.hutchpp)?,
+            lanczos_steps: c.lanczos_steps,
+            sketch_function,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_matfun_trace_config_default(
+    sketch_dim: usize,
+    num_probes: usize,
+    lanczos_steps: usize,
+) -> LsMatfunTraceConfig {
+    let d = MatrixFunTraceConfig::with_dims(sketch_dim, num_probes, lanczos_steps);
+    LsMatfunTraceConfig {
+        hutchpp: LsHutchppConfig {
+            sketch_dim: d.hutchpp.sketch_dim,
+            num_probes: d.hutchpp.num_probes,
+            power_iters: d.hutchpp.power_iters,
+            distribution: LS_PROBE_RADEMACHER,
+            seed: d.hutchpp.seed,
+        },
+        lanczos_steps: d.lanczos_steps,
+        sketch_function: -1,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsXTraceConfig {
+    pub num_samples: usize,
+    pub distribution: LsProbeDist,
+    pub seed: u64,
+}
+
+impl TryFrom<LsXTraceConfig> for XTraceConfig {
+    type Error = FfiError;
+    fn try_from(c: LsXTraceConfig) -> FfiResult<Self> {
+        Ok(Self {
+            num_samples: c.num_samples,
+            distribution: parse_probe_dist(c.distribution)?,
+            seed: c.seed,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_xtrace_config_default(num_samples: usize) -> LsXTraceConfig {
+    let d = XTraceConfig::new(num_samples);
+    LsXTraceConfig {
+        num_samples: d.num_samples,
+        distribution: LS_PROBE_SPHERE,
+        seed: d.seed,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_xdiag_config_default(num_samples: usize) -> LsXTraceConfig {
+    let d = XTraceConfig::for_diag(num_samples);
+    LsXTraceConfig {
+        num_samples: d.num_samples,
+        distribution: LS_PROBE_RADEMACHER,
+        seed: d.seed,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsTraceResult {
+    pub trace: f64,
+    pub std_error: f64,
+    pub low_rank_trace: f64,
+    pub residual_trace: f64,
+    pub matvecs: usize,
+    pub sketch_rank: usize,
+}
+
+impl From<TraceResult> for LsTraceResult {
+    fn from(r: TraceResult) -> Self {
+        Self {
+            trace: r.trace,
+            std_error: r.std_error,
+            low_rank_trace: r.low_rank_trace,
+            residual_trace: r.residual_trace,
+            matvecs: r.matvecs,
+            sketch_rank: r.sketch_rank,
+        }
     }
 }
 

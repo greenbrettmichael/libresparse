@@ -732,4 +732,79 @@ def test_id_and_cur(ctx, dtype):
     assert np.linalg.norm(a_np - rec_over) / np.linalg.norm(a_np) < tol
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_trace_and_diag(ctx, dtype):
+    if dtype is np.float64 and not ctx.supports_f64:
+        pytest.skip("backend does not support f64")
 
+    rng = np.random.default_rng(2025)
+    n, r = 48, 6
+    u = rng.standard_normal((n, r))
+    lams = np.array([10.0, 7.0, 5.0, 3.0, 2.0, 1.0])
+    a_np = ((u * lams) @ u.T).astype(dtype)
+    exact_tr = float(np.trace(a_np))
+    exact_diag = np.diag(a_np).astype(np.float64)
+    a_gpu = ls.DenseMatrix.from_numpy(ctx, a_np)
+    exact_tol = 1e-10 if dtype is np.float64 else 1e-3
+
+    # 1. Exact low-rank Hutch++, XTrace, XDiag on DenseMatrix & matrix-free callable
+    hpp = ls.hutchpp_trace(a_gpu, sketch_dim=12, num_probes=12)
+    assert abs(hpp.trace - exact_tr) / abs(exact_tr) < exact_tol
+
+    xt = ls.xtrace(a_gpu, num_samples=14, distribution="sphere")
+    assert abs(xt.trace - exact_tr) / abs(exact_tr) < exact_tol
+    assert xt.sketch_rank == r
+
+    xd = ls.xtrace_diag(a_gpu, num_samples=14)
+    assert abs(xd.trace - exact_tr) / abs(exact_tr) < exact_tol
+    est_diag = xd.diag.to_numpy().astype(np.float64)
+    assert np.linalg.norm(est_diag - exact_diag) / np.linalg.norm(exact_diag) < exact_tol
+
+    # Matrix-free Python callable
+    def matvec_fn(x_dev):
+        x_np = x_dev.to_numpy()
+        return (a_np @ x_np).astype(dtype)
+
+    dt_name = "float64" if dtype is np.float64 else "float32"
+    hpp_mf = ls.hutchpp_trace(matvec_fn, sketch_dim=12, num_probes=12, ctx=ctx, n=n, dtype=dt_name)
+    assert abs(hpp_mf.trace - exact_tr) / abs(exact_tr) < exact_tol
+    xt_mf = ls.xtrace(matvec_fn, num_samples=14, ctx=ctx, n=n, dtype=dt_name)
+    assert abs(xt_mf.trace - exact_tr) / abs(exact_tr) < exact_tol
+    xd_mf = ls.xtrace_diag(matvec_fn, num_samples=14, ctx=ctx, n=n, dtype=dt_name)
+    est_mf_diag = xd_mf.diag.to_numpy().astype(np.float64)
+    assert np.linalg.norm(est_mf_diag - exact_diag) / np.linalg.norm(exact_diag) < exact_tol
+
+    # 2. Non-symmetric low-rank XDiag (symmetric=False)
+    v = rng.standard_normal((n, r))
+    ns_np = ((u * lams) @ v.T).astype(dtype)
+    ns_diag = np.diag(ns_np).astype(np.float64)
+    ns_gpu = ls.DenseMatrix.from_numpy(ctx, ns_np)
+    xd_ns = ls.xtrace_diag(ns_gpu, num_samples=14, symmetric=False)
+    assert np.linalg.norm(xd_ns.diag.to_numpy().astype(np.float64) - ns_diag) / np.linalg.norm(ns_diag) < exact_tol
+
+    # 3. Sparse SPD CSR: Hutch++, SLQ (built-in 'log' & custom Python callable), expmv, XTrace, XDiag
+    n_sp = 64
+    diags = [-0.5 * np.ones(n_sp - 1), 4.0 * np.ones(n_sp), -0.5 * np.ones(n_sp - 1)]
+    sp_mat = sp.diags(diags, [-1, 0, 1], format="csr").astype(dtype)
+    csr_gpu = ls.CsrMatrix.from_scipy(ctx, sp_mat)
+    sp_eigs = np.linalg.eigvalsh(sp_mat.toarray().astype(np.float64))
+
+    exact_logdet = float(np.sum(np.log(sp_eigs)))
+    res_log = ls.hutchpp_trace_fun(csr_gpu, "log", sketch_dim=14, num_probes=16, lanczos_steps=20)
+    assert abs(res_log.trace - exact_logdet) / abs(exact_logdet) < 3e-2
+
+    exact_custom = float(np.sum(1.0 / (1.0 + sp_eigs)))
+    res_custom = ls.hutchpp_trace_fun(
+        csr_gpu, lambda x: 1.0 / (1.0 + x), sketch_dim=14, num_probes=16, lanczos_steps=20
+    )
+    assert abs(res_custom.trace - exact_custom) / abs(exact_custom) < 5e-2
+
+    exact_exp = float(np.sum(np.exp(0.1 * sp_eigs)))
+    res_exp = ls.hutchpp_trace_expmv(csr_gpu, 0.1, symmetric=True, krylov_dim=16, total_matvecs=48)
+    assert abs(res_exp.trace - exact_exp) / abs(exact_exp) < 5e-2
+
+    res_sp_xt = ls.xtrace(csr_gpu, num_samples=20)
+    assert abs(res_sp_xt.trace - 4.0 * n_sp) / (4.0 * n_sp) < 5e-2
+
+    res_sp_xd = ls.xtrace_diag(csr_gpu, num_samples=24, symmetric=False)
+    assert abs(res_sp_xd.trace - 4.0 * n_sp) / (4.0 * n_sp) < 1e-1

@@ -30,6 +30,7 @@ pub mod tier15;
 pub mod tier16;
 pub mod tier17;
 pub mod tier7_11;
+pub mod trace;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 

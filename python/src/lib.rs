@@ -5,6 +5,7 @@ mod id_cur;
 mod nystrom;
 mod tensor;
 mod tier17;
+mod trace;
 
 use std::sync::Arc;
 
@@ -2946,5 +2947,6 @@ fn _libresparse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     nystrom::register(m)?;
     tensor::register(m)?;
     id_cur::register(m)?;
+    trace::register(m)?;
     Ok(())
 }

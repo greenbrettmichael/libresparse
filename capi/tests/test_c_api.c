@@ -2237,6 +2237,178 @@ static void test_id_and_cur_f64(const ls_context_t* ctx) {
     ls_dense_destroy(a);
 }
 
+static ls_status_t trace_diag_op_cb(
+    const ls_context_t* ctx,
+    const ls_vec_t* x,
+    ls_vec_t* y,
+    void* user_data
+) {
+    const ls_dense_t* mat = (const ls_dense_t*)user_data;
+    return ls_gemv(ctx, LS_NO_TRANS, 1.0, mat, x, 0.0, y);
+}
+
+static void test_trace_and_diag_f64(const ls_context_t* ctx) {
+    /* 1. Exact low-rank symmetric matrix (n = 32, r = 5): Hutch++, XTrace, XDiag exact! */
+    const size_t n = 32;
+    const size_t r = 5;
+    double u_host[32 * 5];
+    for (size_t j = 0; j < r; ++j) {
+        for (size_t i = 0; i < n; ++i) {
+            u_host[i + j * n] = sin((double)((i + 1) * (j + 1)) * 0.23) + 0.2 * cos((double)(i + j));
+        }
+    }
+    double a_host[32 * 32];
+    double exact_tr = 0.0;
+    double exact_diag[32];
+    for (size_t j = 0; j < n; ++j) {
+        for (size_t i = 0; i < n; ++i) {
+            double s = 0.0;
+            for (size_t k = 0; k < r; ++k) {
+                double lam = 4.0 / (double)(k + 1);
+                s += lam * u_host[i + k * n] * u_host[j + k * n];
+            }
+            a_host[i + j * n] = s;
+        }
+        exact_diag[j] = a_host[j + j * n];
+        exact_tr += exact_diag[j];
+    }
+
+    ls_dense_t* a = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, n, n, a_host, &a));
+
+    ls_hutchpp_config_t hcfg = ls_hutchpp_config_default(30);
+    hcfg.sketch_dim = 10;
+    hcfg.num_probes = 10;
+    ls_trace_result_t hres;
+    CHECK_OK(ls_hutchpp_trace_dense(ctx, a, &hcfg, &hres));
+    CHECK_TRUE(fabs(hres.trace - exact_tr) / exact_tr < 1e-10);
+
+    ls_trace_result_t hres_op;
+    CHECK_OK(ls_hutchpp_trace_op(ctx, LS_DTYPE_F64, n, trace_diag_op_cb, (void*)a, &hcfg, &hres_op));
+    CHECK_TRUE(fabs(hres_op.trace - exact_tr) / exact_tr < 1e-10);
+
+    ls_xtrace_config_t xcfg = ls_xtrace_config_default(12);
+    ls_trace_result_t xres;
+    CHECK_OK(ls_xtrace_dense(ctx, a, &xcfg, &xres));
+    CHECK_TRUE(fabs(xres.trace - exact_tr) / exact_tr < 1e-10);
+
+    ls_trace_result_t xres_op;
+    CHECK_OK(ls_xtrace_op(ctx, LS_DTYPE_F64, n, trace_diag_op_cb, (void*)a, &xcfg, &xres_op));
+    CHECK_TRUE(fabs(xres_op.trace - exact_tr) / exact_tr < 1e-10);
+
+    ls_xtrace_config_t dcfg = ls_xdiag_config_default(12);
+    ls_trace_result_t dres;
+    ls_vec_t* dvec = NULL;
+    ls_vec_t* dse = NULL;
+    CHECK_OK(ls_xtrace_diag_dense(ctx, a, &dcfg, &dres, &dvec, &dse));
+    double d_host[32];
+    CHECK_OK(ls_vec_to_f64(ctx, dvec, d_host, n));
+    CHECK_TRUE(fabs(dres.trace - exact_tr) / exact_tr < 1e-10);
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_NEAR(d_host[i], exact_diag[i], 1e-9);
+    }
+    ls_vec_destroy(dvec);
+    ls_vec_destroy(dse);
+
+    /* Matrix-free XDiag callback */
+    CHECK_OK(ls_xtrace_diag_op(ctx, LS_DTYPE_F64, n, trace_diag_op_cb, (void*)a, &dcfg, &dres, &dvec, NULL));
+    CHECK_OK(ls_vec_to_f64(ctx, dvec, d_host, n));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_NEAR(d_host[i], exact_diag[i], 1e-9);
+    }
+    ls_vec_destroy(dvec);
+
+    /* 2. Non-symmetric low-rank dense XDiag */
+    double ns_host[32 * 32];
+    double ns_diag[32];
+    for (size_t j = 0; j < n; ++j) {
+        for (size_t i = 0; i < n; ++i) {
+            double s = 0.0;
+            for (size_t k = 0; k < r; ++k) {
+                s += u_host[i + k * n] * cos((double)((j + 1) * (k + 2)) * 0.19);
+            }
+            ns_host[i + j * n] = s;
+        }
+        ns_diag[j] = ns_host[j + j * n];
+    }
+    ls_dense_t* ns = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, n, n, ns_host, &ns));
+    CHECK_OK(ls_xtrace_diag_nonsym_dense(ctx, ns, &dcfg, &dres, &dvec, &dse));
+    CHECK_OK(ls_vec_to_f64(ctx, dvec, d_host, n));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_NEAR(d_host[i], ns_diag[i], 1e-9);
+    }
+    ls_vec_destroy(dvec);
+    ls_vec_destroy(dse);
+    ls_dense_destroy(ns);
+
+    /* 3. Sparse SPD tridiagonal CSR: Hutch++, SLQ logdet, expmv trace, XTrace, XDiag & nonsym CSR */
+    int32_t row_ptr[33];
+    int32_t col_ind[96];
+    double vals[96];
+    size_t nnz = 0;
+    row_ptr[0] = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (i > 0) {
+            col_ind[nnz] = (int32_t)(i - 1);
+            vals[nnz] = -0.5;
+            nnz++;
+        }
+        col_ind[nnz] = (int32_t)i;
+        vals[nnz] = 4.0;
+        nnz++;
+        if (i + 1 < n) {
+            col_ind[nnz] = (int32_t)(i + 1);
+            vals[nnz] = -0.5;
+            nnz++;
+        }
+        row_ptr[i + 1] = (int32_t)nnz;
+    }
+    ls_csr_t* csr = NULL;
+    CHECK_OK(ls_csr_from_host_f64(ctx, n, n, row_ptr, col_ind, vals, nnz, &csr));
+
+    ls_trace_result_t csr_res;
+    ls_hutchpp_config_t hcfg_csr = ls_hutchpp_config_default(48);
+    CHECK_OK(ls_hutchpp_trace_csr(ctx, csr, &hcfg_csr, &csr_res));
+    CHECK_TRUE(fabs(csr_res.trace - 128.0) / 128.0 < 5e-2);
+
+    ls_matfun_trace_config_t mcfg = ls_matfun_trace_config_default(12, 12, 20);
+    ls_trace_result_t log_res;
+    CHECK_OK(ls_hutchpp_trace_fun_csr(ctx, csr, LS_MATFUN_LOG, 0.0, &mcfg, &log_res));
+    CHECK_TRUE(log_res.trace > 35.0 && log_res.trace < 50.0);
+
+    ls_expmv_config_t ecfg = ls_expmv_config_default();
+    ecfg.krylov_dim = 12;
+    ls_trace_result_t exp_res;
+    CHECK_OK(ls_hutchpp_trace_expmv_csr(ctx, csr, 0.1, 1, &ecfg, &hcfg, &exp_res));
+    CHECK_TRUE(exp_res.trace > 40.0 && exp_res.trace < 56.0);
+
+    ls_xtrace_config_t xcfg_csr = ls_xtrace_config_default(16);
+    CHECK_OK(ls_xtrace_csr(ctx, csr, &xcfg_csr, &csr_res));
+    CHECK_TRUE(fabs(csr_res.trace - 128.0) / 128.0 < 5e-2);
+
+    ls_xtrace_config_t dcfg_csr = ls_xdiag_config_default(16);
+    CHECK_OK(ls_xtrace_diag_csr(ctx, csr, &dcfg_csr, &csr_res, &dvec, NULL));
+    CHECK_TRUE(fabs(csr_res.trace - 128.0) / 128.0 < 1e-1);
+    ls_vec_destroy(dvec);
+
+    CHECK_OK(ls_xtrace_diag_nonsym_csr(ctx, csr, &dcfg_csr, &csr_res, &dvec, NULL));
+    CHECK_TRUE(fabs(csr_res.trace - 128.0) / 128.0 < 1e-1);
+    ls_vec_destroy(dvec);
+
+    /* Dense SLQ & expmv */
+    ls_dense_t* csr_dense = NULL;
+    CHECK_OK(ls_csr_to_dense(ctx, csr, &csr_dense));
+    CHECK_OK(ls_hutchpp_trace_fun_dense(ctx, csr_dense, LS_MATFUN_SQRT, 0.0, &mcfg, &log_res));
+    CHECK_TRUE(log_res.trace > 58.0 && log_res.trace < 68.0);
+    CHECK_OK(ls_hutchpp_trace_expmv_dense(ctx, csr_dense, 0.1, 1, &ecfg, &hcfg, &exp_res));
+    CHECK_TRUE(exp_res.trace > 40.0 && exp_res.trace < 56.0);
+
+    ls_dense_destroy(csr_dense);
+    ls_csr_destroy(csr);
+    ls_dense_destroy(a);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -2261,6 +2433,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
         test_nystrom_f64(ctx);
         test_tensor_f64(ctx);
         test_id_and_cur_f64(ctx);
+        test_trace_and_diag_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));

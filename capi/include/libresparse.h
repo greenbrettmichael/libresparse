@@ -2018,6 +2018,81 @@ LS_API ls_status_t ls_cur_apply(const ls_context_t* ctx, const ls_cur_t* cur, co
 LS_API ls_status_t ls_cur_apply_transpose(const ls_context_t* ctx, const ls_cur_t* cur, const ls_vec_t* x, ls_vec_t* y);
 LS_API void        ls_cur_destroy(ls_cur_t* cur);
 
+/* ============================================================================
+ * GPU Stochastic Trace & Diagonal Estimation (Hutch++ / SLQ / XTrace / XDiag)
+ * ========================================================================== */
+
+typedef int32_t ls_probe_dist_t;
+#define LS_PROBE_RADEMACHER ((ls_probe_dist_t)0)
+#define LS_PROBE_GAUSSIAN   ((ls_probe_dist_t)1)
+#define LS_PROBE_SPHERE     ((ls_probe_dist_t)2)
+
+typedef int32_t ls_matfun_kind_t;
+#define LS_MATFUN_LOG     ((ls_matfun_kind_t)0)
+#define LS_MATFUN_EXP     ((ls_matfun_kind_t)1)
+#define LS_MATFUN_INV     ((ls_matfun_kind_t)2)
+#define LS_MATFUN_SQRT    ((ls_matfun_kind_t)3)
+#define LS_MATFUN_POW     ((ls_matfun_kind_t)4)
+#define LS_MATFUN_ENTROPY ((ls_matfun_kind_t)5)
+
+typedef struct ls_hutchpp_config {
+    size_t          sketch_dim;
+    size_t          num_probes;
+    size_t          power_iters;
+    ls_probe_dist_t distribution;
+    uint64_t        seed;
+} ls_hutchpp_config_t;
+
+LS_API ls_hutchpp_config_t ls_hutchpp_config_default(size_t total_matvecs);
+
+typedef struct ls_matfun_trace_config {
+    ls_hutchpp_config_t hutchpp;
+    size_t              lanczos_steps;
+    int                 sketch_function; /* <0 auto, 0 sketch A*S, >0 sketch f(A)*S */
+} ls_matfun_trace_config_t;
+
+LS_API ls_matfun_trace_config_t ls_matfun_trace_config_default(size_t sketch_dim, size_t num_probes, size_t lanczos_steps);
+
+typedef struct ls_xtrace_config {
+    size_t          num_samples;
+    ls_probe_dist_t distribution;
+    uint64_t        seed;
+} ls_xtrace_config_t;
+
+LS_API ls_xtrace_config_t ls_xtrace_config_default(size_t num_samples);
+LS_API ls_xtrace_config_t ls_xdiag_config_default(size_t num_samples);
+
+typedef struct ls_trace_result {
+    double trace;
+    double std_error;
+    double low_rank_trace;
+    double residual_trace;
+    size_t matvecs;
+    size_t sketch_rank;
+} ls_trace_result_t;
+
+/* Hutch++ explicit trace estimation */
+LS_API ls_status_t ls_hutchpp_trace_csr(const ls_context_t* ctx, const ls_csr_t* a, const ls_hutchpp_config_t* config, ls_trace_result_t* out_result);
+LS_API ls_status_t ls_hutchpp_trace_dense(const ls_context_t* ctx, const ls_dense_t* a, const ls_hutchpp_config_t* config, ls_trace_result_t* out_result);
+LS_API ls_status_t ls_hutchpp_trace_op(const ls_context_t* ctx, ls_dtype_t dtype, size_t n, ls_apply_fn apply_fn, void* user_data, const ls_hutchpp_config_t* config, ls_trace_result_t* out_result);
+
+/* Hutch++ implicit matrix-function trace estimation (SLQ & Expokit expmv) */
+LS_API ls_status_t ls_hutchpp_trace_fun_csr(const ls_context_t* ctx, const ls_csr_t* a, ls_matfun_kind_t func_kind, double param, const ls_matfun_trace_config_t* config, ls_trace_result_t* out_result);
+LS_API ls_status_t ls_hutchpp_trace_fun_dense(const ls_context_t* ctx, const ls_dense_t* a, ls_matfun_kind_t func_kind, double param, const ls_matfun_trace_config_t* config, ls_trace_result_t* out_result);
+LS_API ls_status_t ls_hutchpp_trace_expmv_csr(const ls_context_t* ctx, const ls_csr_t* a, double t, int symmetric, const ls_expmv_config_t* expmv_config, const ls_hutchpp_config_t* hutchpp_config, ls_trace_result_t* out_result);
+LS_API ls_status_t ls_hutchpp_trace_expmv_dense(const ls_context_t* ctx, const ls_dense_t* a, double t, int symmetric, const ls_expmv_config_t* expmv_config, const ls_hutchpp_config_t* hutchpp_config, ls_trace_result_t* out_result);
+
+/* XTrace & XDiag exchangeability-based trace and diagonal estimation */
+LS_API ls_status_t ls_xtrace_csr(const ls_context_t* ctx, const ls_csr_t* a, const ls_xtrace_config_t* config, ls_trace_result_t* out_result);
+LS_API ls_status_t ls_xtrace_dense(const ls_context_t* ctx, const ls_dense_t* a, const ls_xtrace_config_t* config, ls_trace_result_t* out_result);
+LS_API ls_status_t ls_xtrace_op(const ls_context_t* ctx, ls_dtype_t dtype, size_t n, ls_apply_fn apply_fn, void* user_data, const ls_xtrace_config_t* config, ls_trace_result_t* out_result);
+
+LS_API ls_status_t ls_xtrace_diag_csr(const ls_context_t* ctx, const ls_csr_t* a, const ls_xtrace_config_t* config, ls_trace_result_t* out_result, ls_vec_t** out_diag, ls_vec_t** out_diag_se);
+LS_API ls_status_t ls_xtrace_diag_dense(const ls_context_t* ctx, const ls_dense_t* a, const ls_xtrace_config_t* config, ls_trace_result_t* out_result, ls_vec_t** out_diag, ls_vec_t** out_diag_se);
+LS_API ls_status_t ls_xtrace_diag_op(const ls_context_t* ctx, ls_dtype_t dtype, size_t n, ls_apply_fn apply_fn, void* user_data, const ls_xtrace_config_t* config, ls_trace_result_t* out_result, ls_vec_t** out_diag, ls_vec_t** out_diag_se);
+LS_API ls_status_t ls_xtrace_diag_nonsym_dense(const ls_context_t* ctx, const ls_dense_t* a, const ls_xtrace_config_t* config, ls_trace_result_t* out_result, ls_vec_t** out_diag, ls_vec_t** out_diag_se);
+LS_API ls_status_t ls_xtrace_diag_nonsym_csr(const ls_context_t* ctx, const ls_csr_t* a, const ls_xtrace_config_t* config, ls_trace_result_t* out_result, ls_vec_t** out_diag, ls_vec_t** out_diag_se);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
