@@ -19,6 +19,7 @@ pub mod complex;
 pub mod context;
 pub mod dense_solvers;
 pub mod error;
+pub mod id_cur;
 pub mod iterative;
 pub mod nystrom;
 pub mod sparse_solvers;

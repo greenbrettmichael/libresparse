@@ -160,6 +160,7 @@ mod error;
 mod geev;
 mod geqp3;
 mod gpu_interop;
+mod id_cur;
 mod ilu_fill;
 mod interop;
 mod krylov;
@@ -504,6 +505,14 @@ pub use tensor::{
 };
 
 // ----------------------------------------------------------------------------
+// GPU Interpolative Decomposition (ID) & CUR Matrix Factorizations
+// ----------------------------------------------------------------------------
+pub use id_cur::{
+    CurConfig, CurCoreMethod, CurDecomposition, IdConfig, IdMethod, IdSide, InterpolativeDecomp,
+    cur_decomp, interpolative_decomp,
+};
+
+// ----------------------------------------------------------------------------
 // Curated Prelude & Low-Level Escape Hatch
 // ----------------------------------------------------------------------------
 
@@ -535,17 +544,18 @@ pub mod prelude {
         ComplexSparseCholesky64, ComplexSparseLdlt, ComplexSparseLdlt64, ComplexSparseLu,
         ComplexSparseLu64, ComplexSparseQr, ComplexSparseQr64, ComplexSqrtmResult,
         ComplexSvdResult, ComplexSymmetry, CooMatrix, CpConfig, CpDecomposition, CpInit,
-        CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64,
-        DenseCholesky, DenseLdlt, DenseLu, DenseMatrix, DenseTensor, DenseView, DenseViewMut,
-        DeviceScalar, DeviceVec, Diag, DirectSolver, DoglegConfig, DoglegSolver, EigenTarget,
-        EksmConfig, EquilibrationConfig, EquilibrationMethod, EquilibrationResult,
-        ExpmFrechetResult, ExpmvConfig, ExpmvResult, FcgConfig, FcgSolver, FgmresSolver,
-        FiniteDiffScheme, ForcingStrategy, GeevJob, GeevResult, GehrdResult, GelsdMatResult,
-        GelsdResult, GenEigType, Geqp3Result, GmresConfig, GmresSolver, GpuBufferDesc,
-        GpuMemoryKind, GraphColoring, HybridMemoryConfig, HybridSparseCholesky, HybridStats,
-        Ic0Preconditioner, IckConfig, IckPreconditioner, IdentityPreconditioner, IdrsConfig,
-        IdrsSolver, Ilu0Preconditioner, IlukConfig, IlukPreconditioner, IlutConfig,
-        IlutPreconditioner, Inertia, IrConfig, IrReport, IterativeConfig, JacobiPreconditioner,
+        CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, CurConfig,
+        CurCoreMethod, CurDecomposition, DenseCholesky, DenseLdlt, DenseLu, DenseMatrix,
+        DenseTensor, DenseView, DenseViewMut, DeviceScalar, DeviceVec, Diag, DirectSolver,
+        DoglegConfig, DoglegSolver, EigenTarget, EksmConfig, EquilibrationConfig,
+        EquilibrationMethod, EquilibrationResult, ExpmFrechetResult, ExpmvConfig, ExpmvResult,
+        FcgConfig, FcgSolver, FgmresSolver, FiniteDiffScheme, ForcingStrategy, GeevJob, GeevResult,
+        GehrdResult, GelsdMatResult, GelsdResult, GenEigType, Geqp3Result, GmresConfig,
+        GmresSolver, GpuBufferDesc, GpuMemoryKind, GraphColoring, HybridMemoryConfig,
+        HybridSparseCholesky, HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner,
+        IdConfig, IdMethod, IdSide, IdentityPreconditioner, IdrsConfig, IdrsSolver,
+        Ilu0Preconditioner, IlukConfig, IlukPreconditioner, IlutConfig, IlutPreconditioner,
+        Inertia, InterpolativeDecomp, IrConfig, IrReport, IterativeConfig, JacobiPreconditioner,
         JfnkConfig, JfnkKrylovMethod, JfnkReport, JfnkSolver, L1JacobiSmoother, LanczosConfig,
         LdltConfig, LevenbergMarquardtSolver, LibreSparseError, LinearOperator, LmConfig,
         LobpcgConfig, LocalSolverKind, LogDetResult, LogmConfig, LogmResult, LowRankAdiConfig,
@@ -574,17 +584,17 @@ pub mod prelude {
         csr_geam_i64, csr_permute, csr_permute_symmetric, csr_prune, csr_sddmm, csr_sort_indices,
         csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64, csr_spsm, csr_spsm_i64, csr_spsm_op,
         csr_sptrsv_i64, csr_to_blocked_ell, csr_to_coo, csr_to_csc, csr_to_dense, csr_to_sellcs,
-        csr_to_sellcs_with_config, csr_transpose_i64, dare, dense_to_csr, dlyap, dsylvester,
-        equilibrate_csr, estimate_spectral_radius, eval_robust_loss_and_weights, expm,
+        csr_to_sellcs_with_config, csr_transpose_i64, cur_decomp, dare, dense_to_csr, dlyap,
+        dsylvester, equilibrate_csr, estimate_spectral_radius, eval_robust_loss_and_weights, expm,
         expm_frechet, expmv, expmv_symmetric, fcg_solve, fgmres_solve, gather_vec, gees, geev,
         gehrd, gelsd, gelsd_mat, gemm_vbatched, gemm_view, geqp3, geqrf_vbatched,
         gesvd_strided_batched, getrf_vbatched, getrf_vbatched_device_status, getrs_vbatched,
         gmres_solve, gpsv_strided_batch, gpu_graph_coloring, gtsv2, gtsv2_nopivot,
         gtsv2_nopivot_strided_batch, gtsv2_strided_batch, hosvd, hosvd_with_config, idrs_solve,
-        k_way_partition, k_way_partition_csr, lanczos_eig, lanczos_eig_b_inner, lobpcg_solve,
-        lobpcg_solve_generalized, logm, lsmr_solve, lsqr_solve, lyap, lyap_chol,
-        lyap_low_rank_adi, lyap_low_rank_eksm, mc64_matching, mc64_matching_csr, minres_solve,
-        mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
+        interpolative_decomp, k_way_partition, k_way_partition_csr, lanczos_eig,
+        lanczos_eig_b_inner, lobpcg_solve, lobpcg_solve_generalized, logm, lsmr_solve, lsqr_solve,
+        lyap, lyap_chol, lyap_low_rank_adi, lyap_low_rank_eksm, mc64_matching, mc64_matching_csr,
+        minres_solve, mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
         mixed_precision_sparse_ldlt_refine, mixed_precision_sparse_ldlt_solve,
         mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, mttkrp,
         multicolor_order, nystrom_approx, nystrom_approx_csr, nystrom_approx_dense,

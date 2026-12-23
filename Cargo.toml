@@ -121,3 +121,7 @@ harness = false
 [[bench]]
 name = "tensor"
 harness = false
+
+[[bench]]
+name = "id_cur"
+harness = false

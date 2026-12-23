@@ -2056,6 +2056,187 @@ static void test_tensor_f64(const ls_context_t* ctx) {
     ls_tensor_destroy(x);
 }
 
+static void test_id_and_cur_f64(const ls_context_t* ctx) {
+    /* Build exact rank-3 12x9 column-major matrix A = P * Q^T */
+    const size_t m = 12, n = 9, r = 3;
+    double a_host[12 * 9];
+    for (size_t col = 0; col < n; ++col) {
+        for (size_t row = 0; row < m; ++row) {
+            double acc = 0.0;
+            for (size_t k = 0; k < r; ++k) {
+                double p = 1.0 + 0.3 * (double)((row + 1) * (k + 1)) + sin((double)(row + 3 * k));
+                double q = 0.8 + 0.2 * (double)((col + 1) * (k + 2)) + cos((double)(col + 5 * k));
+                acc += p * q;
+            }
+            a_host[row + col * m] = acc;
+        }
+    }
+
+    ls_dense_t* a = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, m, n, a_host, &a));
+
+    /* 1. Direct Column ID */
+    ls_id_config_t id_cfg = ls_id_config_default(r);
+    id_cfg.side = LS_ID_COLUMN;
+    id_cfg.method = LS_ID_DIRECT;
+    ls_id_t* id_col = NULL;
+    CHECK_OK(ls_interpolative_decomp(ctx, a, &id_cfg, &id_col));
+
+    ls_id_side_t side = -1;
+    size_t id_m = 0, id_n = 0, id_rank = 0, id_num_rank = 0;
+    CHECK_OK(ls_id_info(id_col, &side, &id_m, &id_n, &id_rank, &id_num_rank));
+    CHECK_TRUE(side == LS_ID_COLUMN && id_m == m && id_n == n && id_rank == r && id_num_rank == r);
+
+    size_t col_idx[3] = {0, 0, 0};
+    CHECK_OK(ls_id_indices(id_col, col_idx, r));
+    for (size_t j = 0; j < r; ++j) {
+        CHECK_TRUE(col_idx[j] < n);
+    }
+
+    ls_dense_t* skel = NULL;
+    ls_dense_t* interp = NULL;
+    ls_dense_t* rec = NULL;
+    CHECK_OK(ls_id_skeleton(ctx, id_col, &skel));
+    CHECK_OK(ls_id_interp(ctx, id_col, &interp));
+    CHECK_OK(ls_id_reconstruct(ctx, id_col, &rec));
+
+    double rec_host[12 * 9];
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, rec, rec_host, m * n));
+    double diff_sq = 0.0, ref_sq = 0.0;
+    for (size_t i = 0; i < m * n; ++i) {
+        double d = a_host[i] - rec_host[i];
+        diff_sq += d * d;
+        ref_sq += a_host[i] * a_host[i];
+    }
+    CHECK_TRUE(sqrt(diff_sq / ref_sq) < 1e-11);
+
+    /* ID apply & apply_transpose */
+    double x_host[9], y_id_host[12], y_ref_host[12];
+    for (size_t j = 0; j < n; ++j) x_host[j] = 0.5 + (double)j;
+    ls_vec_t* x_vec = NULL;
+    ls_vec_t* y_id = NULL;
+    ls_vec_t* y_ref = NULL;
+    CHECK_OK(ls_vec_from_f64(ctx, x_host, n, &x_vec));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, m, &y_id));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, m, &y_ref));
+    CHECK_OK(ls_id_apply(ctx, id_col, x_vec, y_id));
+    CHECK_OK(ls_gemv(ctx, LS_NO_TRANS, 1.0, a, x_vec, 0.0, y_ref));
+    CHECK_OK(ls_vec_to_f64(ctx, y_id, y_id_host, m));
+    CHECK_OK(ls_vec_to_f64(ctx, y_ref, y_ref_host, m));
+    for (size_t i = 0; i < m; ++i) {
+        CHECK_NEAR(y_id_host[i], y_ref_host[i], 1e-9);
+    }
+
+    ls_vec_t* w_vec = NULL;
+    ls_vec_t* z_id = NULL;
+    ls_vec_t* z_ref = NULL;
+    double w_host[12], z_id_host[9], z_ref_host[9];
+    for (size_t i = 0; i < m; ++i) w_host[i] = -0.3 + 0.25 * (double)i;
+    CHECK_OK(ls_vec_from_f64(ctx, w_host, m, &w_vec));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &z_id));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &z_ref));
+    CHECK_OK(ls_id_apply_transpose(ctx, id_col, w_vec, z_id));
+    CHECK_OK(ls_gemv(ctx, LS_TRANS, 1.0, a, w_vec, 0.0, z_ref));
+    CHECK_OK(ls_vec_to_f64(ctx, z_id, z_id_host, n));
+    CHECK_OK(ls_vec_to_f64(ctx, z_ref, z_ref_host, n));
+    for (size_t j = 0; j < n; ++j) {
+        CHECK_NEAR(z_id_host[j], z_ref_host[j], 1e-9);
+    }
+
+    ls_dense_destroy(skel);
+    ls_dense_destroy(interp);
+    ls_dense_destroy(rec);
+    ls_id_destroy(id_col);
+
+    /* 2. Randomized Row ID */
+    ls_id_config_t row_cfg = ls_id_config_default(r);
+    row_cfg.side = LS_ID_ROW;
+    row_cfg.method = LS_ID_RANDOMIZED;
+    row_cfg.oversampling = 3;
+    row_cfg.power_iters = 1;
+    ls_id_t* id_row = NULL;
+    CHECK_OK(ls_interpolative_decomp(ctx, a, &row_cfg, &id_row));
+    CHECK_OK(ls_id_reconstruct(ctx, id_row, &rec));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, rec, rec_host, m * n));
+    diff_sq = 0.0;
+    for (size_t i = 0; i < m * n; ++i) {
+        double d = a_host[i] - rec_host[i];
+        diff_sq += d * d;
+    }
+    CHECK_TRUE(sqrt(diff_sq / ref_sq) < 1e-10);
+    ls_dense_destroy(rec);
+    ls_id_destroy(id_row);
+
+    /* 3. Two-sided CUR (LeastSquares & Intersection) */
+    ls_cur_config_t cur_cfg = ls_cur_config_default(r);
+    cur_cfg.method = LS_ID_DIRECT;
+    cur_cfg.core_method = LS_CUR_LEAST_SQUARES;
+    ls_cur_t* cur = NULL;
+    CHECK_OK(ls_cur_decomp(ctx, a, &cur_cfg, &cur));
+
+    size_t cm = 0, cn = 0, ckc = 0, ckr = 0;
+    CHECK_OK(ls_cur_info(cur, &cm, &cn, &ckc, &ckr));
+    CHECK_TRUE(cm == m && cn == n && ckc == r && ckr == r);
+    size_t cur_cols[3] = {0, 0, 0};
+    size_t cur_rows[3] = {0, 0, 0};
+    CHECK_OK(ls_cur_col_indices(cur, cur_cols, r));
+    CHECK_OK(ls_cur_row_indices(cur, cur_rows, r));
+
+    ls_dense_t* c_mat = NULL;
+    ls_dense_t* u_mat = NULL;
+    ls_dense_t* r_mat = NULL;
+    CHECK_OK(ls_cur_c(ctx, cur, &c_mat));
+    CHECK_OK(ls_cur_u(ctx, cur, &u_mat));
+    CHECK_OK(ls_cur_r(ctx, cur, &r_mat));
+    CHECK_OK(ls_cur_reconstruct(ctx, cur, &rec));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, rec, rec_host, m * n));
+    diff_sq = 0.0;
+    for (size_t i = 0; i < m * n; ++i) {
+        double d = a_host[i] - rec_host[i];
+        diff_sq += d * d;
+    }
+    CHECK_TRUE(sqrt(diff_sq / ref_sq) < 1e-10);
+
+    CHECK_OK(ls_cur_apply(ctx, cur, x_vec, y_id));
+    CHECK_OK(ls_vec_to_f64(ctx, y_id, y_id_host, m));
+    for (size_t i = 0; i < m; ++i) {
+        CHECK_NEAR(y_id_host[i], y_ref_host[i], 1e-8);
+    }
+    CHECK_OK(ls_cur_apply_transpose(ctx, cur, w_vec, z_id));
+    CHECK_OK(ls_vec_to_f64(ctx, z_id, z_id_host, n));
+    for (size_t j = 0; j < n; ++j) {
+        CHECK_NEAR(z_id_host[j], z_ref_host[j], 1e-8);
+    }
+
+    ls_dense_destroy(c_mat);
+    ls_dense_destroy(u_mat);
+    ls_dense_destroy(r_mat);
+    ls_dense_destroy(rec);
+    ls_cur_destroy(cur);
+
+    /* Intersection core CUR */
+    cur_cfg.core_method = LS_CUR_INTERSECTION;
+    CHECK_OK(ls_cur_decomp(ctx, a, &cur_cfg, &cur));
+    CHECK_OK(ls_cur_reconstruct(ctx, cur, &rec));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, rec, rec_host, m * n));
+    diff_sq = 0.0;
+    for (size_t i = 0; i < m * n; ++i) {
+        double d = a_host[i] - rec_host[i];
+        diff_sq += d * d;
+    }
+    CHECK_TRUE(sqrt(diff_sq / ref_sq) < 1e-10);
+
+    ls_dense_destroy(rec);
+    ls_cur_destroy(cur);
+    ls_vec_destroy(x_vec);
+    ls_vec_destroy(y_id);
+    ls_vec_destroy(y_ref);
+    ls_vec_destroy(w_vec);
+    ls_vec_destroy(z_id);
+    ls_vec_destroy(z_ref);
+    ls_dense_destroy(a);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -2079,6 +2260,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
         test_tier17_f64(ctx);
         test_nystrom_f64(ctx);
         test_tensor_f64(ctx);
+        test_id_and_cur_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));

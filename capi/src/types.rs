@@ -13,13 +13,14 @@ use libresparse_core::{
     ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
     ComplexOp, ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu,
     ComplexSparseQr, ComplexSymmetry, ComputeClient, CooMatrix, CpConfig, CpDecomposition, CpInit,
-    CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt,
-    DenseLu, DenseMatrix, DenseTensor, DeviceVec, Diag, DoglegConfig, EigJob, EigenTarget,
-    EksmConfig, EquilibrationConfig, EquilibrationMethod, ExpmvConfig, FcgConfig,
-    FiniteDiffScheme, ForcingStrategy, GeevJob, GenEigType, GmresConfig, GpuBufferDesc, GpuContext,
-    GpuMemoryKind, HybridMemoryConfig, HybridSparseCholesky, HybridStats, Ic0Preconditioner,
-    IckConfig, IckPreconditioner, IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner,
-    IlukConfig, IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, IrConfig, IrReport,
+    CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, CurConfig,
+    CurCoreMethod, CurDecomposition, DenseLdlt, DenseLu, DenseMatrix, DenseTensor, DeviceVec, Diag,
+    DoglegConfig, EigJob, EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod,
+    ExpmvConfig, FcgConfig, FiniteDiffScheme, ForcingStrategy, GeevJob, GenEigType, GmresConfig,
+    GpuBufferDesc, GpuContext, GpuMemoryKind, HybridMemoryConfig, HybridSparseCholesky,
+    HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner, IdConfig, IdMethod, IdSide,
+    IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner,
+    IlutConfig, IlutPreconditioner, Inertia, InterpolativeDecomp, IrConfig, IrReport,
     IterativeConfig, JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport, LanczosConfig,
     LdltConfig, LibreSparseError, LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult,
     LogmConfig, LowRankAdiConfig, MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination,
@@ -2795,6 +2796,145 @@ pub extern "C" fn ls_tt_config_default(rel_tol: f64) -> LsTtConfig {
     }
 }
 
+// ---- GPU Interpolative Decomposition (ID) & CUR C-ABI Configs ----
+
+pub type LsIdSide = i32;
+pub const LS_ID_COLUMN: LsIdSide = 0;
+pub const LS_ID_ROW: LsIdSide = 1;
+
+pub fn parse_id_side(v: LsIdSide) -> FfiResult<IdSide> {
+    match v {
+        LS_ID_COLUMN => Ok(IdSide::Column),
+        LS_ID_ROW => Ok(IdSide::Row),
+        _ => Err(FfiError::invalid(format!("invalid ls_id_side_t value: {v}"))),
+    }
+}
+
+pub type LsIdMethod = i32;
+pub const LS_ID_DIRECT: LsIdMethod = 0;
+pub const LS_ID_RANDOMIZED: LsIdMethod = 1;
+
+pub fn parse_id_method(v: LsIdMethod) -> FfiResult<IdMethod> {
+    match v {
+        LS_ID_DIRECT => Ok(IdMethod::Direct),
+        LS_ID_RANDOMIZED => Ok(IdMethod::Randomized),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_id_method_t value: {v}"
+        ))),
+    }
+}
+
+pub type LsCurCoreMethod = i32;
+pub const LS_CUR_LEAST_SQUARES: LsCurCoreMethod = 0;
+pub const LS_CUR_INTERSECTION: LsCurCoreMethod = 1;
+
+pub fn parse_cur_core_method(v: LsCurCoreMethod) -> FfiResult<CurCoreMethod> {
+    match v {
+        LS_CUR_LEAST_SQUARES => Ok(CurCoreMethod::LeastSquares),
+        LS_CUR_INTERSECTION => Ok(CurCoreMethod::Intersection),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_cur_core_method_t value: {v}"
+        ))),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsIdConfig {
+    pub rank: usize,
+    pub side: LsIdSide,
+    pub method: LsIdMethod,
+    pub oversampling: usize,
+    pub power_iters: usize,
+    /// `< 0.0` disables adaptive tolerance truncation (uses fixed `rank`).
+    pub tol: f64,
+    pub seed: u64,
+}
+
+impl TryFrom<LsIdConfig> for IdConfig {
+    type Error = FfiError;
+    fn try_from(c: LsIdConfig) -> FfiResult<Self> {
+        Ok(Self {
+            rank: c.rank,
+            side: parse_id_side(c.side)?,
+            method: parse_id_method(c.method)?,
+            oversampling: c.oversampling,
+            power_iters: c.power_iters,
+            tol: if c.tol < 0.0 { None } else { Some(c.tol) },
+            seed: c.seed,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_id_config_default(rank: usize) -> LsIdConfig {
+    let d = IdConfig::new(rank);
+    LsIdConfig {
+        rank: d.rank,
+        side: LS_ID_COLUMN,
+        method: LS_ID_RANDOMIZED,
+        oversampling: d.oversampling,
+        power_iters: d.power_iters,
+        tol: -1.0,
+        seed: d.seed,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsCurConfig {
+    pub col_rank: usize,
+    /// `0` defaults to `col_rank`.
+    pub row_rank: usize,
+    pub method: LsIdMethod,
+    pub core_method: LsCurCoreMethod,
+    pub oversampling: usize,
+    pub power_iters: usize,
+    /// `< 0.0` disables adaptive tolerance truncation.
+    pub tol: f64,
+    /// `< 0.0` uses default `max(k_c, k_r) * eps`.
+    pub rcond: f64,
+    pub seed: u64,
+}
+
+impl TryFrom<LsCurConfig> for CurConfig {
+    type Error = FfiError;
+    fn try_from(c: LsCurConfig) -> FfiResult<Self> {
+        let row_rank = if c.row_rank == 0 {
+            c.col_rank
+        } else {
+            c.row_rank
+        };
+        Ok(Self {
+            col_rank: c.col_rank,
+            row_rank,
+            method: parse_id_method(c.method)?,
+            core_method: parse_cur_core_method(c.core_method)?,
+            oversampling: c.oversampling,
+            power_iters: c.power_iters,
+            tol: if c.tol < 0.0 { None } else { Some(c.tol) },
+            rcond: if c.rcond < 0.0 { None } else { Some(c.rcond) },
+            seed: c.seed,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_cur_config_default(rank: usize) -> LsCurConfig {
+    let d = CurConfig::new(rank);
+    LsCurConfig {
+        col_rank: d.col_rank,
+        row_rank: d.row_rank,
+        method: LS_ID_RANDOMIZED,
+        core_method: LS_CUR_LEAST_SQUARES,
+        oversampling: d.oversampling,
+        power_iters: d.power_iters,
+        tol: -1.0,
+        rcond: -1.0,
+        seed: d.seed,
+    }
+}
+
 pub enum PrecondInner<R: Backend, F: Scalar> {
     Identity(IdentityPreconditioner),
     Jacobi(JacobiPreconditioner<R, F>),
@@ -3314,6 +3454,14 @@ define_typed_handle!(
 define_typed_handle!(
     /// Opaque GPU Tensor-Train (TT) decomposition handle (`ls_tt_t`).
     pub struct LsTt / TtInner(TtTensor);
+);
+define_typed_handle!(
+    /// Opaque GPU Interpolative Decomposition handle (`ls_id_t`).
+    pub struct LsId / IdInner(InterpolativeDecomp);
+);
+define_typed_handle!(
+    /// Opaque GPU CUR decomposition handle (`ls_cur_t`).
+    pub struct LsCur / CurInner(CurDecomposition);
 );
 
 /// Pinned zero-copy external GPU buffer view guard (`ls_gpu_buf_view_t`).

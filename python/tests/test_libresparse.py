@@ -652,3 +652,84 @@ def test_tensor_decompositions(ctx, dtype):
     assert x_gpu.relative_error(tt_r.reconstruct()) < tol
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_id_and_cur(ctx, dtype):
+    if dtype is np.float64 and not ctx.supports_f64:
+        pytest.skip("backend does not support f64")
+
+    rng = np.random.default_rng(314159)
+    m, n, r = 48, 36, 6
+    u = rng.standard_normal((m, r))
+    v = rng.standard_normal((n, r))
+    a_np = (u @ v.T).astype(dtype)
+    a_gpu = ls.DenseMatrix.from_numpy(ctx, a_np)
+    tol = 1e-10 if dtype is np.float64 else 1e-3
+
+    # Column ID (direct & randomized)
+    for method in ("direct", "randomized"):
+        id_col = ls.interpolative_decomp(
+            a_gpu, rank=r, side="column", method=method, oversampling=6, power_iters=2
+        )
+        assert id_col.side == "column"
+        assert id_col.shape == (m, n)
+        assert id_col.rank == r
+        assert id_col.numerical_rank == r
+        idx = id_col.indices
+        assert len(idx) == r and len(set(idx)) == r
+        np.testing.assert_allclose(id_col.skeleton.to_numpy(), a_np[:, idx], rtol=0, atol=0)
+        z_np = id_col.interp.to_numpy()
+        np.testing.assert_allclose(z_np[:, idx], np.eye(r, dtype=dtype), rtol=0, atol=0)
+        rec = id_col.reconstruct().to_numpy()
+        rel_err = np.linalg.norm(a_np - rec) / np.linalg.norm(a_np)
+        assert rel_err < tol
+
+    # Row ID (randomized)
+    id_row = ls.interpolative_decomp(
+        a_gpu, rank=r, side="row", method="randomized", oversampling=6, power_iters=2
+    )
+    assert id_row.side == "row"
+    ridx = id_row.indices
+    np.testing.assert_allclose(id_row.skeleton.to_numpy(), a_np[ridx, :], rtol=0, atol=0)
+    x_np = id_row.interp.to_numpy()
+    np.testing.assert_allclose(x_np[ridx, :], np.eye(r, dtype=dtype), rtol=0, atol=0)
+    rel_err = np.linalg.norm(a_np - id_row.reconstruct().to_numpy()) / np.linalg.norm(a_np)
+    assert rel_err < tol
+
+    # Fast apply / apply_transpose
+    vec_x = rng.standard_normal(n).astype(dtype)
+    vec_w = rng.standard_normal(m).astype(dtype)
+    x_gpu = ls.DeviceVec.from_numpy(ctx, vec_x)
+    w_gpu = ls.DeviceVec.from_numpy(ctx, vec_w)
+    y_id = id_row.apply(x_gpu).to_numpy()
+    z_id = id_row.apply_transpose(w_gpu).to_numpy()
+    assert np.linalg.norm(a_np @ vec_x - y_id) / np.linalg.norm(a_np @ vec_x) < tol
+    assert np.linalg.norm(a_np.T @ vec_w - z_id) / np.linalg.norm(a_np.T @ vec_w) < tol
+
+    # CUR (least_squares & intersection, plus oversampled rows)
+    for core_method in ("least_squares", "intersection"):
+        cur = ls.cur_decomp(
+            a_gpu,
+            col_rank=r,
+            method="direct",
+            core_method=core_method,
+        )
+        assert cur.shape == (m, n)
+        assert cur.col_rank == r and cur.row_rank == r
+        np.testing.assert_allclose(cur.c.to_numpy(), a_np[:, cur.col_indices], rtol=0, atol=0)
+        np.testing.assert_allclose(cur.r.to_numpy(), a_np[cur.row_indices, :], rtol=0, atol=0)
+        rec = cur.reconstruct().to_numpy()
+        assert np.linalg.norm(a_np - rec) / np.linalg.norm(a_np) < tol
+        y_cur = cur.apply(x_gpu).to_numpy()
+        z_cur = cur.apply_transpose(w_gpu).to_numpy()
+        assert np.linalg.norm(a_np @ vec_x - y_cur) / np.linalg.norm(a_np @ vec_x) < tol
+        assert np.linalg.norm(a_np.T @ vec_w - z_cur) / np.linalg.norm(a_np.T @ vec_w) < tol
+
+    cur_over = ls.cur_decomp(
+        a_gpu, col_rank=r, row_rank=r + 4, method="randomized", oversampling=6, power_iters=1
+    )
+    assert cur_over.col_rank == r and cur_over.row_rank == r + 4
+    rec_over = cur_over.reconstruct().to_numpy()
+    assert np.linalg.norm(a_np - rec_over) / np.linalg.norm(a_np) < tol
+
+
+

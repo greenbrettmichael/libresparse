@@ -1949,6 +1949,75 @@ LS_API ls_status_t ls_tt_ranks(const ls_tt_t* tt, size_t* out_ranks, size_t len)
 LS_API ls_status_t ls_tt_info(const ls_tt_t* tt, size_t* out_ndim, size_t* out_max_rank, double* out_compression_ratio);
 LS_API void        ls_tt_destroy(ls_tt_t* tt);
 
+/* ============================================================================
+ * GPU Interpolative Decomposition (ID) & CUR Matrix Factorizations
+ * ========================================================================== */
+
+typedef struct ls_id  ls_id_t;
+typedef struct ls_cur ls_cur_t;
+
+typedef int32_t ls_id_side_t;
+#define LS_ID_COLUMN ((ls_id_side_t)0)
+#define LS_ID_ROW    ((ls_id_side_t)1)
+
+typedef int32_t ls_id_method_t;
+#define LS_ID_DIRECT     ((ls_id_method_t)0)
+#define LS_ID_RANDOMIZED ((ls_id_method_t)1)
+
+typedef int32_t ls_cur_core_method_t;
+#define LS_CUR_LEAST_SQUARES ((ls_cur_core_method_t)0)
+#define LS_CUR_INTERSECTION  ((ls_cur_core_method_t)1)
+
+typedef struct ls_id_config {
+    size_t         rank;
+    ls_id_side_t   side;
+    ls_id_method_t method;
+    size_t         oversampling;
+    size_t         power_iters;
+    double         tol;   /* < 0.0 disables adaptive tolerance (uses fixed rank) */
+    uint64_t       seed;
+} ls_id_config_t;
+
+LS_API ls_id_config_t ls_id_config_default(size_t rank);
+
+typedef struct ls_cur_config {
+    size_t               col_rank;
+    size_t               row_rank; /* 0 defaults to col_rank */
+    ls_id_method_t       method;
+    ls_cur_core_method_t core_method;
+    size_t               oversampling;
+    size_t               power_iters;
+    double               tol;   /* < 0.0 disables adaptive tolerance */
+    double               rcond; /* < 0.0 uses default max(k_c, k_r) * eps */
+    uint64_t             seed;
+} ls_cur_config_t;
+
+LS_API ls_cur_config_t ls_cur_config_default(size_t rank);
+
+/* Interpolative Decomposition */
+LS_API ls_status_t ls_interpolative_decomp(const ls_context_t* ctx, const ls_dense_t* a, const ls_id_config_t* config, ls_id_t** out_id);
+LS_API ls_status_t ls_id_info(const ls_id_t* id, ls_id_side_t* out_side, size_t* out_nrows, size_t* out_ncols, size_t* out_rank, size_t* out_numerical_rank);
+LS_API ls_status_t ls_id_indices(const ls_id_t* id, size_t* out_indices, size_t len);
+LS_API ls_status_t ls_id_skeleton(const ls_context_t* ctx, const ls_id_t* id, ls_dense_t** out_mat);
+LS_API ls_status_t ls_id_interp(const ls_context_t* ctx, const ls_id_t* id, ls_dense_t** out_mat);
+LS_API ls_status_t ls_id_reconstruct(const ls_context_t* ctx, const ls_id_t* id, ls_dense_t** out_mat);
+LS_API ls_status_t ls_id_apply(const ls_context_t* ctx, const ls_id_t* id, const ls_vec_t* x, ls_vec_t* y);
+LS_API ls_status_t ls_id_apply_transpose(const ls_context_t* ctx, const ls_id_t* id, const ls_vec_t* x, ls_vec_t* y);
+LS_API void        ls_id_destroy(ls_id_t* id);
+
+/* CUR Decomposition */
+LS_API ls_status_t ls_cur_decomp(const ls_context_t* ctx, const ls_dense_t* a, const ls_cur_config_t* config, ls_cur_t** out_cur);
+LS_API ls_status_t ls_cur_info(const ls_cur_t* cur, size_t* out_nrows, size_t* out_ncols, size_t* out_col_rank, size_t* out_row_rank);
+LS_API ls_status_t ls_cur_col_indices(const ls_cur_t* cur, size_t* out_indices, size_t len);
+LS_API ls_status_t ls_cur_row_indices(const ls_cur_t* cur, size_t* out_indices, size_t len);
+LS_API ls_status_t ls_cur_c(const ls_context_t* ctx, const ls_cur_t* cur, ls_dense_t** out_c);
+LS_API ls_status_t ls_cur_u(const ls_context_t* ctx, const ls_cur_t* cur, ls_dense_t** out_u);
+LS_API ls_status_t ls_cur_r(const ls_context_t* ctx, const ls_cur_t* cur, ls_dense_t** out_r);
+LS_API ls_status_t ls_cur_reconstruct(const ls_context_t* ctx, const ls_cur_t* cur, ls_dense_t** out_mat);
+LS_API ls_status_t ls_cur_apply(const ls_context_t* ctx, const ls_cur_t* cur, const ls_vec_t* x, ls_vec_t* y);
+LS_API ls_status_t ls_cur_apply_transpose(const ls_context_t* ctx, const ls_cur_t* cur, const ls_vec_t* x, ls_vec_t* y);
+LS_API void        ls_cur_destroy(ls_cur_t* cur);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

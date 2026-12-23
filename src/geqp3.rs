@@ -710,9 +710,20 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
 ) -> Result<Geqp3Result<R, F>> {
+    geqp3_partial(client, a, usize::MAX)
+}
+
+/// Partial blocked BLAS-3 Column-Pivoted Householder QR stopping after `max_steps` pivots
+/// (`k = min(m, n, max_steps)`). Produces exact `R[0..k, 0..n]` and `jpvt[0..n]` matching full
+/// [`geqp3`] on the leading `k` rows and pivots without factoring the remaining trailing columns.
+pub(crate) fn geqp3_partial<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+    client: &ComputeClient<R>,
+    a: &mut DenseMatrix<R, F>,
+    max_steps: usize,
+) -> Result<Geqp3Result<R, F>> {
     let m = a.nrows();
     let n = a.ncols();
-    let k = m.min(n);
+    let k = m.min(n).min(max_steps);
     if k == 0 {
         return Ok(Geqp3Result {
             tau: DeviceVec::zeros(client, 0),
@@ -847,11 +858,11 @@ pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
         }
 
-        // 4. BLAS-3 trailing update:
+        // 4. BLAS-3 trailing update (only needed if further panels remain):
         //    A[j0+jb..m, j0+jb..n] -= A[j0+jb..m, j0..j0+jb] * F[jb..n_rem, 0..jb]^T
         let m_bot = m.saturating_sub(j0 + jb);
         let n_right = n.saturating_sub(j0 + jb);
-        if m_bot > 0 && n_right > 0 {
+        if j0 + jb < k && m_bot > 0 && n_right > 0 {
             gemm_submatrix(
                 client,
                 Transpose::NoTrans,

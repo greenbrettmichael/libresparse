@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "category": "id_cur",
+  "modules": [
+    "id_cur"
+  ],
+  "hardware": "NVIDIA GeForce RTX 4090 Laptop GPU (CUDA 12.8)",
+  "source": "cargo bench --bench id_cur --features cuda",
+  "benchmarks": [
+    {
+      "name": "rbf_1024x1024_k32",
+      "module": "id_cur",
+      "workload": "Dense 1024x1024 smooth RBF kernel matrix, target rank k=32 (oversampling=10)",
+      "metrics": {
+        "cuda_f64_id_direct_col_ms": 1.571,
+        "cuda_f64_id_direct_col_rel_err": 1.875e-3,
+        "cuda_f64_id_rand_q0_col_ms": 1.463,
+        "cuda_f64_id_rand_q0_col_rel_err": 3.142e-3,
+        "cuda_f64_id_rand_q2_col_ms": 3.793,
+        "cuda_f64_id_rand_q2_col_rel_err": 1.877e-3,
+        "cuda_f64_id_rand_q2_row_ms": 3.717,
+        "cuda_f64_id_rand_q2_row_rel_err": 1.676e-3,
+        "cuda_f64_cur_direct_ls_ms": 3.267,
+        "cuda_f64_cur_direct_ls_rel_err": 2.777e-3,
+        "cuda_f64_cur_rand_q2_ls_ms": 5.354,
+        "cuda_f64_cur_rand_q2_ls_rel_err": 2.777e-3,
+        "cuda_f64_cur_rand_q2_intersect_ms": 4.532,
+        "cuda_f64_cur_rand_q2_intersect_rel_err": 5.538e-3,
+        "cuda_f64_rsvd_q2_ref_ms": 4.310,
+        "cuda_f32_id_direct_col_ms": 13.897,
+        "cuda_f32_id_direct_col_rel_err": 1.875e-3,
+        "cuda_f32_id_rand_q0_col_ms": 1.004,
+        "cuda_f32_id_rand_q0_col_rel_err": 3.142e-3,
+        "cuda_f32_id_rand_q2_col_ms": 1.579,
+        "cuda_f32_id_rand_q2_col_rel_err": 1.877e-3,
+        "cuda_f32_id_rand_q2_row_ms": 1.806,
+        "cuda_f32_id_rand_q2_row_rel_err": 1.676e-3,
+        "cuda_f32_cur_direct_ls_ms": 19.862,
+        "cuda_f32_cur_direct_ls_rel_err": 2.777e-3,
+        "cuda_f32_cur_rand_q2_ls_ms": 3.229,
+        "cuda_f32_cur_rand_q2_ls_rel_err": 2.777e-3,
+        "cuda_f32_cur_rand_q2_intersect_ms": 2.711,
+        "cuda_f32_cur_rand_q2_intersect_rel_err": 5.538e-3,
+        "cuda_f32_rsvd_q2_ref_ms": 1.299
+      },
+      "comparison": {
+        "reference": "RSVD (q=2) vs Randomized Column ID (q=2) and CUR (q=2, LeastSquares)",
+        "cuda_f64_id_rand_q2_vs_rsvd_ratio": 0.88,
+        "cuda_f64_cur_rand_q2_ls_vs_rsvd_ratio": 1.24,
+        "cuda_f32_id_rand_q2_vs_rsvd_ratio": 1.22,
+        "cuda_f32_cur_rand_q2_ls_vs_rsvd_ratio": 2.49
+      }
+    },
+    {
+      "name": "rbf_2048x2048_k64",
+      "module": "id_cur",
+      "workload": "Dense 2048x2048 smooth RBF kernel matrix, target rank k=64 (oversampling=10)",
+      "metrics": {
+        "cuda_f64_id_rand_q0_col_ms": 6.047,
+        "cuda_f64_id_rand_q2_col_ms": 21.946,
+        "cuda_f64_id_rand_q2_col_rel_err": 6.737e-5,
+        "cuda_f64_id_rand_q2_row_ms": 20.483,
+        "cuda_f64_cur_rand_q2_ls_ms": 22.201,
+        "cuda_f64_cur_rand_q2_ls_rel_err": 9.173e-5,
+        "cuda_f64_cur_rand_q2_intersect_ms": 19.704,
+        "cuda_f64_cur_rand_q2_intersect_rel_err": 2.300e-4,
+        "cuda_f64_rsvd_q2_ref_ms": 15.447,
+        "cuda_f32_id_rand_q0_col_ms": 4.686,
+        "cuda_f32_id_rand_q2_col_ms": 14.965,
+        "cuda_f32_id_rand_q2_col_rel_err": 1.214e-4,
+        "cuda_f32_id_rand_q2_row_ms": 14.192,
+        "cuda_f32_cur_rand_q2_ls_ms": 18.726,
+        "cuda_f32_cur_rand_q2_ls_rel_err": 3.397e-4,
+        "cuda_f32_cur_rand_q2_intersect_ms": 15.158,
+        "cuda_f32_cur_rand_q2_intersect_rel_err": 4.038e-4,
+        "cuda_f32_rsvd_q2_ref_ms": 10.625
+      },
+      "comparison": {
+        "reference": "RSVD (q=2) vs Randomized Column ID (q=2) and CUR (q=2, LeastSquares)",
+        "cuda_f64_id_rand_q2_vs_rsvd_ratio": 1.42,
+        "cuda_f64_cur_rand_q2_ls_vs_rsvd_ratio": 1.44,
+        "cuda_f32_id_rand_q2_vs_rsvd_ratio": 1.41,
+        "cuda_f32_cur_rand_q2_ls_vs_rsvd_ratio": 1.76
+      }
+    },
+    {
+      "name": "rbf_4096x2048_k64",
+      "module": "id_cur",
+      "workload": "Dense 4096x2048 rectangular smooth RBF kernel matrix, target rank k=64 (oversampling=10)",
+      "metrics": {
+        "cuda_f64_id_rand_q2_col_ms": 28.421,
+        "cuda_f64_cur_rand_q2_ls_ms": 34.768,
+        "cuda_f64_cur_rand_q2_intersect_ms": 31.492,
+        "cuda_f64_dense_matvec_ms": 0.046,
+        "cuda_f64_cur_apply_ms": 0.039,
+        "cuda_f32_id_rand_q2_col_ms": 12.914,
+        "cuda_f32_cur_rand_q2_ls_ms": 19.938,
+        "cuda_f32_cur_rand_q2_intersect_ms": 16.300,
+        "cuda_f32_dense_matvec_ms": 0.024,
+        "cuda_f32_cur_apply_ms": 0.024
+      },
+      "comparison": {
+        "reference": "Dense GEMV vs CUR factored apply",
+        "cuda_f64_cur_apply_speedup": 1.19,
+        "cuda_f32_cur_apply_speedup": 1.02
+      }
+    }
+  ]
+}

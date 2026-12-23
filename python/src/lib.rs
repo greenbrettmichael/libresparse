@@ -1,6 +1,7 @@
 //! PyO3 + DLPack v1.0 Python bindings for `libresparse`.
 
 mod dlpack;
+mod id_cur;
 mod nystrom;
 mod tensor;
 mod tier17;
@@ -2944,5 +2945,6 @@ fn _libresparse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     tier17::register(m)?;
     nystrom::register(m)?;
     tensor::register(m)?;
+    id_cur::register(m)?;
     Ok(())
 }
