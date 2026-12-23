@@ -922,6 +922,8 @@ typedef struct ls_batched_sparse_lu       ls_batched_sparse_lu_t;
 typedef struct ls_hybrid_sparse_cholesky  ls_hybrid_sparse_cholesky_t;
 typedef struct ls_sellcs                  ls_sellcs_t;
 typedef struct ls_blocked_ell             ls_blocked_ell_t;
+typedef struct ls_anderson                ls_anderson_t;
+typedef struct ls_admm_qp                 ls_admm_qp_t;
 
 typedef struct ls_amg_config {
     ls_amg_method_t method;
@@ -1575,6 +1577,249 @@ LS_API ls_status_t ls_blocked_ell_spmm(const ls_context_t* ctx, double alpha, co
 /* Multilevel k-Way Partitioning & Overlapping Additive Schwarz Preconditioner */
 LS_API ls_status_t ls_k_way_partition_csr(size_t n, const int32_t* row_ptr, const int32_t* col_ind, size_t k, size_t* out_part);
 LS_API ls_status_t ls_precond_schwarz(const ls_context_t* ctx, const ls_csr_t* a, const ls_schwarz_config_t* config, ls_precond_t** out_p);
+
+/* ============================================================================
+ * Tier 17: GPU Optimization & Nonlinear Solvers
+ *          (Levenberg-Marquardt, Dogleg, JFNK, Anderson Acceleration, ADMM QP)
+ * ============================================================================ */
+
+typedef int32_t ls_robust_loss_kind_t;
+#define LS_LOSS_TRIVIAL                  ((ls_robust_loss_kind_t)0)
+#define LS_LOSS_HUBER                    ((ls_robust_loss_kind_t)1)
+#define LS_LOSS_CAUCHY                   ((ls_robust_loss_kind_t)2)
+#define LS_LOSS_SOFT_L1                  ((ls_robust_loss_kind_t)3)
+#define LS_LOSS_ARCTAN                   ((ls_robust_loss_kind_t)4)
+#define LS_LOSS_TUKEY                    ((ls_robust_loss_kind_t)5)
+
+typedef int32_t ls_nlls_linear_solver_t;
+#define LS_NLLS_LINEAR_AUTO              ((ls_nlls_linear_solver_t)0)
+#define LS_NLLS_LINEAR_DENSE_CHOLESKY    ((ls_nlls_linear_solver_t)1)
+#define LS_NLLS_LINEAR_DENSE_QR          ((ls_nlls_linear_solver_t)2)
+#define LS_NLLS_LINEAR_SPARSE_CHOLESKY   ((ls_nlls_linear_solver_t)3)
+#define LS_NLLS_LINEAR_SPARSE_QR         ((ls_nlls_linear_solver_t)4)
+#define LS_NLLS_LINEAR_LSQR              ((ls_nlls_linear_solver_t)5)
+#define LS_NLLS_LINEAR_LSMR              ((ls_nlls_linear_solver_t)6)
+
+typedef int32_t ls_nlls_termination_t;
+#define LS_NLLS_TERM_GRAD_TOL            ((ls_nlls_termination_t)0)
+#define LS_NLLS_TERM_STEP_TOL            ((ls_nlls_termination_t)1)
+#define LS_NLLS_TERM_COST_TOL            ((ls_nlls_termination_t)2)
+#define LS_NLLS_TERM_MAX_ITERS           ((ls_nlls_termination_t)3)
+#define LS_NLLS_TERM_NUMERICAL_FAILURE   ((ls_nlls_termination_t)4)
+
+typedef struct ls_lm_config {
+    size_t                  max_iters;
+    double                  grad_tol;
+    double                  step_tol;
+    double                  cost_tol;
+    double                  initial_lambda;
+    double                  min_lambda;
+    double                  max_lambda;
+    size_t                  max_inner_rejections;
+    int                     jacobi_scaling;
+    double                  min_diagonal;
+    double                  max_diagonal;
+    ls_robust_loss_kind_t   loss_kind;
+    double                  loss_delta;
+    ls_nlls_linear_solver_t linear_solver;
+    ls_ordering_t           ordering;
+    double                  linear_rtol;
+    size_t                  linear_max_iters;
+} ls_lm_config_t;
+
+typedef struct ls_dogleg_config {
+    size_t                  max_iters;
+    double                  grad_tol;
+    double                  step_tol;
+    double                  cost_tol;
+    double                  initial_radius;
+    double                  min_radius;
+    double                  max_radius;
+    double                  eta;
+    size_t                  max_inner_rejections;
+    double                  gn_reg;
+    int                     jacobi_scaling;
+    double                  min_diagonal;
+    double                  max_diagonal;
+    ls_robust_loss_kind_t   loss_kind;
+    double                  loss_delta;
+    ls_nlls_linear_solver_t linear_solver;
+    ls_ordering_t           ordering;
+    double                  linear_rtol;
+    size_t                  linear_max_iters;
+} ls_dogleg_config_t;
+
+typedef struct ls_nlls_report {
+    int                   converged;
+    ls_nlls_termination_t termination;
+    size_t                iterations;
+    size_t                residual_evals;
+    size_t                jacobian_evals;
+    size_t                linear_solves;
+    double                initial_cost;
+    double                final_cost;
+    double                grad_norm;
+    double                final_trust_param;
+} ls_nlls_report_t;
+
+typedef int32_t ls_forcing_strategy_t;
+#define LS_FORCING_FIXED                 ((ls_forcing_strategy_t)0)
+#define LS_FORCING_CHOICE1               ((ls_forcing_strategy_t)1)
+#define LS_FORCING_CHOICE2               ((ls_forcing_strategy_t)2)
+
+typedef int32_t ls_jfnk_krylov_t;
+#define LS_JFNK_GMRES                    ((ls_jfnk_krylov_t)0)
+#define LS_JFNK_FGMRES                   ((ls_jfnk_krylov_t)1)
+#define LS_JFNK_BICGSTAB                 ((ls_jfnk_krylov_t)2)
+
+typedef int32_t ls_fd_scheme_t;
+#define LS_FD_FORWARD                    ((ls_fd_scheme_t)0)
+#define LS_FD_CENTRAL                    ((ls_fd_scheme_t)1)
+
+typedef struct ls_jfnk_config {
+    size_t                max_iters;
+    double                atol;
+    double                rtol;
+    double                step_tol;
+    ls_forcing_strategy_t forcing_strategy;
+    double                forcing_eta_0;
+    double                forcing_eta_max;
+    double                forcing_gamma;
+    double                forcing_alpha;
+    ls_jfnk_krylov_t      krylov_method;
+    size_t                krylov_restart;
+    size_t                max_krylov_iters;
+    ls_fd_scheme_t        fd_scheme;
+    double                fd_eps;
+    size_t                max_line_search_steps;
+    double                armijo_c1;
+    double                min_alpha;
+    size_t                precond_refresh_interval;
+} ls_jfnk_config_t;
+
+typedef struct ls_jfnk_report {
+    int    converged;
+    size_t iterations;
+    size_t function_evals;
+    size_t jvp_evals;
+    size_t linear_iters;
+    double initial_residual;
+    double final_residual;
+    double final_step_norm;
+} ls_jfnk_report_t;
+
+typedef struct ls_anderson_config {
+    size_t history;
+    double beta;
+    double reg;
+    double max_cond;
+    double safeguard_factor;
+    size_t restart_interval;
+    size_t max_iters;
+    double atol;
+    double rtol;
+} ls_anderson_config_t;
+
+typedef struct ls_anderson_report {
+    int    converged;
+    size_t iterations;
+    double initial_residual;
+    double final_residual;
+    size_t restarts;
+    size_t safeguard_fallbacks;
+} ls_anderson_report_t;
+
+typedef int32_t ls_qp_status_t;
+#define LS_QP_SOLVED                     ((ls_qp_status_t)0)
+#define LS_QP_SOLVED_INACCURATE          ((ls_qp_status_t)1)
+#define LS_QP_PRIMAL_INFEASIBLE          ((ls_qp_status_t)2)
+#define LS_QP_DUAL_INFEASIBLE            ((ls_qp_status_t)3)
+#define LS_QP_MAX_ITERS_REACHED          ((ls_qp_status_t)4)
+
+typedef struct ls_admm_qp_config {
+    size_t        max_iters;
+    double        eps_abs;
+    double        eps_rel;
+    double        eps_prim_inf;
+    double        eps_dual_inf;
+    double        alpha;
+    double        rho;
+    double        rho_min;
+    double        rho_max;
+    double        sigma;
+    int           adaptive_rho;
+    double        adaptive_rho_tolerance;
+    size_t        check_interval;
+    size_t        scaling_iters;
+    int           polish;
+    double        polish_delta;
+    size_t        polish_refine_iter;
+    ls_ordering_t ordering;
+} ls_admm_qp_config_t;
+
+typedef struct ls_admm_qp_report {
+    ls_qp_status_t status;
+    size_t         iterations;
+    size_t         rho_updates;
+    double         obj_val;
+    double         prim_res;
+    double         dual_res;
+    int            polished;
+} ls_admm_qp_report_t;
+
+/* Callback signatures for NLLS Jacobians and JFNK analytic JVPs */
+typedef ls_status_t (*ls_nlls_dense_jac_fn)(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_dense_t**        out_jac,
+    void*               user_data
+);
+
+typedef ls_status_t (*ls_nlls_csr_jac_fn)(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_csr_t**          out_jac,
+    void*               user_data
+);
+
+typedef ls_status_t (*ls_jfnk_jvp_fn)(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    const ls_vec_t*     v,
+    ls_vec_t*           jv,
+    void*               user_data
+);
+
+LS_API ls_lm_config_t       ls_lm_config_default(void);
+LS_API ls_dogleg_config_t   ls_dogleg_config_default(void);
+LS_API ls_jfnk_config_t     ls_jfnk_config_default(void);
+LS_API ls_anderson_config_t ls_anderson_config_default(void);
+LS_API ls_admm_qp_config_t  ls_admm_qp_config_default(void);
+
+/* Pillar 1: GPU Nonlinear Least-Squares */
+LS_API ls_status_t ls_eval_robust_loss_and_weights(const ls_context_t* ctx, const ls_vec_t* residual, size_t block_size, ls_robust_loss_kind_t loss_kind, double loss_delta, ls_vec_t* out_sqrt_weights, double* out_cost);
+LS_API ls_status_t ls_nlls_lm_solve_dense(const ls_context_t* ctx, size_t num_residuals, size_t num_params, size_t residual_block_size, ls_apply_fn eval_residual, ls_nlls_dense_jac_fn eval_jacobian, void* user_data, ls_vec_t* x, const ls_lm_config_t* config, ls_nlls_report_t* out_report);
+LS_API ls_status_t ls_nlls_lm_solve_csr(const ls_context_t* ctx, size_t num_residuals, size_t num_params, size_t residual_block_size, ls_apply_fn eval_residual, ls_nlls_csr_jac_fn eval_jacobian, void* user_data, ls_vec_t* x, const ls_lm_config_t* config, ls_nlls_report_t* out_report);
+LS_API ls_status_t ls_nlls_dogleg_solve_dense(const ls_context_t* ctx, size_t num_residuals, size_t num_params, size_t residual_block_size, ls_apply_fn eval_residual, ls_nlls_dense_jac_fn eval_jacobian, void* user_data, ls_vec_t* x, const ls_dogleg_config_t* config, ls_nlls_report_t* out_report);
+LS_API ls_status_t ls_nlls_dogleg_solve_csr(const ls_context_t* ctx, size_t num_residuals, size_t num_params, size_t residual_block_size, ls_apply_fn eval_residual, ls_nlls_csr_jac_fn eval_jacobian, void* user_data, ls_vec_t* x, const ls_dogleg_config_t* config, ls_nlls_report_t* out_report);
+
+/* Pillar 2: JFNK & GPU Anderson Acceleration */
+LS_API ls_status_t ls_jfnk_solve(const ls_context_t* ctx, size_t dim, ls_apply_fn eval_residual, ls_jfnk_jvp_fn eval_jvp, const ls_precond_t* precond, void* user_data, ls_vec_t* x, const ls_jfnk_config_t* config, ls_jfnk_report_t* out_report);
+LS_API ls_status_t ls_anderson_create(const ls_context_t* ctx, ls_dtype_t dtype, size_t dim, const ls_anderson_config_t* config, ls_anderson_t** out_handle);
+LS_API ls_status_t ls_anderson_reset(ls_anderson_t* handle);
+LS_API ls_status_t ls_anderson_depth(const ls_anderson_t* handle, size_t* out_depth);
+LS_API ls_status_t ls_anderson_step(const ls_context_t* ctx, ls_anderson_t* handle, const ls_vec_t* x, const ls_vec_t* g_x, ls_vec_t* x_next, double* out_residual);
+LS_API ls_status_t ls_anderson_solve(const ls_context_t* ctx, ls_anderson_t* handle, ls_apply_fn eval_g, void* user_data, ls_vec_t* x, ls_anderson_report_t* out_report);
+LS_API void        ls_anderson_destroy(ls_anderson_t* handle);
+
+/* Pillar 3: GPU ADMM Quadratic Programming Solver */
+LS_API ls_status_t ls_admm_qp_setup(const ls_context_t* ctx, const ls_csr_t* p, const ls_vec_t* q, const ls_csr_t* a, const ls_vec_t* l, const ls_vec_t* u, const ls_admm_qp_config_t* config, ls_admm_qp_t** out_handle);
+LS_API ls_status_t ls_admm_qp_solve(const ls_context_t* ctx, ls_admm_qp_t* handle, ls_vec_t** out_x, ls_vec_t** out_z, ls_vec_t** out_y, ls_admm_qp_report_t* out_report);
+LS_API ls_status_t ls_admm_qp_warm_start(const ls_context_t* ctx, ls_admm_qp_t* handle, const ls_vec_t* x0, const ls_vec_t* y0);
+LS_API ls_status_t ls_admm_qp_reset_state(const ls_context_t* ctx, ls_admm_qp_t* handle);
+LS_API ls_status_t ls_admm_qp_update_q(const ls_context_t* ctx, ls_admm_qp_t* handle, const ls_vec_t* new_q);
+LS_API ls_status_t ls_admm_qp_update_bounds(const ls_context_t* ctx, ls_admm_qp_t* handle, const ls_vec_t* new_l, const ls_vec_t* new_u);
+LS_API void        ls_admm_qp_destroy(ls_admm_qp_t* handle);
 
 #ifdef __cplusplus
 } /* extern "C" */

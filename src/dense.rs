@@ -224,7 +224,7 @@ impl<R: Runtime, F: Float> DenseMatrix<R, F> {
 
     /// Construct a CubeCL [`ArrayArg`] referencing this matrix's full storage buffer.
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
+    pub fn as_array_arg(&self) -> ArrayArg<R> {
         // SAFETY: `self.handle` was allocated with at least `self.storage_len()` elements of `F`.
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.storage_len()) }
     }

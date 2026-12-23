@@ -1,6 +1,7 @@
 //! PyO3 + DLPack v1.0 Python bindings for `libresparse`.
 
 mod dlpack;
+mod tier17;
 
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ use crate::dlpack::{
 #[cfg(feature = "cuda")]
 use crate::dlpack::export_cuda_view;
 
-fn map_err(e: libresparse::LibreSparseError) -> PyErr {
+pub(crate) fn map_err(e: libresparse::LibreSparseError) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
 
@@ -46,7 +47,7 @@ fn map_err(e: libresparse::LibreSparseError) -> PyErr {
 // ============================================================================
 
 #[derive(Clone)]
-enum ClientHandle {
+pub(crate) enum ClientHandle {
     #[cfg(feature = "cuda")]
     Cuda {
         client: ComputeClient<CudaRuntime>,
@@ -71,7 +72,7 @@ impl ClientHandle {
         }
     }
 
-    fn supports_f64(&self) -> bool {
+    pub(crate) fn supports_f64(&self) -> bool {
         match self {
             #[cfg(feature = "cuda")]
             Self::Cuda { .. } => true,
@@ -100,13 +101,13 @@ impl ClientHandle {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Dtype {
+pub(crate) enum Dtype {
     F32,
     F64,
 }
 
 impl Dtype {
-    fn parse(s: &str) -> PyResult<Self> {
+    pub(crate) fn parse(s: &str) -> PyResult<Self> {
         match s {
             "f32" | "float32" => Ok(Self::F32),
             "f64" | "float64" => Ok(Self::F64),
@@ -124,7 +125,7 @@ impl Dtype {
     }
 }
 
-fn parse_ordering(s: &str) -> PyResult<Ordering> {
+pub(crate) fn parse_ordering(s: &str) -> PyResult<Ordering> {
     match s.to_ascii_lowercase().as_str() {
         "amd" => Ok(Ordering::Amd),
         "colamd" => Ok(Ordering::Colamd),
@@ -178,7 +179,7 @@ fn parse_coarse_space(s: &str) -> PyResult<CoarseSpaceKind> {
 #[pyclass(name = "Context")]
 #[derive(Clone)]
 pub struct PyContext {
-    handle: Arc<ClientHandle>,
+    pub(crate) handle: Arc<ClientHandle>,
 }
 
 #[pymethods]
@@ -284,7 +285,7 @@ impl PyContext {
 // DeviceVec (with DLPack v1.0 Zero-Copy Export & Import)
 // ============================================================================
 
-enum VecInner {
+pub(crate) enum VecInner {
     #[cfg(feature = "cuda")]
     CudaF32(DeviceVec<CudaRuntime, f32>),
     #[cfg(feature = "cuda")]
@@ -298,8 +299,8 @@ enum VecInner {
 /// GPU-resident 1D dense vector (`float32` or `float64`) supporting zero-copy DLPack v1.0.
 #[pyclass(name = "DeviceVec")]
 pub struct PyDeviceVec {
-    ctx: PyContext,
-    inner: VecInner,
+    pub(crate) ctx: PyContext,
+    pub(crate) inner: VecInner,
 }
 
 impl PyDeviceVec {
@@ -666,7 +667,7 @@ impl PyDeviceVec {
 // DenseMatrix (Column-Major, with DLPack v1.0 Zero-Copy Export & Import)
 // ============================================================================
 
-enum DenseInner {
+pub(crate) enum DenseInner {
     #[cfg(feature = "cuda")]
     CudaF32(DenseMatrix<CudaRuntime, f32>),
     #[cfg(feature = "cuda")]
@@ -680,8 +681,8 @@ enum DenseInner {
 /// GPU-resident column-major 2D dense matrix (`float32` or `float64`) with DLPack v1.0 interop.
 #[pyclass(name = "DenseMatrix")]
 pub struct PyDenseMatrix {
-    ctx: PyContext,
-    inner: DenseInner,
+    pub(crate) ctx: PyContext,
+    pub(crate) inner: DenseInner,
 }
 
 impl PyDenseMatrix {
@@ -1114,7 +1115,7 @@ impl PyDenseMatrix {
 // CsrMatrix (SciPy First-Class Ingestion/Export + SpMV/SpMM/SDDMM/SpSM)
 // ============================================================================
 
-enum CsrInner {
+pub(crate) enum CsrInner {
     #[cfg(feature = "cuda")]
     CudaF32(CsrMatrix<CudaRuntime, f32>),
     #[cfg(feature = "cuda")]
@@ -1128,8 +1129,8 @@ enum CsrInner {
 /// GPU-resident Compressed Sparse Row (`CSR`) matrix with first-class `scipy.sparse` interop.
 #[pyclass(name = "CsrMatrix")]
 pub struct PyCsrMatrix {
-    ctx: PyContext,
-    inner: CsrInner,
+    pub(crate) ctx: PyContext,
+    pub(crate) inner: CsrInner,
 }
 
 fn extract_i32_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i32>> {
@@ -2175,7 +2176,7 @@ define_direct_solver!(
 // Preconditioners (AMG, Overlapping Schwarz, ILU0, IC0, Jacobi)
 // ============================================================================
 
-enum PrecondInner {
+pub(crate) enum PrecondInner {
     #[cfg(feature = "cuda")]
     CudaF32(Box<dyn Preconditioner<CudaRuntime, f32> + Send + Sync>),
     #[cfg(feature = "cuda")]
@@ -2193,7 +2194,7 @@ pub struct PyPreconditioner {
     n: usize,
     dtype: Dtype,
     kind: &'static str,
-    inner: PrecondInner,
+    pub(crate) inner: PrecondInner,
 }
 
 #[pymethods]
@@ -2881,5 +2882,6 @@ fn _libresparse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(minres, m)?)?;
     m.add_function(wrap_pyfunction!(lobpcg, m)?)?;
     m.add_function(wrap_pyfunction!(rsvd, m)?)?;
+    tier17::register(m)?;
     Ok(())
 }

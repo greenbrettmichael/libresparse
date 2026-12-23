@@ -215,7 +215,7 @@ impl<R: Runtime, T> DeviceVec<R, T> {
 
     /// Construct a CubeCL [`ArrayArg`] referencing this vector's device buffer.
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
+    pub fn as_array_arg(&self) -> ArrayArg<R> {
         // SAFETY: `self.handle` was allocated with at least `self.len.max(1)` elements of `T`.
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.len.max(1)) }
     }
@@ -863,6 +863,42 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
             self.values = dst.handle;
         }
         Ok(())
+    }
+
+    /// Allocate a fresh device copy of this CSR matrix without host synchronization.
+    ///
+    /// Shares the immutable sparsity pattern (`row_ptr`, `col_ind`, `pattern_id`) and performs a
+    /// device-to-device copy of `values`.
+    pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
+        let values = if self.nnz > 0 {
+            let dst = client.empty(self.nnz * core::mem::size_of::<F>());
+            let (cc, cd) = launch_config_1d(self.nnz);
+            unsafe {
+                copy_kernel::launch_unchecked::<F, R>(
+                    client,
+                    cc,
+                    cd,
+                    1,
+                    self.values_arg(),
+                    ArrayArg::from_raw_parts(dst.clone(), self.nnz),
+                    self.nnz as u32,
+                );
+            }
+            dst
+        } else {
+            self.values.clone()
+        };
+        Self {
+            nrows: self.nrows,
+            ncols: self.ncols,
+            nnz: self.nnz,
+            pattern_id: self.pattern_id,
+            is_sorted: self.is_sorted,
+            row_ptr: self.row_ptr.clone(),
+            col_ind: self.col_ind.clone(),
+            values,
+            _marker: PhantomData,
+        }
     }
 }
 

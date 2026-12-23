@@ -1878,10 +1878,76 @@ Head-to-head comparison of `libresparse` Tier 16 ([`benches/tier16.rs`](tier16.r
 
 ---
 
+# Tier 17 — GPU Optimization & Nonlinear Solvers (`tier17`)
+
+Head-to-head comparison of `libresparse` Tier 17 ([`benches/tier17.rs`](tier17.rs)) against native NVIDIA **CUDA 12.8 (`cuBLAS` + `cuSPARSE` + `cuSOLVER` + `cuDSS 0.7.0` + NVRTC CUDA kernels)** ([`benches/tier17_cuda_baseline.cpp`](tier17_cuda_baseline.cpp)) on the **RTX 4090 Laptop GPU (16 GB VRAM)** across CUDA (`f64`/`f32`), Vulkan SPIR-V (`f64`/`f32`), and WebGPU/WGSL (`f32`). All timings are median steady-state GPU latency after JIT warmup.
+
+## Tier 17 Double Precision (`f64`)
+
+### Pillar 1 — GPU Nonlinear Least-Squares (`LevenbergMarquardtSolver`, `DoglegSolver`, IRLS Robust Loss, `f64`)
+
+| Workload | Native CUDA 12.8 (`cuBLAS`/`cuSPARSE`/`cuSOLVER`/`cuDSS`) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native / Notes |
+| --- | ---: | ---: | ---: | --- |
+| **P1a Sparse 2D Grid** (`64×64`, `n=4,096`, `m=12,160`) `LM (SparseCholesky)` | 4.00 ms *(4 it, pre-analyzed)* | **15.02 ms** *(4 it, incl. cold AMD+symbolic)* | **20.18 ms** *(4 it)* | ~2.25 ms/iter numeric after cold symbolic |
+| **P1a Sparse 2D Grid** `Dogleg (SparseCholesky)` | — | **13.38 ms** *(3 it, cost `3.5e-26`)* | **19.44 ms** *(3 it)* | Quadratic convergence in 3 steps |
+| **P1a Sparse 2D Grid +10% outliers** `LM + Huber(0.5)` | — | **33.03 ms** *(12 it, cost `8.80e2`)* | **49.63 ms** *(12 it)* | Exact outlier rejection |
+| **P1b Dense Regression** (`m=4,096`, `n=256`, `Cauchy(0.5)`) `LM (DenseCholesky)` | 10.01 ms *(5 it)* | **10.77 ms** *(5 it)* | **18.34 ms** *(5 it)* | **0.93×** parity with `cuBLAS+cuSOLVER` |
+| **P1c GPU IRLS Cauchy** (`m=1,048,576`, `bs=4`) | 0.060 ms *(313.3 GB/s)* | **0.105 ms** *(180.5 GB/s)* | **0.206 ms** *(91.7 GB/s)* | Fused SMEM tree reduction + SPIR-V-safe 53-bit `ln` |
+
+### Pillar 2 — 2D Bratu Nonlinear PDE (`64×64`, `n=4,096`, $\lambda = 3.0$, `f64`)
+
+| Solver / Preconditioner | Native CUDA 12.8 | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA Speedup vs Native |
+| --- | ---: | ---: | ---: | ---: |
+| **P2a `JfnkSolver` (GMRES(30) unpreconditioned)** | 284.11 ms *(4 nit, 828 lit)* | **77.45 ms** *(4 nit, 640 lit)* | **282.71 ms** *(4 nit, 640 lit)* | **3.67× faster** than native CUDA |
+| **P2a `JfnkSolver` (GMRES(30) + `ParIlu0`)** | — | **22.92 ms** *(3 nit, 76 lit)* | **64.49 ms** *(3 nit, 76 lit)* | **12.4× faster** than unprec native |
+| **P2a `JfnkSolver` (GMRES(30) + `AMG`)** | — | **5.14 ms** *(3 nit, 16 lit)* | **15.15 ms** *(3 nit, 16 lit)* | **55.3× faster** than unprec native (**18.8×** SPIR-V) |
+| **P2b `AndersonAccelerator` `AA(10)`** (`400` Jacobi fixed-point steps) | — | **152.52 ms** *(0.38 ms/iter, res `1.35e-5`)* | **460.18 ms** *(1.15 ms/iter)* | GPU incremental thin QR + Givens delete |
+
+### Pillar 3 — GPU ADMM QP Solver (`AdmmQpSolver`, 2D Poisson Optimal-Control Box QP, `f64`)
+
+| Problem / Phase | Native CUDA 12.8 (`cuDSS 0.7.0` ADMM) | `libresparse` CUDA | `libresparse` WGPU-SPIRV | CUDA vs Native `cuDSS` |
+| --- | ---: | ---: | ---: | ---: |
+| **P3a `64×64`** (`n=4,096`) Setup (`Ruiz` + `KKT` + `LDL^T`) | 29.8 ms | **14.8 ms** | **20.3 ms** | **2.01× faster** (**1.47×** SPIR-V) |
+| **P3a `64×64`** Cold Solve (`tol = 1e-4`) | 26.89 ms *(125 it)* | **15.80 ms** *(50 it, `pr=7.6e-7`)* | **39.65 ms** *(50 it)* | **1.70× faster** |
+| **P3a `64×64`** Warm-Start (`update_q`, +3% RHS shift) | 21.51 ms *(100 it)* | **7.84 ms** *(25 it, `pr=5.8e-6`)* | **11.79 ms** *(25 it)* | **2.74× faster** (**1.82×** SPIR-V) |
+| **P3a `64×64`** Cold + Active-Set Polish | — | **30.82 ms** *(`pr=0.00, dr=1.78e-15`)* | **41.07 ms** *(`pr=0.00, dr=1.78e-15`)* | Exact machine precision |
+| **P3b `128×128`** (`n=16,384`) Setup | 104.0 ms | **56.5 ms** | **55.1 ms** | **1.84× faster** (**1.89×** SPIR-V!) |
+| **P3b `128×128`** Cold Solve (`tol = 1e-4`) | 42.56 ms *(100 it)* | **38.76 ms** *(75 it, `pr=6.9e-7`)* | **47.31 ms** *(75 it)* | **1.10× faster** |
+| **P3b `128×128`** Warm-Start (`update_q`) | 42.75 ms *(100 it)* | **25.69 ms** *(50 it, `pr=3.1e-6`)* | **30.01 ms** *(50 it)* | **1.66× faster** (**1.42×** SPIR-V) |
+
+## Tier 17 Single Precision (`f32`)
+
+| Workload | Native CUDA 12.8 | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU (WGSL) | CUDA vs Native |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **P1a Sparse Grid** `LM (SparseCholesky)` | 2.33 ms *(3 it, pre-analyzed)* | **10.05 ms** *(3 it, cold sym)* | **13.66 ms** *(3 it)* | **13.91 ms** *(3 it)* | ~1.44 ms/iter numeric |
+| **P1a Sparse Grid** `Dogleg (SparseCholesky)` | — | **10.59 ms** *(3 it)* | **16.02 ms** *(3 it)* | **15.61 ms** *(3 it)* | Zero-reanalysis `SparseChol` |
+| **P1a Sparse Grid +10% outliers** `LM + Huber` | — | **14.36 ms** *(6 it)* | **20.54 ms** *(6 it)* | **28.00 ms** *(6 it)* | Identical cost `8.80e2` |
+| **P1b Dense Reg** (`4096×256`, `Cauchy`) `LM` | 4.72 ms *(3 it / 18 lsolves)* | **4.77 ms** *(4 it / 4 lsolves)* | **6.89 ms** *(4 it)* | **6.72 ms** *(4 it)* | **0.99×** parity |
+| **P1c IRLS Cauchy** (`m=1M`, `bs=4`) | 0.019 ms *(486.2 GB/s)* | **0.029 ms** *(321.6 GB/s)* | **0.083 ms** *(114.3 GB/s)* | **0.090 ms** *(104.6 GB/s)* | Fused SMEM + native `f32 ln` |
+| **P2a Bratu `64×64`** `JFNK (GMRES unprec)` | 127.79 ms *(3 nit, 429 lit)* | **38.11 ms** *(3 nit, 368 lit)* | **151.05 ms** *(3 nit, 368 lit)* | **145.83 ms** *(3 nit, 368 lit)* | **3.35× faster** |
+| **P2a Bratu `64×64`** `JFNK (GMRES + ParILU0)` | — | **11.57 ms** *(3 nit, 38 lit)* | **27.33 ms** *(3 nit, 38 lit)* | **27.03 ms** *(3 nit, 38 lit)* | **11.0× faster** vs unprec native |
+| **P2a Bratu `64×64`** `JFNK (GMRES + AMG)` | — | **4.10 ms** *(3 nit, 13 lit)* | **12.37 ms** *(3 nit, 13 lit)* | **13.15 ms** *(3 nit, 13 lit)* | **31.2× faster** vs unprec native (**9.7×** WGSL!) |
+| **P2b Bratu `64×64`** `Anderson AA(10)` (`400` it) | — | **125.35 ms** *(0.31 ms/it)* | **379.32 ms** *(0.95 ms/it)* | **415.69 ms** *(1.04 ms/it)* | Exact parity across backends |
+| **P3a QP `64×64`** ADMM Setup / Cold (`tol=1e-3`) | 30.8 / 8.55 ms *(50 it)* | **14.1 / 6.39 ms** *(25 it)* | **16.4 / 10.01 ms** *(25 it)* | **14.8 / 10.09 ms** *(25 it)* | **2.18×** setup / **1.34×** solve |
+| **P3a QP `64×64`** ADMM Warm-Start | 8.56 ms *(50 it)* | **6.35 ms** *(25 it)* | **9.88 ms** *(25 it)* | **10.20 ms** *(25 it)* | **1.35× faster** |
+| **P3b QP `128×128`** ADMM Setup / Cold | 106.5 / 14.56 ms *(50 it)* | **54.3 / 11.97 ms** *(25 it)* | **53.2 / 15.28 ms** *(25 it)* | **53.7 / 15.94 ms** *(25 it)* | **1.96×** setup / **1.22×** solve |
+| **P3b QP `128×128`** ADMM Warm-Start | 14.56 ms *(50 it)* | **12.00 ms** *(25 it)* | **14.99 ms** *(25 it)* | **15.72 ms** *(25 it)* | **1.21× faster** |
+
+#### Key Tier 17 Takeaways
+1. **GPU Nonlinear Least-Squares (`LevenbergMarquardtSolver` & `DoglegSolver`, [`src/nlls.rs`](../src/nlls.rs))**:
+   - Achieves full parity with native `cuBLAS + cuSOLVER` on dense Cauchy regression (`4.77 ms` vs `4.72 ms` `f32`, `10.77 ms` vs `10.01 ms` `f64`), supports zero-reanalysis sparse normal-equation damping via `SparseCholesky::factorize_shifted_diag` with zero per-iteration host round-trips, and delivers **321.6 GB/s (`f32`) / 180.5 GB/s (`f64`)** fused shared-memory IRLS robust-loss evaluation across all 6 loss kernels (`Trivial`, `Huber`, `Cauchy`, `SoftL1`, `Arctan`, `Tukey`) using native `ln`/`atan` on `f32` and SPIR-V-safe 53-bit polynomials on `f64`.
+2. **Jacobian-Free Newton–Krylov (`JfnkSolver`) & GPU Anderson Acceleration ([`src/nonlinear.rs`](../src/nonlinear.rs))**:
+   - Outperforms native CUDA unpreconditioned JFNK by **3.35× (`f32`) – 3.67× (`f64`)** thanks to BLAS-2 CGS2 GMRES workspace reuse and true-residual stagnation detection for inexact `f32` FD operators; plugging in `ParIlu0Preconditioner` or `AmgPreconditioner` accelerates 2D Bratu (`64×64`) to **`4.10 ms` (`f32`, 31.2× faster) / `5.14 ms` (`f64`, 55.3× faster)** — and **`13.15 ms` even on WebGPU/WGSL**!
+3. **GPU ADMM QP (`AdmmQpSolver`, [`src/admm_qp.rs`](../src/admm_qp.rs)) Beats Native `cuDSS 0.7.0` End-to-End**:
+   - Surpasses native CUDA 12.8 `cuDSS 0.7.0` ADMM across **setup (1.84×–2.18× faster)**, **cold solve (1.10×–1.70× faster)**, and **warm-start (1.21×–2.74× faster)** on both `64×64` and `128×128` box-constrained QPs — with Vulkan SPIR-V also beating native CUDA `cuDSS 0.7.0` on `128×128` setup (**1.89×**) and warm-start (**1.42×**), zero per-iteration host syncs, and active-set polishing to exact machine precision (`pr = 0.00`, `dr = 1.78e-15`).
+4. **Full Multi-Backend, C99/C++11 ABI & Python `PyO3` Coverage**: 15/15 Rust integration tests passing across CUDA, WGPU-SPIRV, and WGPU/WGSL; strict C99/C++17 `ctest` (`-Wall -Wextra -Werror -pedantic`) and 12/12 Python `pytest` suites passing.
+
+---
+
 ## Reproducing
 
 ```bash
-# libresparse Tier 1–16 & Scaled-Up benchmarks
+# libresparse Tier 1–17 & Scaled-Up benchmarks
 cargo bench --bench tier1 --features cuda
 cargo bench --bench tier1 --features wgpu-spirv
 cargo bench --bench tier1 --features wgpu
@@ -2064,6 +2130,14 @@ g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/lo
   benches/tier16_cuda_baseline.cpp -lcudart -lcusparse -lcudss \
   -o target/tier16_cuda_baseline
 LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier16_cuda_baseline
+
+# Native NVIDIA CUDA 12.8 (cuBLAS + cuSPARSE + cuSOLVER + cuDSS 0.7.0 + NVRTC) Tier 17 baseline
+g++ -O3 -std=c++17 -I"$CUDA_PATH/include" -I/usr/local/include \
+  -L"$CUDA_PATH/lib64" -L/usr/local/lib \
+  -Wl,-rpath,"$CUDA_PATH/lib64:/usr/local/lib" \
+  benches/tier17_cuda_baseline.cpp -lcuda -lnvrtc -lcudart -lcublas -lcusparse -lcusolver -lcudss \
+  -o target/tier17_cuda_baseline
+LD_LIBRARY_PATH="$CUDA_PATH/lib64:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/tier17_cuda_baseline
 
 # Native NVIDIA CUDA 12.8 + cuDSS 0.7.0 Scaled-Up baseline (Tiers 1–6)
 g++ -O3 -std=c++17 -Wno-deprecated-declarations -I"$CUDA_PATH/include" -I/usr/local/include \

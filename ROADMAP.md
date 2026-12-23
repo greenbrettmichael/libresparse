@@ -376,18 +376,20 @@ Completes `cuSPARSE`'s high-throughput GPU-native matrix formats (`SELL-C-σ` & 
 
 ---
 
-## Tier 17 — GPU Optimization & Nonlinear Solvers [Planned]
+## Tier 17 — GPU Optimization & Nonlinear Solvers [Implemented]
 
 Provides turnkey, GPU-resident nonlinear optimization and quadratic programming solvers built directly on top of `libresparse`'s sparse direct, Schur complement, Krylov, and equilibration infrastructure:
 
-- **GPU Nonlinear Least-Squares (`Levenberg–Marquardt` & `Trust-Region Dogleg`)**
-  - High-level `LevenbergMarquardtSolver` and `DoglegSolver` supporting pluggable linear subproblem backends: `DenseCholesky` / `DenseQr`, `SparseCholesky` / `SparseQr` (using Tier 15 zero-reanalysis `factorize_shifted`), `BlockSchurEliminator` (`DENSE_SCHUR` / `SPARSE_SCHUR` / `ITERATIVE_SCHUR`), and matrix-free `LSQR` / `LSMR`.
-  - Built-in GPU IRLS **robust loss kernels** (`Trivial`, `Huber`, `Cauchy`, `SoftL1`, `Arctan`, `Tukey`), Jacobi column scaling, adaptive trust-region radius updates, and zero-sync acceptance evaluation.
-- **Jacobian-Free Newton–Krylov (`JFNK`) & Anderson Acceleration**
-  - `JfnkSolver`: Newton–Krylov nonlinear root-finder $F(x) = 0$ with directional finite-difference Jacobian-vector products, Eisenstat–Walker adaptive forcing tolerances, Armijo/cubic backtracking line search, and pluggable right preconditioners (`AmgPreconditioner`, `ParIlu0`, `Ilut`, `RAS`, lagging `SparseLu`).
-  - `AndersonAccelerator`: GPU-resident Anderson mixing `AA(m)` with periodic QR/Cholesky history updates (`cholupdate` / `qrupdate`) and safeguarding for fixed-point PDE, SCF/DFT, and proximal splitting loops.
-- **GPU ADMM / Primal-Dual Quadratic Programming Solver (OSQP-Style)**
-  - `AdmmQpSolver` solving convex QPs $\min \frac{1}{2} x^T P x + q^T x$ s.t. $l \le A x \le u$ using GPU Ruiz equilibration, a single KKT `SparseLdlt` factorization (with Tier 15 `factorize_shifted` on adaptive $\rho$ updates), over-relaxed ADMM iterations with zero per-iteration host sync, infeasibility detection, warm-starting, and optional active-set solution polishing.
+- **GPU Nonlinear Least-Squares (`Levenberg–Marquardt` & `Trust-Region Dogleg`, `src/nlls.rs`)**
+  - High-level `LevenbergMarquardtSolver` and `DoglegSolver` supporting pluggable linear subproblem backends: `DenseCholesky` / `DenseQr`, `SparseCholesky` / `SparseQr` (using cached `CsrTransposePlan` + `CsrSpgemmPlan` + Tier 15 zero-reanalysis `SparseCholesky::factorize_shifted_diag` with zero per-iteration host round-trips), `BlockSchurEliminator` (`DenseSchur` / `SparseSchur` / `IterativeSchur` via `solve_block_schur`), and matrix-free `Lsqr` / `Lsmr`.
+  - Built-in fused shared-memory GPU IRLS **robust loss kernels** (`eval_robust_loss_and_weights`: `Trivial`, `Huber`, `Cauchy`, `SoftL1`, `Arctan`, `Tukey` — native hardware `ln`/`atan` on `f32`, SPIR-V-safe 53-bit polynomials on `f64`, achieving **321.6 GB/s** `f32` / **180.5 GB/s** `f64`), GPU Jacobi column scaling, Nielsen smooth damping / Powell trust-region Dogleg updates, and exact parity with native `cuBLAS + cuSOLVER`.
+- **Jacobian-Free Newton–Krylov (`JFNK`) & Anderson Acceleration (`src/nonlinear.rs`)**
+  - `JfnkSolver`: Newton–Krylov nonlinear root-finder $F(x) = 0$ with forward/central Pernice–Walker finite-difference JVPs (plus optional analytic `eval_jvp` override), Eisenstat–Walker `Choice1`/`Choice2`/`Fixed` forcing terms, safeguarded Armijo quadratic–cubic backtracking line search, reusable Krylov workspaces (`Gmres`/`Fgmres`/`BiCgStab`) with inexact-operator stagnation detection, and pluggable right preconditioners (`AmgPreconditioner`, `ParIlu0Preconditioner`, `Ilut`, `AdditiveSchwarz`, lagging `SparseLu`). Runs **3.35×–3.67× faster** unpreconditioned and up to **55.3× faster** with AMG (`5.14 ms` `f64`, `4.10 ms` `f32`) vs native CUDA unpreconditioned JFNK on 2D Bratu (`64×64`).
+  - `AndersonAccelerator`: GPU-resident Anderson mixing `AA(m)` with incremental GPU thin QR ($\Delta F = Q R$) updated via BLAS-2 CGS2 orthogonalization and Givens column deletion, regularized small $m \times m$ `f64` least-squares solves, condition-number column dropping, damping $\beta$, step safeguarding, and periodic restart.
+- **GPU ADMM / Primal-Dual Quadratic Programming Solver (`src/admm_qp.rs`)**
+  - `AdmmQpSolver` solving convex QPs $\min \frac{1}{2} x^T P x + q^T x$ s.t. $l \le A x \le u$ using GPU Ruiz equilibration, a single KKT `SparseLdlt` factorization (with zero-reanalysis `factorize_shifted_diag` on adaptive $\rho$ updates), over-relaxed ADMM iterations with zero per-iteration host syncs, primal/dual infeasibility detection, `update_q` / `update_bounds` / `warm_start`, and optional active-set solution polishing to machine precision (`pr = 0`, `dr = 1.78e-15`). Beats native CUDA 12.8 `cuDSS 0.7.0` ADMM across **setup (1.84×–2.18×)**, **cold solve (1.10×–1.70×)**, and **warm-start (1.21×–2.74×)** on `64×64` and `128×128` optimal-control QPs (with Vulkan SPIR-V also outperforming native CUDA `cuDSS` on `128×128` setup and warm-start).
+- **Multi-Backend Tests, C99/C++11 ABI & Python `PyO3` Bindings (`tests/tier17.rs`, `capi/src/tier17.rs`, `python/src/tier17.rs`)**
+  - 15/15 multi-backend Rust integration tests passing across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU/WGSL (`f32`); full C99/C++17 ABI (`-Wall -Wextra -Werror -pedantic` `ctest`) and 12/12 Python `pytest` suites passing.
 
 ---
 
@@ -444,10 +446,11 @@ Items intentionally scoped beyond `v1.0.0` so single-node packaging stays focuse
 | Complex CSR/Dense BLAS L1–L3, `SpMV`, `SpMM`, `SpSV`, `SpGEMM`, `GeAM`, `64I`, `BSR`, `IC(0)`/`ILU(0)` | `cuSPARSE` / `cuBLAS` | **Implemented** (Tiers 12, 15) |
 | `SpSM` (multi-RHS `SpTRSV`), `SDDMM`, `SpVec` L1, `CSC`, Sparse↔Dense, Prune | `cuSPARSE` 12.x | **Implemented** (Tier 15) |
 | Batched Tridiagonal (`gtsv2`) & Pentadiagonal (`gpsv`) | `cuSPARSE` 12.x | **Implemented** (Tier 15) |
-| `Blocked-ELL` / `SELL-C-σ` Formats | `cuSPARSE` 12.x | **Planned (Tier 16)** |
+| `Blocked-ELL` / `SELL-C-σ` Formats | `cuSPARSE` 12.x | **Implemented** (Tier 16) |
 | Sparse Direct Cholesky, Indefinite $LDL^T$ (Real/Hermitian/Complex-Sym), Unsymmetric LU, Multifrontal QR (`i32` & `i64`) | `cuDSS` 0.7.x (`+ QR`) | **Implemented** (Tiers 3, 5, 6, 10, 12, 13, 15) |
 | Fill-Reducing Orderings (`AMD`, `NestedDissection`, `COLAMD`, `RCM`) & `MC64`/Ruiz Equilibration | `cuDSS` 0.7.x | **Implemented** (Tiers 3, 5, 6, 10) |
 | Batched Sparse Direct (`CUDSS_BATCH`), General `SchurMode`, Built-In IR, Diagnostics/`logdet`/Takahashi $\operatorname{diag}(A^{-1})$, Shifted Refactorization, Hybrid Memory | `cuDSS` 0.7.x | **Implemented** (Tier 15) |
+| GPU Nonlinear Least-Squares (`LM`/`Dogleg`), `JFNK` + `Anderson`, & GPU ADMM QP | `Ceres` / `PETSc` / `OSQP` | **Implemented** (Tier 17) |
 | Multi-GPU Distributed (`cuDSS MG` / `cuSPARSE Mg`) | `cuDSS MG` | **Post-v1.0 Horizon** |
 
 

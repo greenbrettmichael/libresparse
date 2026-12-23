@@ -1083,21 +1083,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
         let mut total_iters = 0usize;
         let mut last_resid;
         let mut initial_r_norm: Option<f64> = None;
+        let mut cached_beta: Option<f64> = None;
+        let mut prev_verified_r: Option<f64> = None;
 
         loop {
-            // Compute true residual r = b - A * x.
-            op.apply(client, x, &mut self.w)?;
-            self.r.copy_from(client, b)?;
-            axpy(client, F::new(-1.0), &self.w, &mut self.r)?;
+            let beta = if let Some(b_cached) = cached_beta.take() {
+                b_cached
+            } else {
+                // Compute true residual r = b - A * x.
+                op.apply(client, x, &mut self.w)?;
+                self.r.copy_from(client, b)?;
+                axpy(client, F::new(-1.0), &self.w, &mut self.r)?;
 
-            let beta = dot_f64_scratch(
-                client,
-                &self.r,
-                &self.r,
-                &mut self.scalar_tmp,
-                &mut self.scratch,
-            )?
-            .sqrt();
+                dot_f64_scratch(
+                    client,
+                    &self.r,
+                    &self.r,
+                    &mut self.scalar_tmp,
+                    &mut self.scratch,
+                )?
+                .sqrt()
+            };
             let init_r = *initial_r_norm.get_or_insert(beta);
             last_resid = beta;
             if beta <= tol {
@@ -1309,6 +1315,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
                     &mut self.scratch,
                 )?
                 .sqrt();
+                last_resid = true_r;
                 if true_r <= tol {
                     let rel = if b_norm > 0.0 { true_r / b_norm } else { true_r };
                     return Ok(SolveReport {
@@ -1319,6 +1326,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
                         relative_residual: rel,
                     });
                 }
+                // Detect true-residual stagnation at the operator's floating-point / FD noise floor:
+                // if Arnoldi converged below `tol` twice without the verified residual improving by
+                // at least 5%, stop restarting instead of burning max_iters wasted cycles.
+                if let Some(prev_r) = prev_verified_r
+                    && true_r >= 0.95 * prev_r
+                {
+                    break;
+                }
+                prev_verified_r = Some(true_r);
+                cached_beta = Some(true_r);
             }
         }
 

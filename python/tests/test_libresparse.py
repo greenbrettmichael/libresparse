@@ -364,3 +364,122 @@ def test_lobpcg_and_rsvd(ctx):
     assert vt.shape == (6, 48)
     _, s_ref, _ = np.linalg.svd(m_sp.toarray(), full_matrices=False)
     np.testing.assert_allclose(s.to_numpy()[:4], s_ref[:4], rtol=2e-2)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_tier17_nlls(ctx, dtype):
+    if dtype is np.float64 and not ctx.supports_f64:
+        pytest.skip("backend does not support float64")
+    tol = 1e-7 if dtype is np.float64 else 1e-3
+
+    # 1. Robust loss kernel (Cauchy, block_size=2)
+    r_np = np.array([0.5, 0.0, 3.0, 0.0], dtype=dtype)
+    r_gpu = ls.DeviceVec.from_numpy(ctx, r_np)
+    cost, w_gpu = ls.eval_robust_loss_and_weights(r_gpu, block_size=2, loss="cauchy", delta=1.0)
+    np.testing.assert_allclose(cost, 0.5 * (np.log(1.25) + np.log(10.0)), rtol=1e-5)
+    np.testing.assert_allclose(
+        w_gpu.to_numpy(),
+        np.array([1.0 / np.sqrt(1.25), 1.0 / np.sqrt(1.25), 1.0 / np.sqrt(10.0), 1.0 / np.sqrt(10.0)], dtype=dtype),
+        rtol=1e-5,
+    )
+
+    # 2. Rosenbrock with LM (dense) & Dogleg (sparse CSR)
+    x0 = ls.DeviceVec.from_numpy(ctx, np.array([-1.2, 1.0], dtype=dtype))
+
+    def res_fn(x_dev):
+        x = x_dev.to_numpy()
+        return np.array([1.0 - x[0], 10.0 * (x[1] - x[0] * x[0])], dtype=dtype)
+
+    def jac_dense_fn(x_dev):
+        x = x_dev.to_numpy()
+        return np.array([[-1.0, 0.0], [-20.0 * x[0], 10.0]], dtype=dtype)
+
+    def jac_csr_fn(x_dev):
+        x = x_dev.to_numpy()
+        j_sp = sp.csr_matrix(np.array([[-1.0, 0.0], [-20.0 * x[0], 10.0]], dtype=dtype))
+        return ls.CsrMatrix.from_scipy(ctx, j_sp)
+
+    gtol = 1e-11 if dtype is np.float64 else 1e-5
+    x_lm, rep_lm = ls.nlls_lm_solve(x0, res_fn, jac_dense_fn, grad_tol=gtol, step_tol=gtol, cost_tol=gtol)
+    assert rep_lm.converged
+    np.testing.assert_allclose(x_lm.to_numpy(), [1.0, 1.0], atol=tol)
+
+    x_dl, rep_dl = ls.nlls_dogleg_solve(x0, res_fn, jac_csr_fn, grad_tol=gtol, step_tol=gtol, cost_tol=gtol)
+    assert rep_dl.converged
+    np.testing.assert_allclose(x_dl.to_numpy(), [1.0, 1.0], atol=tol)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_tier17_jfnk_and_anderson(ctx, dtype):
+    if dtype is np.float64 and not ctx.supports_f64:
+        pytest.skip("backend does not support float64")
+    tol = 1e-7 if dtype is np.float64 else 1e-3
+
+    # 1. JFNK nonlinear root-finding: F(x0, x1) = [x0^2 + x1 - 3, x0 + x1^2 - 5] => (1, 2)
+    x0 = ls.DeviceVec.from_numpy(ctx, np.array([0.5, 1.5], dtype=dtype))
+
+    def f_sys(x_dev):
+        x = x_dev.to_numpy()
+        return np.array([x[0] * x[0] + x[1] - 3.0, x[0] + x[1] * x[1] - 5.0], dtype=dtype)
+
+    def jvp_sys(x_dev, v_dev):
+        x = x_dev.to_numpy()
+        v = v_dev.to_numpy()
+        return np.array([2.0 * x[0] * v[0] + v[1], v[0] + 2.0 * x[1] * v[1]], dtype=dtype)
+
+    atol = 1e-10 if dtype is np.float64 else 1e-5
+    x_fd, rep_fd = ls.jfnk_solve(x0, f_sys, atol=atol, rtol=atol)
+    assert rep_fd.converged
+    np.testing.assert_allclose(x_fd.to_numpy(), [1.0, 2.0], atol=tol)
+
+    x_an, rep_an = ls.jfnk_solve(x0, f_sys, eval_jvp=jvp_sys, atol=atol, rtol=atol)
+    assert rep_an.converged
+    np.testing.assert_allclose(x_an.to_numpy(), [1.0, 2.0], atol=tol)
+
+    # 2. GPU Anderson Acceleration: g(x) = [0.6*x0 + 0.1*x1 + 0.5, 0.1*x0 + 0.7*x1 + 0.4]
+    def g_map(x_dev):
+        x = x_dev.to_numpy()
+        return np.array([0.6 * x[0] + 0.1 * x[1] + 0.5, 0.1 * x[0] + 0.7 * x[1] + 0.4], dtype=dtype)
+
+    dt_str = "float64" if dtype is np.float64 else "float32"
+    aa = ls.AndersonAccelerator(ctx, 2, dtype=dt_str, history=5, atol=atol, rtol=atol)
+    x0_aa = ls.DeviceVec.from_numpy(ctx, np.zeros(2, dtype=dtype))
+    x_aa, rep_aa = aa.solve(x0_aa, g_map)
+    assert rep_aa.converged
+    np.testing.assert_allclose(x_aa.to_numpy(), [19.0 / 11.0, 21.0 / 11.0], atol=tol)
+    aa.reset()
+    assert aa.depth == 0
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_tier17_admm_qp(ctx, dtype):
+    if dtype is np.float64 and not ctx.supports_f64:
+        pytest.skip("backend does not support float64")
+    tol = 1e-6 if dtype is np.float64 else 1e-3
+
+    p_sp = sp.csr_matrix(np.array([[4.0, 1.0], [1.0, 2.0]], dtype=dtype))
+    a_sp = sp.csr_matrix(np.array([[1.0, 1.0], [1.0, 0.0], [0.0, 1.0]], dtype=dtype))
+    p_gpu = ls.CsrMatrix.from_scipy(ctx, p_sp)
+    a_gpu = ls.CsrMatrix.from_scipy(ctx, a_sp)
+    q_gpu = ls.DeviceVec.from_numpy(ctx, np.array([1.0, 1.0], dtype=dtype))
+    l_gpu = ls.DeviceVec.from_numpy(ctx, np.array([1.0, 0.0, 0.0], dtype=dtype))
+    u_gpu = ls.DeviceVec.from_numpy(ctx, np.array([1.0, 0.7, 0.7], dtype=dtype))
+
+    eps = 1e-7 if dtype is np.float64 else 1e-4
+    qp = ls.AdmmQpSolver.setup(p_gpu, q_gpu, a_gpu, l_gpu, u_gpu, eps_abs=eps, eps_rel=eps, polish=True)
+    assert qp.num_vars == 2
+    assert qp.num_constraints == 3
+
+    x, z, y, rep = qp.solve()
+    assert rep.status == "solved"
+    np.testing.assert_allclose(x.to_numpy(), [0.3, 0.7], atol=tol)
+    np.testing.assert_allclose(z.to_numpy(), [1.0, 0.3, 0.7], atol=tol)
+
+    # Zero-refactorization update_q + warm_start
+    q2_gpu = ls.DeviceVec.from_numpy(ctx, np.array([1.05, 0.95], dtype=dtype))
+    qp.update_q(q2_gpu)
+    qp.warm_start(x, y)
+    x2, _, _, rep2 = qp.solve()
+    assert rep2.status == "solved"
+    assert len(x2) == 2
+

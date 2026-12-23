@@ -3,30 +3,33 @@
 use core::ffi::{c_int, c_void};
 
 use libresparse_core::{
-    AdditiveSchwarzPreconditioner, AinvConfig, AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod,
-    AmgPreconditioner, AmgSmootherKind, ArnoldiConfig, Backend, BatchedDenseMatrix,
-    BatchedLuPivots, BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu,
-    BlockJacobiPreconditioner, BlockedEllMatrix, BsrMatrix, CareMethod, CoarseSpaceKind, Complex,
-    ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix, ComplexCsrMatrix64, ComplexDenseMatrix,
-    ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
-    ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexPreconditioner,
-    ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry,
-    ComputeClient, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair,
-    CsrTriangularAnalysis64, DenseLdlt, DenseLu, DenseMatrix, DeviceVec, Diag, EigJob, EigenTarget,
-    EksmConfig, EquilibrationConfig, EquilibrationMethod, ExpmvConfig, FcgConfig, GeevJob,
-    GenEigType, GmresConfig, GpuBufferDesc, GpuContext, GpuMemoryKind, HybridMemoryConfig,
-    HybridSparseCholesky, HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner,
-    IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner,
-    IlutConfig, IlutPreconditioner, Inertia, IrConfig, IrReport, IterativeConfig,
-    JacobiPreconditioner, LanczosConfig, LdltConfig, LibreSparseError, LobpcgConfig,
-    LocalSolverKind, LogDetResult, LogmConfig, LowRankAdiConfig, MemoryEstimate,
-    NonSymEigenTarget, Ordering, ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode,
-    ParIluConfig, PolarConfig, Preconditioner, RefinementConfig, RefinementReport,
-    Result as CoreResult, RiccatiConfig, RsvdConfig, Scalar, SchurFactorKind, SchurJob,
-    SchwarzConfig, SchwarzVariant, SellCsConfig, SellCsMatrix, Side, SolveReport, SpaiConfig,
-    SpaiPattern, SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64,
-    SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SparseSchurSolver, SparseVec,
-    SqrtmConfig, SvdJob, Transpose, UpdateSign, Uplo,
+    AdditiveSchwarzPreconditioner, AdmmQpConfig, AdmmQpReport, AdmmQpSolver, AinvConfig,
+    AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod, AmgPreconditioner, AmgSmootherKind,
+    AndersonAccelerator, AndersonConfig, AndersonReport, ArnoldiConfig, Backend,
+    BatchedDenseMatrix, BatchedLuPivots, BatchedSparseCholesky, BatchedSparseLdlt,
+    BatchedSparseLu, BlockJacobiPreconditioner, BlockedEllMatrix, BsrMatrix, CareMethod,
+    CoarseSpaceKind, Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix,
+    ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner,
+    ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
+    ComplexOp, ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu,
+    ComplexSparseQr, ComplexSymmetry, ComputeClient, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64,
+    CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt, DenseLu, DenseMatrix, DeviceVec, Diag,
+    DoglegConfig, EigJob, EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod,
+    ExpmvConfig, FcgConfig, FiniteDiffScheme, ForcingStrategy, GeevJob, GenEigType, GmresConfig,
+    GpuBufferDesc, GpuContext, GpuMemoryKind, HybridMemoryConfig, HybridSparseCholesky,
+    HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner, IdentityPreconditioner,
+    IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner, IlutConfig,
+    IlutPreconditioner, Inertia, IrConfig, IrReport, IterativeConfig, JacobiPreconditioner,
+    JfnkConfig, JfnkKrylovMethod, JfnkReport, LanczosConfig, LdltConfig, LibreSparseError,
+    LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult, LogmConfig, LowRankAdiConfig,
+    MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination, NonSymEigenTarget, Ordering,
+    ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig,
+    Preconditioner, QpStatus, RefinementConfig, RefinementReport, Result as CoreResult,
+    RiccatiConfig, RobustLoss, RsvdConfig, Scalar, SchurFactorKind, SchurJob, SchwarzConfig,
+    SchwarzVariant, SellCsConfig, SellCsMatrix, Side, SolveReport, SpaiConfig, SpaiPattern,
+    SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64, SparseLu,
+    SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SparseSchurSolver, SparseVec, SqrtmConfig,
+    SvdJob, Transpose, UpdateSign, Uplo,
 };
 
 #[cfg(feature = "cuda")]
@@ -1630,6 +1633,617 @@ pub extern "C" fn ls_schwarz_config_default() -> LsSchwarzConfig {
     }
 }
 
+// ============================================================================
+// Tier 17: GPU Nonlinear Least-Squares, JFNK, Anderson Acceleration, ADMM QP
+// ============================================================================
+
+pub type LsRobustLossKind = i32;
+pub const LS_LOSS_TRIVIAL: LsRobustLossKind = 0;
+pub const LS_LOSS_HUBER: LsRobustLossKind = 1;
+pub const LS_LOSS_CAUCHY: LsRobustLossKind = 2;
+pub const LS_LOSS_SOFT_L1: LsRobustLossKind = 3;
+pub const LS_LOSS_ARCTAN: LsRobustLossKind = 4;
+pub const LS_LOSS_TUKEY: LsRobustLossKind = 5;
+
+pub fn parse_robust_loss(kind: LsRobustLossKind, delta: f64) -> FfiResult<RobustLoss> {
+    match kind {
+        LS_LOSS_TRIVIAL => Ok(RobustLoss::Trivial),
+        LS_LOSS_HUBER => Ok(RobustLoss::Huber(delta)),
+        LS_LOSS_CAUCHY => Ok(RobustLoss::Cauchy(delta)),
+        LS_LOSS_SOFT_L1 => Ok(RobustLoss::SoftL1(delta)),
+        LS_LOSS_ARCTAN => Ok(RobustLoss::Arctan(delta)),
+        LS_LOSS_TUKEY => Ok(RobustLoss::Tukey(delta)),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_robust_loss_kind_t value: {kind}"
+        ))),
+    }
+}
+
+pub type LsNllsLinearSolver = i32;
+pub const LS_NLLS_LINEAR_AUTO: LsNllsLinearSolver = 0;
+pub const LS_NLLS_LINEAR_DENSE_CHOLESKY: LsNllsLinearSolver = 1;
+pub const LS_NLLS_LINEAR_DENSE_QR: LsNllsLinearSolver = 2;
+pub const LS_NLLS_LINEAR_SPARSE_CHOLESKY: LsNllsLinearSolver = 3;
+pub const LS_NLLS_LINEAR_SPARSE_QR: LsNllsLinearSolver = 4;
+pub const LS_NLLS_LINEAR_LSQR: LsNllsLinearSolver = 5;
+pub const LS_NLLS_LINEAR_LSMR: LsNllsLinearSolver = 6;
+
+pub fn parse_nlls_linear_solver(v: LsNllsLinearSolver) -> FfiResult<NllsLinearSolver> {
+    match v {
+        LS_NLLS_LINEAR_AUTO => Ok(NllsLinearSolver::Auto),
+        LS_NLLS_LINEAR_DENSE_CHOLESKY => Ok(NllsLinearSolver::DenseCholesky),
+        LS_NLLS_LINEAR_DENSE_QR => Ok(NllsLinearSolver::DenseQr),
+        LS_NLLS_LINEAR_SPARSE_CHOLESKY => Ok(NllsLinearSolver::SparseCholesky),
+        LS_NLLS_LINEAR_SPARSE_QR => Ok(NllsLinearSolver::SparseQr),
+        LS_NLLS_LINEAR_LSQR => Ok(NllsLinearSolver::Lsqr),
+        LS_NLLS_LINEAR_LSMR => Ok(NllsLinearSolver::Lsmr),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_nlls_linear_solver_t value: {v}"
+        ))),
+    }
+}
+
+pub type LsNllsTermination = i32;
+pub const LS_NLLS_TERM_GRAD_TOL: LsNllsTermination = 0;
+pub const LS_NLLS_TERM_STEP_TOL: LsNllsTermination = 1;
+pub const LS_NLLS_TERM_COST_TOL: LsNllsTermination = 2;
+pub const LS_NLLS_TERM_MAX_ITERS: LsNllsTermination = 3;
+pub const LS_NLLS_TERM_NUMERICAL_FAILURE: LsNllsTermination = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsLmConfig {
+    pub max_iters: usize,
+    pub grad_tol: f64,
+    pub step_tol: f64,
+    pub cost_tol: f64,
+    pub initial_lambda: f64,
+    pub min_lambda: f64,
+    pub max_lambda: f64,
+    pub max_inner_rejections: usize,
+    pub jacobi_scaling: c_int,
+    pub min_diagonal: f64,
+    pub max_diagonal: f64,
+    pub loss_kind: LsRobustLossKind,
+    pub loss_delta: f64,
+    pub linear_solver: LsNllsLinearSolver,
+    pub ordering: LsOrdering,
+    pub linear_rtol: f64,
+    pub linear_max_iters: usize,
+}
+
+impl TryFrom<LsLmConfig> for LmConfig {
+    type Error = FfiError;
+    fn try_from(c: LsLmConfig) -> FfiResult<Self> {
+        Ok(Self {
+            max_iters: c.max_iters,
+            grad_tol: c.grad_tol,
+            step_tol: c.step_tol,
+            cost_tol: c.cost_tol,
+            initial_lambda: c.initial_lambda,
+            min_lambda: c.min_lambda,
+            max_lambda: c.max_lambda,
+            max_inner_rejections: c.max_inner_rejections,
+            jacobi_scaling: c.jacobi_scaling != 0,
+            min_diagonal: c.min_diagonal,
+            max_diagonal: c.max_diagonal,
+            loss: parse_robust_loss(c.loss_kind, c.loss_delta)?,
+            linear_solver: parse_nlls_linear_solver(c.linear_solver)?,
+            ordering: parse_ordering(c.ordering)?,
+            linear_rtol: c.linear_rtol,
+            linear_max_iters: c.linear_max_iters,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_lm_config_default() -> LsLmConfig {
+    let d = LmConfig::default();
+    LsLmConfig {
+        max_iters: d.max_iters,
+        grad_tol: d.grad_tol,
+        step_tol: d.step_tol,
+        cost_tol: d.cost_tol,
+        initial_lambda: d.initial_lambda,
+        min_lambda: d.min_lambda,
+        max_lambda: d.max_lambda,
+        max_inner_rejections: d.max_inner_rejections,
+        jacobi_scaling: c_int::from(d.jacobi_scaling),
+        min_diagonal: d.min_diagonal,
+        max_diagonal: d.max_diagonal,
+        loss_kind: LS_LOSS_TRIVIAL,
+        loss_delta: 1.0,
+        linear_solver: LS_NLLS_LINEAR_AUTO,
+        ordering: LS_ORDERING_AMD,
+        linear_rtol: d.linear_rtol,
+        linear_max_iters: d.linear_max_iters,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsDoglegConfig {
+    pub max_iters: usize,
+    pub grad_tol: f64,
+    pub step_tol: f64,
+    pub cost_tol: f64,
+    pub initial_radius: f64,
+    pub min_radius: f64,
+    pub max_radius: f64,
+    pub eta: f64,
+    pub max_inner_rejections: usize,
+    pub gn_reg: f64,
+    pub jacobi_scaling: c_int,
+    pub min_diagonal: f64,
+    pub max_diagonal: f64,
+    pub loss_kind: LsRobustLossKind,
+    pub loss_delta: f64,
+    pub linear_solver: LsNllsLinearSolver,
+    pub ordering: LsOrdering,
+    pub linear_rtol: f64,
+    pub linear_max_iters: usize,
+}
+
+impl TryFrom<LsDoglegConfig> for DoglegConfig {
+    type Error = FfiError;
+    fn try_from(c: LsDoglegConfig) -> FfiResult<Self> {
+        Ok(Self {
+            max_iters: c.max_iters,
+            grad_tol: c.grad_tol,
+            step_tol: c.step_tol,
+            cost_tol: c.cost_tol,
+            initial_radius: c.initial_radius,
+            min_radius: c.min_radius,
+            max_radius: c.max_radius,
+            eta: c.eta,
+            max_inner_rejections: c.max_inner_rejections,
+            gn_reg: c.gn_reg,
+            jacobi_scaling: c.jacobi_scaling != 0,
+            min_diagonal: c.min_diagonal,
+            max_diagonal: c.max_diagonal,
+            loss: parse_robust_loss(c.loss_kind, c.loss_delta)?,
+            linear_solver: parse_nlls_linear_solver(c.linear_solver)?,
+            ordering: parse_ordering(c.ordering)?,
+            linear_rtol: c.linear_rtol,
+            linear_max_iters: c.linear_max_iters,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_dogleg_config_default() -> LsDoglegConfig {
+    let d = DoglegConfig::default();
+    LsDoglegConfig {
+        max_iters: d.max_iters,
+        grad_tol: d.grad_tol,
+        step_tol: d.step_tol,
+        cost_tol: d.cost_tol,
+        initial_radius: d.initial_radius,
+        min_radius: d.min_radius,
+        max_radius: d.max_radius,
+        eta: d.eta,
+        max_inner_rejections: d.max_inner_rejections,
+        gn_reg: d.gn_reg,
+        jacobi_scaling: c_int::from(d.jacobi_scaling),
+        min_diagonal: d.min_diagonal,
+        max_diagonal: d.max_diagonal,
+        loss_kind: LS_LOSS_TRIVIAL,
+        loss_delta: 1.0,
+        linear_solver: LS_NLLS_LINEAR_AUTO,
+        ordering: LS_ORDERING_AMD,
+        linear_rtol: d.linear_rtol,
+        linear_max_iters: d.linear_max_iters,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsNllsReport {
+    pub converged: c_int,
+    pub termination: LsNllsTermination,
+    pub iterations: usize,
+    pub residual_evals: usize,
+    pub jacobian_evals: usize,
+    pub linear_solves: usize,
+    pub initial_cost: f64,
+    pub final_cost: f64,
+    pub grad_norm: f64,
+    pub final_trust_param: f64,
+}
+
+impl From<NllsReport> for LsNllsReport {
+    fn from(r: NllsReport) -> Self {
+        Self {
+            converged: c_int::from(r.converged),
+            termination: match r.termination {
+                NllsTermination::GradientTol => LS_NLLS_TERM_GRAD_TOL,
+                NllsTermination::StepTol => LS_NLLS_TERM_STEP_TOL,
+                NllsTermination::CostTol => LS_NLLS_TERM_COST_TOL,
+                NllsTermination::MaxIters => LS_NLLS_TERM_MAX_ITERS,
+                NllsTermination::NumericalFailure => LS_NLLS_TERM_NUMERICAL_FAILURE,
+            },
+            iterations: r.iterations,
+            residual_evals: r.residual_evals,
+            jacobian_evals: r.jacobian_evals,
+            linear_solves: r.linear_solves,
+            initial_cost: r.initial_cost,
+            final_cost: r.final_cost,
+            grad_norm: r.grad_norm,
+            final_trust_param: r.final_trust_param,
+        }
+    }
+}
+
+pub type LsForcingStrategy = i32;
+pub const LS_FORCING_FIXED: LsForcingStrategy = 0;
+pub const LS_FORCING_CHOICE1: LsForcingStrategy = 1;
+pub const LS_FORCING_CHOICE2: LsForcingStrategy = 2;
+
+pub type LsJfnkKrylov = i32;
+pub const LS_JFNK_GMRES: LsJfnkKrylov = 0;
+pub const LS_JFNK_FGMRES: LsJfnkKrylov = 1;
+pub const LS_JFNK_BICGSTAB: LsJfnkKrylov = 2;
+
+pub type LsFdScheme = i32;
+pub const LS_FD_FORWARD: LsFdScheme = 0;
+pub const LS_FD_CENTRAL: LsFdScheme = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsJfnkConfig {
+    pub max_iters: usize,
+    pub atol: f64,
+    pub rtol: f64,
+    pub step_tol: f64,
+    pub forcing_strategy: LsForcingStrategy,
+    pub forcing_eta_0: f64,
+    pub forcing_eta_max: f64,
+    pub forcing_gamma: f64,
+    pub forcing_alpha: f64,
+    pub krylov_method: LsJfnkKrylov,
+    pub krylov_restart: usize,
+    pub max_krylov_iters: usize,
+    pub fd_scheme: LsFdScheme,
+    pub fd_eps: f64,
+    pub max_line_search_steps: usize,
+    pub armijo_c1: f64,
+    pub min_alpha: f64,
+    pub precond_refresh_interval: usize,
+}
+
+impl TryFrom<LsJfnkConfig> for JfnkConfig {
+    type Error = FfiError;
+    fn try_from(c: LsJfnkConfig) -> FfiResult<Self> {
+        let forcing = match c.forcing_strategy {
+            LS_FORCING_FIXED => ForcingStrategy::Fixed(c.forcing_eta_0),
+            LS_FORCING_CHOICE1 => ForcingStrategy::Choice1 {
+                eta_max: c.forcing_eta_max,
+                eta_0: c.forcing_eta_0,
+            },
+            LS_FORCING_CHOICE2 => ForcingStrategy::Choice2 {
+                gamma: c.forcing_gamma,
+                alpha: c.forcing_alpha,
+                eta_max: c.forcing_eta_max,
+                eta_0: c.forcing_eta_0,
+            },
+            v => {
+                return Err(FfiError::invalid(format!(
+                    "invalid ls_forcing_strategy_t value: {v}"
+                )));
+            }
+        };
+        let krylov = match c.krylov_method {
+            LS_JFNK_GMRES => JfnkKrylovMethod::Gmres {
+                restart: c.krylov_restart.max(1),
+            },
+            LS_JFNK_FGMRES => JfnkKrylovMethod::Fgmres {
+                restart: c.krylov_restart.max(1),
+            },
+            LS_JFNK_BICGSTAB => JfnkKrylovMethod::BiCgStab,
+            v => {
+                return Err(FfiError::invalid(format!(
+                    "invalid ls_jfnk_krylov_t value: {v}"
+                )));
+            }
+        };
+        let fd_scheme = match c.fd_scheme {
+            LS_FD_FORWARD => FiniteDiffScheme::Forward,
+            LS_FD_CENTRAL => FiniteDiffScheme::Central,
+            v => {
+                return Err(FfiError::invalid(format!(
+                    "invalid ls_fd_scheme_t value: {v}"
+                )));
+            }
+        };
+        Ok(Self {
+            max_iters: c.max_iters,
+            atol: c.atol,
+            rtol: c.rtol,
+            step_tol: c.step_tol,
+            forcing,
+            krylov,
+            max_krylov_iters: c.max_krylov_iters,
+            fd_scheme,
+            fd_eps: if c.fd_eps > 0.0 { Some(c.fd_eps) } else { None },
+            max_line_search_steps: c.max_line_search_steps,
+            armijo_c1: c.armijo_c1,
+            min_alpha: c.min_alpha,
+            precond_refresh_interval: c.precond_refresh_interval,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_jfnk_config_default() -> LsJfnkConfig {
+    let d = JfnkConfig::default();
+    LsJfnkConfig {
+        max_iters: d.max_iters,
+        atol: d.atol,
+        rtol: d.rtol,
+        step_tol: d.step_tol,
+        forcing_strategy: LS_FORCING_CHOICE2,
+        forcing_eta_0: 0.5,
+        forcing_eta_max: 0.9,
+        forcing_gamma: 0.9,
+        forcing_alpha: 2.0,
+        krylov_method: LS_JFNK_GMRES,
+        krylov_restart: 30,
+        max_krylov_iters: d.max_krylov_iters,
+        fd_scheme: LS_FD_FORWARD,
+        fd_eps: 0.0,
+        max_line_search_steps: d.max_line_search_steps,
+        armijo_c1: d.armijo_c1,
+        min_alpha: d.min_alpha,
+        precond_refresh_interval: d.precond_refresh_interval,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsJfnkReport {
+    pub converged: c_int,
+    pub iterations: usize,
+    pub function_evals: usize,
+    pub jvp_evals: usize,
+    pub linear_iters: usize,
+    pub initial_residual: f64,
+    pub final_residual: f64,
+    pub final_step_norm: f64,
+}
+
+impl From<JfnkReport> for LsJfnkReport {
+    fn from(r: JfnkReport) -> Self {
+        Self {
+            converged: c_int::from(r.converged),
+            iterations: r.iterations,
+            function_evals: r.function_evals,
+            jvp_evals: r.jvp_evals,
+            linear_iters: r.linear_iters,
+            initial_residual: r.initial_residual,
+            final_residual: r.final_residual,
+            final_step_norm: r.final_step_norm,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsAndersonConfig {
+    pub history: usize,
+    pub beta: f64,
+    pub reg: f64,
+    pub max_cond: f64,
+    pub safeguard_factor: f64,
+    pub restart_interval: usize,
+    pub max_iters: usize,
+    pub atol: f64,
+    pub rtol: f64,
+}
+
+impl From<LsAndersonConfig> for AndersonConfig {
+    fn from(c: LsAndersonConfig) -> Self {
+        Self {
+            history: c.history,
+            beta: c.beta,
+            reg: c.reg,
+            max_cond: c.max_cond,
+            safeguard_factor: if c.safeguard_factor > 0.0 {
+                Some(c.safeguard_factor)
+            } else {
+                None
+            },
+            restart_interval: if c.restart_interval > 0 {
+                Some(c.restart_interval)
+            } else {
+                None
+            },
+            max_iters: c.max_iters,
+            atol: c.atol,
+            rtol: c.rtol,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_anderson_config_default() -> LsAndersonConfig {
+    let d = AndersonConfig::default();
+    LsAndersonConfig {
+        history: d.history,
+        beta: d.beta,
+        reg: d.reg,
+        max_cond: d.max_cond,
+        safeguard_factor: d.safeguard_factor.unwrap_or(0.0),
+        restart_interval: d.restart_interval.unwrap_or(0),
+        max_iters: d.max_iters,
+        atol: d.atol,
+        rtol: d.rtol,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsAndersonReport {
+    pub converged: c_int,
+    pub iterations: usize,
+    pub initial_residual: f64,
+    pub final_residual: f64,
+    pub restarts: usize,
+    pub safeguard_fallbacks: usize,
+}
+
+impl From<AndersonReport> for LsAndersonReport {
+    fn from(r: AndersonReport) -> Self {
+        Self {
+            converged: c_int::from(r.converged),
+            iterations: r.iterations,
+            initial_residual: r.initial_residual,
+            final_residual: r.final_residual,
+            restarts: r.restarts,
+            safeguard_fallbacks: r.safeguard_fallbacks,
+        }
+    }
+}
+
+pub type LsQpStatus = i32;
+pub const LS_QP_SOLVED: LsQpStatus = 0;
+pub const LS_QP_SOLVED_INACCURATE: LsQpStatus = 1;
+pub const LS_QP_PRIMAL_INFEASIBLE: LsQpStatus = 2;
+pub const LS_QP_DUAL_INFEASIBLE: LsQpStatus = 3;
+pub const LS_QP_MAX_ITERS_REACHED: LsQpStatus = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsAdmmQpConfig {
+    pub max_iters: usize,
+    pub eps_abs: f64,
+    pub eps_rel: f64,
+    pub eps_prim_inf: f64,
+    pub eps_dual_inf: f64,
+    pub alpha: f64,
+    pub rho: f64,
+    pub rho_min: f64,
+    pub rho_max: f64,
+    pub sigma: f64,
+    pub adaptive_rho: c_int,
+    pub adaptive_rho_tolerance: f64,
+    pub check_interval: usize,
+    pub scaling_iters: usize,
+    pub polish: c_int,
+    pub polish_delta: f64,
+    pub polish_refine_iter: usize,
+    pub ordering: LsOrdering,
+}
+
+impl TryFrom<LsAdmmQpConfig> for AdmmQpConfig {
+    type Error = FfiError;
+    fn try_from(c: LsAdmmQpConfig) -> FfiResult<Self> {
+        Ok(Self {
+            max_iters: c.max_iters,
+            eps_abs: c.eps_abs,
+            eps_rel: c.eps_rel,
+            eps_prim_inf: c.eps_prim_inf,
+            eps_dual_inf: c.eps_dual_inf,
+            alpha: c.alpha,
+            rho: c.rho,
+            rho_min: c.rho_min,
+            rho_max: c.rho_max,
+            sigma: c.sigma,
+            adaptive_rho: c.adaptive_rho != 0,
+            adaptive_rho_tolerance: c.adaptive_rho_tolerance,
+            check_interval: c.check_interval,
+            scaling_iters: c.scaling_iters,
+            polish: c.polish != 0,
+            polish_delta: c.polish_delta,
+            polish_refine_iter: c.polish_refine_iter,
+            ordering: parse_ordering(c.ordering)?,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_admm_qp_config_default() -> LsAdmmQpConfig {
+    let d = AdmmQpConfig::default();
+    LsAdmmQpConfig {
+        max_iters: d.max_iters,
+        eps_abs: d.eps_abs,
+        eps_rel: d.eps_rel,
+        eps_prim_inf: d.eps_prim_inf,
+        eps_dual_inf: d.eps_dual_inf,
+        alpha: d.alpha,
+        rho: d.rho,
+        rho_min: d.rho_min,
+        rho_max: d.rho_max,
+        sigma: d.sigma,
+        adaptive_rho: c_int::from(d.adaptive_rho),
+        adaptive_rho_tolerance: d.adaptive_rho_tolerance,
+        check_interval: d.check_interval,
+        scaling_iters: d.scaling_iters,
+        polish: c_int::from(d.polish),
+        polish_delta: d.polish_delta,
+        polish_refine_iter: d.polish_refine_iter,
+        ordering: LS_ORDERING_AMD,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsAdmmQpReport {
+    pub status: LsQpStatus,
+    pub iterations: usize,
+    pub rho_updates: usize,
+    pub obj_val: f64,
+    pub prim_res: f64,
+    pub dual_res: f64,
+    pub polished: c_int,
+}
+
+impl From<AdmmQpReport> for LsAdmmQpReport {
+    fn from(r: AdmmQpReport) -> Self {
+        Self {
+            status: match r.status {
+                QpStatus::Solved => LS_QP_SOLVED,
+                QpStatus::SolvedInaccurate => LS_QP_SOLVED_INACCURATE,
+                QpStatus::PrimalInfeasible => LS_QP_PRIMAL_INFEASIBLE,
+                QpStatus::DualInfeasible => LS_QP_DUAL_INFEASIBLE,
+                QpStatus::MaxItersReached => LS_QP_MAX_ITERS_REACHED,
+            },
+            iterations: r.iterations,
+            rho_updates: r.rho_updates,
+            obj_val: r.obj_val,
+            prim_res: r.prim_res,
+            dual_res: r.dual_res,
+            polished: c_int::from(r.polished),
+        }
+    }
+}
+
+/// C function pointer for NLLS dense Jacobian assembly (`out_jac` receives a freshly allocated
+/// `ls_dense_t*` whose ownership transfers to libresparse).
+pub type LsNllsDenseJacFn = extern "C" fn(
+    ctx: *const LsContext,
+    x: *const LsVec,
+    out_jac: *mut *mut LsDense,
+    user_data: *mut c_void,
+) -> LsStatus;
+
+/// C function pointer for NLLS sparse CSR Jacobian assembly (`out_jac` receives a freshly
+/// allocated `ls_csr_t*` whose ownership transfers to libresparse).
+pub type LsNllsCsrJacFn = extern "C" fn(
+    ctx: *const LsContext,
+    x: *const LsVec,
+    out_jac: *mut *mut LsCsr,
+    user_data: *mut c_void,
+) -> LsStatus;
+
+/// Optional C function pointer for analytic JFNK Jacobian-vector products (`jv <- J(x) v`).
+pub type LsJfnkJvpFn = extern "C" fn(
+    ctx: *const LsContext,
+    x: *const LsVec,
+    v: *const LsVec,
+    jv: *mut LsVec,
+    user_data: *mut c_void,
+) -> LsStatus;
+
 /// C function pointer for custom matrix-free linear operators (`y <- A * x`) and preconditioners
 /// (`z <- M^{-1} * r`). Must return `LS_OK` (`0`) on success.
 pub type LsApplyFn = extern "C" fn(
@@ -1648,6 +2262,11 @@ pub trait TypedRef<R: Backend, F: Scalar>: Sized {
     fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target>;
     fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target>;
     fn from_typed(val: Self::Target) -> Self;
+}
+
+pub trait TypedInto<R: Backend, F: Scalar>: Sized {
+    type Target;
+    fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target>;
 }
 
 pub trait BackendRef<R: Backend>: Sized {
@@ -2220,6 +2839,57 @@ macro_rules! define_typed_handle {
                 Self { inner: $EnumName::WgpuF64(val) }
             }
         }
+        #[cfg(feature = "cuda")]
+        impl TypedInto<CudaRuntime, f32> for $Name {
+            type Target = $Inner<CudaRuntime, f32>;
+            fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
+                match self.inner {
+                    $EnumName::CudaF32(v) => Ok(v),
+                    $EnumName::CudaF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
+                    #[cfg(feature = "wgpu")]
+                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                }
+            }
+        }
+
+        #[cfg(feature = "cuda")]
+        impl TypedInto<CudaRuntime, f64> for $Name {
+            type Target = $Inner<CudaRuntime, f64>;
+            fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
+                match self.inner {
+                    $EnumName::CudaF64(v) => Ok(v),
+                    $EnumName::CudaF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
+                    #[cfg(feature = "wgpu")]
+                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                }
+            }
+        }
+
+        #[cfg(feature = "wgpu")]
+        impl TypedInto<WgpuRuntime, f32> for $Name {
+            type Target = $Inner<WgpuRuntime, f32>;
+            fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
+                match self.inner {
+                    $EnumName::WgpuF32(v) => Ok(v),
+                    $EnumName::WgpuF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
+                    #[cfg(feature = "cuda")]
+                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                }
+            }
+        }
+
+        #[cfg(feature = "wgpu")]
+        impl TypedInto<WgpuRuntime, f64> for $Name {
+            type Target = $Inner<WgpuRuntime, f64>;
+            fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
+                match self.inner {
+                    $EnumName::WgpuF64(v) => Ok(v),
+                    $EnumName::WgpuF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
+                    #[cfg(feature = "cuda")]
+                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                }
+            }
+        }
     };
 }
 
@@ -2423,6 +3093,14 @@ define_typed_handle!(
 define_typed_handle!(
     /// Opaque GPU `Blocked-ELL` block-sparse matrix handle (`ls_blocked_ell_t`).
     pub struct LsBlockedEll / BlockedEllInner(BlockedEllMatrix);
+);
+define_typed_handle!(
+    /// Opaque GPU Anderson Accelerator handle (`ls_anderson_t`).
+    pub struct LsAnderson / AndersonInner(AndersonAccelerator);
+);
+define_typed_handle!(
+    /// Opaque GPU ADMM Quadratic Programming solver handle (`ls_admm_qp_t`).
+    pub struct LsAdmmQp / AdmmQpInner(AdmmQpSolver);
 );
 
 /// Pinned zero-copy external GPU buffer view guard (`ls_gpu_buf_view_t`).

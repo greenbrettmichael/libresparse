@@ -1593,6 +1593,231 @@ static void test_tier16_f64(const ls_context_t* ctx) {
     ls_csr_destroy(a);
 }
 
+/* ---- Tier 17 C99 Callback Helpers ---- */
+
+static ls_status_t rosenbrock_res_cb(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_vec_t*           r,
+    void*               user_data
+) {
+    (void)user_data;
+    double xh[2] = {0.0, 0.0};
+    double rh[2] = {0.0, 0.0};
+    ls_status_t st = ls_vec_to_f64(ctx, x, xh, 2);
+    if (st != LS_OK) return st;
+    rh[0] = 1.0 - xh[0];
+    rh[1] = 10.0 * (xh[1] - xh[0] * xh[0]);
+    return ls_vec_write_f64(ctx, r, rh, 2);
+}
+
+static ls_status_t rosenbrock_dense_jac_cb(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_dense_t**        out_jac,
+    void*               user_data
+) {
+    (void)user_data;
+    double xh[2] = {0.0, 0.0};
+    ls_status_t st = ls_vec_to_f64(ctx, x, xh, 2);
+    if (st != LS_OK) return st;
+    /* Column-major 2x2: J = [[-1, 0], [-20*x0, 10]] */
+    double col_major[4] = {-1.0, -20.0 * xh[0], 0.0, 10.0};
+    return ls_dense_from_col_major_f64(ctx, 2, 2, col_major, out_jac);
+}
+
+static ls_status_t rosenbrock_csr_jac_cb(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_csr_t**          out_jac,
+    void*               user_data
+) {
+    (void)user_data;
+    double xh[2] = {0.0, 0.0};
+    ls_status_t st = ls_vec_to_f64(ctx, x, xh, 2);
+    if (st != LS_OK) return st;
+    const int32_t rp[3] = {0, 1, 3};
+    const int32_t ci[3] = {0, 0, 1};
+    double vals[3] = {-1.0, -20.0 * xh[0], 10.0};
+    return ls_csr_from_host_f64(ctx, 2, 2, rp, ci, vals, 3, out_jac);
+}
+
+/* Nonlinear root system: F(x0, x1) = [x0^2 + x1 - 3, x0 + x1^2 - 5] => root (1, 2) */
+static ls_status_t jfnk_sys_cb(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_vec_t*           f,
+    void*               user_data
+) {
+    (void)user_data;
+    double xh[2] = {0.0, 0.0};
+    double fh[2] = {0.0, 0.0};
+    ls_status_t st = ls_vec_to_f64(ctx, x, xh, 2);
+    if (st != LS_OK) return st;
+    fh[0] = xh[0] * xh[0] + xh[1] - 3.0;
+    fh[1] = xh[0] + xh[1] * xh[1] - 5.0;
+    return ls_vec_write_f64(ctx, f, fh, 2);
+}
+
+/* Contractive fixed-point map: g(x) = [0.6*x0 + 0.1*x1 + 0.5, 0.1*x0 + 0.7*x1 + 0.4] */
+static ls_status_t anderson_g_cb(
+    const ls_context_t* ctx,
+    const ls_vec_t*     x,
+    ls_vec_t*           gx,
+    void*               user_data
+) {
+    (void)user_data;
+    double xh[2] = {0.0, 0.0};
+    double gh[2] = {0.0, 0.0};
+    ls_status_t st = ls_vec_to_f64(ctx, x, xh, 2);
+    if (st != LS_OK) return st;
+    gh[0] = 0.6 * xh[0] + 0.1 * xh[1] + 0.5;
+    gh[1] = 0.1 * xh[0] + 0.7 * xh[1] + 0.4;
+    return ls_vec_write_f64(ctx, gx, gh, 2);
+}
+
+static void test_tier17_f64(const ls_context_t* ctx) {
+    /* 1. Robust loss kernel */
+    const double r_in[4] = {0.5, 0.0, 3.0, 0.0};
+    ls_vec_t* v_r = NULL;
+    ls_vec_t* v_w = NULL;
+    double cost = 0.0;
+    double wh[4] = {0.0};
+    CHECK_OK(ls_vec_from_f64(ctx, r_in, 4, &v_r));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, 4, &v_w));
+    CHECK_OK(ls_eval_robust_loss_and_weights(ctx, v_r, 2, LS_LOSS_CAUCHY, 1.0, v_w, &cost));
+    CHECK_OK(ls_vec_to_f64(ctx, v_w, wh, 4));
+    CHECK_NEAR(cost, 0.5 * (log(1.25) + log(10.0)), 1e-10);
+    CHECK_NEAR(wh[0], 1.0 / sqrt(1.25), 1e-10);
+    CHECK_NEAR(wh[2], 1.0 / sqrt(10.0), 1e-10);
+    ls_vec_destroy(v_w);
+    ls_vec_destroy(v_r);
+
+    /* 2. NLLS: Rosenbrock with dense LM and sparse CSR Dogleg */
+    const double x0_rb[2] = {-1.2, 1.0};
+    double x_out[2] = {0.0};
+    ls_vec_t* v_x = NULL;
+    ls_lm_config_t lm_cfg = ls_lm_config_default();
+    lm_cfg.grad_tol = 1e-11;
+    lm_cfg.step_tol = 1e-11;
+    lm_cfg.cost_tol = 1e-12;
+    ls_nlls_report_t nlls_rep;
+    CHECK_OK(ls_vec_from_f64(ctx, x0_rb, 2, &v_x));
+    CHECK_OK(ls_nlls_lm_solve_dense(
+        ctx, 2, 2, 1, rosenbrock_res_cb, rosenbrock_dense_jac_cb, NULL, v_x, &lm_cfg, &nlls_rep
+    ));
+    CHECK_TRUE(nlls_rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, v_x, x_out, 2));
+    CHECK_NEAR(x_out[0], 1.0, 1e-7);
+    CHECK_NEAR(x_out[1], 1.0, 1e-7);
+
+    ls_dogleg_config_t dl_cfg = ls_dogleg_config_default();
+    dl_cfg.grad_tol = 1e-11;
+    dl_cfg.step_tol = 1e-11;
+    dl_cfg.cost_tol = 1e-12;
+    CHECK_OK(ls_vec_write_f64(ctx, v_x, x0_rb, 2));
+    CHECK_OK(ls_nlls_dogleg_solve_csr(
+        ctx, 2, 2, 1, rosenbrock_res_cb, rosenbrock_csr_jac_cb, NULL, v_x, &dl_cfg, &nlls_rep
+    ));
+    CHECK_TRUE(nlls_rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, v_x, x_out, 2));
+    CHECK_NEAR(x_out[0], 1.0, 1e-7);
+    CHECK_NEAR(x_out[1], 1.0, 1e-7);
+
+    /* 3. JFNK nonlinear root-finding */
+    const double x0_jf[2] = {0.5, 1.5};
+    ls_jfnk_config_t jf_cfg = ls_jfnk_config_default();
+    jf_cfg.atol = 1e-11;
+    jf_cfg.rtol = 1e-11;
+    ls_jfnk_report_t jf_rep;
+    CHECK_OK(ls_vec_write_f64(ctx, v_x, x0_jf, 2));
+    CHECK_OK(ls_jfnk_solve(ctx, 2, jfnk_sys_cb, NULL, NULL, NULL, v_x, &jf_cfg, &jf_rep));
+    CHECK_TRUE(jf_rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, v_x, x_out, 2));
+    CHECK_NEAR(x_out[0], 1.0, 1e-8);
+    CHECK_NEAR(x_out[1], 2.0, 1e-8);
+
+    /* 4. GPU Anderson Acceleration */
+    ls_anderson_config_t aa_cfg = ls_anderson_config_default();
+    aa_cfg.history = 5;
+    aa_cfg.atol = 1e-11;
+    aa_cfg.rtol = 1e-11;
+    ls_anderson_t* aa = NULL;
+    ls_anderson_report_t aa_rep;
+    size_t depth = 0;
+    CHECK_OK(ls_anderson_create(ctx, LS_DTYPE_F64, 2, &aa_cfg, &aa));
+    const double x0_aa[2] = {0.0, 0.0};
+    CHECK_OK(ls_vec_write_f64(ctx, v_x, x0_aa, 2));
+    CHECK_OK(ls_anderson_solve(ctx, aa, anderson_g_cb, NULL, v_x, &aa_rep));
+    CHECK_TRUE(aa_rep.converged != 0);
+    CHECK_OK(ls_anderson_depth(aa, &depth));
+    CHECK_OK(ls_anderson_reset(aa));
+    CHECK_OK(ls_anderson_depth(aa, &depth));
+    CHECK_TRUE(depth == 0);
+    CHECK_OK(ls_vec_to_f64(ctx, v_x, x_out, 2));
+    /* Solution of (I - M) x = c: 0.4 x0 - 0.1 x1 = 0.5, -0.1 x0 + 0.3 x1 = 0.4 => x = (19/11, 21/11) */
+    CHECK_NEAR(x_out[0], 19.0 / 11.0, 1e-8);
+    CHECK_NEAR(x_out[1], 21.0 / 11.0, 1e-8);
+    ls_anderson_destroy(aa);
+    ls_vec_destroy(v_x);
+
+    /* 5. GPU ADMM QP (classic OSQP 2-var benchmark + polish + warm-start + update_q) */
+    const int32_t p_rp[3] = {0, 2, 4};
+    const int32_t p_ci[4] = {0, 1, 0, 1};
+    const double p_vals[4] = {4.0, 1.0, 1.0, 2.0};
+    const double q_vals[2] = {1.0, 1.0};
+    const int32_t a_rp[4] = {0, 2, 3, 4};
+    const int32_t a_ci[4] = {0, 1, 0, 1};
+    const double a_vals[4] = {1.0, 1.0, 1.0, 1.0};
+    const double l_vals[3] = {1.0, 0.0, 0.0};
+    const double u_vals[3] = {1.0, 0.7, 0.7};
+
+    ls_csr_t *p_mat = NULL, *a_mat = NULL;
+    ls_vec_t *v_q = NULL, *v_l = NULL, *v_u = NULL;
+    ls_vec_t *sol_x = NULL, *sol_z = NULL, *sol_y = NULL;
+    ls_admm_qp_t* qp = NULL;
+    ls_admm_qp_config_t qp_cfg = ls_admm_qp_config_default();
+    qp_cfg.eps_abs = 1e-7;
+    qp_cfg.eps_rel = 1e-7;
+    qp_cfg.polish = 1;
+    ls_admm_qp_report_t qp_rep;
+
+    CHECK_OK(ls_csr_from_host_f64(ctx, 2, 2, p_rp, p_ci, p_vals, 4, &p_mat));
+    CHECK_OK(ls_csr_from_host_f64(ctx, 3, 2, a_rp, a_ci, a_vals, 4, &a_mat));
+    CHECK_OK(ls_vec_from_f64(ctx, q_vals, 2, &v_q));
+    CHECK_OK(ls_vec_from_f64(ctx, l_vals, 3, &v_l));
+    CHECK_OK(ls_vec_from_f64(ctx, u_vals, 3, &v_u));
+
+    CHECK_OK(ls_admm_qp_setup(ctx, p_mat, v_q, a_mat, v_l, v_u, &qp_cfg, &qp));
+    CHECK_OK(ls_admm_qp_solve(ctx, qp, &sol_x, &sol_z, &sol_y, &qp_rep));
+    CHECK_TRUE(qp_rep.status == LS_QP_SOLVED);
+    CHECK_OK(ls_vec_to_f64(ctx, sol_x, x_out, 2));
+    CHECK_NEAR(x_out[0], 0.3, 1e-6);
+    CHECK_NEAR(x_out[1], 0.7, 1e-6);
+
+    /* Warm start + zero-refactorization update_q */
+    const double q2_vals[2] = {1.05, 0.95};
+    ls_vec_t* v_q2 = NULL;
+    ls_vec_t* sol_x2 = NULL;
+    CHECK_OK(ls_vec_from_f64(ctx, q2_vals, 2, &v_q2));
+    CHECK_OK(ls_admm_qp_update_q(ctx, qp, v_q2));
+    CHECK_OK(ls_admm_qp_warm_start(ctx, qp, sol_x, sol_y));
+    CHECK_OK(ls_admm_qp_solve(ctx, qp, &sol_x2, NULL, NULL, &qp_rep));
+    CHECK_TRUE(qp_rep.status == LS_QP_SOLVED);
+
+    ls_vec_destroy(sol_x2);
+    ls_vec_destroy(v_q2);
+    ls_vec_destroy(sol_x);
+    ls_vec_destroy(sol_z);
+    ls_vec_destroy(sol_y);
+    ls_admm_qp_destroy(qp);
+    ls_vec_destroy(v_u);
+    ls_vec_destroy(v_l);
+    ls_vec_destroy(v_q);
+    ls_csr_destroy(a_mat);
+    ls_csr_destroy(p_mat);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -1613,6 +1838,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
         test_tier14_f64(ctx);
         test_tier15_f64(ctx);
         test_tier16_f64(ctx);
+        test_tier17_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));
