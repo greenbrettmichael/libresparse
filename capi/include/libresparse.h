@@ -1852,6 +1852,103 @@ LS_API ls_status_t ls_precond_nystrom_update_regularization(const ls_context_t* 
 LS_API ls_status_t ls_nystrom_pcg_solve_csr(const ls_context_t* ctx, const ls_csr_t* a, double mu, const ls_vec_t* b, ls_vec_t* x, const ls_nystrom_config_t* nystrom_config, const ls_iterative_config_t* pcg_config, ls_solve_report_t* out_report);
 LS_API ls_status_t ls_nystrom_pcg_solve_dense(const ls_context_t* ctx, const ls_dense_t* a, double mu, const ls_vec_t* b, ls_vec_t* x, const ls_nystrom_config_t* nystrom_config, const ls_iterative_config_t* pcg_config, ls_solve_report_t* out_report);
 
+/* ============================================================================
+ * GPU Tensor Decompositions (DenseTensor, Tucker/HOSVD/HOOI, CP-ALS, TT-SVD)
+ * ========================================================================== */
+
+typedef struct ls_tensor ls_tensor_t;
+typedef struct ls_tucker ls_tucker_t;
+typedef struct ls_cp     ls_cp_t;
+typedef struct ls_tt     ls_tt_t;
+
+typedef struct ls_tucker_config {
+    double   rel_tol;      /* < 0.0 uses explicit ranks; >= 0.0 enables adaptive truncation */
+    size_t   max_iters;
+    double   tol;
+    int      use_rsvd;
+    size_t   oversampling;
+    size_t   power_iters;
+    uint64_t seed;
+} ls_tucker_config_t;
+
+LS_API ls_tucker_config_t ls_tucker_config_default(void);
+
+typedef int32_t ls_cp_init_t;
+#define LS_CP_INIT_HOSVD  ((ls_cp_init_t)0)
+#define LS_CP_INIT_RANDOM ((ls_cp_init_t)1)
+
+typedef struct ls_cp_config {
+    size_t       rank;
+    size_t       max_iters;
+    double       tol;
+    ls_cp_init_t init;
+    double       regularization;
+    uint64_t     seed;
+} ls_cp_config_t;
+
+LS_API ls_cp_config_t ls_cp_config_default(size_t rank);
+
+typedef struct ls_tt_config {
+    double   rel_tol;
+    size_t   max_rank;     /* 0 = uncapped */
+    int      use_rsvd;
+    size_t   oversampling;
+    size_t   power_iters;
+    uint64_t seed;
+} ls_tt_config_t;
+
+LS_API ls_tt_config_t ls_tt_config_default(double rel_tol);
+
+/* DenseTensor container, unfolding/folding, TTM, and norms */
+LS_API ls_status_t ls_tensor_create_zeros(const ls_context_t* ctx, ls_dtype_t dtype, const size_t* shape, size_t ndim, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tensor_from_f64(const ls_context_t* ctx, const size_t* shape, size_t ndim, const double* data, size_t len, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tensor_from_f32(const ls_context_t* ctx, const size_t* shape, size_t ndim, const float* data, size_t len, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tensor_from_row_major_f64(const ls_context_t* ctx, const size_t* shape, size_t ndim, const double* data, size_t len, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tensor_from_row_major_f32(const ls_context_t* ctx, const size_t* shape, size_t ndim, const float* data, size_t len, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tensor_to_f64(const ls_context_t* ctx, const ls_tensor_t* tensor, double* out_data, size_t len);
+LS_API ls_status_t ls_tensor_to_f32(const ls_context_t* ctx, const ls_tensor_t* tensor, float* out_data, size_t len);
+LS_API ls_status_t ls_tensor_to_row_major_f64(const ls_context_t* ctx, const ls_tensor_t* tensor, double* out_data, size_t len);
+LS_API ls_status_t ls_tensor_to_row_major_f32(const ls_context_t* ctx, const ls_tensor_t* tensor, float* out_data, size_t len);
+LS_API ls_status_t ls_tensor_ndim(const ls_tensor_t* tensor, size_t* out_ndim);
+LS_API ls_status_t ls_tensor_shape(const ls_tensor_t* tensor, size_t* out_shape, size_t ndim);
+LS_API ls_status_t ls_tensor_numel(const ls_tensor_t* tensor, size_t* out_numel);
+LS_API ls_status_t ls_tensor_unfold(const ls_context_t* ctx, const ls_tensor_t* tensor, size_t mode, ls_dense_t** out_mat);
+LS_API ls_status_t ls_tensor_fold(const ls_context_t* ctx, const ls_dense_t* mat, size_t mode, const size_t* shape, size_t ndim, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tensor_ttm(const ls_context_t* ctx, const ls_tensor_t* tensor, size_t mode, const ls_dense_t* mat, ls_transpose_t trans, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tensor_frobenius_norm(const ls_context_t* ctx, const ls_tensor_t* tensor, double* out_norm);
+LS_API ls_status_t ls_tensor_relative_error(const ls_context_t* ctx, const ls_tensor_t* a, const ls_tensor_t* b, double* out_err);
+LS_API void        ls_tensor_destroy(ls_tensor_t* tensor);
+
+/* Tucker / ST-HOSVD / HOOI */
+LS_API ls_status_t ls_hosvd(const ls_context_t* ctx, const ls_tensor_t* tensor, const size_t* ranks, size_t ndim, const ls_tucker_config_t* config, ls_tucker_t** out_tucker);
+LS_API ls_status_t ls_tucker_hooi(const ls_context_t* ctx, const ls_tensor_t* tensor, const size_t* ranks, size_t ndim, const ls_tucker_config_t* config, ls_tucker_t** out_tucker);
+LS_API ls_status_t ls_tucker_reconstruct(const ls_context_t* ctx, const ls_tucker_t* tucker, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tucker_core(const ls_context_t* ctx, const ls_tucker_t* tucker, ls_tensor_t** out_core);
+LS_API ls_status_t ls_tucker_factor(const ls_context_t* ctx, const ls_tucker_t* tucker, size_t mode, ls_dense_t** out_factor);
+LS_API ls_status_t ls_tucker_ranks(const ls_tucker_t* tucker, size_t* out_ranks, size_t ndim);
+LS_API ls_status_t ls_tucker_info(const ls_tucker_t* tucker, size_t* out_iterations, int* out_converged, double* out_compression_ratio);
+LS_API void        ls_tucker_destroy(ls_tucker_t* tucker);
+
+/* CP-ALS & MTTKRP */
+LS_API ls_status_t ls_mttkrp(const ls_context_t* ctx, const ls_tensor_t* tensor, const ls_dense_t* const* factors, size_t num_factors, size_t mode, ls_dense_t** out_mat);
+LS_API ls_status_t ls_cp_als(const ls_context_t* ctx, const ls_tensor_t* tensor, const ls_cp_config_t* config, ls_cp_t** out_cp);
+LS_API ls_status_t ls_cp_reconstruct(const ls_context_t* ctx, const ls_cp_t* cp, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_cp_weights(const ls_context_t* ctx, const ls_cp_t* cp, ls_vec_t** out_weights);
+LS_API ls_status_t ls_cp_factor(const ls_context_t* ctx, const ls_cp_t* cp, size_t mode, ls_dense_t** out_factor);
+LS_API ls_status_t ls_cp_info(const ls_cp_t* cp, size_t* out_rank, size_t* out_iterations, int* out_converged, double* out_fit);
+LS_API void        ls_cp_destroy(ls_cp_t* cp);
+
+/* Tensor-Train SVD & Rounding */
+LS_API ls_status_t ls_tt_svd(const ls_context_t* ctx, const ls_tensor_t* tensor, const ls_tt_config_t* config, ls_tt_t** out_tt);
+LS_API ls_status_t ls_tt_round(const ls_context_t* ctx, const ls_tt_t* tt, const ls_tt_config_t* config, ls_tt_t** out_tt);
+LS_API ls_status_t ls_tt_reconstruct(const ls_context_t* ctx, const ls_tt_t* tt, ls_tensor_t** out_tensor);
+LS_API ls_status_t ls_tt_frobenius_norm(const ls_context_t* ctx, const ls_tt_t* tt, double* out_norm);
+LS_API ls_status_t ls_tt_dot(const ls_context_t* ctx, const ls_tt_t* a, const ls_tt_t* b, double* out_dot);
+LS_API ls_status_t ls_tt_core(const ls_context_t* ctx, const ls_tt_t* tt, size_t mode, ls_tensor_t** out_core);
+LS_API ls_status_t ls_tt_ranks(const ls_tt_t* tt, size_t* out_ranks, size_t len);
+LS_API ls_status_t ls_tt_info(const ls_tt_t* tt, size_t* out_ndim, size_t* out_max_rank, double* out_compression_ratio);
+LS_API void        ls_tt_destroy(ls_tt_t* tt);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

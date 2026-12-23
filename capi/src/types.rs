@@ -12,25 +12,25 @@ use libresparse_core::{
     ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner,
     ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
     ComplexOp, ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu,
-    ComplexSparseQr, ComplexSymmetry, ComputeClient, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64,
-    CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt, DenseLu, DenseMatrix, DeviceVec, Diag,
-    DoglegConfig, EigJob, EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod,
-    ExpmvConfig, FcgConfig, FiniteDiffScheme, ForcingStrategy, GeevJob, GenEigType, GmresConfig,
-    GpuBufferDesc, GpuContext, GpuMemoryKind, HybridMemoryConfig, HybridSparseCholesky,
-    HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner, IdentityPreconditioner,
-    IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner, IlutConfig,
-    IlutPreconditioner, Inertia, IrConfig, IrReport, IterativeConfig, JacobiPreconditioner,
-    JfnkConfig, JfnkKrylovMethod, JfnkReport, LanczosConfig, LdltConfig, LibreSparseError,
-    LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult, LogmConfig, LowRankAdiConfig,
-    MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination, NonSymEigenTarget,
-    NystromConfig, NystromPreconditioner, NystromSketch, Ordering,
+    ComplexSparseQr, ComplexSymmetry, ComputeClient, CooMatrix, CpConfig, CpDecomposition, CpInit,
+    CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt,
+    DenseLu, DenseMatrix, DenseTensor, DeviceVec, Diag, DoglegConfig, EigJob, EigenTarget,
+    EksmConfig, EquilibrationConfig, EquilibrationMethod, ExpmvConfig, FcgConfig,
+    FiniteDiffScheme, ForcingStrategy, GeevJob, GenEigType, GmresConfig, GpuBufferDesc, GpuContext,
+    GpuMemoryKind, HybridMemoryConfig, HybridSparseCholesky, HybridStats, Ic0Preconditioner,
+    IckConfig, IckPreconditioner, IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner,
+    IlukConfig, IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, IrConfig, IrReport,
+    IterativeConfig, JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport, LanczosConfig,
+    LdltConfig, LibreSparseError, LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult,
+    LogmConfig, LowRankAdiConfig, MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination,
+    NonSymEigenTarget, NystromConfig, NystromPreconditioner, NystromSketch, Ordering,
     ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig,
     Preconditioner, QpStatus, RefinementConfig, RefinementReport, Result as CoreResult,
     RiccatiConfig, RobustLoss, RsvdConfig, Scalar, SchurFactorKind, SchurJob, SchwarzConfig,
     SchwarzVariant, SellCsConfig, SellCsMatrix, Side, SolveReport, SpaiConfig, SpaiPattern,
     SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64, SparseLu,
     SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SparseSchurSolver, SparseVec, SqrtmConfig,
-    SvdJob, Transpose, UpdateSign, Uplo,
+    SvdJob, Transpose, TtConfig, TtTensor, TuckerConfig, TuckerDecomposition, UpdateSign, Uplo,
 };
 
 #[cfg(feature = "cuda")]
@@ -2654,6 +2654,147 @@ pub extern "C" fn ls_nystrom_config_default(rank: usize) -> LsNystromConfig {
     }
 }
 
+// ---- GPU Tensor Decomposition C-ABI Configs ----
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsTuckerConfig {
+    /// `< 0.0` disables adaptive tolerance truncation and uses explicit `ranks`.
+    pub rel_tol: f64,
+    pub max_iters: usize,
+    pub tol: f64,
+    pub use_rsvd: c_int,
+    pub oversampling: usize,
+    pub power_iters: usize,
+    pub seed: u64,
+}
+
+impl LsTuckerConfig {
+    pub fn to_core(self, ranks: Vec<usize>) -> TuckerConfig {
+        TuckerConfig {
+            ranks,
+            rel_tol: if self.rel_tol < 0.0 {
+                None
+            } else {
+                Some(self.rel_tol)
+            },
+            max_iters: self.max_iters,
+            tol: self.tol,
+            use_rsvd: self.use_rsvd != 0,
+            oversampling: self.oversampling,
+            power_iters: self.power_iters,
+            seed: self.seed,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_tucker_config_default() -> LsTuckerConfig {
+    let d = TuckerConfig::new(Vec::new());
+    LsTuckerConfig {
+        rel_tol: -1.0,
+        max_iters: d.max_iters,
+        tol: d.tol,
+        use_rsvd: 0,
+        oversampling: d.oversampling,
+        power_iters: d.power_iters,
+        seed: d.seed,
+    }
+}
+
+pub type LsCpInit = i32;
+pub const LS_CP_INIT_HOSVD: LsCpInit = 0;
+pub const LS_CP_INIT_RANDOM: LsCpInit = 1;
+
+pub fn parse_cp_init(v: LsCpInit) -> FfiResult<CpInit> {
+    match v {
+        LS_CP_INIT_HOSVD => Ok(CpInit::Hosvd),
+        LS_CP_INIT_RANDOM => Ok(CpInit::Random),
+        _ => Err(FfiError::invalid(format!("invalid ls_cp_init_t value: {v}"))),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsCpConfig {
+    pub rank: usize,
+    pub max_iters: usize,
+    pub tol: f64,
+    pub init: LsCpInit,
+    pub regularization: f64,
+    pub seed: u64,
+}
+
+impl TryFrom<LsCpConfig> for CpConfig {
+    type Error = FfiError;
+    fn try_from(c: LsCpConfig) -> FfiResult<Self> {
+        Ok(Self {
+            rank: c.rank,
+            max_iters: c.max_iters,
+            tol: c.tol,
+            init: parse_cp_init(c.init)?,
+            regularization: c.regularization,
+            seed: c.seed,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_cp_config_default(rank: usize) -> LsCpConfig {
+    let d = CpConfig::new(rank);
+    LsCpConfig {
+        rank: d.rank,
+        max_iters: d.max_iters,
+        tol: d.tol,
+        init: LS_CP_INIT_HOSVD,
+        regularization: d.regularization,
+        seed: d.seed,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsTtConfig {
+    pub rel_tol: f64,
+    /// `0` = uncapped bond ranks.
+    pub max_rank: usize,
+    pub use_rsvd: c_int,
+    pub oversampling: usize,
+    pub power_iters: usize,
+    pub seed: u64,
+}
+
+impl From<LsTtConfig> for TtConfig {
+    fn from(c: LsTtConfig) -> Self {
+        Self {
+            rel_tol: c.rel_tol,
+            max_rank: if c.max_rank == 0 {
+                None
+            } else {
+                Some(c.max_rank)
+            },
+            max_ranks: Vec::new(),
+            use_rsvd: c.use_rsvd != 0,
+            oversampling: c.oversampling,
+            power_iters: c.power_iters,
+            seed: c.seed,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_tt_config_default(rel_tol: f64) -> LsTtConfig {
+    let d = TtConfig::with_rel_tol(rel_tol);
+    LsTtConfig {
+        rel_tol: d.rel_tol,
+        max_rank: 0,
+        use_rsvd: 0,
+        oversampling: d.oversampling,
+        power_iters: d.power_iters,
+        seed: d.seed,
+    }
+}
+
 pub enum PrecondInner<R: Backend, F: Scalar> {
     Identity(IdentityPreconditioner),
     Jacobi(JacobiPreconditioner<R, F>),
@@ -3157,6 +3298,22 @@ define_typed_handle!(
 define_typed_handle!(
     /// Opaque GPU ADMM Quadratic Programming solver handle (`ls_admm_qp_t`).
     pub struct LsAdmmQp / AdmmQpInner(AdmmQpSolver);
+);
+define_typed_handle!(
+    /// Opaque GPU N-way dense tensor handle (`ls_tensor_t`).
+    pub struct LsTensor / TensorInner(DenseTensor);
+);
+define_typed_handle!(
+    /// Opaque GPU Tucker decomposition handle (`ls_tucker_t`).
+    pub struct LsTucker / TuckerInner(TuckerDecomposition);
+);
+define_typed_handle!(
+    /// Opaque GPU CP-ALS decomposition handle (`ls_cp_t`).
+    pub struct LsCp / CpInner(CpDecomposition);
+);
+define_typed_handle!(
+    /// Opaque GPU Tensor-Train (TT) decomposition handle (`ls_tt_t`).
+    pub struct LsTt / TtInner(TtTensor);
 );
 
 /// Pinned zero-copy external GPU buffer view guard (`ls_gpu_buf_view_t`).

@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "category": "tensor",
+  "modules": [
+    "tensor"
+  ],
+  "hardware": "NVIDIA GeForce RTX 4090 Laptop GPU (CUDA 12.8)",
+  "source": "cargo bench --bench tensor --features cuda",
+  "benchmarks": [
+    {
+      "name": "tensor_3d_64x64x64",
+      "module": "tensor",
+      "workload": "3D dense tensor [64, 64, 64] (262,144 elements), true multilinear rank [8, 8, 8] + 1e-3 noise",
+      "metrics": {
+        "cuda_f64_unfold_mode0_ms": 0.016,
+        "cuda_f64_unfold_mode1_ms": 0.024,
+        "cuda_f64_unfold_mode2_ms": 0.023,
+        "cuda_f64_unfold_mode1_gbs": 178.0,
+        "cuda_f64_unfold_mode2_gbs": 181.9,
+        "cuda_f64_ttm_mode0_64to16_ms": 0.102,
+        "cuda_f64_ttm_mode1_64to16_ms": 0.115,
+        "cuda_f64_ttm_mode2_64to16_ms": 0.099,
+        "cuda_f64_mttkrp_mode0_r16_ms": 0.109,
+        "cuda_f64_mttkrp_mode1_r16_ms": 0.110,
+        "cuda_f64_mttkrp_mode2_r16_ms": 0.123,
+        "cuda_f64_hosvd_exact_r8_ms": 14.860,
+        "cuda_f64_hosvd_rsvd_r8_ms": 2.623,
+        "cuda_f64_hosvd_rel_err": 1.25e-4,
+        "cuda_f64_hosvd_compression_ratio": 128.0,
+        "cuda_f64_tucker_hooi_r8_ms": 23.579,
+        "cuda_f64_cp_als_20sweeps_r8_ms": 10.136,
+        "cuda_f64_cp_als_ms_per_sweep": 0.507,
+        "cuda_f32_unfold_mode0_ms": 0.022,
+        "cuda_f32_unfold_mode1_ms": 0.019,
+        "cuda_f32_unfold_mode2_ms": 0.019,
+        "cuda_f32_ttm_mode0_64to16_ms": 0.026,
+        "cuda_f32_ttm_mode1_64to16_ms": 0.032,
+        "cuda_f32_ttm_mode2_64to16_ms": 0.020,
+        "cuda_f32_mttkrp_mode0_r16_ms": 0.035,
+        "cuda_f32_mttkrp_mode1_r16_ms": 0.027,
+        "cuda_f32_mttkrp_mode2_r16_ms": 0.032,
+        "cuda_f32_hosvd_exact_r8_ms": 7.997,
+        "cuda_f32_hosvd_rsvd_r8_ms": 1.646,
+        "cuda_f32_tucker_hooi_r8_ms": 26.033,
+        "cuda_f32_cp_als_20sweeps_r8_ms": 5.545,
+        "cuda_f32_cp_als_ms_per_sweep": 0.277
+      },
+      "comparison": {
+        "reference": "ST-HOSVD exact GPU SVD vs rSVD",
+        "cuda_f64_rsvd_speedup": 5.67,
+        "cuda_f32_rsvd_speedup": 4.86
+      }
+    },
+    {
+      "name": "tensor_3d_128x128x128",
+      "module": "tensor",
+      "workload": "3D dense tensor [128, 128, 128] (2,097,152 elements), true multilinear rank [8, 8, 8] + 1e-3 noise",
+      "metrics": {
+        "cuda_f64_unfold_mode0_ms": 0.021,
+        "cuda_f64_unfold_mode1_ms": 0.086,
+        "cuda_f64_unfold_mode2_ms": 0.076,
+        "cuda_f64_unfold_mode1_gbs": 388.1,
+        "cuda_f64_unfold_mode2_gbs": 441.2,
+        "cuda_f64_ttm_mode0_128to16_ms": 0.617,
+        "cuda_f64_ttm_mode1_128to16_ms": 0.656,
+        "cuda_f64_ttm_mode2_128to16_ms": 0.668,
+        "cuda_f64_mttkrp_mode0_r16_ms": 0.501,
+        "cuda_f64_mttkrp_mode1_r16_ms": 0.507,
+        "cuda_f64_mttkrp_mode2_r16_ms": 0.512,
+        "cuda_f64_hosvd_exact_r8_ms": 33.825,
+        "cuda_f64_hosvd_rsvd_r8_ms": 3.363,
+        "cuda_f64_hosvd_rel_err": 1.25e-4,
+        "cuda_f64_hosvd_compression_ratio": 585.1,
+        "cuda_f64_tucker_hooi_r8_ms": 43.518,
+        "cuda_f64_cp_als_20sweeps_r8_ms": 33.410,
+        "cuda_f64_cp_als_ms_per_sweep": 1.671,
+        "cuda_f32_unfold_mode0_ms": 0.016,
+        "cuda_f32_unfold_mode1_ms": 0.093,
+        "cuda_f32_unfold_mode2_ms": 0.087,
+        "cuda_f32_ttm_mode0_128to16_ms": 0.052,
+        "cuda_f32_ttm_mode1_128to16_ms": 0.140,
+        "cuda_f32_ttm_mode2_128to16_ms": 0.070,
+        "cuda_f32_mttkrp_mode0_r16_ms": 0.053,
+        "cuda_f32_mttkrp_mode1_r16_ms": 0.068,
+        "cuda_f32_mttkrp_mode2_r16_ms": 0.064,
+        "cuda_f32_hosvd_exact_r8_ms": 19.941,
+        "cuda_f32_hosvd_rsvd_r8_ms": 2.554,
+        "cuda_f32_tucker_hooi_r8_ms": 44.554,
+        "cuda_f32_cp_als_20sweeps_r8_ms": 7.062,
+        "cuda_f32_cp_als_ms_per_sweep": 0.353
+      },
+      "comparison": {
+        "reference": "ST-HOSVD exact GPU SVD vs rSVD",
+        "cuda_f64_rsvd_speedup": 10.06,
+        "cuda_f32_rsvd_speedup": 7.81
+      }
+    },
+    {
+      "name": "tt_smooth_4d_16x16x16x16",
+      "module": "tensor",
+      "workload": "4D smooth trigonometric + Gaussian tensor [16, 16, 16, 16] (65,536 elements)",
+      "metrics": {
+        "cuda_f64_tt_svd_tol1e6_ms": 3.679,
+        "cuda_f64_tt_svd_ranks": [1, 3, 5, 5, 1],
+        "cuda_f64_tt_svd_compression_ratio": 85.3,
+        "cuda_f64_tt_svd_rel_err": 1.28e-15,
+        "cuda_f64_tt_round_tol1e3_ms": 0.893,
+        "cuda_f64_tt_round_ranks": [1, 2, 4, 3, 1],
+        "cuda_f64_tt_round_compression_ratio": 163.8,
+        "cuda_f32_tt_svd_tol1e4_ms": 2.882,
+        "cuda_f32_tt_svd_ranks": [1, 3, 5, 4, 1],
+        "cuda_f32_tt_svd_compression_ratio": 97.5,
+        "cuda_f32_tt_svd_rel_err": 1.90e-5,
+        "cuda_f32_tt_round_tol1e3_ms": 0.836,
+        "cuda_f32_tt_round_ranks": [1, 2, 4, 3, 1],
+        "cuda_f32_tt_round_compression_ratio": 163.8
+      }
+    },
+    {
+      "name": "tt_smooth_4d_32x32x32x32",
+      "module": "tensor",
+      "workload": "4D smooth trigonometric + Gaussian tensor [32, 32, 32, 32] (1,048,576 elements)",
+      "metrics": {
+        "cuda_f64_tt_svd_tol1e6_ms": 16.314,
+        "cuda_f64_tt_svd_ranks": [1, 3, 5, 5, 1],
+        "cuda_f64_tt_svd_compression_ratio": 682.7,
+        "cuda_f64_tt_svd_rel_err": 1.49e-15,
+        "cuda_f64_tt_round_tol1e3_ms": 0.911,
+        "cuda_f64_tt_round_ranks": [1, 2, 4, 3, 1],
+        "cuda_f64_tt_round_compression_ratio": 1310.7,
+        "cuda_f32_tt_svd_tol1e4_ms": 8.738,
+        "cuda_f32_tt_svd_ranks": [1, 3, 5, 4, 1],
+        "cuda_f32_tt_svd_compression_ratio": 780.2,
+        "cuda_f32_tt_svd_rel_err": 1.66e-5,
+        "cuda_f32_tt_round_tol1e3_ms": 0.837,
+        "cuda_f32_tt_round_ranks": [1, 2, 4, 3, 1],
+        "cuda_f32_tt_round_compression_ratio": 1310.7
+      }
+    }
+  ]
+}

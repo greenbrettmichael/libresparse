@@ -233,6 +233,24 @@ impl<R: Runtime, F: Float> DenseMatrix<R, F> {
     pub(crate) fn raw_buf(&self) -> RawBuf<'_> {
         RawBuf::new(&self.handle, self.storage_len())
     }
+
+    /// Underlying CubeCL buffer handle.
+    #[inline]
+    pub(crate) fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// Wrap an existing tightly-packed (`ld = nrows`) CubeCL buffer handle as a `DenseMatrix`.
+    #[inline]
+    pub(crate) fn from_handle_packed(handle: Handle, nrows: usize, ncols: usize) -> Self {
+        Self {
+            handle,
+            nrows,
+            ncols,
+            ld: nrows,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
@@ -356,12 +374,6 @@ impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
             ld: nrows,
             _marker: PhantomData,
         }
-    }
-
-    /// Borrow the underlying device buffer handle.
-    #[inline]
-    pub(crate) fn handle(&self) -> &Handle {
-        &self.handle
     }
 
     /// Allocate a tightly packed matrix filled with `value` directly on device.

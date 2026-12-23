@@ -213,6 +213,16 @@ impl<R: Runtime, T> DeviceVec<R, T> {
         &self.handle
     }
 
+    /// Wrap an existing CubeCL buffer handle of length `len` as a `DeviceVec`.
+    #[inline]
+    pub(crate) fn from_handle_len(handle: Handle, len: usize) -> Self {
+        Self {
+            handle,
+            len,
+            _marker: PhantomData,
+        }
+    }
+
     /// Construct a CubeCL [`ArrayArg`] referencing this vector's device buffer.
     #[inline]
     pub fn as_array_arg(&self) -> ArrayArg<R> {

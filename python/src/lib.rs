@@ -2,6 +2,7 @@
 
 mod dlpack;
 mod nystrom;
+mod tensor;
 mod tier17;
 
 use std::sync::Arc;
@@ -2942,5 +2943,6 @@ fn _libresparse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rsvd, m)?)?;
     tier17::register(m)?;
     nystrom::register(m)?;
+    tensor::register(m)?;
     Ok(())
 }

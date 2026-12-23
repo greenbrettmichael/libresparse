@@ -566,3 +566,89 @@ def test_nystrom_approx_and_pcg(ctx, dtype):
     p_mf = res_mf.to_preconditioner(mu)
     assert p_mf.kind == "nystrom"
 
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_tensor_decompositions(ctx, dtype):
+    if dtype is np.float64 and not ctx.supports_f64:
+        pytest.skip("backend does not support f64")
+
+    rng = np.random.default_rng(12345)
+    shape = (10, 9, 8)
+    rank = 3
+
+    # Build an exact rank-3 3D Kruskal tensor in standard NumPy C-order.
+    factors_true = [rng.standard_normal((d, rank)).astype(dtype) for d in shape]
+    x_np = np.einsum("ir,jr,kr->ijk", *factors_true).astype(dtype)
+
+    x_gpu = ls.DenseTensor.from_numpy(ctx, x_np)
+    assert x_gpu.shape == shape
+    assert x_gpu.ndim == 3
+    assert x_gpu.numel == int(np.prod(shape))
+    np.testing.assert_allclose(
+        x_gpu.to_numpy(),
+        x_np,
+        rtol=1e-12 if dtype is np.float64 else 1e-5,
+        atol=1e-12 if dtype is np.float64 else 1e-5,
+    )
+
+    # Unfold / fold round-trip & TTM
+    x1 = x_gpu.unfold(1)
+    assert x1.shape == (9, 80)
+    x_fold = ls.DenseTensor.fold(x1, 1, list(shape))
+    assert x_gpu.relative_error(x_fold) < (1e-12 if dtype is np.float64 else 1e-5)
+
+    m_np = rng.standard_normal((5, 9)).astype(dtype)
+    m_gpu = ls.DenseMatrix.from_numpy(ctx, m_np)
+    y_gpu = x_gpu.ttm(1, m_gpu)
+    y_ref = np.einsum("lj,ijk->ilk", m_np, x_np)
+    np.testing.assert_allclose(
+        y_gpu.to_numpy(),
+        y_ref,
+        rtol=1e-10 if dtype is np.float64 else 1e-3,
+        atol=1e-10 if dtype is np.float64 else 1e-3,
+    )
+
+    # ST-HOSVD and HOOI
+    tol = 1e-9 if dtype is np.float64 else 1e-3
+    tucker = ls.hosvd(x_gpu, ranks=[3, 3, 3])
+    assert tucker.ranks == (3, 3, 3)
+    assert tucker.compression_ratio > 5.0
+    assert x_gpu.relative_error(tucker.reconstruct()) < tol
+
+    tucker_adapt = ls.hosvd(x_gpu, rel_tol=1e-7 if dtype is np.float64 else 1e-3)
+    assert all(r <= 3 for r in tucker_adapt.ranks)
+    assert x_gpu.relative_error(tucker_adapt.reconstruct()) < (1e-6 if dtype is np.float64 else 2e-3)
+
+    hooi = ls.tucker_hooi(x_gpu, ranks=[3, 3, 3], max_iters=20, tol=1e-7)
+    assert x_gpu.relative_error(hooi.reconstruct()) < tol
+
+    # MTTKRP & CP-ALS
+    f_gpus = [ls.DenseMatrix.from_numpy(ctx, f) for f in factors_true]
+    m0 = ls.mttkrp(x_gpu, f_gpus, 0).to_numpy()
+    m0_ref = np.einsum("ijk,jr,kr->ir", x_np, factors_true[1], factors_true[2])
+    np.testing.assert_allclose(
+        m0,
+        m0_ref,
+        rtol=1e-10 if dtype is np.float64 else 1e-3,
+        atol=1e-10 if dtype is np.float64 else 1e-3,
+    )
+
+    cp = ls.cp_als(x_gpu, rank=3, max_iters=200, tol=1e-8)
+    assert cp.rank == 3
+    assert cp.fit > (0.9999 if dtype is np.float64 else 0.995)
+    assert x_gpu.relative_error(cp.reconstruct()) < (1e-5 if dtype is np.float64 else 5e-3)
+
+    # TT-SVD, compressed norm/dot, and TT-rounding
+    tt_tol = 1e-10 if dtype is np.float64 else 1e-4
+    tt = ls.tt_svd(x_gpu, rel_tol=tt_tol)
+    assert tt.ranks[0] == 1 and tt.ranks[-1] == 1
+    assert tt.max_rank <= 3
+    assert x_gpu.relative_error(tt.reconstruct()) < tol
+    dense_nrm = x_gpu.frobenius_norm()
+    np.testing.assert_allclose(tt.frobenius_norm(), dense_nrm, rtol=tol)
+    np.testing.assert_allclose(tt.dot(tt), dense_nrm ** 2, rtol=tol * 10)
+
+    tt_r = tt.round(rel_tol=tt_tol, max_rank=3)
+    assert x_gpu.relative_error(tt_r.reconstruct()) < tol
+
+

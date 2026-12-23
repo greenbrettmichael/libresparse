@@ -22,6 +22,7 @@ pub mod error;
 pub mod iterative;
 pub mod nystrom;
 pub mod sparse_solvers;
+pub mod tensor;
 pub mod tier13;
 pub mod tier14;
 pub mod tier15;

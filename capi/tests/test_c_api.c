@@ -1926,6 +1926,136 @@ static void test_nystrom_f64(ls_context_t* ctx) {
     ls_dense_destroy(k_mat);
 }
 
+static void test_tensor_f64(const ls_context_t* ctx) {
+    /* 1. Build a rank-2 3D Kruskal tensor of shape [8, 7, 6] in column-major order. */
+    const size_t shape[3] = {8, 7, 6};
+    const size_t numel = 8 * 7 * 6;
+    double a0[8 * 2], a1[7 * 2], a2[6 * 2];
+    for (size_t r = 0; r < 2; ++r) {
+        for (size_t i = 0; i < 8; ++i) a0[i + r * 8] = sin(0.3 * (double)(i + 1) + (double)r);
+        for (size_t j = 0; j < 7; ++j) a1[j + r * 7] = cos(0.4 * (double)(j + 1) - 0.5 * (double)r);
+        for (size_t k = 0; k < 6; ++k) a2[k + r * 6] = sin(0.5 * (double)(k + 1) + 1.2 * (double)r);
+    }
+    double data[8 * 7 * 6];
+    for (size_t k = 0; k < 6; ++k) {
+        for (size_t j = 0; j < 7; ++j) {
+            for (size_t i = 0; i < 8; ++i) {
+                double val = 0.0;
+                for (size_t r = 0; r < 2; ++r) {
+                    val += (1.0 + (double)r) * a0[i + r * 8] * a1[j + r * 7] * a2[k + r * 6];
+                }
+                data[i + j * 8 + k * 56] = val;
+            }
+        }
+    }
+
+    ls_tensor_t* x = NULL;
+    CHECK_OK(ls_tensor_from_f64(ctx, shape, 3, data, numel, &x));
+    size_t ndim = 0, got_numel = 0, got_shape[3] = {0, 0, 0};
+    CHECK_OK(ls_tensor_ndim(x, &ndim));
+    CHECK_TRUE(ndim == 3);
+    CHECK_OK(ls_tensor_numel(x, &got_numel));
+    CHECK_TRUE(got_numel == numel);
+    CHECK_OK(ls_tensor_shape(x, got_shape, 3));
+    CHECK_TRUE(got_shape[0] == 8 && got_shape[1] == 7 && got_shape[2] == 6);
+
+    /* Unfold + fold round-trip on mode 1 */
+    ls_dense_t* x1 = NULL;
+    ls_tensor_t* x_fold = NULL;
+    CHECK_OK(ls_tensor_unfold(ctx, x, 1, &x1));
+    CHECK_OK(ls_tensor_fold(ctx, x1, 1, shape, 3, &x_fold));
+    double err = 1.0;
+    CHECK_OK(ls_tensor_relative_error(ctx, x, x_fold, &err));
+    CHECK_TRUE(err < 1e-12);
+    ls_tensor_destroy(x_fold);
+    ls_dense_destroy(x1);
+
+    /* 2. ST-HOSVD and HOOI */
+    const size_t tucker_ranks[3] = {2, 2, 2};
+    ls_tucker_t* tucker = NULL;
+    CHECK_OK(ls_hosvd(ctx, x, tucker_ranks, 3, NULL, &tucker));
+    ls_tensor_t* t_rec = NULL;
+    CHECK_OK(ls_tucker_reconstruct(ctx, tucker, &t_rec));
+    CHECK_OK(ls_tensor_relative_error(ctx, x, t_rec, &err));
+    CHECK_TRUE(err < 1e-10);
+    size_t out_ranks[3] = {0, 0, 0};
+    CHECK_OK(ls_tucker_ranks(tucker, out_ranks, 3));
+    CHECK_TRUE(out_ranks[0] == 2 && out_ranks[1] == 2 && out_ranks[2] == 2);
+    double comp_ratio = 0.0;
+    CHECK_OK(ls_tucker_info(tucker, NULL, NULL, &comp_ratio));
+    CHECK_TRUE(comp_ratio > 5.0);
+    ls_tensor_t* t_core = NULL;
+    ls_dense_t* t_f0 = NULL;
+    CHECK_OK(ls_tucker_core(ctx, tucker, &t_core));
+    CHECK_OK(ls_tucker_factor(ctx, tucker, 0, &t_f0));
+    ls_tensor_destroy(t_core);
+    ls_dense_destroy(t_f0);
+    ls_tensor_destroy(t_rec);
+    ls_tucker_destroy(tucker);
+
+    ls_tucker_config_t tcfg = ls_tucker_config_default();
+    tcfg.max_iters = 20;
+    CHECK_OK(ls_tucker_hooi(ctx, x, tucker_ranks, 3, &tcfg, &tucker));
+    CHECK_OK(ls_tucker_reconstruct(ctx, tucker, &t_rec));
+    CHECK_OK(ls_tensor_relative_error(ctx, x, t_rec, &err));
+    CHECK_TRUE(err < 1e-10);
+    ls_tensor_destroy(t_rec);
+    ls_tucker_destroy(tucker);
+
+    /* 3. CP-ALS */
+    ls_cp_config_t ccfg = ls_cp_config_default(2);
+    ccfg.max_iters = 150;
+    ccfg.tol = 1e-9;
+    ls_cp_t* cp = NULL;
+    CHECK_OK(ls_cp_als(ctx, x, &ccfg, &cp));
+    size_t cp_rank = 0;
+    double cp_fit = 0.0;
+    CHECK_OK(ls_cp_info(cp, &cp_rank, NULL, NULL, &cp_fit));
+    CHECK_TRUE(cp_rank == 2);
+    CHECK_TRUE(cp_fit > 0.9999);
+    ls_tensor_t* cp_rec = NULL;
+    CHECK_OK(ls_cp_reconstruct(ctx, cp, &cp_rec));
+    CHECK_OK(ls_tensor_relative_error(ctx, x, cp_rec, &err));
+    CHECK_TRUE(err < 1e-6);
+    ls_vec_t* cp_w = NULL;
+    ls_dense_t* cp_f0 = NULL;
+    CHECK_OK(ls_cp_weights(ctx, cp, &cp_w));
+    CHECK_OK(ls_cp_factor(ctx, cp, 0, &cp_f0));
+    ls_vec_destroy(cp_w);
+    ls_dense_destroy(cp_f0);
+    ls_tensor_destroy(cp_rec);
+    ls_cp_destroy(cp);
+
+    /* 4. TT-SVD & TT-Rounding */
+    ls_tt_config_t ttcfg = ls_tt_config_default(1e-10);
+    ls_tt_t* tt = NULL;
+    CHECK_OK(ls_tt_svd(ctx, x, &ttcfg, &tt));
+    size_t tt_ranks[4] = {0, 0, 0, 0};
+    CHECK_OK(ls_tt_ranks(tt, tt_ranks, 4));
+    CHECK_TRUE(tt_ranks[0] == 1 && tt_ranks[1] <= 2 && tt_ranks[2] <= 2 && tt_ranks[3] == 1);
+    double dense_nrm = 0.0, tt_nrm = 0.0, tt_self_dot = 0.0;
+    CHECK_OK(ls_tensor_frobenius_norm(ctx, x, &dense_nrm));
+    CHECK_OK(ls_tt_frobenius_norm(ctx, tt, &tt_nrm));
+    CHECK_OK(ls_tt_dot(ctx, tt, tt, &tt_self_dot));
+    CHECK_NEAR(tt_nrm, dense_nrm, 1e-10);
+    CHECK_NEAR(tt_self_dot, dense_nrm * dense_nrm, 1e-9);
+
+    ls_tt_t* tt_r = NULL;
+    CHECK_OK(ls_tt_round(ctx, tt, &ttcfg, &tt_r));
+    ls_tensor_t* tt_rec = NULL;
+    CHECK_OK(ls_tt_reconstruct(ctx, tt_r, &tt_rec));
+    CHECK_OK(ls_tensor_relative_error(ctx, x, tt_rec, &err));
+    CHECK_TRUE(err < 1e-10);
+
+    ls_tensor_t* tt_c0 = NULL;
+    CHECK_OK(ls_tt_core(ctx, tt_r, 0, &tt_c0));
+    ls_tensor_destroy(tt_c0);
+    ls_tensor_destroy(tt_rec);
+    ls_tt_destroy(tt_r);
+    ls_tt_destroy(tt);
+    ls_tensor_destroy(x);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -1948,6 +2078,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
         test_tier16_f64(ctx);
         test_tier17_f64(ctx);
         test_nystrom_f64(ctx);
+        test_tensor_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));

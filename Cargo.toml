@@ -117,3 +117,7 @@ harness = false
 [[bench]]
 name = "nystrom"
 harness = false
+
+[[bench]]
+name = "tensor"
+harness = false
