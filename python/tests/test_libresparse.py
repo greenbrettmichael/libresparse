@@ -909,3 +909,110 @@ def test_tensor_core_lowp_refinement(ctx, dtype):
         assert rep4.converged
         assert np.linalg.norm(x4.to_numpy() - x_true) / np.linalg.norm(x_true) < tol
 
+
+def _grid_2d_csr(nx: int, ny: int, diag: float = 4.5, nonsym: bool = False, dtype=np.float64):
+    n = nx * ny
+    rows, cols, vals = [], [], []
+    for iy in range(ny):
+        for ix in range(nx):
+            r = iy * nx + ix
+            if iy > 0:
+                rows.append(r); cols.append(r - nx); vals.append(-1.2 if nonsym else -1.0)
+            if ix > 0:
+                rows.append(r); cols.append(r - 1); vals.append(-1.3 if nonsym else -1.0)
+            rows.append(r); cols.append(r); vals.append(diag)
+            if ix + 1 < nx:
+                rows.append(r); cols.append(r + 1); vals.append(-0.7 if nonsym else -1.0)
+            if iy + 1 < ny:
+                rows.append(r); cols.append(r + nx); vals.append(-0.8 if nonsym else -1.0)
+    return sp.csr_matrix((np.array(vals, dtype=dtype), (rows, cols)), shape=(n, n))
+
+
+def test_multi_gpu_distributed_spblas_and_krylov():
+    _ = ls.mpi_is_available()
+    n_cuda = ls.cuda_device_count()
+    peers = ls.cuda_peer_matrix()
+    assert len(peers) == n_cuda
+
+    mg = ls.MultiGpuContext.auto(2)
+    assert mg.num_devices == 2
+    dtype = np.float64 if mg.supports_f64 else np.float32
+    tol = 1e-9 if dtype is np.float64 else 1e-4
+
+    a = _grid_2d_csr(12, 12, diag=4.5, nonsym=False, dtype=dtype)
+    n = a.shape[0]
+    x_true = np.sin(np.arange(1, n + 1, dtype=np.float64) * 0.23).astype(dtype) + dtype(1.0)
+    b = (a @ x_true).astype(dtype)
+
+    # SpMV
+    y = ls.mg_csr_spmv(mg, a, x_true)
+    assert np.linalg.norm(y - b) / np.linalg.norm(b) < tol
+
+    # SpMM (nrhs = 3)
+    bmat = np.column_stack([x_true, 2.0 * x_true, -0.5 * x_true]).astype(dtype)
+    c_ref = a @ bmat
+    c_out = ls.mg_csr_spmm(mg, a, bmat)
+    assert np.linalg.norm(c_out - c_ref) / np.linalg.norm(c_ref) < tol
+
+    # PCG with Block-Jacobi Cholesky
+    rtol = 1e-10 if dtype is np.float64 else 1e-5
+    x_pcg, rep_pcg = ls.mg_pcg_solve(mg, a, b, precond="block_jacobi_cholesky", rtol=rtol)
+    assert rep_pcg.converged
+    assert np.linalg.norm(x_pcg - x_true) / np.linalg.norm(x_true) < (1e-7 if dtype is np.float64 else 1e-3)
+
+    # GMRES with 1-layer algebraic overlap RAS
+    x_gm, rep_gm = ls.mg_gmres_solve(mg, a, b, precond="ras", restart=30, rtol=rtol)
+    assert rep_gm.converged
+    assert np.linalg.norm(x_gm - x_true) / np.linalg.norm(x_true) < (1e-7 if dtype is np.float64 else 1e-3)
+
+    # BiCGSTAB with Block-Jacobi ILU(0)
+    a_ns = _grid_2d_csr(12, 12, diag=4.5, nonsym=True, dtype=dtype)
+    b_ns = (a_ns @ x_true).astype(dtype)
+    x_bc, rep_bc = ls.mg_bicgstab_solve(mg, a_ns, b_ns, precond="block_jacobi_ilu0", rtol=rtol)
+    assert rep_bc.converged
+    assert np.linalg.norm(x_bc - x_true) / np.linalg.norm(x_true) < (1e-7 if dtype is np.float64 else 1e-3)
+
+
+def test_multi_gpu_distributed_direct_solvers():
+    mg = ls.MultiGpuContext.auto(2)
+    dtype = np.float64 if mg.supports_f64 else np.float32
+    tol = 1e-9 if dtype is np.float64 else 5e-3
+
+    # 1. Multi-GPU Cholesky (1D + 2D multi-RHS + refactorization)
+    a_spd = _grid_2d_csr(12, 12, diag=4.5, nonsym=False, dtype=dtype)
+    n = a_spd.shape[0]
+    x_true = np.cos(np.arange(1, n + 1, dtype=np.float64) * 0.17).astype(dtype) + dtype(0.5)
+    b = (a_spd @ x_true).astype(dtype)
+    b2 = np.column_stack([b, 2.0 * b]).astype(dtype)
+
+    chol = ls.MultiGpuSparseCholesky.analyze(mg, a_spd, ordering="amd")
+    assert chol.dim == n and chol.separator_size > 0
+    chol.factorize(mg, a_spd)
+    x_sol = chol.solve(mg, b)
+    assert np.linalg.norm(x_sol - x_true) / np.linalg.norm(x_true) < tol
+    x_mat = chol.solve(mg, b2)
+    assert x_mat.shape == (n, 2)
+    assert np.linalg.norm(x_mat[:, 1] - 2.0 * x_true) / np.linalg.norm(2.0 * x_true) < tol
+
+    # 2. Multi-GPU Symmetric Indefinite LDL^T + exact global inertia
+    a_ind = _grid_2d_csr(12, 12, diag=0.7, nonsym=False, dtype=dtype)
+    b_ind = (a_ind @ x_true).astype(dtype)
+    ldlt = ls.MultiGpuSparseLdlt.analyze(mg, a_ind, ordering="amd")
+    pos, neg, zero = ldlt.factorize(mg, a_ind)
+    assert pos > 0 and neg > 0 and pos + neg + zero == n
+    assert ldlt.inertia == (pos, neg, zero)
+    x_ind = ldlt.solve(mg, b_ind)
+    assert np.linalg.norm(x_ind - x_true) / np.linalg.norm(x_true) < tol
+
+    # 3. Multi-GPU Non-Symmetric LU (NoTrans + Trans + 2D multi-RHS)
+    a_lu = _grid_2d_csr(12, 12, diag=4.5, nonsym=True, dtype=dtype)
+    b_lu = (a_lu @ x_true).astype(dtype)
+    b_lut = (a_lu.T @ x_true).astype(dtype)
+    lu = ls.MultiGpuSparseLu.analyze(mg, a_lu, ordering="amd")
+    lu.factorize(mg, a_lu)
+    x_lu = lu.solve(mg, b_lu, trans="N")
+    assert np.linalg.norm(x_lu - x_true) / np.linalg.norm(x_true) < tol
+    x_lut = lu.solve(mg, b_lut, trans="T")
+    assert np.linalg.norm(x_lut - x_true) / np.linalg.norm(x_true) < tol
+
+

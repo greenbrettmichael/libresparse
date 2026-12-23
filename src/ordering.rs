@@ -915,7 +915,7 @@ fn initial_vertex_separator(g: &WeightedGraph) -> Vec<u8> {
 
 /// Multilevel 2-way vertex separator (`0 = A, 1 = B, 2 = S`) via HEM coarsening + direct
 /// multilevel Weighted Node-FM uncoarsening (METIS `MlevelNodeBisection`).
-fn multilevel_vertex_separator(adj: &[Vec<usize>]) -> Vec<u8> {
+pub(crate) fn multilevel_vertex_separator(adj: &[Vec<usize>]) -> Vec<u8> {
     let mut graphs: Vec<WeightedGraph> = Vec::new();
     let mut maps: Vec<Vec<usize>> = Vec::new();
     graphs.push(WeightedGraph::from_unweighted(adj));
@@ -949,7 +949,7 @@ fn multilevel_vertex_separator(adj: &[Vec<usize>]) -> Vec<u8> {
 }
 
 /// Extract induced subgraph on `nodes` with local indices `0..nodes.len()`.
-fn induced_subgraph(
+pub(crate) fn induced_subgraph(
     global_adj: &[Vec<usize>],
     nodes: &[usize],
     global_to_local: &mut [usize],

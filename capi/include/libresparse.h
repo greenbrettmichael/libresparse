@@ -2210,6 +2210,207 @@ LS_API ls_status_t ls_mixed_precision_sparse_lu_lowp_solve(
     ls_refinement_report_t*            out_report
 );
 
+/* ========================================================================= */
+/* Multi-GPU & Distributed Linear Algebra (cuDSS MG / cuSPARSE Mg Parity)    */
+/* ========================================================================= */
+
+typedef struct ls_mg_context         ls_mg_context_t;
+typedef struct ls_mg_sparse_cholesky ls_mg_sparse_cholesky_t;
+typedef struct ls_mg_sparse_ldlt     ls_mg_sparse_ldlt_t;
+typedef struct ls_mg_sparse_lu       ls_mg_sparse_lu_t;
+
+typedef int32_t ls_dist_precond_t;
+#define LS_DIST_PRECOND_IDENTITY              ((ls_dist_precond_t)0)
+#define LS_DIST_PRECOND_JACOBI                ((ls_dist_precond_t)1)
+#define LS_DIST_PRECOND_BLOCK_JACOBI_IC0      ((ls_dist_precond_t)2)
+#define LS_DIST_PRECOND_BLOCK_JACOBI_ILU0     ((ls_dist_precond_t)3)
+#define LS_DIST_PRECOND_BLOCK_JACOBI_CHOLESKY ((ls_dist_precond_t)4)
+#define LS_DIST_PRECOND_BLOCK_JACOBI_LU       ((ls_dist_precond_t)5)
+#define LS_DIST_PRECOND_RAS                   ((ls_dist_precond_t)6)
+
+/* Topology & MPI discovery */
+LS_API ls_status_t ls_cuda_device_count(size_t* out_count);
+LS_API int         ls_mpi_is_available(void);
+
+/* Multi-GPU context lifecycle */
+LS_API ls_status_t ls_mg_context_create_cuda(
+    const size_t*     ordinals,
+    size_t            num_devices,
+    ls_mg_context_t** out_ctx
+);
+LS_API ls_status_t ls_mg_context_create_all_cuda(ls_mg_context_t** out_ctx);
+LS_API ls_status_t ls_mg_context_create_wgpu(size_t num_devices, ls_mg_context_t** out_ctx);
+LS_API ls_status_t ls_mg_context_create_auto(size_t num_devices, ls_mg_context_t** out_ctx);
+LS_API size_t      ls_mg_context_num_devices(const ls_mg_context_t* ctx);
+LS_API int         ls_mg_context_cuda_p2p_enabled(const ls_mg_context_t* ctx);
+LS_API void        ls_mg_context_destroy(ls_mg_context_t* ctx);
+
+/* Multi-GPU multifrontal sparse Cholesky (cuDSS MG parity) */
+LS_API ls_status_t ls_mg_sparse_cholesky_analyze(
+    const ls_mg_context_t*    mg_ctx,
+    ls_dtype_t                dtype,
+    size_t                    n,
+    const int32_t*            row_ptr,
+    const int32_t*            col_idx,
+    ls_ordering_t             ordering,
+    ls_mg_sparse_cholesky_t** out_solver
+);
+LS_API ls_status_t ls_mg_sparse_cholesky_factorize(
+    const ls_mg_context_t*   mg_ctx,
+    ls_mg_sparse_cholesky_t* solver,
+    size_t                   nnz,
+    const void*              values
+);
+LS_API ls_status_t ls_mg_sparse_cholesky_solve(
+    const ls_mg_context_t*   mg_ctx,
+    ls_mg_sparse_cholesky_t* solver,
+    const void*              b,
+    void*                    x
+);
+LS_API ls_status_t ls_mg_sparse_cholesky_solve_mat(
+    const ls_mg_context_t*   mg_ctx,
+    ls_mg_sparse_cholesky_t* solver,
+    size_t                   nrhs,
+    const void*              b,
+    void*                    x
+);
+LS_API size_t ls_mg_sparse_cholesky_separator_size(const ls_mg_sparse_cholesky_t* solver);
+LS_API void   ls_mg_sparse_cholesky_destroy(ls_mg_sparse_cholesky_t* solver);
+
+/* Multi-GPU symmetric indefinite sparse LDL^T with exact global inertia */
+LS_API ls_status_t ls_mg_sparse_ldlt_analyze(
+    const ls_mg_context_t* mg_ctx,
+    ls_dtype_t             dtype,
+    size_t                 n,
+    const int32_t*         row_ptr,
+    const int32_t*         col_idx,
+    ls_ordering_t          ordering,
+    const ls_ldlt_config_t* config,
+    ls_mg_sparse_ldlt_t**  out_solver
+);
+LS_API ls_status_t ls_mg_sparse_ldlt_factorize(
+    const ls_mg_context_t* mg_ctx,
+    ls_mg_sparse_ldlt_t*   solver,
+    size_t                 nnz,
+    const void*            values
+);
+LS_API ls_status_t ls_mg_sparse_ldlt_solve(
+    const ls_mg_context_t* mg_ctx,
+    ls_mg_sparse_ldlt_t*   solver,
+    const void*            b,
+    void*                  x
+);
+LS_API ls_status_t ls_mg_sparse_ldlt_solve_mat(
+    const ls_mg_context_t* mg_ctx,
+    ls_mg_sparse_ldlt_t*   solver,
+    size_t                 nrhs,
+    const void*            b,
+    void*                  x
+);
+LS_API ls_status_t ls_mg_sparse_ldlt_inertia(
+    const ls_mg_sparse_ldlt_t* solver,
+    ls_inertia_t*              out_inertia
+);
+LS_API void ls_mg_sparse_ldlt_destroy(ls_mg_sparse_ldlt_t* solver);
+
+/* Multi-GPU general non-symmetric sparse LU */
+LS_API ls_status_t ls_mg_sparse_lu_analyze(
+    const ls_mg_context_t*      mg_ctx,
+    ls_dtype_t                  dtype,
+    size_t                      n,
+    const int32_t*              row_ptr,
+    const int32_t*              col_idx,
+    const ls_sparse_lu_config_t* config,
+    ls_mg_sparse_lu_t**         out_solver
+);
+LS_API ls_status_t ls_mg_sparse_lu_factorize(
+    const ls_mg_context_t* mg_ctx,
+    ls_mg_sparse_lu_t*     solver,
+    size_t                 nnz,
+    const void*            values
+);
+LS_API ls_status_t ls_mg_sparse_lu_solve(
+    const ls_mg_context_t* mg_ctx,
+    ls_mg_sparse_lu_t*     solver,
+    const void*            b,
+    void*                  x
+);
+LS_API ls_status_t ls_mg_sparse_lu_solve_mat_op(
+    const ls_mg_context_t* mg_ctx,
+    ls_mg_sparse_lu_t*     solver,
+    ls_transpose_t         trans,
+    size_t                 nrhs,
+    const void*            b,
+    void*                  x
+);
+LS_API void ls_mg_sparse_lu_destroy(ls_mg_sparse_lu_t* solver);
+
+/* Multi-GPU distributed SpMV, SpMM & Krylov (cuSPARSE Mg parity) */
+LS_API ls_status_t ls_mg_csr_spmv(
+    const ls_mg_context_t* mg_ctx,
+    ls_dtype_t             dtype,
+    size_t                 n,
+    const int32_t*         row_ptr,
+    const int32_t*         col_idx,
+    const void*            values,
+    double                 alpha,
+    const void*            x,
+    double                 beta,
+    void*                  y
+);
+LS_API ls_status_t ls_mg_csr_spmm(
+    const ls_mg_context_t* mg_ctx,
+    ls_dtype_t             dtype,
+    size_t                 n,
+    size_t                 nrhs,
+    const int32_t*         row_ptr,
+    const int32_t*         col_idx,
+    const void*            values,
+    double                 alpha,
+    const void*            b,
+    double                 beta,
+    void*                  c_out
+);
+LS_API ls_status_t ls_mg_pcg_solve(
+    const ls_mg_context_t*     mg_ctx,
+    ls_dtype_t                 dtype,
+    ls_dist_precond_t          precond_kind,
+    size_t                     n,
+    const int32_t*             row_ptr,
+    const int32_t*             col_idx,
+    const void*                values,
+    const void*                b,
+    void*                      x,
+    const ls_iterative_config_t* config,
+    ls_solve_report_t*         out_report
+);
+LS_API ls_status_t ls_mg_gmres_solve(
+    const ls_mg_context_t* mg_ctx,
+    ls_dtype_t             dtype,
+    ls_dist_precond_t      precond_kind,
+    size_t                 n,
+    const int32_t*         row_ptr,
+    const int32_t*         col_idx,
+    const void*            values,
+    const void*            b,
+    void*                  x,
+    const ls_gmres_config_t* config,
+    ls_solve_report_t*     out_report
+);
+LS_API ls_status_t ls_mg_bicgstab_solve(
+    const ls_mg_context_t*     mg_ctx,
+    ls_dtype_t                 dtype,
+    ls_dist_precond_t          precond_kind,
+    size_t                     n,
+    const int32_t*             row_ptr,
+    const int32_t*             col_idx,
+    const void*                values,
+    const void*                b,
+    void*                      x,
+    const ls_iterative_config_t* config,
+    ls_solve_report_t*         out_report
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

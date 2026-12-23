@@ -2715,6 +2715,204 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     printf("PASS backend: %s\n", name);
 }
 
+static void build_grid2d_5pt(
+    size_t nx, size_t ny, double shift, int nonsym,
+    int32_t** out_rp, int32_t** out_ci, double** out_v, size_t* out_nnz
+) {
+    const size_t n = nx * ny;
+    int32_t* rp = (int32_t*)malloc((n + 1) * sizeof(int32_t));
+    int32_t* ci = (int32_t*)malloc(5 * n * sizeof(int32_t));
+    double*  v  = (double*)malloc(5 * n * sizeof(double));
+    size_t k = 0;
+    rp[0] = 0;
+    for (size_t iy = 0; iy < ny; ++iy) {
+        for (size_t ix = 0; ix < nx; ++ix) {
+            size_t r = iy * nx + ix;
+            if (iy > 0) {
+                ci[k] = (int32_t)(r - nx);
+                v[k]  = nonsym ? -1.2 : -1.0;
+                k++;
+            }
+            if (ix > 0) {
+                ci[k] = (int32_t)(r - 1);
+                v[k]  = nonsym ? -1.3 : -1.0;
+                k++;
+            }
+            ci[k] = (int32_t)r;
+            v[k]  = shift;
+            k++;
+            if (ix + 1 < nx) {
+                ci[k] = (int32_t)(r + 1);
+                v[k]  = nonsym ? -0.7 : -1.0;
+                k++;
+            }
+            if (iy + 1 < ny) {
+                ci[k] = (int32_t)(r + nx);
+                v[k]  = nonsym ? -0.8 : -1.0;
+                k++;
+            }
+            rp[r + 1] = (int32_t)k;
+        }
+    }
+    *out_rp = rp;
+    *out_ci = ci;
+    *out_v  = v;
+    *out_nnz = k;
+}
+
+static void host_spmv_f64(
+    size_t n, const int32_t* rp, const int32_t* ci, const double* v,
+    const double* x, double* y, int trans
+) {
+    for (size_t i = 0; i < n; ++i) y[i] = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        for (int32_t k = rp[i]; k < rp[i + 1]; ++k) {
+            size_t j = (size_t)ci[k];
+            if (!trans) y[i] += v[k] * x[j];
+            else        y[j] += v[k] * x[i];
+        }
+    }
+}
+
+static void test_multi_gpu_distributed(void) {
+    printf("Testing Multi-GPU & distributed C API ...\n");
+    (void)ls_mpi_is_available();
+
+    ls_mg_context_t* mg = NULL;
+    if (ls_backend_is_available(LS_BACKEND_CUDA)) {
+        size_t n_cuda = 0;
+        CHECK_OK(ls_cuda_device_count(&n_cuda));
+        CHECK_TRUE(n_cuda >= 1);
+        const size_t ords[2] = { 0, (n_cuda >= 2) ? 1 : 0 };
+        CHECK_OK(ls_mg_context_create_cuda(ords, 2, &mg));
+    } else {
+        CHECK_OK(ls_mg_context_create_auto(2, &mg));
+    }
+    CHECK_TRUE(ls_mg_context_num_devices(mg) == 2);
+    (void)ls_mg_context_cuda_p2p_enabled(mg);
+
+    /* Only run f64 checks when CUDA or WGPU-SPIRV is available */
+    if (ls_backend_is_available(LS_BACKEND_CUDA) || ls_backend_is_available(LS_BACKEND_WGPU_SPIRV)) {
+        const size_t nx = 10, ny = 10, n = nx * ny;
+        int32_t *rp = NULL, *ci = NULL;
+        double *vals = NULL;
+        size_t nnz = 0;
+        build_grid2d_5pt(nx, ny, 4.5, 0, &rp, &ci, &vals, &nnz);
+
+        double* x_true = (double*)malloc(n * sizeof(double));
+        double* b_host = (double*)malloc(n * sizeof(double));
+        double* y_host = (double*)calloc(n, sizeof(double));
+        for (size_t i = 0; i < n; ++i) x_true[i] = 1.0 + 0.05 * (double)(i % 13);
+        host_spmv_f64(n, rp, ci, vals, x_true, b_host, 0);
+
+        /* 1. Distributed SpMV */
+        CHECK_OK(ls_mg_csr_spmv(mg, LS_DTYPE_F64, n, rp, ci, vals, 1.0, x_true, 0.0, y_host));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(y_host[i], b_host[i], 1e-11);
+
+        /* 2. Distributed SpMM (nrhs = 2, column-major) */
+        double* bmat = (double*)malloc(2 * n * sizeof(double));
+        double* cmat = (double*)calloc(2 * n, sizeof(double));
+        for (size_t i = 0; i < n; ++i) {
+            bmat[i]     = x_true[i];
+            bmat[n + i] = 2.0 * x_true[i];
+        }
+        CHECK_OK(ls_mg_csr_spmm(mg, LS_DTYPE_F64, n, 2, rp, ci, vals, 1.0, bmat, 0.0, cmat));
+        for (size_t i = 0; i < n; ++i) {
+            CHECK_NEAR(cmat[i],     b_host[i],       1e-11);
+            CHECK_NEAR(cmat[n + i], 2.0 * b_host[i], 1e-11);
+        }
+        free(bmat);
+        free(cmat);
+
+        /* 3. Distributed PCG (Block-Jacobi Cholesky), GMRES (RAS), BiCGSTAB (Jacobi) */
+        ls_iterative_config_t icfg = ls_iterative_config_default();
+        icfg.max_iters = 300;
+        icfg.rtol = 1e-10;
+        ls_solve_report_t rep;
+
+        memset(y_host, 0, n * sizeof(double));
+        CHECK_OK(ls_mg_pcg_solve(
+            mg, LS_DTYPE_F64, LS_DIST_PRECOND_BLOCK_JACOBI_CHOLESKY,
+            n, rp, ci, vals, b_host, y_host, &icfg, &rep
+        ));
+        CHECK_TRUE(rep.converged != 0);
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(y_host[i], x_true[i], 1e-7);
+
+        ls_gmres_config_t gcfg = ls_gmres_config_default();
+        gcfg.max_iters = 200;
+        gcfg.restart = 30;
+        gcfg.rtol = 1e-10;
+        memset(y_host, 0, n * sizeof(double));
+        CHECK_OK(ls_mg_gmres_solve(
+            mg, LS_DTYPE_F64, LS_DIST_PRECOND_RAS,
+            n, rp, ci, vals, b_host, y_host, &gcfg, &rep
+        ));
+        CHECK_TRUE(rep.converged != 0);
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(y_host[i], x_true[i], 1e-7);
+
+        memset(y_host, 0, n * sizeof(double));
+        CHECK_OK(ls_mg_bicgstab_solve(
+            mg, LS_DTYPE_F64, LS_DIST_PRECOND_JACOBI,
+            n, rp, ci, vals, b_host, y_host, &icfg, &rep
+        ));
+        CHECK_TRUE(rep.converged != 0);
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(y_host[i], x_true[i], 1e-7);
+
+        /* 4. Multi-GPU Multifrontal Cholesky */
+        ls_mg_sparse_cholesky_t* chol = NULL;
+        CHECK_OK(ls_mg_sparse_cholesky_analyze(mg, LS_DTYPE_F64, n, rp, ci, LS_ORDERING_AMD, &chol));
+        CHECK_TRUE(ls_mg_sparse_cholesky_separator_size(chol) > 0);
+        CHECK_OK(ls_mg_sparse_cholesky_factorize(mg, chol, nnz, vals));
+        memset(y_host, 0, n * sizeof(double));
+        CHECK_OK(ls_mg_sparse_cholesky_solve(mg, chol, b_host, y_host));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(y_host[i], x_true[i], 1e-10);
+        ls_mg_sparse_cholesky_destroy(chol);
+
+        free(rp); free(ci); free(vals);
+
+        /* 5. Multi-GPU Symmetric Indefinite LDL^T + Exact Global Inertia */
+        build_grid2d_5pt(nx, ny, 0.7, 0, &rp, &ci, &vals, &nnz);
+        host_spmv_f64(n, rp, ci, vals, x_true, b_host, 0);
+        ls_mg_sparse_ldlt_t* ldlt = NULL;
+        ls_inertia_t inertia = {0, 0, 0};
+        CHECK_OK(ls_mg_sparse_ldlt_analyze(mg, LS_DTYPE_F64, n, rp, ci, LS_ORDERING_AMD, NULL, &ldlt));
+        CHECK_OK(ls_mg_sparse_ldlt_factorize(mg, ldlt, nnz, vals));
+        CHECK_OK(ls_mg_sparse_ldlt_inertia(ldlt, &inertia));
+        CHECK_TRUE(inertia.positive > 0 && inertia.negative > 0);
+        CHECK_TRUE(inertia.positive + inertia.negative + inertia.zero == n);
+        memset(y_host, 0, n * sizeof(double));
+        CHECK_OK(ls_mg_sparse_ldlt_solve(mg, ldlt, b_host, y_host));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(y_host[i], x_true[i], 1e-9);
+        ls_mg_sparse_ldlt_destroy(ldlt);
+
+        free(rp); free(ci); free(vals);
+
+        /* 6. Multi-GPU Non-Symmetric LU (NoTrans + Trans) */
+        build_grid2d_5pt(nx, ny, 4.5, 1, &rp, &ci, &vals, &nnz);
+        double* bt_host = (double*)malloc(n * sizeof(double));
+        host_spmv_f64(n, rp, ci, vals, x_true, b_host, 0);
+        host_spmv_f64(n, rp, ci, vals, x_true, bt_host, 1);
+
+        ls_mg_sparse_lu_t* lu = NULL;
+        CHECK_OK(ls_mg_sparse_lu_analyze(mg, LS_DTYPE_F64, n, rp, ci, NULL, &lu));
+        CHECK_OK(ls_mg_sparse_lu_factorize(mg, lu, nnz, vals));
+        memset(y_host, 0, n * sizeof(double));
+        CHECK_OK(ls_mg_sparse_lu_solve(mg, lu, b_host, y_host));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(y_host[i], x_true[i], 1e-10);
+        memset(y_host, 0, n * sizeof(double));
+        CHECK_OK(ls_mg_sparse_lu_solve_mat_op(mg, lu, LS_TRANS, 1, bt_host, y_host));
+        for (size_t i = 0; i < n; ++i) CHECK_NEAR(y_host[i], x_true[i], 1e-10);
+        ls_mg_sparse_lu_destroy(lu);
+
+        free(bt_host);
+        free(rp); free(ci); free(vals);
+        free(x_true); free(b_host); free(y_host);
+    }
+
+    ls_mg_context_destroy(mg);
+    printf("PASS Multi-GPU & distributed C API\n");
+}
+
 int main(void) {
     printf("libresparse C API v%s (%u.%u.%u)\n",
            ls_version(), ls_version_major(), ls_version_minor(), ls_version_patch());
@@ -2733,6 +2931,7 @@ int main(void) {
     }
 
     CHECK_TRUE(tested > 0);
+    test_multi_gpu_distributed();
     printf("All C99 API tests PASSED across %d backend(s).\n", tested);
     return 0;
 }

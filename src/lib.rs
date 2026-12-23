@@ -154,6 +154,7 @@ mod context;
 mod csr64;
 mod dense;
 mod descriptors;
+pub mod distributed;
 mod eigen;
 mod equilibration;
 mod error;
@@ -536,6 +537,22 @@ pub use tensor_core::{
 };
 
 // ----------------------------------------------------------------------------
+// Multi-GPU & Distributed Linear Algebra (cuDSS MG / cuSPARSE Mg Parity)
+// ----------------------------------------------------------------------------
+#[cfg(feature = "cuda")]
+pub use distributed::{cuda_device_count, cuda_peer_matrix};
+pub use distributed::{
+    BlockJacobiLocalSolver, Communicator, DistBlockJacobiPreconditioner,
+    DistIdentityPreconditioner, DistJacobiPreconditioner, DistRasPreconditioner,
+    DistributedCsrMatrix, DistributedDenseMatrix, DistributedLinearOperator,
+    DistributedPreconditioner, DistributedSparseCholesky, DistributedSparseLdlt,
+    DistributedSparseLu, DistributedVec, DomainDecompositionPlan, HaloExchangePlan, InProcessComm,
+    MpiComm, MultiGpuContext, MultiGpuSparseCholesky, MultiGpuSparseLdlt, MultiGpuSparseLu,
+    RowPartition, SingleRankComm, dist_axpy, dist_bicgstab_solve, dist_csr_spmm, dist_csr_spmv,
+    dist_dot, dist_gmres_solve, dist_nrm2, dist_pcg_solve, dist_scal,
+};
+
+// ----------------------------------------------------------------------------
 // Curated Prelude & Low-Level Escape Hatch
 // ----------------------------------------------------------------------------
 
@@ -649,6 +666,19 @@ pub mod prelude {
         zgtsv2_nopivot_strided_batch, zgtsv2_strided_batch, zheevd, zhegvd, zherk, ziamax, zlogm,
         zlu_solve, zlu_solve_mat, zminres_solve, znrm2, zormqr, zpcg_solve, zpotrf, zpotrs,
         zpotrs_vec, zpowm, zqr_solve, zqr_solve_mat, zscal, zsqrtm, zsyrk, ztrsm, ztrsv, zunmqr,
+    };
+    #[cfg(feature = "cuda")]
+    pub use crate::{cuda_device_count, cuda_peer_matrix};
+    pub use crate::{
+        BlockJacobiLocalSolver, Communicator, DistBlockJacobiPreconditioner,
+        DistIdentityPreconditioner, DistJacobiPreconditioner, DistRasPreconditioner,
+        DistributedCsrMatrix, DistributedDenseMatrix, DistributedLinearOperator,
+        DistributedPreconditioner, DistributedSparseCholesky, DistributedSparseLdlt,
+        DistributedSparseLu, DistributedVec, DomainDecompositionPlan, HaloExchangePlan,
+        InProcessComm, MpiComm, MultiGpuContext, MultiGpuSparseCholesky, MultiGpuSparseLdlt,
+        MultiGpuSparseLu, RowPartition, SingleRankComm, dist_axpy, dist_bicgstab_solve,
+        dist_csr_spmm, dist_csr_spmv, dist_dot, dist_gmres_solve, dist_nrm2, dist_pcg_solve,
+        dist_scal,
     };
 }
 

@@ -134,3 +134,7 @@ harness = false
 [[bench]]
 name = "tensor_core"
 harness = false
+
+[[bench]]
+name = "distributed"
+harness = false

@@ -288,13 +288,11 @@ impl CudaBufferView {
 }
 
 #[cfg(feature = "cuda")]
-fn export_cuda_handle(
+fn export_cuda_handle_unsynced(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
     handle: &cubecl::server::Handle,
     logical_bytes: u64,
 ) -> Result<CudaBufferView> {
-    // Ensure any pending CubeCL kernels on this buffer are visible to external consumers.
-    sync_device(client)?;
     let managed = client
         .get_resource(handle.clone())
         .map_err(|e| LibreSparseError::DeviceError(format!("get_resource failed: {e:?}")))?;
@@ -308,6 +306,17 @@ fn export_cuda_handle(
     })
 }
 
+#[cfg(feature = "cuda")]
+fn export_cuda_handle(
+    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    handle: &cubecl::server::Handle,
+    logical_bytes: u64,
+) -> Result<CudaBufferView> {
+    // Ensure any pending CubeCL kernels on this buffer are visible to external consumers.
+    sync_device(client)?;
+    export_cuda_handle_unsynced(client, handle, logical_bytes)
+}
+
 /// Export a [`DeviceVec`] as a zero-copy pinned [`CudaBufferView`] (`CUdeviceptr`).
 #[cfg(feature = "cuda")]
 pub fn vec_as_cuda_view<T: CubePrimitive + CubeElement>(
@@ -315,6 +324,15 @@ pub fn vec_as_cuda_view<T: CubePrimitive + CubeElement>(
     v: &DeviceVec<cubecl::cuda::CudaRuntime, T>,
 ) -> Result<CudaBufferView> {
     export_cuda_handle(client, v.handle(), (v.len() * size_of::<T>()) as u64)
+}
+
+/// Crate-internal unsynced export for callers that have already synchronized `client`.
+#[cfg(feature = "cuda")]
+pub(crate) fn vec_as_cuda_view_unsynced<T: CubePrimitive + CubeElement>(
+    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    v: &DeviceVec<cubecl::cuda::CudaRuntime, T>,
+) -> Result<CudaBufferView> {
+    export_cuda_handle_unsynced(client, v.handle(), (v.len() * size_of::<T>()) as u64)
 }
 
 /// Export a column-major [`DenseMatrix`] as a zero-copy pinned [`CudaBufferView`] (`CUdeviceptr`).

@@ -3408,6 +3408,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         y_buf: RawBuf<'_>,
         work_buf: RawBuf<'_>,
         nrhs: usize,
+        forward_only: bool,
     ) {
         let n = self.symbolic.dim();
         let l_buf = RawBuf::new(&self.l_values, self.symbolic.l_total_elems.max(1));
@@ -3574,6 +3575,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                     );
                 }
             }
+        }
+
+        if forward_only {
+            return;
         }
 
         // 2. Backward solve L^T * y = w (top-down: levels num_levels - 1 down to 0).
@@ -3775,7 +3780,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             );
         }
 
-        self.solve_permuted_in_place(client, y_buf, work_buf, 1);
+        self.solve_permuted_in_place(client, y_buf, work_buf, 1, false);
 
         // x = P^T * y
         unsafe {
@@ -3859,7 +3864,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             );
         }
 
-        self.solve_permuted_in_place(client, y_buf, work_buf, nrhs);
+        self.solve_permuted_in_place(client, y_buf, work_buf, nrhs, false);
 
         // X = P^T * Y
         unsafe {
@@ -3876,6 +3881,49 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             );
         }
 
+        Ok(())
+    }
+
+    /// Compute $Z = L^{-1} P B$ (forward solve in permuted coordinates only, no $L^T$ or $P^T$).
+    ///
+    /// Used by distributed Nested Dissection Schur complement assembly since
+    /// $B^T A^{-1} B = (L^{-1} P B)^T (L^{-1} P B) = Z^T Z$.
+    pub(crate) fn forward_solve_permuted_mat(
+        &mut self,
+        client: &ComputeClient<R>,
+        b: &DenseMatrix<R, F>,
+        z: &mut DenseMatrix<R, F>,
+    ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("SparseCholesky"));
+        }
+        let n = self.symbolic.dim();
+        let nrhs = b.ncols();
+        if n == 0 || nrhs == 0 {
+            return Ok(());
+        }
+        let elem_bytes = size_of::<F>();
+        let ld_work = self.symbolic.max_fwd_work_len.max(1);
+        let work_len = ld_work * nrhs;
+        let work_handle = client.empty(work_len * elem_bytes);
+        let work_buf = RawBuf::new(&work_handle, work_len);
+
+        let blocks = n.div_ceil(WORKGROUP_SIZE as usize);
+        unsafe {
+            permute_mat_kernel::launch_unchecked::<F, R>(
+                client,
+                grid_2d_for_blocks(blocks, nrhs),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                b.raw_buf().as_arg(),
+                z.raw_buf().as_arg(),
+                ArrayArg::from_raw_parts(self.perm_dev.clone(), n),
+                n as u32,
+                b.ld() as u32,
+                z.ld() as u32,
+            );
+        }
+
+        self.solve_permuted_in_place(client, z.raw_buf(), work_buf, nrhs, true);
         Ok(())
     }
 }
