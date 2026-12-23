@@ -3,25 +3,27 @@
 use core::ffi::{c_int, c_void};
 
 use libresparse_core::{
-    AinvConfig, AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod, AmgPreconditioner,
-    AmgSmootherKind, ArnoldiConfig, Backend, BatchedDenseMatrix, BatchedLuPivots,
-    BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu, BlockJacobiPreconditioner,
-    BsrMatrix, CareMethod, Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix,
-    ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner,
-    ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
-    ComplexOp, ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu,
-    ComplexSparseQr, ComplexSymmetry, ComputeClient, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64,
-    CsrTransposePair, CsrTriangularAnalysis64, DenseLdlt, DenseLu, DenseMatrix, DeviceVec, Diag,
-    EigJob, EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod, ExpmvConfig,
-    FcgConfig, GeevJob, GenEigType, GmresConfig, GpuBufferDesc, GpuContext, GpuMemoryKind,
-    HybridMemoryConfig, HybridSparseCholesky, HybridStats, Ic0Preconditioner, IckConfig,
-    IckPreconditioner, IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig,
-    IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, IrConfig, IrReport,
-    IterativeConfig, JacobiPreconditioner, LanczosConfig, LdltConfig, LibreSparseError,
-    LobpcgConfig, LogDetResult, LogmConfig, LowRankAdiConfig, MemoryEstimate, NonSymEigenTarget,
-    Ordering, ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig,
-    PolarConfig, Preconditioner, RefinementConfig, RefinementReport, Result as CoreResult,
-    RiccatiConfig, RsvdConfig, Scalar, SchurFactorKind, SchurJob, Side, SolveReport, SpaiConfig,
+    AdditiveSchwarzPreconditioner, AinvConfig, AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod,
+    AmgPreconditioner, AmgSmootherKind, ArnoldiConfig, Backend, BatchedDenseMatrix,
+    BatchedLuPivots, BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu,
+    BlockJacobiPreconditioner, BlockedEllMatrix, BsrMatrix, CareMethod, CoarseSpaceKind, Complex,
+    ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix, ComplexCsrMatrix64, ComplexDenseMatrix,
+    ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
+    ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexPreconditioner,
+    ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry,
+    ComputeClient, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair,
+    CsrTriangularAnalysis64, DenseLdlt, DenseLu, DenseMatrix, DeviceVec, Diag, EigJob, EigenTarget,
+    EksmConfig, EquilibrationConfig, EquilibrationMethod, ExpmvConfig, FcgConfig, GeevJob,
+    GenEigType, GmresConfig, GpuBufferDesc, GpuContext, GpuMemoryKind, HybridMemoryConfig,
+    HybridSparseCholesky, HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner,
+    IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner,
+    IlutConfig, IlutPreconditioner, Inertia, IrConfig, IrReport, IterativeConfig,
+    JacobiPreconditioner, LanczosConfig, LdltConfig, LibreSparseError, LobpcgConfig,
+    LocalSolverKind, LogDetResult, LogmConfig, LowRankAdiConfig, MemoryEstimate,
+    NonSymEigenTarget, Ordering, ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode,
+    ParIluConfig, PolarConfig, Preconditioner, RefinementConfig, RefinementReport,
+    Result as CoreResult, RiccatiConfig, RsvdConfig, Scalar, SchurFactorKind, SchurJob,
+    SchwarzConfig, SchwarzVariant, SellCsConfig, SellCsMatrix, Side, SolveReport, SpaiConfig,
     SpaiPattern, SpaiPreconditioner, SparseCholesky, SparseCholesky64, SparseLdlt, SparseLdlt64,
     SparseLu, SparseLu64, SparseLuConfig, SparseQr, SparseQr64, SparseSchurSolver, SparseVec,
     SqrtmConfig, SvdJob, Transpose, UpdateSign, Uplo,
@@ -1494,6 +1496,140 @@ impl From<HybridStats> for LsHybridStats {
     }
 }
 
+// --- Tier 16 POD structs & enums ---
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsSellCsConfig {
+    pub slice_size: usize,
+    pub sigma: usize,
+}
+
+impl From<LsSellCsConfig> for SellCsConfig {
+    fn from(c: LsSellCsConfig) -> Self {
+        Self {
+            slice_size: c.slice_size,
+            sigma: c.sigma,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_sellcs_config_default() -> LsSellCsConfig {
+    let d = SellCsConfig::default();
+    LsSellCsConfig {
+        slice_size: d.slice_size,
+        sigma: d.sigma,
+    }
+}
+
+pub type LsSchwarzVariant = i32;
+pub const LS_SCHWARZ_RESTRICTED: LsSchwarzVariant = 0;
+pub const LS_SCHWARZ_ADDITIVE: LsSchwarzVariant = 1;
+pub const LS_SCHWARZ_SCALED_ADDITIVE: LsSchwarzVariant = 2;
+
+pub fn parse_schwarz_variant(v: LsSchwarzVariant) -> FfiResult<SchwarzVariant> {
+    match v {
+        LS_SCHWARZ_RESTRICTED => Ok(SchwarzVariant::Restricted),
+        LS_SCHWARZ_ADDITIVE => Ok(SchwarzVariant::Additive),
+        LS_SCHWARZ_SCALED_ADDITIVE => Ok(SchwarzVariant::ScaledAdditive),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_schwarz_variant_t value: {v}"
+        ))),
+    }
+}
+
+pub type LsLocalSolverKind = i32;
+pub const LS_LOCAL_SOLVER_AUTO: LsLocalSolverKind = 0;
+pub const LS_LOCAL_SOLVER_CHOLESKY: LsLocalSolverKind = 1;
+pub const LS_LOCAL_SOLVER_LU: LsLocalSolverKind = 2;
+
+pub fn parse_local_solver_kind(v: LsLocalSolverKind) -> FfiResult<LocalSolverKind> {
+    match v {
+        LS_LOCAL_SOLVER_AUTO => Ok(LocalSolverKind::Auto),
+        LS_LOCAL_SOLVER_CHOLESKY => Ok(LocalSolverKind::Cholesky),
+        LS_LOCAL_SOLVER_LU => Ok(LocalSolverKind::Lu),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_local_solver_kind_t value: {v}"
+        ))),
+    }
+}
+
+pub type LsCoarseSpaceKind = i32;
+pub const LS_COARSE_NONE: LsCoarseSpaceKind = 0;
+pub const LS_COARSE_NICOLAIDES: LsCoarseSpaceKind = 1;
+pub const LS_COARSE_SPECTRAL: LsCoarseSpaceKind = 2;
+pub const LS_COARSE_SCHUR_INTERFACE: LsCoarseSpaceKind = 3;
+
+pub fn parse_coarse_space_kind(v: LsCoarseSpaceKind) -> FfiResult<CoarseSpaceKind> {
+    match v {
+        LS_COARSE_NONE => Ok(CoarseSpaceKind::None),
+        LS_COARSE_NICOLAIDES => Ok(CoarseSpaceKind::Nicolaides),
+        LS_COARSE_SPECTRAL => Ok(CoarseSpaceKind::Spectral),
+        LS_COARSE_SCHUR_INTERFACE => Ok(CoarseSpaceKind::SchurInterface),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_coarse_space_kind_t value: {v}"
+        ))),
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LsSchwarzConfig {
+    pub num_subdomains: usize,
+    pub overlap: usize,
+    pub variant: LsSchwarzVariant,
+    pub local_solver: LsLocalSolverKind,
+    pub coarse_space: LsCoarseSpaceKind,
+    pub coarse_modes_per_subdomain: usize,
+    pub multiplicative_coarse: c_int,
+    pub use_gpu_batched: c_int,
+}
+
+impl TryFrom<LsSchwarzConfig> for SchwarzConfig {
+    type Error = FfiError;
+    fn try_from(c: LsSchwarzConfig) -> FfiResult<Self> {
+        Ok(Self {
+            num_subdomains: c.num_subdomains,
+            overlap: c.overlap,
+            variant: parse_schwarz_variant(c.variant)?,
+            local_solver: parse_local_solver_kind(c.local_solver)?,
+            coarse_space: parse_coarse_space_kind(c.coarse_space)?,
+            coarse_modes_per_subdomain: c.coarse_modes_per_subdomain,
+            multiplicative_coarse: c.multiplicative_coarse != 0,
+            use_gpu_batched: c.use_gpu_batched != 0,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ls_schwarz_config_default() -> LsSchwarzConfig {
+    let d = SchwarzConfig::default();
+    LsSchwarzConfig {
+        num_subdomains: d.num_subdomains,
+        overlap: d.overlap,
+        variant: match d.variant {
+            SchwarzVariant::Restricted => LS_SCHWARZ_RESTRICTED,
+            SchwarzVariant::Additive => LS_SCHWARZ_ADDITIVE,
+            SchwarzVariant::ScaledAdditive => LS_SCHWARZ_SCALED_ADDITIVE,
+        },
+        local_solver: match d.local_solver {
+            LocalSolverKind::Auto => LS_LOCAL_SOLVER_AUTO,
+            LocalSolverKind::Cholesky => LS_LOCAL_SOLVER_CHOLESKY,
+            LocalSolverKind::Lu => LS_LOCAL_SOLVER_LU,
+        },
+        coarse_space: match d.coarse_space {
+            CoarseSpaceKind::None => LS_COARSE_NONE,
+            CoarseSpaceKind::Nicolaides => LS_COARSE_NICOLAIDES,
+            CoarseSpaceKind::Spectral => LS_COARSE_SPECTRAL,
+            CoarseSpaceKind::SchurInterface => LS_COARSE_SCHUR_INTERFACE,
+        },
+        coarse_modes_per_subdomain: d.coarse_modes_per_subdomain,
+        multiplicative_coarse: c_int::from(d.multiplicative_coarse),
+        use_gpu_batched: c_int::from(d.use_gpu_batched),
+    }
+}
+
 /// C function pointer for custom matrix-free linear operators (`y <- A * x`) and preconditioners
 /// (`z <- M^{-1} * r`). Must return `LS_OK` (`0`) on success.
 pub type LsApplyFn = extern "C" fn(
@@ -1859,6 +1995,7 @@ pub enum PrecondInner<R: Backend, F: Scalar> {
     ParIc0(Box<ParIc0Preconditioner<R, F>>),
     Spai(Box<SpaiPreconditioner<R, F>>),
     Ainv(Box<AinvPreconditioner<R, F>>),
+    Schwarz(Box<AdditiveSchwarzPreconditioner<R, F>>),
     Callback(CallbackOp),
 }
 
@@ -1889,6 +2026,7 @@ where
             Self::ParIc0(p) => p.apply(client, r, z),
             Self::Spai(p) => p.apply(client, r, z),
             Self::Ainv(p) => p.apply(client, r, z),
+            Self::Schwarz(p) => p.apply(client, r, z),
             Self::Callback(cb) => {
                 let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
                 let r_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(r);
@@ -2277,6 +2415,14 @@ define_typed_handle!(
 define_typed_handle!(
     /// Opaque hybrid host-device / out-of-core sparse Cholesky solver handle (`ls_hybrid_sparse_cholesky_t`).
     pub struct LsHybridSparseCholesky / HybridSparseCholeskyInner(HybridSparseCholesky);
+);
+define_typed_handle!(
+    /// Opaque GPU `SELL-C-sigma` sparse matrix handle (`ls_sellcs_t`).
+    pub struct LsSellCs / SellCsInner(SellCsMatrix);
+);
+define_typed_handle!(
+    /// Opaque GPU `Blocked-ELL` block-sparse matrix handle (`ls_blocked_ell_t`).
+    pub struct LsBlockedEll / BlockedEllInner(BlockedEllMatrix);
 );
 
 /// Pinned zero-copy external GPU buffer view guard (`ls_gpu_buf_view_t`).

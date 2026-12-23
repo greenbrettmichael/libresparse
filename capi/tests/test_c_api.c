@@ -1414,6 +1414,185 @@ static void test_tier15_f64(const ls_context_t* ctx) {
     ls_csr_destroy(a4);
 }
 
+static void test_tier16_f64(const ls_context_t* ctx) {
+    /* 10x10 2D Dirichlet Poisson SPD matrix (n = 100) */
+    const size_t nx = 10;
+    const size_t ny = 10;
+    const size_t n = nx * ny;
+    int32_t row_ptr[101];
+    int32_t col_ind[500];
+    double vals[500];
+    size_t nnz = 0;
+    row_ptr[0] = 0;
+    for (size_t iy = 0; iy < ny; ++iy) {
+        for (size_t ix = 0; ix < nx; ++ix) {
+            size_t i = iy * nx + ix;
+            if (iy > 0) {
+                col_ind[nnz] = (int32_t)((iy - 1) * nx + ix);
+                vals[nnz++] = -1.0;
+            }
+            if (ix > 0) {
+                col_ind[nnz] = (int32_t)(iy * nx + (ix - 1));
+                vals[nnz++] = -1.0;
+            }
+            col_ind[nnz] = (int32_t)i;
+            vals[nnz++] = 4.0;
+            if (ix + 1 < nx) {
+                col_ind[nnz] = (int32_t)(iy * nx + (ix + 1));
+                vals[nnz++] = -1.0;
+            }
+            if (iy + 1 < ny) {
+                col_ind[nnz] = (int32_t)((iy + 1) * nx + ix);
+                vals[nnz++] = -1.0;
+            }
+            row_ptr[i + 1] = (int32_t)nnz;
+        }
+    }
+
+    ls_csr_t* a = NULL;
+    CHECK_OK(ls_csr_from_host_f64(ctx, n, n, row_ptr, col_ind, vals, nnz, &a));
+
+    double x_host[100];
+    double b_mat_host[300]; /* 100 x 3 col-major */
+    for (size_t i = 0; i < n; ++i) {
+        x_host[i] = 0.5 + 0.01 * (double)i;
+        b_mat_host[i] = x_host[i];
+        b_mat_host[n + i] = -0.3 * x_host[i] + 1.0;
+        b_mat_host[2 * n + i] = 0.2 * (double)((i % 7) + 1);
+    }
+    ls_vec_t* x = NULL;
+    ls_vec_t* y_ref = NULL;
+    ls_vec_t* y_got = NULL;
+    CHECK_OK(ls_vec_from_f64(ctx, x_host, n, &x));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &y_ref));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &y_got));
+    CHECK_OK(ls_csr_spmv(ctx, LS_NO_TRANS, 1.5, a, x, 0.0, y_ref));
+
+    ls_dense_t* b_mat = NULL;
+    ls_dense_t* c_ref = NULL;
+    ls_dense_t* c_got = NULL;
+    CHECK_OK(ls_dense_from_col_major_f64(ctx, n, 3, b_mat_host, &b_mat));
+    CHECK_OK(ls_dense_create_zeros(ctx, LS_DTYPE_F64, n, 3, &c_ref));
+    CHECK_OK(ls_dense_create_zeros(ctx, LS_DTYPE_F64, n, 3, &c_got));
+    CHECK_OK(ls_csr_spmm(ctx, LS_NO_TRANS, 1.0, a, b_mat, 0.0, c_ref));
+
+    double y_ref_h[100], y_got_h[100];
+    double c_ref_h[300], c_got_h[300];
+    CHECK_OK(ls_vec_to_f64(ctx, y_ref, y_ref_h, n));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, c_ref, c_ref_h, n * 3));
+
+    /* 1. SELL-C-sigma */
+    ls_sellcs_config_t scfg = ls_sellcs_config_default();
+    scfg.slice_size = 32;
+    scfg.sigma = 64;
+    ls_sellcs_t* sell = NULL;
+    CHECK_OK(ls_csr_to_sellcs(ctx, a, &scfg, &sell));
+    size_t sr = 0, sc = 0, snnz = 0;
+    double sfill = 0.0;
+    CHECK_OK(ls_sellcs_info(ctx, sell, &sr, &sc, &snnz, &sfill));
+    CHECK_TRUE(sr == n && sc == n && snnz == nnz && sfill >= 1.0);
+    CHECK_OK(ls_sellcs_spmv(ctx, LS_NO_TRANS, 1.5, sell, x, 0.0, y_got));
+    CHECK_OK(ls_vec_to_f64(ctx, y_got, y_got_h, n));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_TRUE(fabs(y_got_h[i] - y_ref_h[i]) < 1e-11);
+    }
+    CHECK_OK(ls_sellcs_spmm(ctx, 1.0, sell, b_mat, 0.0, c_got));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, c_got, c_got_h, n * 3));
+    for (size_t i = 0; i < n * 3; ++i) {
+        CHECK_TRUE(fabs(c_got_h[i] - c_ref_h[i]) < 1e-11);
+    }
+    ls_csr_t* sell_rt = NULL;
+    CHECK_OK(ls_sellcs_to_csr(ctx, sell, &sell_rt));
+    CHECK_TRUE(ls_csr_nnz(sell_rt) == nnz);
+    ls_csr_destroy(sell_rt);
+    ls_sellcs_destroy(sell);
+
+    /* 2. Blocked-ELL */
+    ls_blocked_ell_t* bell = NULL;
+    CHECK_OK(ls_csr_to_blocked_ell(ctx, a, 8, &bell));
+    size_t br = 0, bc = 0, bbs = 0, bell_cols = 0;
+    CHECK_OK(ls_blocked_ell_info(ctx, bell, &br, &bc, &bbs, &bell_cols));
+    CHECK_TRUE(br == n && bc == n && bbs == 8 && bell_cols >= 8);
+    CHECK_OK(ls_blocked_ell_spmv(ctx, LS_NO_TRANS, 1.5, bell, x, 0.0, y_got));
+    CHECK_OK(ls_vec_to_f64(ctx, y_got, y_got_h, n));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_TRUE(fabs(y_got_h[i] - y_ref_h[i]) < 1e-11);
+    }
+    CHECK_OK(ls_blocked_ell_spmm(ctx, 1.0, bell, b_mat, 0.0, c_got));
+    CHECK_OK(ls_dense_to_col_major_f64(ctx, c_got, c_got_h, n * 3));
+    for (size_t i = 0; i < n * 3; ++i) {
+        CHECK_TRUE(fabs(c_got_h[i] - c_ref_h[i]) < 1e-11);
+    }
+    ls_csr_t* bell_rt = NULL;
+    CHECK_OK(ls_blocked_ell_to_csr(ctx, bell, &bell_rt));
+    CHECK_TRUE(ls_csr_nnz(bell_rt) >= nnz);
+    ls_csr_destroy(bell_rt);
+    ls_blocked_ell_destroy(bell);
+
+    /* 3. Multilevel k-way partitioning + Additive Schwarz preconditioner */
+    size_t part[100];
+    CHECK_OK(ls_k_way_partition_csr(n, row_ptr, col_ind, 4, part));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_TRUE(part[i] < 4);
+    }
+
+    ls_vec_t* rhs = NULL;
+    ls_vec_t* sol = NULL;
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &rhs));
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &sol));
+    CHECK_OK(ls_csr_spmv(ctx, LS_NO_TRANS, 1.0, a, x, 0.0, rhs));
+
+    ls_schwarz_config_t sw_cfg = ls_schwarz_config_default();
+    sw_cfg.num_subdomains = 4;
+    sw_cfg.overlap = 1;
+    sw_cfg.variant = LS_SCHWARZ_SCALED_ADDITIVE;
+    sw_cfg.local_solver = LS_LOCAL_SOLVER_CHOLESKY;
+    sw_cfg.coarse_space = LS_COARSE_NICOLAIDES;
+
+    ls_precond_t* sw_prec = NULL;
+    CHECK_OK(ls_precond_schwarz(ctx, a, &sw_cfg, &sw_prec));
+    ls_iterative_config_t icfg = ls_iterative_config_default();
+    icfg.rtol = 1e-9;
+    icfg.max_iters = 200;
+    ls_solve_report_t rep;
+    CHECK_OK(ls_pcg_solve(ctx, a, sw_prec, rhs, sol, &icfg, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    double sol_h[100];
+    CHECK_OK(ls_vec_to_f64(ctx, sol, sol_h, n));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_TRUE(fabs(sol_h[i] - x_host[i]) < 1e-6);
+    }
+    ls_precond_destroy(sw_prec);
+
+    /* RAS + Spectral coarse with GMRES */
+    sw_cfg.variant = LS_SCHWARZ_RESTRICTED;
+    sw_cfg.coarse_space = LS_COARSE_SPECTRAL;
+    sw_cfg.coarse_modes_per_subdomain = 2;
+    CHECK_OK(ls_precond_schwarz(ctx, a, &sw_cfg, &sw_prec));
+    ls_vec_destroy(sol);
+    CHECK_OK(ls_vec_create_zeros(ctx, LS_DTYPE_F64, n, &sol));
+    ls_gmres_config_t gcfg = ls_gmres_config_default();
+    gcfg.rtol = 1e-9;
+    gcfg.max_iters = 200;
+    CHECK_OK(ls_gmres_solve(ctx, a, sw_prec, rhs, sol, &gcfg, &rep));
+    CHECK_TRUE(rep.converged != 0);
+    CHECK_OK(ls_vec_to_f64(ctx, sol, sol_h, n));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_TRUE(fabs(sol_h[i] - x_host[i]) < 1e-6);
+    }
+    ls_precond_destroy(sw_prec);
+
+    ls_vec_destroy(sol);
+    ls_vec_destroy(rhs);
+    ls_dense_destroy(c_got);
+    ls_dense_destroy(c_ref);
+    ls_dense_destroy(b_mat);
+    ls_vec_destroy(y_got);
+    ls_vec_destroy(y_ref);
+    ls_vec_destroy(x);
+    ls_csr_destroy(a);
+}
+
 static void run_suite_for_backend(ls_backend_t backend, const char* name) {
     ls_context_t* ctx = NULL;
     printf("Testing backend: %s ...\n", name);
@@ -1433,6 +1612,7 @@ static void run_suite_for_backend(ls_backend_t backend, const char* name) {
         test_tiers_7_to_13_f64(ctx);
         test_tier14_f64(ctx);
         test_tier15_f64(ctx);
+        test_tier16_f64(ctx);
     }
 
     CHECK_OK(ls_context_memory_cleanup(ctx));

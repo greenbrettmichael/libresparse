@@ -1146,6 +1146,164 @@ pub fn nested_dissection_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     perm
 }
 
+/// Multilevel 2-way edge-cut bisection (`0` or `1`) via HEM coarsening, multi-start BFS initial
+/// bisection, and FM refinement during uncoarsening.
+fn multilevel_edge_bisection(adj: &[Vec<usize>]) -> Vec<u8> {
+    let n = adj.len();
+    if n <= 1 {
+        return vec![0u8; n];
+    }
+
+    let mut graphs: Vec<WeightedGraph> = Vec::new();
+    let mut maps: Vec<Vec<usize>> = Vec::new();
+    graphs.push(WeightedGraph::from_unweighted(adj));
+
+    let mut level = 0usize;
+    while graphs.last().unwrap().n > COARSE_STOP_SIZE {
+        let cur = graphs.last().unwrap();
+        let (coarse, map) = coarsen_hem(cur, level + 1);
+        if coarse.n * 10 >= cur.n * 9 {
+            break;
+        }
+        maps.push(map);
+        graphs.push(coarse);
+        level += 1;
+    }
+
+    let g = graphs.last().unwrap();
+    let gn = g.n;
+    let total_w = g.total_weight();
+    let target_w = total_w / 2;
+
+    let mut best_part = vec![0u8; gn];
+    let mut best_cut = usize::MAX;
+    let starts = [0usize, gn / 3, (2 * gn) / 3, gn.saturating_sub(1)];
+    for &raw_start in &starts {
+        let root = pseudo_peripheral(g, raw_start % gn);
+        let mut part = vec![1u8; gn];
+        let mut visited = vec![false; gn];
+        let mut q = VecDeque::new();
+        let mut w_a = 0usize;
+        q.push_back(root);
+        visited[root] = true;
+        while let Some(u) = q.pop_front() {
+            if w_a >= target_w && w_a > 0 {
+                break;
+            }
+            part[u] = 0;
+            w_a += g.vwgt[u];
+            for &(v, _) in &g.adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        if w_a == 0 {
+            part[0] = 0;
+        } else if w_a == total_w && gn > 1 {
+            part[gn - 1] = 1;
+        }
+        refine_bisection_fm(g, &mut part, 8);
+        let mut cut = 0usize;
+        for u in 0..gn {
+            for &(v, w) in &g.adj[u] {
+                if u < v && part[u] != part[v] {
+                    cut += w;
+                }
+            }
+        }
+        if cut < best_cut {
+            best_cut = cut;
+            best_part = part;
+        }
+    }
+
+    let mut part = best_part;
+    while let Some(map) = maps.pop() {
+        graphs.pop();
+        let fine = graphs.last().unwrap();
+        let mut fine_part = vec![0u8; fine.n];
+        for (u, &cu) in map.iter().enumerate() {
+            fine_part[u] = part[cu];
+        }
+        refine_bisection_fm(fine, &mut fine_part, 6);
+        part = fine_part;
+    }
+
+    part
+}
+
+/// Recursive multilevel `k`-way graph partitioner built on Heavy-Edge Matching coarsening and
+/// Fiduccia–Mattheyses bisection refinement.
+///
+/// Returns `part` of length `n` with `part[v] in 0..actual_parts` (where `actual_parts =
+/// num_parts.clamp(1, n.max(1))`), producing balanced, low-cut subdomains suitable for
+/// overlapping Schwarz domain decomposition.
+pub fn k_way_partition(n: usize, adj: &[Vec<usize>], num_parts: usize) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let k_target = num_parts.clamp(1, n);
+    if k_target == 1 {
+        return vec![0usize; n];
+    }
+
+    let mut groups: Vec<Vec<usize>> = vec![(0..n).collect()];
+    let mut global_to_local = vec![usize::MAX; n];
+
+    while groups.len() < k_target {
+        let Some((best_idx, _)) = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.len() > 1)
+            .max_by_key(|(_, g)| g.len())
+        else {
+            break;
+        };
+        let nodes = groups.swap_remove(best_idx);
+        let sub_adj = induced_subgraph(adj, &nodes, &mut global_to_local);
+        let side = multilevel_edge_bisection(&sub_adj);
+
+        let mut g0 = Vec::with_capacity(nodes.len() / 2 + 1);
+        let mut g1 = Vec::with_capacity(nodes.len() / 2 + 1);
+        for (li, &u) in nodes.iter().enumerate() {
+            if side[li] == 0 {
+                g0.push(u);
+            } else {
+                g1.push(u);
+            }
+        }
+        if g0.is_empty() || g1.is_empty() {
+            let mid = nodes.len() / 2;
+            g0 = nodes[..mid].to_vec();
+            g1 = nodes[mid..].to_vec();
+        }
+        groups.push(g0);
+        groups.push(g1);
+    }
+
+    groups.sort_by_key(|g| g.iter().copied().min().unwrap_or(usize::MAX));
+    let mut part = vec![0usize; n];
+    for (pid, g) in groups.iter().enumerate() {
+        for &u in g {
+            part[u] = pid;
+        }
+    }
+    part
+}
+
+/// Multilevel `k`-way graph partitioning directly from a square CSR sparsity pattern.
+pub fn k_way_partition_csr(
+    n: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    num_parts: usize,
+) -> crate::error::Result<Vec<usize>> {
+    let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
+    Ok(k_way_partition(n, &adj, num_parts))
+}
+
 // ============================================================================
 // Approximate Minimum Degree (AMD) — Amestoy, Davis, Duff (1996/2004)
 // ============================================================================

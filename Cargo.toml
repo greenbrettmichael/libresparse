@@ -12,6 +12,7 @@ categories = ["science", "mathematics", "algorithms"]
 [workspace]
 members = [".", "capi"]
 default-members = ["."]
+exclude = ["python"]
 
 [features]
 default = []
@@ -103,4 +104,8 @@ harness = false
 
 [[bench]]
 name = "tier15"
+harness = false
+
+[[bench]]
+name = "tier16"
 harness = false

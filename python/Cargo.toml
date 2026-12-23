@@ -1,0 +1,24 @@
+[package]
+name = "libresparse-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "PyO3 + DLPack v1.0 Python bindings for libresparse"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "_libresparse"
+crate-type = ["cdylib"]
+
+[features]
+default = ["cuda", "wgpu", "wgpu-spirv"]
+cuda = ["libresparse/cuda"]
+wgpu = ["libresparse/wgpu"]
+wgpu-spirv = ["wgpu", "libresparse/wgpu-spirv"]
+
+[dependencies]
+libresparse = { path = ".." }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+numpy = "0.24"
+
+[workspace]

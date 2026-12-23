@@ -1,0 +1,366 @@
+"""End-to-end test suite for the `libresparse` Python bindings + DLPack v1.0 interop."""
+
+import ctypes
+import numpy as np
+import pytest
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+
+import libresparse as ls
+
+
+def make_poisson_2d(nx: int, ny: int, dtype=np.float64) -> sp.csr_matrix:
+    """2D 5-point Dirichlet Poisson SPD matrix of size nx*ny."""
+    n = nx * ny
+    rows, cols, data = [], [], []
+    for iy in range(ny):
+        for ix in range(nx):
+            i = iy * nx + ix
+            rows.append(i)
+            cols.append(i)
+            data.append(4.0)
+            for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                jx, jy = ix + dx, iy + dy
+                if 0 <= jx < nx and 0 <= jy < ny:
+                    rows.append(i)
+                    cols.append(jy * nx + jx)
+                    data.append(-1.0)
+    return sp.csr_matrix(
+        (np.asarray(data, dtype=dtype), (rows, cols)), shape=(n, n)
+    )
+
+
+def make_high_contrast_2d(nx: int, ny: int, contrast: float = 1e6) -> sp.csr_matrix:
+    """2D heterogeneous elliptic PDE with high-contrast conductive stripes."""
+    n = nx * ny
+    kappa = np.ones((ny, nx), dtype=np.float64)
+    for iy in range(ny):
+        for ix in range(nx):
+            if (iy % 5 == 2 and ix % 6 != 0) or (ix % 6 == 3 and 2 <= iy < ny - 2):
+                kappa[iy, ix] = contrast
+
+    rows, cols, data = [], [], []
+    for iy in range(ny):
+        for ix in range(nx):
+            i = iy * nx + ix
+            diag = 0.0
+            for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                jx, jy = ix + dx, iy + dy
+                if 0 <= jx < nx and 0 <= jy < ny:
+                    w = 2.0 * kappa[iy, ix] * kappa[jy, jx] / (kappa[iy, ix] + kappa[jy, jx])
+                    rows.append(i)
+                    cols.append(jy * nx + jx)
+                    data.append(-w)
+                    diag += w
+                else:
+                    diag += kappa[iy, ix]
+            rows.append(i)
+            cols.append(i)
+            data.append(diag)
+    return sp.csr_matrix((np.asarray(data, dtype=np.float64), (rows, cols)), shape=(n, n))
+
+
+@pytest.fixture(scope="module")
+def ctx():
+    c = ls.Context("auto")
+    assert c.backend in ("cuda", "wgpu", "wgpu-spirv")
+    return c
+
+
+def test_context_and_vectors(ctx):
+    for dtype in (np.float32, np.float64):
+        if dtype is np.float64 and not ctx.supports_f64:
+            continue
+        x_np = np.linspace(-2.5, 3.5, 64, dtype=dtype)
+        x_dev = ls.DeviceVec.from_numpy(ctx, x_np)
+        assert len(x_dev) == 64
+        assert x_dev.shape == (64,)
+        assert x_dev.dtype == ("float64" if dtype is np.float64 else "float32")
+        np.testing.assert_allclose(x_dev.to_numpy(), x_np, rtol=0, atol=0)
+
+        z = ls.DeviceVec.zeros(ctx, 17, dtype=x_dev.dtype)
+        np.testing.assert_array_equal(z.to_numpy(), np.zeros(17, dtype=dtype))
+
+    # DenseMatrix C-order and F-order round-trip
+    rng = np.random.default_rng(42)
+    for dtype in (np.float32, np.float64):
+        if dtype is np.float64 and not ctx.supports_f64:
+            continue
+        m_c = np.ascontiguousarray(rng.standard_normal((13, 7)).astype(dtype))
+        m_f = np.asfortranarray(m_c)
+        dm_c = ls.DenseMatrix.from_numpy(ctx, m_c)
+        dm_f = ls.DenseMatrix.from_numpy(ctx, m_f)
+        assert dm_c.shape == (13, 7)
+        np.testing.assert_allclose(dm_c.to_numpy(), m_c, rtol=0, atol=0)
+        np.testing.assert_allclose(dm_f.to_numpy(), m_f, rtol=0, atol=0)
+    ctx.sync()
+
+
+def test_dlpack_v1_roundtrip(ctx):
+    """Verify DLPack v1.0 protocol: numpy <-> GPU DeviceVec/DenseMatrix AND zero-copy GPU <-> GPU."""
+    # 1. NumPy -> libresparse via DLPack (both 1D and 2D, C-order and F-order)
+    x_np = np.arange(1, 33, dtype=np.float64 if ctx.supports_f64 else np.float32)
+    x_gpu = ls.from_dlpack(ctx, x_np)
+    assert isinstance(x_gpu, ls.DeviceVec)
+    np.testing.assert_allclose(x_gpu.to_numpy(), x_np)
+
+    a_c = np.ascontiguousarray(
+        np.arange(1, 25, dtype=x_np.dtype).reshape(6, 4)
+    )
+    a_f = np.asfortranarray(a_c)
+    da_c = ls.from_dlpack(ctx, a_c)
+    da_f = ls.from_dlpack(ctx, a_f)
+    assert isinstance(da_c, ls.DenseMatrix)
+    np.testing.assert_allclose(da_c.to_numpy(), a_c)
+    np.testing.assert_allclose(da_f.to_numpy(), a_f)
+
+    # 2. Check __dlpack_device__ and DLPack v1.0 versioned capsule export
+    dev_type, dev_id = x_gpu.__dlpack_device__()
+    if ctx.backend == "cuda":
+        assert dev_type == 2  # kDLCUDA
+        assert dev_id == 0
+    else:
+        assert dev_type == 1  # kDLCPU
+
+    # Inspect capsule name for DLPack v1.0 (`dltensor_versioned`) vs legacy (`dltensor`)
+    pycapsule_get_name = ctypes.pythonapi.PyCapsule_GetName
+    pycapsule_get_name.argtypes = [ctypes.py_object]
+    pycapsule_get_name.restype = ctypes.c_char_p
+
+    cap_v1 = x_gpu.__dlpack__(max_version=(1, 0))
+    assert pycapsule_get_name(cap_v1) == b"dltensor_versioned"
+    # Consume cap_v1 back into libresparse (GPU-to-GPU D2D on CUDA, zero host staging!)
+    x_gpu_rt = ls.DeviceVec.from_dlpack(ctx, cap_v1)
+    np.testing.assert_allclose(x_gpu_rt.to_numpy(), x_np)
+
+    # Same GPU-to-GPU DLPack v1.0 round-trip for 2D DenseMatrix
+    cap_mat_v1 = da_f.__dlpack__(max_version=(1, 0))
+    assert pycapsule_get_name(cap_mat_v1) == b"dltensor_versioned"
+    da_rt = ls.DenseMatrix.from_dlpack(ctx, cap_mat_v1)
+    np.testing.assert_allclose(da_rt.to_numpy(), a_f)
+
+    # Legacy DLPack capsule (max_version=None)
+    cap_legacy = x_gpu.__dlpack__()
+    assert pycapsule_get_name(cap_legacy) == b"dltensor"
+    x_gpu_leg = ls.DeviceVec.from_dlpack(ctx, cap_legacy)
+    np.testing.assert_allclose(x_gpu_leg.to_numpy(), x_np)
+
+    # Export to CPU via dl_device=(1, 0) for np.from_dlpack interop
+    cap_cpu = x_gpu.__dlpack__(max_version=(1, 0), dl_device=(1, 0))
+    assert pycapsule_get_name(cap_cpu) == b"dltensor_versioned"
+    x_via_cpu_dlpack = ls.DeviceVec.from_dlpack(ctx, cap_cpu)
+    np.testing.assert_allclose(x_via_cpu_dlpack.to_numpy(), x_np)
+
+    if ctx.backend != "cuda":
+        # On CPU-backed DLPack devices, np.from_dlpack directly consumes the object
+        np.testing.assert_allclose(np.from_dlpack(x_gpu), x_np)
+        np.testing.assert_allclose(np.from_dlpack(da_f), a_f)
+
+
+def test_sparse_formats_and_blas(ctx):
+    """Test CsrMatrix (scipy interop, SpMV, SpMM, SDDMM, SpSM), SellCsMatrix, BlockedEllMatrix."""
+    dtype = np.float64 if ctx.supports_f64 else np.float32
+    tol = 1e-11 if dtype is np.float64 else 1e-4
+    rng = np.random.default_rng(7)
+
+    a_sp = make_poisson_2d(10, 10, dtype=dtype)
+    a_gpu = ls.CsrMatrix.from_scipy(ctx, a_sp)
+    assert a_gpu.shape == a_sp.shape
+    assert a_gpu.nnz == a_sp.nnz
+
+    # Round-trip to scipy (also test CSC and COO inputs)
+    a_rt = a_gpu.to_scipy()
+    np.testing.assert_allclose(a_rt.toarray(), a_sp.toarray(), rtol=0, atol=0)
+    a_from_csc = ls.CsrMatrix.from_scipy(ctx, a_sp.tocsc())
+    np.testing.assert_allclose(a_from_csc.to_scipy().toarray(), a_sp.toarray())
+    a_from_coo = ls.CsrMatrix.from_scipy(ctx, a_sp.tocoo())
+    np.testing.assert_allclose(a_from_coo.to_scipy().toarray(), a_sp.toarray())
+
+    x_np = rng.standard_normal(a_sp.shape[1]).astype(dtype)
+    b_np = rng.standard_normal((a_sp.shape[1], 5)).astype(dtype)
+    x_gpu = ls.DeviceVec.from_numpy(ctx, x_np)
+    b_gpu = ls.DenseMatrix.from_numpy(ctx, b_np)
+
+    # CSR SpMV & SpMM
+    y_csr = a_gpu.spmv(x_gpu, alpha=1.5).to_numpy()
+    np.testing.assert_allclose(y_csr, 1.5 * (a_sp @ x_np), rtol=tol, atol=tol)
+    c_csr = a_gpu.spmm(b_gpu, alpha=-0.75).to_numpy()
+    np.testing.assert_allclose(c_csr, -0.75 * (a_sp @ b_np), rtol=tol, atol=tol)
+
+    # SELL-C-σ
+    sell = a_gpu.to_sellcs(slice_size=32, sigma=64)
+    assert sell.shape == a_sp.shape
+    assert sell.fill_ratio >= 1.0
+    np.testing.assert_allclose(sell.spmv(x_gpu, alpha=1.5).to_numpy(), y_csr, rtol=tol, atol=tol)
+    np.testing.assert_allclose(sell.spmm(b_gpu, alpha=-0.75).to_numpy(), c_csr, rtol=tol, atol=tol)
+    np.testing.assert_allclose(sell.to_csr().to_scipy().toarray(), a_sp.toarray(), rtol=tol, atol=tol)
+
+    # Blocked-ELL from CSR and from scipy.sparse.bsr_matrix
+    bell = a_gpu.to_blocked_ell(block_size=8)
+    assert bell.shape == a_sp.shape
+    assert bell.block_size == 8
+    np.testing.assert_allclose(bell.spmv(x_gpu, alpha=1.5).to_numpy(), y_csr, rtol=tol, atol=tol)
+    np.testing.assert_allclose(bell.spmm(b_gpu, alpha=-0.75).to_numpy(), c_csr, rtol=tol, atol=tol)
+    np.testing.assert_allclose(bell.to_csr().to_scipy().toarray(), a_sp.toarray(), rtol=tol, atol=tol)
+
+    bsr_sp = sp.bsr_matrix(a_sp[:64, :64], blocksize=(8, 8))
+    bell_bsr = ls.BlockedEllMatrix.from_scipy_bsr(ctx, bsr_sp)
+    x64 = rng.standard_normal(64).astype(dtype)
+    np.testing.assert_allclose(
+        bell_bsr.spmv(ls.DeviceVec.from_numpy(ctx, x64)).to_numpy(),
+        bsr_sp @ x64,
+        rtol=tol,
+        atol=tol,
+    )
+
+    # SDDMM: C_ij = alpha * (A @ B)_ij * spy(C) + beta * C_ij
+    u_np = rng.standard_normal((a_sp.shape[0], 6)).astype(dtype)
+    v_np = rng.standard_normal((6, a_sp.shape[1])).astype(dtype)
+    c_sddmm = ls.CsrMatrix.from_scipy(ctx, a_sp.copy())
+    c_sddmm.sddmm_inplace(
+        ls.DenseMatrix.from_numpy(ctx, u_np),
+        ls.DenseMatrix.from_numpy(ctx, v_np),
+        alpha=2.0,
+        beta=0.5,
+    )
+    uv = u_np @ v_np
+    mask = (a_sp.toarray() != 0).astype(dtype)
+    expected_sddmm = 2.0 * uv * mask + 0.5 * a_sp.toarray()
+    np.testing.assert_allclose(c_sddmm.to_scipy().toarray(), expected_sddmm, rtol=tol, atol=tol)
+
+    # SpSM: L X = B where L is lower triangular
+    l_sp = sp.tril(a_sp).tocsr()
+    l_gpu = ls.CsrMatrix.from_scipy(ctx, l_sp)
+    x_spsm = l_gpu.spsm(b_gpu, lower=True, unit_diag=False, alpha=1.0).to_numpy()
+    np.testing.assert_allclose(l_sp @ x_spsm, b_np, rtol=tol * 10, atol=tol * 10)
+
+
+def test_direct_solvers(ctx):
+    """Test SparseCholesky, SparseLdlt, SparseLu, SparseQr (factorize + refactorize + solve)."""
+    dtype = np.float64 if ctx.supports_f64 else np.float32
+    tol = 1e-8 if dtype is np.float64 else 1e-3
+    rng = np.random.default_rng(123)
+
+    a_sp = make_poisson_2d(10, 10, dtype=dtype)
+    n = a_sp.shape[0]
+    x_true = rng.standard_normal(n).astype(dtype)
+    b_np = a_sp @ x_true
+    a_gpu = ls.CsrMatrix.from_scipy(ctx, a_sp)
+    b_gpu = ls.DeviceVec.from_numpy(ctx, b_np)
+
+    for solver_cls, ordering in [
+        (ls.SparseCholesky, "amd"),
+        (ls.SparseLdlt, "amd"),
+        (ls.SparseLu, "colamd"),
+        (ls.SparseQr, "colamd"),
+    ]:
+        solver = solver_cls.factorize(a_gpu, ordering=ordering)
+        x_got = solver.solve(b_gpu).to_numpy()
+        np.testing.assert_allclose(x_got, x_true, rtol=tol, atol=tol)
+
+        # Refactorize with scaled matrix (same sparsity pattern)
+        a2_sp = a_sp * 2.0
+        b2_gpu = ls.DeviceVec.from_numpy(ctx, a2_sp @ x_true)
+        solver.refactorize(ls.CsrMatrix.from_scipy(ctx, a2_sp))
+        x2_got = solver.solve(b2_gpu).to_numpy()
+        np.testing.assert_allclose(x2_got, x_true, rtol=tol, atol=tol)
+
+
+def test_preconditioners_and_krylov(ctx):
+    """Test AMG, Schwarz (1-level/Nicolaides/Spectral/SchurInterface), ILU0, IC0, Jacobi + Krylov."""
+    dtype = np.float64 if ctx.supports_f64 else np.float32
+    rtol = 1e-8 if dtype is np.float64 else 1e-4
+    sol_tol = 1e-6 if dtype is np.float64 else 5e-3
+    rng = np.random.default_rng(99)
+
+    a_sp = make_poisson_2d(14, 14, dtype=dtype)
+    n = a_sp.shape[0]
+    x_true = rng.standard_normal(n).astype(dtype)
+    b_np = a_sp @ x_true
+    a_gpu = ls.CsrMatrix.from_scipy(ctx, a_sp)
+    b_gpu = ls.DeviceVec.from_numpy(ctx, b_np)
+
+    # PCG with AMG, IC0, Jacobi, and Schwarz (ScaledAdditive + Nicolaides, Exact SchurInterface)
+    for prec in [
+        ls.Preconditioner.amg(a_gpu),
+        ls.Preconditioner.ic0(a_gpu),
+        ls.Preconditioner.jacobi(a_gpu),
+        ls.Preconditioner.schwarz(
+            a_gpu, num_subdomains=4, overlap=1, variant="scaled_additive", coarse_space="nicolaides"
+        ),
+        ls.Preconditioner.schwarz(
+            a_gpu, num_subdomains=4, overlap=0, variant="additive", coarse_space="schur_interface"
+        ),
+    ]:
+        x_sol, rep = ls.pcg(a_gpu, b_gpu, precond=prec, rtol=rtol, max_iters=300)
+        assert rep.converged, f"PCG failed for {prec}: {rep}"
+        np.testing.assert_allclose(x_sol.to_numpy(), x_true, rtol=sol_tol, atol=sol_tol)
+
+    # GMRES & BiCGSTAB with RAS + Spectral and ILU0
+    ras = ls.Preconditioner.schwarz(
+        a_gpu, num_subdomains=4, overlap=1, variant="restricted", coarse_space="spectral"
+    )
+    x_gm, rep_gm = ls.gmres(a_gpu, b_gpu, precond=ras, restart=30, rtol=rtol, max_iters=300)
+    assert rep_gm.converged
+    np.testing.assert_allclose(x_gm.to_numpy(), x_true, rtol=sol_tol, atol=sol_tol)
+
+    ilu = ls.Preconditioner.ilu0(a_gpu)
+    x_bi, rep_bi = ls.bicgstab(a_gpu, b_gpu, precond=ilu, rtol=rtol, max_iters=300)
+    assert rep_bi.converged
+    np.testing.assert_allclose(x_bi.to_numpy(), x_true, rtol=sol_tol, atol=sol_tol)
+
+    x_mr, rep_mr = ls.minres(a_gpu, b_gpu, precond=ls.Preconditioner.jacobi(a_gpu), rtol=rtol, max_iters=300)
+    assert rep_mr.converged
+    np.testing.assert_allclose(x_mr.to_numpy(), x_true, rtol=sol_tol, atol=sol_tol)
+
+    # High-contrast 1e6 PDE with 2-level Spectral Schwarz vs 1-level Schwarz
+    if ctx.supports_f64:
+        a_hc_sp = make_high_contrast_2d(32, 32, contrast=1e6)
+        xhc = rng.standard_normal(a_hc_sp.shape[0])
+        bhc = ls.DeviceVec.from_numpy(ctx, a_hc_sp @ xhc)
+        a_hc = ls.CsrMatrix.from_scipy(ctx, a_hc_sp)
+        p1 = ls.Preconditioner.schwarz(
+            a_hc, num_subdomains=16, overlap=1, variant="scaled_additive", coarse_space="none"
+        )
+        p2 = ls.Preconditioner.schwarz(
+            a_hc,
+            num_subdomains=16,
+            overlap=1,
+            variant="scaled_additive",
+            coarse_space="spectral",
+            coarse_modes=4,
+        )
+        _, r1 = ls.pcg(a_hc, bhc, precond=p1, rtol=1e-10, max_iters=500)
+        x2, r2 = ls.pcg(a_hc, bhc, precond=p2, rtol=1e-10, max_iters=500)
+        assert r2.converged
+        assert r2.iterations < r1.iterations
+        np.testing.assert_allclose(x2.to_numpy(), xhc, rtol=1e-5, atol=1e-5)
+
+
+def test_lobpcg_and_rsvd(ctx):
+    """Test GPU LOBPCG eigensolver and Randomized SVD against SciPy/NumPy."""
+    dtype = np.float64 if ctx.supports_f64 else np.float32
+    a_sp = make_poisson_2d(10, 10, dtype=dtype)
+    a_gpu = ls.CsrMatrix.from_scipy(ctx, a_sp)
+
+    # Smallest 3 eigenvalues
+    evals, evecs, nconv = ls.lobpcg(
+        a_gpu, k=3, largest=False, tol=1e-6 if dtype is np.float64 else 1e-3, max_iter=300
+    )
+    assert nconv == 3
+    ref_evals, _ = spla.eigsh(a_sp.astype(np.float64), k=3, which="SM")
+    np.testing.assert_allclose(
+        np.sort(evals), np.sort(ref_evals), rtol=1e-4 if dtype is np.float64 else 1e-2
+    )
+    assert evecs.shape == (a_sp.shape[0], 3)
+
+    # Randomized SVD on a low-rank-ish sparse matrix
+    rng = np.random.default_rng(11)
+    m_sp = sp.random(60, 48, density=0.15, format="csr", random_state=11, dtype=dtype)
+    m_gpu = ls.CsrMatrix.from_scipy(ctx, m_sp)
+    u, s, vt = ls.rsvd(m_gpu, rank=6, oversampling=8, power_iters=4)
+    assert u.shape == (60, 6)
+    assert len(s) == 6
+    assert vt.shape == (6, 48)
+    _, s_ref, _ = np.linalg.svd(m_sp.toarray(), full_matrices=False)
+    np.testing.assert_allclose(s.to_numpy()[:4], s_ref[:4], rtol=2e-2)

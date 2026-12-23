@@ -920,6 +920,8 @@ typedef struct ls_batched_sparse_cholesky ls_batched_sparse_cholesky_t;
 typedef struct ls_batched_sparse_ldlt     ls_batched_sparse_ldlt_t;
 typedef struct ls_batched_sparse_lu       ls_batched_sparse_lu_t;
 typedef struct ls_hybrid_sparse_cholesky  ls_hybrid_sparse_cholesky_t;
+typedef struct ls_sellcs                  ls_sellcs_t;
+typedef struct ls_blocked_ell             ls_blocked_ell_t;
 
 typedef struct ls_amg_config {
     ls_amg_method_t method;
@@ -1512,6 +1514,67 @@ LS_API ls_status_t ls_hybrid_sparse_cholesky_factorize(const ls_context_t* ctx, 
 LS_API ls_status_t ls_hybrid_sparse_cholesky_solve(const ls_context_t* ctx, ls_hybrid_sparse_cholesky_t* solver, const ls_vec_t* b, ls_vec_t* x);
 LS_API ls_status_t ls_hybrid_sparse_cholesky_stats(const ls_context_t* ctx, const ls_hybrid_sparse_cholesky_t* solver, ls_hybrid_stats_t* out_stats);
 LS_API void        ls_hybrid_sparse_cholesky_destroy(ls_hybrid_sparse_cholesky_t* solver);
+
+/* ============================================================================
+ * Tier 16: Specialized GPU Sparse Formats (SELL-C-sigma, Blocked-ELL) &
+ *          Overlapping Domain Decomposition (Additive Schwarz)
+ * ============================================================================ */
+
+typedef struct ls_sellcs_config {
+    size_t slice_size;
+    size_t sigma;
+} ls_sellcs_config_t;
+
+typedef int32_t ls_schwarz_variant_t;
+#define LS_SCHWARZ_RESTRICTED      ((ls_schwarz_variant_t)0)
+#define LS_SCHWARZ_ADDITIVE        ((ls_schwarz_variant_t)1)
+#define LS_SCHWARZ_SCALED_ADDITIVE ((ls_schwarz_variant_t)2)
+
+typedef int32_t ls_local_solver_kind_t;
+#define LS_LOCAL_SOLVER_AUTO       ((ls_local_solver_kind_t)0)
+#define LS_LOCAL_SOLVER_CHOLESKY   ((ls_local_solver_kind_t)1)
+#define LS_LOCAL_SOLVER_LU         ((ls_local_solver_kind_t)2)
+
+typedef int32_t ls_coarse_space_kind_t;
+#define LS_COARSE_NONE             ((ls_coarse_space_kind_t)0)
+#define LS_COARSE_NICOLAIDES       ((ls_coarse_space_kind_t)1)
+#define LS_COARSE_SPECTRAL         ((ls_coarse_space_kind_t)2)
+#define LS_COARSE_SCHUR_INTERFACE  ((ls_coarse_space_kind_t)3)
+
+typedef struct ls_schwarz_config {
+    size_t                 num_subdomains;
+    size_t                 overlap;
+    ls_schwarz_variant_t   variant;
+    ls_local_solver_kind_t local_solver;
+    ls_coarse_space_kind_t coarse_space;
+    size_t                 coarse_modes_per_subdomain;
+    int                    multiplicative_coarse;
+    int                    use_gpu_batched;
+} ls_schwarz_config_t;
+
+LS_API ls_sellcs_config_t  ls_sellcs_config_default(void);
+LS_API ls_schwarz_config_t ls_schwarz_config_default(void);
+
+/* SELL-C-sigma */
+LS_API ls_status_t ls_csr_to_sellcs(const ls_context_t* ctx, const ls_csr_t* a, const ls_sellcs_config_t* config, ls_sellcs_t** out_sell);
+LS_API ls_status_t ls_sellcs_to_csr(const ls_context_t* ctx, const ls_sellcs_t* sell, ls_csr_t** out_csr);
+LS_API ls_status_t ls_sellcs_info(const ls_context_t* ctx, const ls_sellcs_t* sell, size_t* out_nrows, size_t* out_ncols, size_t* out_nnz, double* out_fill_ratio);
+LS_API void        ls_sellcs_destroy(ls_sellcs_t* sell);
+LS_API ls_status_t ls_sellcs_spmv(const ls_context_t* ctx, ls_transpose_t trans, double alpha, const ls_sellcs_t* a, const ls_vec_t* x, double beta, ls_vec_t* y);
+LS_API ls_status_t ls_sellcs_spmm(const ls_context_t* ctx, double alpha, const ls_sellcs_t* a, const ls_dense_t* b, double beta, ls_dense_t* c);
+
+/* Blocked-ELL */
+LS_API ls_status_t ls_csr_to_blocked_ell(const ls_context_t* ctx, const ls_csr_t* a, size_t block_size, ls_blocked_ell_t** out_bell);
+LS_API ls_status_t ls_bsr_to_blocked_ell(const ls_context_t* ctx, const ls_bsr_t* a, ls_blocked_ell_t** out_bell);
+LS_API ls_status_t ls_blocked_ell_to_csr(const ls_context_t* ctx, const ls_blocked_ell_t* bell, ls_csr_t** out_csr);
+LS_API ls_status_t ls_blocked_ell_info(const ls_context_t* ctx, const ls_blocked_ell_t* bell, size_t* out_nrows, size_t* out_ncols, size_t* out_block_size, size_t* out_ell_cols);
+LS_API void        ls_blocked_ell_destroy(ls_blocked_ell_t* bell);
+LS_API ls_status_t ls_blocked_ell_spmv(const ls_context_t* ctx, ls_transpose_t trans, double alpha, const ls_blocked_ell_t* a, const ls_vec_t* x, double beta, ls_vec_t* y);
+LS_API ls_status_t ls_blocked_ell_spmm(const ls_context_t* ctx, double alpha, const ls_blocked_ell_t* a, const ls_dense_t* b, double beta, ls_dense_t* c);
+
+/* Multilevel k-Way Partitioning & Overlapping Additive Schwarz Preconditioner */
+LS_API ls_status_t ls_k_way_partition_csr(size_t n, const int32_t* row_ptr, const int32_t* col_ind, size_t k, size_t* out_part);
+LS_API ls_status_t ls_precond_schwarz(const ls_context_t* ctx, const ls_csr_t* a, const ls_schwarz_config_t* config, ls_precond_t** out_p);
 
 #ifdef __cplusplus
 } /* extern "C" */

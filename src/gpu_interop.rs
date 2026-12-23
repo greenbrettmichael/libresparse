@@ -13,7 +13,9 @@
 //! `libresparse` containers or written back directly on the GPU via `cuMemcpyDtoD_v2` (CUDA) or
 //! `wgpu::CommandEncoder::copy_buffer_to_buffer` (WGPU/Vulkan), avoiding PCIe/host staging.
 
+#[cfg(any(feature = "cuda", feature = "wgpu"))]
 use core::any::Any;
+#[cfg(any(feature = "cuda", feature = "wgpu"))]
 use core::mem::size_of;
 
 #[cfg(any(feature = "cuda", feature = "wgpu"))]

@@ -24,6 +24,7 @@ pub mod sparse_solvers;
 pub mod tier13;
 pub mod tier14;
 pub mod tier15;
+pub mod tier16;
 pub mod tier7_11;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
