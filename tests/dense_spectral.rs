@@ -252,8 +252,7 @@ mod syevd_gesvd_suite {
 
                 // Check ||Q^T Q - I||_max and ||A Q - Q Lambda||_F / (||A||_F + 1)
                 let mut max_orth = 0.0f64;
-                let rel_res;
-                if n > 150 {
+                let rel_res = if n > 150 {
                     let mut qtq = DenseMatrix::<R, F>::zeros(client, n, n);
                     gemm(
                         client,
@@ -302,7 +301,7 @@ mod syevd_gesvd_suite {
                             res_sq += diff * diff;
                         }
                     }
-                    rel_res = res_sq.sqrt() / a_sq.sqrt().max(1.0);
+                    res_sq.sqrt() / a_sq.sqrt().max(1.0)
                 } else {
                     for c1 in 0..n {
                         for c2 in 0..=c1 {
@@ -330,8 +329,8 @@ mod syevd_gesvd_suite {
                             res_sq += diff * diff;
                         }
                     }
-                    rel_res = res_sq.sqrt() / a_sq.sqrt().max(1.0);
-                }
+                    res_sq.sqrt() / a_sq.sqrt().max(1.0)
+                };
                 assert!(
                     max_orth < tol,
                     "syevd n={n} uplo={uplo:?} orthogonality error={max_orth} rel_res={rel_res}"
