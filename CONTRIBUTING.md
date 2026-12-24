@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `libresparse`!
 
 ## Development Workflow & Local Verification
 
-Pull requests are automatically validated by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on free GitHub-hosted runners using **Mesa Lavapipe** software Vulkan (`wgpu` + `wgpu-spirv`) and macOS Apple Silicon (`wgpu`).
+Pull requests are automatically validated by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on free GitHub-hosted Linux runners using **Mesa Lavapipe** software Vulkan (`wgpu` + `wgpu-spirv`).
 
 Before opening a pull request, please verify locally:
 
@@ -51,6 +51,6 @@ npm --prefix docs run docs:build
 
 ## Self-Hosted Multi-GPU Runners (Maintainers)
 
-Full NVIDIA, AMD, and Intel hardware verification is run manually via [`.github/workflows/hardware-verify.yml`](.github/workflows/hardware-verify.yml) (`workflow_dispatch` only — never on fork PRs).
+Full NVIDIA, AMD, Intel, and Apple Silicon (Metal) hardware verification is run manually via [`.github/workflows/hardware-verify.yml`](.github/workflows/hardware-verify.yml) (`workflow_dispatch` only — never on fork PRs).
 
-For runner labels, security guardrails, CUDA / Mesa RADV / ROCm / Intel ANV driver setup, GTT memory configuration, and benchmark capture instructions, see [`docs/guide/ci-and-runners.md`](docs/guide/ci-and-runners.md).
+For runner labels, security guardrails, CUDA / Mesa RADV / ROCm / Intel ANV / Apple Metal driver setup, GTT memory configuration, and benchmark capture instructions, see [`docs/guide/ci-and-runners.md`](docs/guide/ci-and-runners.md).

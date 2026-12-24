@@ -8,8 +8,8 @@
 
 | Tier | Workflow | Triggers | Runners | Purpose |
 |---|---|---|---|---|
-| **Tier 1** | [`.github/workflows/ci.yml`](https://github.com/greenbrettmichael/libresparse/blob/main/.github/workflows/ci.yml) | `pull_request`, `push` to `main`, `workflow_dispatch` | Free GitHub-hosted (`ubuntu-latest`, `macos-latest`) | Formatting, multi-feature Clippy, C99/C++11 header validation, full Rust/C/Python execution on **Mesa Lavapipe** software Vulkan (`wgpu` + `wgpu-spirv`), and macOS Apple Silicon Metal compile/smoke check. |
-| **Tier 2** | [`.github/workflows/hardware-verify.yml`](https://github.com/greenbrettmichael/libresparse/blob/main/.github/workflows/hardware-verify.yml) | **`workflow_dispatch` only** (manual / release) | Maintainer self-hosted (`gpu-nvidia`, `gpu-amd`, `gpu-intel`) | Real hardware execution across NVIDIA CUDA/Vulkan, AMD RADV/ROCm, and Intel ANV, plus optional benchmark JSON artifact capture. |
+| **Tier 1** | [`.github/workflows/ci.yml`](https://github.com/greenbrettmichael/libresparse/blob/main/.github/workflows/ci.yml) | `pull_request`, `push` to `main`, `workflow_dispatch` | Free GitHub-hosted (`ubuntu-latest`) | Formatting, multi-feature Clippy, C99/C++11 header validation, and full Rust/C/Python GPU-shader execution on **Mesa Lavapipe** software Vulkan (`wgpu` + `wgpu-spirv`). |
+| **Tier 2** | [`.github/workflows/hardware-verify.yml`](https://github.com/greenbrettmichael/libresparse/blob/main/.github/workflows/hardware-verify.yml) | **`workflow_dispatch` only** (manual / release) | Maintainer self-hosted (`gpu-nvidia`, `gpu-amd`, `gpu-intel`, `gpu-apple`) | Real hardware execution across NVIDIA CUDA/Vulkan, AMD RADV/ROCm, Intel ANV, and Apple Silicon Metal (`wgpu`), plus optional benchmark JSON artifact capture. |
 
 ---
 
@@ -89,13 +89,14 @@ Register each physical machine with the GitHub Actions self-hosted runner labels
 | **NVIDIA GPU** | `self-hosted`, `linux`, `gpu-nvidia` | CUDA (`f32`/`f64`/`c32`/`c64`, Tensor Cores, NVLink P2P, CUDA DLPack), Vulkan `wgpu-spirv`, WebGPU `wgpu` |
 | **AMD GPU / APU** | `self-hosted`, `linux`, `gpu-amd` | Mesa RADV (`wgpu-spirv`, `wgpu`), plus ROCm/HIP when enabled |
 | **Intel GPU / iGPU** | `self-hosted`, `linux`, `gpu-intel` | Mesa ANV (`wgpu-spirv`, `wgpu`) |
+| **Apple Silicon (Metal)** | `self-hosted`, `macos`, `gpu-apple` | Native Apple Silicon Metal (`wgpu` `f32`, C/C++ ABI, Python + DLPack) *(pending runner hardware)* |
 
 ### Triggering a Hardware Verification Run
 
 Use the GitHub UI (**Actions → Hardware Verification (Self-Hosted Multi-GPU) → Run workflow**) or the GitHub CLI:
 
 ```bash
-# Verify only the NVIDIA runner (offline AMD/Intel runners are skipped)
+# Verify only the NVIDIA runner (offline AMD/Intel/Apple runners are skipped)
 gh workflow run hardware-verify.yml -f backends=nvidia
 
 # Verify AMD + capture benchmark JSON artifacts
@@ -104,7 +105,10 @@ gh workflow run hardware-verify.yml -f backends=amd -f run_benchmarks=true
 # Verify Intel Xe-LP / Arc Alchemist with Mesa FP64 emulation workaround
 gh workflow run hardware-verify.yml -f backends=intel -f intel_fp64_workaround=true
 
-# Full multi-vendor pre-release sweep
+# Verify native Apple Silicon Metal hardware
+gh workflow run hardware-verify.yml -f backends=apple
+
+# Full multi-vendor pre-release sweep (requires all labeled runners online)
 gh workflow run hardware-verify.yml -f backends=all -f run_benchmarks=true
 ```
 
@@ -158,6 +162,14 @@ sudo -u gha-runner vulkaninfo --summary
 - **FP64 (`shaderFloat64`) Support**:
   - **Xe-LPG / Xe2 / Xe3** (Core Ultra Meteor Lake, Arrow Lake, Lunar Lake, Panther Lake; Arc Battlemage): native `shaderFloat64` works out of the box with `wgpu-spirv`.
   - **Xe-LP / Arc Alchemist fallback**: Hardware lacks native FP64 ALU pipes; Mesa 24.1+ provides software FP64 emulation in ANV when `fp64_workaround_enabled=true` is enabled (either via the `intel_fp64_workaround=true` workflow input in `hardware-verify.yml` or in `~/.drirc`).
+
+### Apple Silicon Runner (`gpu-apple`)
+
+- **Why self-hosted**: GitHub-hosted macOS runners execute inside virtualized VMs with a restricted paravirtualized Metal device (`Apple Paravirtual device`, no `Apple7`+ / `Metal3` / `simdgroup` hardware features) and variable MacCloud provisioning queues. Bare-metal Apple Silicon hardware (Mac mini / Mac Studio / MacBook Pro) provides native Metal 3 execution and full unified memory bandwidth.
+- **Prerequisites**:
+  - Xcode Command Line Tools (`xcode-select --install`), Homebrew `cmake`, CPython 3.12 (`brew install python@3.12 cmake`), and Rust `stable` (`aarch64-apple-darwin`).
+  - Register the runner with labels `self-hosted,macos,gpu-apple`.
+  - Note: Apple Silicon Metal supports `f32` (`wgpu`) natively; `f64` (`wgpu-spirv`) is not supported by Metal/WGSL, so the `apple-gpu` job exercises the `wgpu` (`f32`) Rust, C/C++, and Python suites.
 
 ---
 
