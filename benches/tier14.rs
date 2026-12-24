@@ -71,7 +71,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -210,12 +210,7 @@ fn make_neg_laplacian_2d<F: BenchFloat>(
     (n, rp, ci, vals)
 }
 
-fn bench_op<R: Runtime, G: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: G,
-) -> f64 {
+fn bench_op<G: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: G) -> f64 {
     for _ in 0..warmup {
         f();
         sync_device(client);
@@ -231,7 +226,7 @@ fn bench_op<R: Runtime, G: FnMut()>(
     median_ms(times)
 }
 
-fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label: &str) {
+fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
     println!(
         "\n========================================================================\n\
          Tier 14 Benchmark — {backend_label} ({})\n\
@@ -251,12 +246,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let ad_h = make_schur_stable_matrix::<F>(n, 400 + n as u64);
         let br_h = make_dense_rect::<F>(n, 8, 0.5, 500 + n as u64);
 
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_h).unwrap();
-        let b = DenseMatrix::<R, F>::from_col_major(client, n, n, &b_h).unwrap();
-        let c = DenseMatrix::<R, F>::from_col_major(client, n, n, &c_h).unwrap();
-        let q = DenseMatrix::<R, F>::from_col_major(client, n, n, &q_h).unwrap();
-        let ad = DenseMatrix::<R, F>::from_col_major(client, n, n, &ad_h).unwrap();
-        let br = DenseMatrix::<R, F>::from_col_major(client, n, 8, &br_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_h).unwrap();
+        let b = DenseMatrix::<F>::from_col_major(client, n, n, &b_h).unwrap();
+        let c = DenseMatrix::<F>::from_col_major(client, n, n, &c_h).unwrap();
+        let q = DenseMatrix::<F>::from_col_major(client, n, n, &q_h).unwrap();
+        let ad = DenseMatrix::<F>::from_col_major(client, n, n, &ad_h).unwrap();
+        let br = DenseMatrix::<F>::from_col_major(client, n, 8, &br_h).unwrap();
 
         let ms_sylv = bench_op(client, 1, 3, || {
             let _x = sylvester(client, &a, &b, &c).unwrap();
@@ -288,10 +283,10 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let b_h = make_dense_rect::<F>(n, m_inp, 0.3, 700 + n as u64);
         let q_h = make_identity::<F>(n, 1.0);
         let r_h = make_identity::<F>(m_inp, 1.0);
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_h).unwrap();
-        let b = DenseMatrix::<R, F>::from_col_major(client, n, m_inp, &b_h).unwrap();
-        let q = DenseMatrix::<R, F>::from_col_major(client, n, n, &q_h).unwrap();
-        let r = DenseMatrix::<R, F>::from_col_major(client, m_inp, m_inp, &r_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_h).unwrap();
+        let b = DenseMatrix::<F>::from_col_major(client, n, m_inp, &b_h).unwrap();
+        let q = DenseMatrix::<F>::from_col_major(client, n, n, &q_h).unwrap();
+        let r = DenseMatrix::<F>::from_col_major(client, m_inp, m_inp, &r_h).unwrap();
 
         let cfg_sign = RiccatiConfig {
             care_method: CareMethod::SignFunction,
@@ -316,10 +311,10 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let b_h = make_dense_rect::<F>(n, m_inp, 0.3, 700 + n as u64);
         let q_h = make_identity::<F>(n, 1.0);
         let r_h = make_identity::<F>(m_inp, 1.0);
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_h).unwrap();
-        let b = DenseMatrix::<R, F>::from_col_major(client, n, m_inp, &b_h).unwrap();
-        let q = DenseMatrix::<R, F>::from_col_major(client, n, n, &q_h).unwrap();
-        let r = DenseMatrix::<R, F>::from_col_major(client, m_inp, m_inp, &r_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_h).unwrap();
+        let b = DenseMatrix::<F>::from_col_major(client, n, m_inp, &b_h).unwrap();
+        let q = DenseMatrix::<F>::from_col_major(client, n, n, &q_h).unwrap();
+        let r = DenseMatrix::<F>::from_col_major(client, m_inp, m_inp, &r_h).unwrap();
 
         let cfg_schur = RiccatiConfig {
             care_method: CareMethod::Schur,
@@ -340,10 +335,10 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let b_h = make_dense_rect::<F>(n, m_inp, 0.3, 900 + n as u64);
         let q_h = make_identity::<F>(n, 1.0);
         let r_h = make_identity::<F>(m_inp, 1.0);
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_h).unwrap();
-        let b = DenseMatrix::<R, F>::from_col_major(client, n, m_inp, &b_h).unwrap();
-        let q = DenseMatrix::<R, F>::from_col_major(client, n, n, &q_h).unwrap();
-        let r = DenseMatrix::<R, F>::from_col_major(client, m_inp, m_inp, &r_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_h).unwrap();
+        let b = DenseMatrix::<F>::from_col_major(client, n, m_inp, &b_h).unwrap();
+        let q = DenseMatrix::<F>::from_col_major(client, n, n, &q_h).unwrap();
+        let r = DenseMatrix::<F>::from_col_major(client, m_inp, m_inp, &r_h).unwrap();
 
         let cfg_dare = RiccatiConfig {
             care_method: CareMethod::Auto,
@@ -379,7 +374,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
     for &n in &[128usize, 256] {
         let a_h = make_logm_matrix::<F>(n, 1000 + n as u64);
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_h).unwrap();
         let mut last_steps = 0usize;
         let mut last_deg = 0usize;
         let ms_logm = bench_op(client, 1, 3, || {
@@ -399,8 +394,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     for &n in &[128usize, 256, 512] {
         let a_h = make_expm_matrix::<F>(n, 1100 + n as u64);
         let e_h = make_dense_rect::<F>(n, n, 0.25 / (n as f64).sqrt(), 1200 + n as u64);
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_h).unwrap();
-        let e = DenseMatrix::<R, F>::from_col_major(client, n, n, &e_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_h).unwrap();
+        let e = DenseMatrix::<F>::from_col_major(client, n, n, &e_h).unwrap();
         let mut last_sq = 0u32;
         let ms_fr = bench_op(client, 1, 5, || {
             let res = expm_frechet(client, &a, &e).unwrap();
@@ -418,9 +413,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
     for &(gx, gy) in &[(64usize, 64usize), (100usize, 100usize)] {
         let (n, rp, ci, vals) = make_neg_laplacian_2d::<F>(gx, gy, 1.0);
-        let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let a = CsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let b_h = make_dense_rect::<F>(n, p_cols, 1.0, 1300 + n as u64);
-        let b = DenseMatrix::<R, F>::from_col_major(client, n, p_cols, &b_h).unwrap();
+        let b = DenseMatrix::<F>::from_col_major(client, n, p_cols, &b_h).unwrap();
 
         let ecfg = EksmConfig {
             tol: lr_tol,
@@ -468,9 +463,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
         if gx == 64 {
             let (_, rp2, ci2, vals2) = make_neg_laplacian_2d::<F>(gx, gy, 1.2);
-            let b_mat = CsrMatrix::<R, F>::from_host(client, n, n, &rp2, &ci2, &vals2).unwrap();
+            let b_mat = CsrMatrix::<F>::from_host(client, n, n, &rp2, &ci2, &vals2).unwrap();
             let f_h = make_dense_rect::<F>(n, p_cols, 1.0, 1400 + n as u64);
-            let f_mat = DenseMatrix::<R, F>::from_col_major(client, n, p_cols, &f_h).unwrap();
+            let f_mat = DenseMatrix::<F>::from_col_major(client, n, p_cols, &f_h).unwrap();
             let mut s_iters = 0usize;
             let mut s_rank = 0usize;
             let mut s_res = 0.0f64;
@@ -490,22 +485,22 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let client = cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
-        run_suite::<cubecl::cuda::CudaRuntime, f64>(&client, "CUDA");
-        run_suite::<cubecl::cuda::CudaRuntime, f32>(&client, "CUDA");
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        run_suite::<f64>(&client, "CUDA");
+        run_suite::<f32>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let ctx = libresparse::GpuContext::<cubecl::wgpu::WgpuRuntime>::wgpu();
-        run_suite::<cubecl::wgpu::WgpuRuntime, f64>(ctx.client(), "WGPU-SPIRV");
-        run_suite::<cubecl::wgpu::WgpuRuntime, f32>(ctx.client(), "WGPU-SPIRV");
+        let ctx = libresparse::GpuContext::wgpu();
+        run_suite::<f64>(ctx.client(), "WGPU-SPIRV");
+        run_suite::<f32>(ctx.client(), "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let ctx = libresparse::GpuContext::<cubecl::wgpu::WgpuRuntime>::wgpu();
-        run_suite::<cubecl::wgpu::WgpuRuntime, f32>(ctx.client(), "WGPU (WGSL)");
+        let ctx = libresparse::GpuContext::wgpu();
+        run_suite::<f32>(ctx.client(), "WGPU (WGSL)");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

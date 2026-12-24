@@ -57,20 +57,17 @@ mod suite {
         2.0 * bits - 1.0
     }
 
-    fn dense_from_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn dense_from_f64<F: TestFloat>(
+        client: &Client,
         nrows: usize,
         ncols: usize,
         col_major: &[f64],
-    ) -> DenseMatrix<R, F> {
+    ) -> DenseMatrix<F> {
         let data: Vec<F> = col_major.iter().map(|&v| F::from_f64(v)).collect();
         DenseMatrix::from_col_major(client, nrows, ncols, &data).unwrap()
     }
 
-    fn dense_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        m: &DenseMatrix<R, F>,
-    ) -> Vec<f64> {
+    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
         m.to_col_major_vec(client)
             .unwrap()
             .into_iter()
@@ -127,12 +124,12 @@ mod suite {
 
     /// Build a 2D negative Dirichlet Laplacian `-L + beta * convection` of size `gx * gy` in CSR.
     /// When `convection == 0.0`, `-A` is strictly SPD (all eigenvalues of `A` in `(-8, 0)`).
-    fn neg_laplacian_2d_csr<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn neg_laplacian_2d_csr<F: TestFloat>(
+        client: &Client,
         gx: usize,
         gy: usize,
         convection: f64,
-    ) -> (CsrMatrix<R, F>, Vec<f64>) {
+    ) -> (CsrMatrix<F>, Vec<f64>) {
         let n = gx * gy;
         let mut rp = Vec::with_capacity(n + 1);
         let mut ci = Vec::with_capacity(5 * n);
@@ -171,7 +168,7 @@ mod suite {
     // Pillar 1 Tests: Dense Matrix Equations
     // ============================================================================
 
-    fn check_pillar1_mat_eq<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar1_mat_eq<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
         let mut rng = 0x1401_0001u64;
 
@@ -206,9 +203,9 @@ mod suite {
                 *v = lcg_next(&mut rng);
             }
 
-            let a = dense_from_f64::<R, F>(client, m, m, &a_h);
-            let b = dense_from_f64::<R, F>(client, n, n, &b_h);
-            let c = dense_from_f64::<R, F>(client, m, n, &c_h);
+            let a = dense_from_f64::<F>(client, m, m, &a_h);
+            let b = dense_from_f64::<F>(client, n, n, &b_h);
+            let c = dense_from_f64::<F>(client, m, n, &c_h);
             let x = sylvester(client, &a, &b, &c).unwrap();
             let x_h = dense_to_f64(client, &x);
 
@@ -245,9 +242,9 @@ mod suite {
                 *v = lcg_next(&mut rng);
             }
 
-            let a = dense_from_f64::<R, F>(client, m, m, &a_h);
-            let b = dense_from_f64::<R, F>(client, n, n, &b_h);
-            let c = dense_from_f64::<R, F>(client, m, n, &c_h);
+            let a = dense_from_f64::<F>(client, m, m, &a_h);
+            let b = dense_from_f64::<F>(client, n, n, &b_h);
+            let c = dense_from_f64::<F>(client, m, n, &c_h);
             let x = dsylvester(client, &a, &b, &c).unwrap();
             let x_h = dense_to_f64(client, &x);
 
@@ -280,9 +277,9 @@ mod suite {
             let bt_h = transpose_host(n, p, &b_h);
             let q_h = matmul_host(n, p, n, &b_h, &bt_h); // Q = B B^T (symmetric PSD, rank 5)
 
-            let a = dense_from_f64::<R, F>(client, n, n, &a_h);
-            let b = dense_from_f64::<R, F>(client, n, p, &b_h);
-            let q = dense_from_f64::<R, F>(client, n, n, &q_h);
+            let a = dense_from_f64::<F>(client, n, n, &a_h);
+            let b = dense_from_f64::<F>(client, n, p, &b_h);
+            let q = dense_from_f64::<F>(client, n, n, &q_h);
 
             let x = lyap(client, &a, &q).unwrap();
             let x_h = dense_to_f64(client, &x);
@@ -330,7 +327,7 @@ mod suite {
             for v in &mut q_ns {
                 *v = lcg_next(&mut rng);
             }
-            let q_ns_dev = dense_from_f64::<R, F>(client, n, n, &q_ns);
+            let q_ns_dev = dense_from_f64::<F>(client, n, n, &q_ns);
             let x_ns = lyap(client, &a, &q_ns_dev).unwrap();
             let x_ns_h = dense_to_f64(client, &x_ns);
             let ax_ns = matmul_host(n, n, n, &a_h, &x_ns_h);
@@ -359,8 +356,8 @@ mod suite {
             let gt_h = transpose_host(n, n, &g_h);
             let q_h = matmul_host(n, n, n, &g_h, &gt_h);
 
-            let a = dense_from_f64::<R, F>(client, n, n, &a_h);
-            let q = dense_from_f64::<R, F>(client, n, n, &q_h);
+            let a = dense_from_f64::<F>(client, n, n, &a_h);
+            let q = dense_from_f64::<F>(client, n, n, &q_h);
             let x = dlyap(client, &a, &q).unwrap();
             let x_h = dense_to_f64(client, &x);
             assert!(sym_err_host(n, &x_h) < tol, "dlyap symmetry violation");
@@ -378,7 +375,7 @@ mod suite {
     // Pillar 2 Tests: Algebraic Riccati Equations (CARE & DARE)
     // ============================================================================
 
-    fn check_pillar2_riccati<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar2_riccati<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-4 };
         let mut rng = 0x1402_0002u64;
 
@@ -415,10 +412,10 @@ mod suite {
                 }
             }
 
-            let a = dense_from_f64::<R, F>(client, n, n, &a_h);
-            let b = dense_from_f64::<R, F>(client, n, m, &b_h);
-            let q = dense_from_f64::<R, F>(client, n, n, &q_h);
-            let r = dense_from_f64::<R, F>(client, m, m, &r_h);
+            let a = dense_from_f64::<F>(client, n, n, &a_h);
+            let b = dense_from_f64::<F>(client, n, m, &b_h);
+            let q = dense_from_f64::<F>(client, n, n, &q_h);
+            let r = dense_from_f64::<F>(client, m, m, &r_h);
 
             let cfg_schur = RiccatiConfig {
                 care_method: CareMethod::Schur,
@@ -515,10 +512,10 @@ mod suite {
                 r_h[i + i * m] = 1.5;
             }
 
-            let a = dense_from_f64::<R, F>(client, n, n, &a_h);
-            let b = dense_from_f64::<R, F>(client, n, m, &b_h);
-            let q = dense_from_f64::<R, F>(client, n, n, &q_h);
-            let r = dense_from_f64::<R, F>(client, m, m, &r_h);
+            let a = dense_from_f64::<F>(client, n, n, &a_h);
+            let b = dense_from_f64::<F>(client, n, m, &b_h);
+            let q = dense_from_f64::<F>(client, n, n, &q_h);
+            let r = dense_from_f64::<F>(client, m, m, &r_h);
 
             let res = dare(client, &a, &b, &q, &r, &RiccatiConfig::default()).unwrap();
             assert!(res.converged, "dare(SDA) did not converge");
@@ -560,7 +557,7 @@ mod suite {
     // Pillar 4 Tests: Large-Scale Sparse Low-Rank Lyapunov & Sylvester
     // ============================================================================
 
-    fn check_pillar4_sparse_lyap<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar4_sparse_lyap<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-8 } else { 2e-3 };
         let mut rng = 0x1404_0004u64;
 
@@ -570,12 +567,12 @@ mod suite {
             let (gx, gy) = (8, 8);
             let n = gx * gy;
             let p = 2;
-            let (a_csr, a_dense) = neg_laplacian_2d_csr::<R, F>(client, gx, gy, 0.0);
+            let (a_csr, a_dense) = neg_laplacian_2d_csr::<F>(client, gx, gy, 0.0);
             let mut b_h = vec![0.0; n * p];
             for v in &mut b_h {
                 *v = lcg_next(&mut rng);
             }
-            let b_dev = dense_from_f64::<R, F>(client, n, p, &b_h);
+            let b_dev = dense_from_f64::<F>(client, n, p, &b_h);
             let bt_h = transpose_host(n, p, &b_h);
             let bbt_h = matmul_host(n, p, n, &b_h, &bt_h);
             let bbt_norm = fro_norm(&bbt_h);
@@ -646,12 +643,12 @@ mod suite {
             let (gx, gy) = (7, 7);
             let n = gx * gy;
             let p = 2;
-            let (a_csr, a_dense) = neg_laplacian_2d_csr::<R, F>(client, gx, gy, 0.25);
+            let (a_csr, a_dense) = neg_laplacian_2d_csr::<F>(client, gx, gy, 0.25);
             let mut b_h = vec![0.0; n * p];
             for v in &mut b_h {
                 *v = lcg_next(&mut rng);
             }
-            let b_dev = dense_from_f64::<R, F>(client, n, p, &b_h);
+            let b_dev = dense_from_f64::<F>(client, n, p, &b_h);
             let bt_h = transpose_host(n, p, &b_h);
             let bbt_h = matmul_host(n, p, n, &b_h, &bt_h);
             let bbt_norm = fro_norm(&bbt_h);
@@ -698,8 +695,8 @@ mod suite {
         // 3. Coupled Sparse Low-Rank Sylvester EKSM: A X + X B + E F^T = 0 (n_A=49, n_B=36, p=2).
         {
             let (na, nb, p) = (49, 36, 2);
-            let (a_csr, a_dense) = neg_laplacian_2d_csr::<R, F>(client, 7, 7, 0.2);
-            let (b_csr, b_dense) = neg_laplacian_2d_csr::<R, F>(client, 6, 6, -0.15);
+            let (a_csr, a_dense) = neg_laplacian_2d_csr::<F>(client, 7, 7, 0.2);
+            let (b_csr, b_dense) = neg_laplacian_2d_csr::<F>(client, 6, 6, -0.15);
             let mut e_h = vec![0.0; na * p];
             let mut f_h = vec![0.0; nb * p];
             for v in &mut e_h {
@@ -708,8 +705,8 @@ mod suite {
             for v in &mut f_h {
                 *v = lcg_next(&mut rng);
             }
-            let e_dev = dense_from_f64::<R, F>(client, na, p, &e_h);
-            let f_dev = dense_from_f64::<R, F>(client, nb, p, &f_h);
+            let e_dev = dense_from_f64::<F>(client, na, p, &e_h);
+            let f_dev = dense_from_f64::<F>(client, nb, p, &f_h);
             let ft_h = transpose_host(nb, p, &f_h);
             let eft_h = matmul_host(na, p, nb, &e_h, &ft_h);
             let eft_norm = fro_norm(&eft_h);
@@ -750,14 +747,14 @@ mod suite {
         }
     }
 
-    pub fn check_mat_eq<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar1_mat_eq::<R, F>(client);
+    pub fn check_mat_eq<F: TestFloat>(client: &Client) {
+        check_pillar1_mat_eq::<F>(client);
     }
-    pub fn check_riccati<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar2_riccati::<R, F>(client);
+    pub fn check_riccati<F: TestFloat>(client: &Client) {
+        check_pillar2_riccati::<F>(client);
     }
-    pub fn check_sparse_lyap<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar4_sparse_lyap::<R, F>(client);
+    pub fn check_sparse_lyap<F: TestFloat>(client: &Client) {
+        check_pillar4_sparse_lyap::<F>(client);
     }
 }
 
@@ -766,24 +763,24 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn dense_matrix_equations() {
                 let client = $get_client;
-                suite::check_mat_eq::<$runtime, $float>(&client);
+                suite::check_mat_eq::<$float>(&client);
             }
 
             #[test]
             fn algebraic_riccati() {
                 let client = $get_client;
-                suite::check_riccati::<$runtime, $float>(&client);
+                suite::check_riccati::<$float>(&client);
             }
 
             #[test]
             fn sparse_low_rank_lyap_sylvester() {
                 let client = $get_client;
-                suite::check_sparse_lyap::<$runtime, $float>(&client);
+                suite::check_sparse_lyap::<$float>(&client);
             }
         }
     };
@@ -793,7 +790,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -801,7 +798,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

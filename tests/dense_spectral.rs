@@ -154,7 +154,7 @@ mod syevd_gesvd_suite {
     // ------------------------------------------------------------------------------------------------
     // 8. Dense Symmetric Eigensolver (syevd)
     // ------------------------------------------------------------------------------------------------
-    fn test_syevd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_syevd<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
         for &n in &[1usize, 2, 16, 70, 150, 512] {
@@ -253,7 +253,7 @@ mod syevd_gesvd_suite {
                 // Check ||Q^T Q - I||_max and ||A Q - Q Lambda||_F / (||A||_F + 1)
                 let mut max_orth = 0.0f64;
                 let rel_res = if n > 150 {
-                    let mut qtq = DenseMatrix::<R, F>::zeros(client, n, n);
+                    let mut qtq = DenseMatrix::<F>::zeros(client, n, n);
                     gemm(
                         client,
                         Transpose::Trans,
@@ -275,7 +275,7 @@ mod syevd_gesvd_suite {
                     }
                     let a_full_f: Vec<F> = a_sym.iter().map(|&v| F::from_f64_lossy(v)).collect();
                     let a_full_dev = DenseMatrix::from_col_major(client, n, n, &a_full_f).unwrap();
-                    let mut aq_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+                    let mut aq_dev = DenseMatrix::<F>::zeros(client, n, n);
                     gemm(
                         client,
                         Transpose::NoTrans,
@@ -346,7 +346,7 @@ mod syevd_gesvd_suite {
     // ------------------------------------------------------------------------------------------------
     // 9. Dense Thin SVD (gesvd)
     // ------------------------------------------------------------------------------------------------
-    fn test_gesvd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_gesvd<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
         let shapes = [
@@ -467,11 +467,11 @@ mod syevd_gesvd_suite {
         }
     }
 
-    pub fn check_syevd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_syevd::<R, F>(client);
+    pub fn check_syevd<F: TestFloat>(client: &Client) {
+        test_syevd::<F>(client);
     }
-    pub fn check_gesvd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_gesvd::<R, F>(client);
+    pub fn check_gesvd<F: TestFloat>(client: &Client) {
+        test_gesvd::<F>(client);
     }
 }
 
@@ -761,12 +761,12 @@ mod sygvd_suite {
     // 1. Dense Generalized Symmetric-Definite Eigensolver (sygvd)
     // ============================================================================
 
-    fn test_sygvd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_sygvd<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-9 } else { 2e-3 };
 
         // n = 0 edge case
-        let a0 = DenseMatrix::<R, F>::zeros(client, 0, 0);
-        let b0 = DenseMatrix::<R, F>::zeros(client, 0, 0);
+        let a0 = DenseMatrix::<F>::zeros(client, 0, 0);
+        let b0 = DenseMatrix::<F>::zeros(client, 0, 0);
         let res0 = sygvd(
             client,
             GenEigType::AxEqLambdaBx,
@@ -1008,8 +1008,8 @@ mod sygvd_suite {
         }
     }
 
-    pub fn check_sygvd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_sygvd::<R, F>(client);
+    pub fn check_sygvd<F: TestFloat>(client: &Client) {
+        test_sygvd::<F>(client);
     }
 }
 
@@ -1119,10 +1119,7 @@ mod geev_suite {
         err_sq.sqrt()
     }
 
-    fn dense_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        m: &DenseMatrix<R, F>,
-    ) -> Vec<f64> {
+    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
         m.to_col_major_vec(client)
             .unwrap()
             .into_iter()
@@ -1130,10 +1127,7 @@ mod geev_suite {
             .collect()
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -1141,12 +1135,12 @@ mod geev_suite {
             .collect()
     }
 
-    fn make_random_dense<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn make_random_dense<F: TestFloat>(
+        client: &Client,
         m: usize,
         n: usize,
         seed_base: u64,
-    ) -> (DenseMatrix<R, F>, Vec<f64>) {
+    ) -> (DenseMatrix<F>, Vec<f64>) {
         let mut data_f64 = Vec::with_capacity(m * n);
         let mut data_f = Vec::with_capacity(m * n);
         for idx in 0..(m * n) {
@@ -1158,12 +1152,12 @@ mod geev_suite {
         (mat, data_f64)
     }
 
-    fn make_spd<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn make_spd<F: TestFloat>(
+        client: &Client,
         n: usize,
         seed_base: u64,
         diag_shift: f64,
-    ) -> (DenseMatrix<R, F>, Vec<f64>) {
+    ) -> (DenseMatrix<F>, Vec<f64>) {
         let mut b = vec![0.0f64; n * n];
         for (idx, v) in b.iter_mut().enumerate() {
             *v = det_val(seed_base + idx as u64 * 13 + 7) / (n as f64).sqrt();
@@ -1182,13 +1176,13 @@ mod geev_suite {
     // Pillar 1: gehrd / orghr / gees / geev
     // ============================================================================
 
-    fn check_gehrd_gees_geev<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_gehrd_gees_geev<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1.0e-11 } else { 2.0e-4 };
 
         // 1. GPU blocked gehrd + orghr on n = 100 (multi-panel nb = 32)
         {
             let n = 100;
-            let (a_dev, a_f64) = make_random_dense::<R, F>(client, n, n, 1101);
+            let (a_dev, a_f64) = make_random_dense::<F>(client, n, n, 1101);
             let h_res = gehrd(client, &a_dev).unwrap();
             let q_dev = orghr(client, &h_res).unwrap();
 
@@ -1218,7 +1212,7 @@ mod geev_suite {
 
         // 2. gees on small (n = 28) and large GPU-Hessenberg + multi-shift AED (n = 140)
         for &n in &[28usize, 140usize] {
-            let (a_dev, a_f64) = make_random_dense::<R, F>(client, n, n, 2200 + n as u64);
+            let (a_dev, a_f64) = make_random_dense::<F>(client, n, n, 2200 + n as u64);
             let schur = gees(client, &a_dev, SchurJob::SchurAndVectors).unwrap();
             let t = dense_to_f64(client, &schur.schur_form);
             let q = dense_to_f64(client, schur.schur_vectors.as_ref().unwrap());
@@ -1278,7 +1272,7 @@ mod geev_suite {
         // 2b. GPU-resident multi-shift Francis QR + AED (`n = 512 >= GPU_SCHUR_MIN_N`) for `gees` & `geev`
         {
             let n = 512usize;
-            let (a_dev, a_f64) = make_random_dense::<R, F>(client, n, n, 2900);
+            let (a_dev, a_f64) = make_random_dense::<F>(client, n, n, 2900);
             let schur = gees(client, &a_dev, SchurJob::SchurAndVectors).unwrap();
             let t = dense_to_f64(client, &schur.schur_form);
             let q_dev = schur.schur_vectors.as_ref().unwrap();
@@ -1309,7 +1303,7 @@ mod geev_suite {
             }
 
             // Verify Q^T Q = I and Q T Q^T = A on GPU via BLAS-3 `gemm` (fast even in debug builds).
-            let mut qtq_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut qtq_dev = DenseMatrix::<F>::zeros(client, n, n);
             libresparse::gemm(
                 client,
                 Transpose::Trans,
@@ -1335,7 +1329,7 @@ mod geev_suite {
                 "GPU gees Q orthogonality failed (n={n}): {oerr}"
             );
 
-            let mut qt_prod = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut qt_prod = DenseMatrix::<F>::zeros(client, n, n);
             libresparse::gemm(
                 client,
                 Transpose::NoTrans,
@@ -1347,7 +1341,7 @@ mod geev_suite {
                 &mut qt_prod,
             )
             .unwrap();
-            let mut recon_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut recon_dev = DenseMatrix::<F>::zeros(client, n, n);
             libresparse::gemm(
                 client,
                 Transpose::NoTrans,
@@ -1389,7 +1383,7 @@ mod geev_suite {
 
             let ev_vr = geev(client, &a_dev, GeevJob::None, GeevJob::Compute).unwrap();
             let vr_dev = ev_vr.right_eigenvectors.as_ref().unwrap();
-            let mut avr_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut avr_dev = DenseMatrix::<F>::zeros(client, n, n);
             libresparse::gemm(
                 client,
                 Transpose::NoTrans,
@@ -1562,8 +1556,8 @@ mod geev_suite {
         }
     }
 
-    pub fn check_geev<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_gehrd_gees_geev::<R, F>(client);
+    pub fn check_geev<F: TestFloat>(client: &Client) {
+        check_gehrd_gees_geev::<F>(client);
     }
 }
 
@@ -1572,30 +1566,30 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn syevd() {
                 let client = $get_client;
-                syevd_gesvd_suite::check_syevd::<$runtime, $float>(&client);
+                syevd_gesvd_suite::check_syevd::<$float>(&client);
             }
 
             #[test]
             fn gesvd() {
                 let client = $get_client;
-                syevd_gesvd_suite::check_gesvd::<$runtime, $float>(&client);
+                syevd_gesvd_suite::check_gesvd::<$float>(&client);
             }
 
             #[test]
             fn sygvd() {
                 let client = $get_client;
-                sygvd_suite::check_sygvd::<$runtime, $float>(&client);
+                sygvd_suite::check_sygvd::<$float>(&client);
             }
 
             #[test]
             fn gehrd_gees_geev() {
                 let client = $get_client;
-                geev_suite::check_geev::<$runtime, $float>(&client);
+                geev_suite::check_geev::<$float>(&client);
             }
         }
     };
@@ -1605,7 +1599,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -1613,7 +1607,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

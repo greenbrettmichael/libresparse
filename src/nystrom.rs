@@ -232,14 +232,14 @@ impl NystromConfig {
 /// diagnostics (`d_eff(μ)`), fast matrix-vector surrogate evaluation ([`Self::apply`]), dense
 /// reconstruction ([`Self::reconstruct_dense`]), and zero-cost construction of a
 /// [`NystromPreconditioner`] via [`Self::into_preconditioner`].
-pub struct NystromApprox<R: Runtime, F: Float> {
+pub struct NystromApprox<F: Float> {
     /// Top `k` approximate eigenvalues on device in descending non-negative order
     /// (`λ̂₀ ≥ λ̂₁ ≥ … ≥ λ̂ₖ₋₁ ≥ 0`).
-    pub eigenvalues: DeviceVec<R, F>,
+    pub eigenvalues: DeviceVec<F>,
     /// Host `f64` copy of the top `k` approximate eigenvalues (`λ̂₀ ≥ … ≥ λ̂ₖ₋₁ ≥ 0`).
     pub eigenvalues_host: Vec<f64>,
     /// Orthonormal approximate eigenvectors `U` (`n × k`, column-major, `Uᵀ U = Iₖ`) on device.
-    pub eigenvectors: DenseMatrix<R, F>,
+    pub eigenvectors: DenseMatrix<F>,
     /// Tail eigenvalue `λ̂_tail` used by [`NystromPreconditioner`] to bound the uncaptured
     /// spectrum (`λ̂ₖ` when oversampled with `k < ℓ`, or `λ̂ₖ₋₁` otherwise).
     pub tail_eigenvalue: f64,
@@ -247,7 +247,7 @@ pub struct NystromApprox<R: Runtime, F: Float> {
     pub shift_used: f64,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> NystromApprox<F> {
     /// Return the ambient operator dimension `n`.
     #[inline]
     pub fn nrows(&self) -> usize {
@@ -302,12 +302,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F>
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.nrows()` or
     ///   `y.len() != self.nrows()`.
-    pub fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         let n = self.nrows();
         let k = self.rank();
         if x.len() != n {
@@ -331,7 +326,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F>
             y.fill_zero(client);
             return Ok(());
         }
-        let mut w = DeviceVec::<R, F>::uninit(client, k);
+        let mut w = DeviceVec::<F>::uninit(client, k);
         gemv(
             client,
             Transpose::Trans,
@@ -341,7 +336,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F>
             F::new(0.0),
             &mut w,
         )?;
-        launch_nystrom_apply_update::<R, F>(
+        launch_nystrom_apply_update::<F>(
             client,
             x,
             &self.eigenvectors,
@@ -364,14 +359,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F>
     ///
     /// # Errors
     /// Propagates GPU BLAS errors if `gemm` dispatch fails.
-    pub fn reconstruct_dense(&self, client: &ComputeClient<R>) -> Result<DenseMatrix<R, F>> {
+    pub fn reconstruct_dense(&self, client: &Client) -> Result<DenseMatrix<F>> {
         let n = self.nrows();
         let k = self.rank();
-        let mut out = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut out = DenseMatrix::<F>::zeros(client, n, n);
         if n == 0 || k == 0 {
             return Ok(out);
         }
-        let u_scaled = DenseMatrix::<R, F>::uninit(client, n, k);
+        let u_scaled = DenseMatrix::<F>::uninit(client, n, k);
         launch_mat_scale_cols(client, &self.eigenvectors, &self.eigenvalues, &u_scaled);
         gemm(
             client,
@@ -401,11 +396,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F>
     /// # Errors
     /// - [`LibreSparseError::InvalidConfig`] if `mu` is negative or non-finite, or if
     ///   `self.tail_eigenvalue.max(0.0) + mu <= 0.0`.
-    pub fn into_preconditioner(
-        self,
-        client: &ComputeClient<R>,
-        mu: f64,
-    ) -> Result<NystromPreconditioner<R, F>> {
+    pub fn into_preconditioner(self, client: &Client, mu: f64) -> Result<NystromPreconditioner<F>> {
         NystromPreconditioner::from_approx(client, self, mu)
     }
 }
@@ -432,15 +423,16 @@ fn hash_u32_nystrom(x_in: u32) -> u32 {
 #[cube(launch_unchecked)]
 #[allow(clippy::assign_op_pattern, clippy::too_many_arguments)]
 fn fill_srht_mat_kernel<F: Float + CubeElement>(
-    out: &mut Array<F>,
-    sampled_cols: &Array<u32>,
+    out: &mut [F],
+    sampled_cols: &[u32],
     nrows_u32: u32,
     ncols_u32: u32,
     ld_u32: u32,
-    scale: F,
+    scale: InputScalar,
     seed_lo: u32,
     seed_hi: u32,
 ) {
+    let scale = scale.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m = nrows_u32 as usize;
@@ -477,14 +469,15 @@ fn fill_srht_mat_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn mat_axpy_kernel<F: Float + CubeElement>(
-    y: &mut Array<F>,
-    x: &Array<F>,
-    alpha: F,
+    y: &mut [F],
+    x: &[F],
+    alpha: InputScalar,
     nrows_u32: u32,
     ncols_u32: u32,
     ld_y_u32: u32,
     ld_x_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m = nrows_u32 as usize;
@@ -502,8 +495,8 @@ fn mat_axpy_kernel<F: Float + CubeElement>(
 /// Out-of-place matrix copy: `dst[r, c] = src[r, c]`.
 #[cube(launch_unchecked)]
 fn mat_copy_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
     ld_src_u32: u32,
@@ -526,8 +519,8 @@ fn mat_copy_kernel<F: Float>(
 /// In-place row scaling: `w[r, c] *= d[r]` for `0 <= r < nrows`, `0 <= c < ncols`.
 #[cube(launch_unchecked)]
 fn mat_scale_rows_kernel<F: Float>(
-    w: &mut Array<F>,
-    d: &Array<F>,
+    w: &mut [F],
+    d: &[F],
     nrows_u32: u32,
     ncols_u32: u32,
     ld_w_u32: u32,
@@ -549,9 +542,9 @@ fn mat_scale_rows_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn mat_scale_cols_kernel<F: Float>(
-    src: &Array<F>,
-    d: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    d: &[F],
+    dst: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
     ld_src_u32: u32,
@@ -573,7 +566,7 @@ fn mat_scale_cols_kernel<F: Float>(
 
 /// In-place symmetrization of a square matrix: `A <- 0.5 * (A + A^T)`.
 #[cube(launch_unchecked)]
-fn symmetrize_square_kernel<F: Float>(a: &mut Array<F>, n_u32: u32, ld_u32: u32) {
+fn symmetrize_square_kernel<F: Float>(a: &mut [F], n_u32: u32, ld_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -603,11 +596,11 @@ fn symmetrize_square_kernel<F: Float>(a: &mut Array<F>, n_u32: u32, ld_u32: u32)
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn nystrom_apply_update_kernel<F: Float>(
-    r: &Array<F>,
-    u: &Array<F>,
-    w: &Array<F>,
-    d: &Array<F>,
-    z: &mut Array<F>,
+    r: &[F],
+    u: &[F],
+    w: &[F],
+    d: &[F],
+    z: &mut [F],
     n_u32: u32,
     k_u32: u32,
     ld_u32: u32,
@@ -620,7 +613,7 @@ fn nystrom_apply_update_kernel<F: Float>(
     let k = k_u32 as usize;
     let ld = ld_u32 as usize;
 
-    let mut sw = SharedMemory::<F>::new(64usize);
+    let mut sw = Shared::<[F]>::new_slice(64usize);
 
     let mut base_row = (CUBE_POS_X as usize) * block_dim;
     while base_row < n {
@@ -667,10 +660,10 @@ fn nystrom_apply_update_kernel<F: Float>(
 // GPU Kernel Launch Wrappers & Host Helpers
 // ============================================================================
 
-fn launch_mat_axpy<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    y: &mut DenseMatrix<R, F>,
-    x: &DenseMatrix<R, F>,
+fn launch_mat_axpy<F: Float + CubeElement>(
+    client: &Client,
+    y: &mut DenseMatrix<F>,
+    x: &DenseMatrix<F>,
     alpha: F,
 ) {
     let total = y.nrows() * y.ncols();
@@ -679,13 +672,13 @@ fn launch_mat_axpy<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        mat_axpy_kernel::launch_unchecked::<F, R>(
+        mat_axpy_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             y.as_array_arg(),
             x.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             y.nrows() as u32,
             y.ncols() as u32,
             y.ld() as u32,
@@ -694,10 +687,10 @@ fn launch_mat_axpy<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn launch_mat_copy<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
-    dst: &mut DenseMatrix<R, F>,
+fn launch_mat_copy<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
+    dst: &mut DenseMatrix<F>,
 ) {
     let total = src.nrows() * src.ncols();
     if total == 0 {
@@ -705,7 +698,7 @@ fn launch_mat_copy<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        mat_copy_kernel::launch_unchecked::<F, R>(
+        mat_copy_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -719,10 +712,10 @@ fn launch_mat_copy<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn launch_mat_scale_rows<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    w: &mut DenseMatrix<R, F>,
-    d: &DeviceVec<R, F>,
+fn launch_mat_scale_rows<F: Float + CubeElement>(
+    client: &Client,
+    w: &mut DenseMatrix<F>,
+    d: &DeviceVec<F>,
 ) {
     let total = w.nrows() * w.ncols();
     if total == 0 {
@@ -730,7 +723,7 @@ fn launch_mat_scale_rows<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        mat_scale_rows_kernel::launch_unchecked::<F, R>(
+        mat_scale_rows_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -743,11 +736,11 @@ fn launch_mat_scale_rows<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn launch_mat_scale_cols<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
-    d: &DeviceVec<R, F>,
-    dst: &DenseMatrix<R, F>,
+fn launch_mat_scale_cols<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
+    d: &DeviceVec<F>,
+    dst: &DenseMatrix<F>,
 ) {
     let total = src.nrows() * src.ncols();
     if total == 0 {
@@ -755,7 +748,7 @@ fn launch_mat_scale_cols<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        mat_scale_cols_kernel::launch_unchecked::<F, R>(
+        mat_scale_cols_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -770,10 +763,7 @@ fn launch_mat_scale_cols<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn launch_symmetrize_square<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-) {
+fn launch_symmetrize_square<F: Float + CubeElement>(client: &Client, a: &mut DenseMatrix<F>) {
     let n = a.nrows();
     let total = n * n;
     if total == 0 {
@@ -781,7 +771,7 @@ fn launch_symmetrize_square<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        symmetrize_square_kernel::launch_unchecked::<F, R>(
+        symmetrize_square_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -792,13 +782,13 @@ fn launch_symmetrize_square<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn launch_nystrom_apply_update<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    r: &DeviceVec<R, F>,
-    u: &DenseMatrix<R, F>,
-    w: &DeviceVec<R, F>,
-    d: &DeviceVec<R, F>,
-    z: &mut DeviceVec<R, F>,
+fn launch_nystrom_apply_update<F: Float + CubeElement>(
+    client: &Client,
+    r: &DeviceVec<F>,
+    u: &DenseMatrix<F>,
+    w: &DeviceVec<F>,
+    d: &DeviceVec<F>,
+    z: &mut DeviceVec<F>,
     add_r: bool,
 ) {
     let n = u.nrows();
@@ -809,7 +799,7 @@ fn launch_nystrom_apply_update<R: Runtime, F: Float + CubeElement>(
     let block_dim = WORKGROUP_SIZE as usize;
     let blocks = n.div_ceil(block_dim).clamp(1, MAX_GRID_BLOCKS as usize);
     unsafe {
-        nystrom_apply_update_kernel::launch_unchecked::<F, R>(
+        nystrom_apply_update_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -852,30 +842,30 @@ fn sample_distinct_u32(n_pad: usize, l: usize, seed: u64) -> Vec<u32> {
 
 /// Generate an orthonormalized GPU test matrix $\Omega \in \mathbb{R}^{n \times \ell}$ using the
 /// configured [`NystromSketch`] strategy.
-fn generate_sketch_matrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn generate_sketch_matrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     l: usize,
     sketch: NystromSketch,
     seed: u64,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     match sketch {
         NystromSketch::Gaussian => {
-            let mut omega = random_gaussian_matrix::<R, F>(client, n, l, seed);
+            let mut omega = random_gaussian_matrix::<F>(client, n, l, seed);
             let (q, _) = thin_qr_orthonormalize_host_r(client, &mut omega, false, true)?;
             Ok(q)
         }
         NystromSketch::Srht => {
             let n_pad = n.next_power_of_two().max(1);
             let cols = sample_distinct_u32(n_pad, l, seed);
-            let cols_dev = DeviceVec::<R, u32>::from_slice(client, &cols);
-            let mut omega = DenseMatrix::<R, F>::uninit(client, n, l);
+            let cols_dev = DeviceVec::<u32>::from_slice(client, &cols);
+            let mut omega = DenseMatrix::<F>::uninit(client, n, l);
             let scale = f64_to_scalar::<F>(1.0 / (n_pad as f64).sqrt());
             let total = n * l;
             if total > 0 {
                 let (cc, cd) = launch_config_1d(total);
                 unsafe {
-                    fill_srht_mat_kernel::launch_unchecked::<F, R>(
+                    fill_srht_mat_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -884,7 +874,7 @@ fn generate_sketch_matrix<R: Runtime, F: Float + CubeElement + num_traits::Float
                         n as u32,
                         l as u32,
                         omega.ld() as u32,
-                        scale,
+                        InputScalar::new(scale, F::elem_type_native()),
                         (seed & 0xFFFF_FFFF) as u32,
                         (seed >> 32) as u32,
                     );
@@ -974,7 +964,7 @@ fn cpu_cholesky_lower(n: usize, a: &[f64]) -> Option<(Vec<f64>, f64, f64)> {
 ///    eigenvectors `U = Q U_hat[:, 0..k]`.
 ///
 /// # Parameters
-/// - `client`: Active CubeCL [`ComputeClient`] used to allocate buffers and dispatch GPU kernels.
+/// - `client`: Active CubeCL [`Client`] used to allocate buffers and dispatch GPU kernels.
 /// - `op`: Square SPSD/SPD [`LinearOperator`] `A` of dimension `n × n`.
 /// - `config`: Sketching, rank, oversampling, power iteration, and shift parameters
 ///   ([`NystromConfig`]).
@@ -997,23 +987,19 @@ fn cpu_cholesky_lower(n: usize, a: &[f64]) -> Option<(Vec<f64>, f64, f64)> {
 ///   Systems (NeurIPS)*, 30.
 /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
 ///   *SIAM Journal on Matrix Analysis and Applications*, 44(2), 718–752.
-pub fn nystrom_approx<
-    R: Runtime,
-    F: Float + CubeElement + num_traits::Float,
-    O: LinearOperator<R, F> + ?Sized,
->(
-    client: &ComputeClient<R>,
+pub fn nystrom_approx<F: Float + CubeElement + num_traits::Float, O: LinearOperator<F> + ?Sized>(
+    client: &Client,
     op: &O,
     config: NystromConfig,
-) -> Result<NystromApprox<R, F>> {
+) -> Result<NystromApprox<F>> {
     let n = op.nrows();
     let l = config.validate(n)?;
     let k = config.rank;
     let is_f32 = size_of::<F>() <= 4;
 
     // 1. Generate orthonormalized test matrix Omega (n x l).
-    let mut omega = generate_sketch_matrix::<R, F>(client, n, l, config.sketch, config.seed)?;
-    let mut y = DenseMatrix::<R, F>::uninit(client, n, l);
+    let mut omega = generate_sketch_matrix::<F>(client, n, l, config.sketch, config.seed)?;
+    let mut y = DenseMatrix::<F>::uninit(client, n, l);
 
     // 2. Optional subspace power iterations: Omega <- qr(A * Omega).
     for _ in 0..config.power_iters {
@@ -1035,7 +1021,7 @@ pub fn nystrom_approx<
     }
     if y_frob == 0.0 {
         let u = omega.submatrix(0, 0, n, k)?.to_owned_matrix(client)?;
-        let eigenvalues = DeviceVec::<R, F>::zeros(client, k);
+        let eigenvalues = DeviceVec::<F>::zeros(client, k);
         return Ok(NystromApprox {
             eigenvalues,
             eigenvalues_host: vec![0.0; k],
@@ -1059,7 +1045,7 @@ pub fn nystrom_approx<
     }
 
     // 5. Form Gram matrix B = Omega^T * Y_nu (l x l).
-    let mut b = DenseMatrix::<R, F>::uninit(client, l, l);
+    let mut b = DenseMatrix::<F>::uninit(client, l, l);
     gemm(
         client,
         Transpose::Trans,
@@ -1088,7 +1074,7 @@ pub fn nystrom_approx<
             && d_max > 0.0
             && d_min > cond_guard * d_max
         {
-            let l_dev = f64_col_major_to_dense::<R, F>(client, l, l, &l_host)?;
+            let l_dev = f64_col_major_to_dense::<F>(client, l, l, &l_host)?;
             trsm(
                 client,
                 Side::Right,
@@ -1105,7 +1091,7 @@ pub fn nystrom_approx<
             let max_eval = evals.last().copied().unwrap_or(0.0).max(0.0);
             if max_eval == 0.0 {
                 let u = omega.submatrix(0, 0, n, k)?.to_owned_matrix(client)?;
-                let eigenvalues = DeviceVec::<R, F>::zeros(client, k);
+                let eigenvalues = DeviceVec::<F>::zeros(client, k);
                 return Ok(NystromApprox {
                     eigenvalues,
                     eigenvalues_host: vec![0.0; k],
@@ -1126,8 +1112,8 @@ pub fn nystrom_approx<
                     b_inv_sqrt[row + col * l] = evecs[row + col * l] * s;
                 }
             }
-            let b_inv_sqrt_dev = f64_col_major_to_dense::<R, F>(client, l, l, &b_inv_sqrt)?;
-            let mut z_out = DenseMatrix::<R, F>::uninit(client, n, l);
+            let b_inv_sqrt_dev = f64_col_major_to_dense::<F>(client, l, l, &b_inv_sqrt)?;
+            let mut z_out = DenseMatrix::<F>::uninit(client, n, l);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -1165,7 +1151,7 @@ pub fn nystrom_approx<
             let max_eval = evals_f64.iter().copied().fold(0.0f64, f64::max);
             if max_eval == 0.0 {
                 let u = omega.submatrix(0, 0, n, k)?.to_owned_matrix(client)?;
-                let eigenvalues = DeviceVec::<R, F>::zeros(client, k);
+                let eigenvalues = DeviceVec::<F>::zeros(client, k);
                 return Ok(NystromApprox {
                     eigenvalues,
                     eigenvalues_host: vec![0.0; k],
@@ -1187,9 +1173,9 @@ pub fn nystrom_approx<
                 .collect();
             let inv_sqrt_dev = DeviceVec::from_slice(client, &inv_sqrt_vals);
             let evecs_dev = eig.eigenvectors.expect("EigJob::ValuesAndVectors");
-            let b_inv_sqrt_dev = DenseMatrix::<R, F>::uninit(client, l, l);
+            let b_inv_sqrt_dev = DenseMatrix::<F>::uninit(client, l, l);
             launch_mat_scale_cols(client, &evecs_dev, &inv_sqrt_dev, &b_inv_sqrt_dev);
-            let mut z_out = DenseMatrix::<R, F>::uninit(client, n, l);
+            let mut z_out = DenseMatrix::<F>::uninit(client, n, l);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -1211,10 +1197,10 @@ pub fn nystrom_approx<
     let (lambda_all, u_hat_k) = if l <= 128 {
         let (sigma_host, u_hat_host, _vt_hat) = cpu_small_svd(l, &r_z_host);
         let lambda_all: Vec<f64> = sigma_host.iter().map(|&s| (s * s - nu).max(0.0)).collect();
-        let u_hat_k = f64_col_major_to_dense::<R, F>(client, l, k, &u_hat_host[..(l * k)])?;
+        let u_hat_k = f64_col_major_to_dense::<F>(client, l, k, &u_hat_host[..(l * k)])?;
         (lambda_all, u_hat_k)
     } else {
-        let r_z_dev = f64_col_major_to_dense::<R, F>(client, l, l, &r_z_host)?;
+        let r_z_dev = f64_col_major_to_dense::<F>(client, l, l, &r_z_host)?;
         let small_svd = gesvd(client, SvdJob::Thin, &r_z_dev)?;
         let sigma_raw = small_svd.singular_values.to_vec(client)?;
         let lambda_all: Vec<f64> = sigma_raw
@@ -1230,7 +1216,7 @@ pub fn nystrom_approx<
     };
 
     // 8. Lift truncated eigenvectors back to ambient space: U = Q * U_hat[:, 0..k] (n x k).
-    let mut eigenvectors = DenseMatrix::<R, F>::uninit(client, n, k);
+    let mut eigenvectors = DenseMatrix::<F>::uninit(client, n, k);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1269,7 +1255,7 @@ pub fn nystrom_approx<
 /// Convenience wrapper around [`nystrom_approx`] that validates `a` is square before sketching.
 ///
 /// # Parameters
-/// - `client`: Active CubeCL [`ComputeClient`] used for GPU buffer allocation and kernel dispatch.
+/// - `client`: Active CubeCL [`Client`] used for GPU buffer allocation and kernel dispatch.
 /// - `a`: Square SPSD/SPD sparse matrix in CSR format (`n × n`).
 /// - `config`: Randomized Nyström approximation configuration ([`NystromConfig`]).
 ///
@@ -1286,11 +1272,11 @@ pub fn nystrom_approx<
 ///   positive-semidefinite matrix from streaming data. *NeurIPS*, 30.
 /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
 ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
-pub fn nystrom_approx_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+pub fn nystrom_approx_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     config: NystromConfig,
-) -> Result<NystromApprox<R, F>> {
+) -> Result<NystromApprox<F>> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "nystrom_approx_csr (matrix must be square)",
@@ -1307,7 +1293,7 @@ pub fn nystrom_approx_csr<R: Runtime, F: Float + CubeElement + num_traits::Float
 /// Convenience wrapper around [`nystrom_approx`] that validates `a` is square before sketching.
 ///
 /// # Parameters
-/// - `client`: Active CubeCL [`ComputeClient`] used for GPU buffer allocation and kernel dispatch.
+/// - `client`: Active CubeCL [`Client`] used for GPU buffer allocation and kernel dispatch.
 /// - `a`: Square SPSD/SPD dense matrix (`n × n`), such as a kernel/Gram matrix.
 /// - `config`: Randomized Nyström approximation configuration ([`NystromConfig`]).
 ///
@@ -1324,11 +1310,11 @@ pub fn nystrom_approx_csr<R: Runtime, F: Float + CubeElement + num_traits::Float
 ///   positive-semidefinite matrix from streaming data. *NeurIPS*, 30.
 /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
 ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
-pub fn nystrom_approx_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn nystrom_approx_dense<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     config: NystromConfig,
-) -> Result<NystromApprox<R, F>> {
+) -> Result<NystromApprox<F>> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "nystrom_approx_dense (matrix must be square)",
@@ -1393,18 +1379,18 @@ fn compute_precond_diag(eigenvalues: &[f64], tail: f64, mu: f64) -> Result<Vec<f
 /// # References
 /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
 ///   *SIAM Journal on Matrix Analysis and Applications*, 44(2), 718–752.
-pub struct NystromPreconditioner<R: Runtime, F: Float> {
+pub struct NystromPreconditioner<F: Float> {
     n: usize,
     rank: usize,
-    u: DenseMatrix<R, F>,
+    u: DenseMatrix<F>,
     eigenvalues_host: Vec<f64>,
     tail_eigenvalue: f64,
     mu: f64,
-    diag_d: DeviceVec<R, F>,
+    diag_d: DeviceVec<F>,
     scratch_w: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> NystromPreconditioner<F> {
     /// Construct a [`NystromPreconditioner`] directly from an existing [`NystromApprox`] with
     /// zero additional operator applications.
     ///
@@ -1414,7 +1400,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// reusable length-`k` GPU scratch buffer for zero-allocation [`Preconditioner::apply`] calls.
     ///
     /// # Parameters
-    /// - `client`: Active CubeCL [`ComputeClient`] used to upload the diagonal weights and allocate
+    /// - `client`: Active CubeCL [`Client`] used to upload the diagonal weights and allocate
     ///   scratch storage.
     /// - `approx`: Precomputed [`NystromApprox`] of the operator `A`.
     /// - `mu`: Non-negative regularization parameter `μ >= 0` for `(A + μ I) x = b`.
@@ -1431,17 +1417,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// # References
     /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
     ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752, Algorithm 2.2.
-    pub fn from_approx(
-        client: &ComputeClient<R>,
-        approx: NystromApprox<R, F>,
-        mu: f64,
-    ) -> Result<Self> {
+    pub fn from_approx(client: &Client, approx: NystromApprox<F>, mu: f64) -> Result<Self> {
         let n = approx.nrows();
         let rank = approx.rank();
         let d_host = compute_precond_diag(&approx.eigenvalues_host, approx.tail_eigenvalue, mu)?;
         let d_f: Vec<F> = d_host.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
         let diag_d = DeviceVec::from_slice(client, &d_f);
-        let scratch_w = DeviceVec::<R, F>::uninit(client, rank.max(1)).into_handle();
+        let scratch_w = DeviceVec::<F>::uninit(client, rank.max(1)).into_handle();
         Ok(Self {
             n,
             rank,
@@ -1462,7 +1444,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// builds the preconditioner via [`NystromPreconditioner::from_approx`].
     ///
     /// # Parameters
-    /// - `client`: Active CubeCL [`ComputeClient`].
+    /// - `client`: Active CubeCL [`Client`].
     /// - `op`: Square SPSD/SPD [`LinearOperator`] `A`.
     /// - `mu`: Non-negative regularization parameter `μ >= 0`.
     /// - `config`: Sketching and rank parameters ([`NystromConfig`]).
@@ -1480,8 +1462,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// # References
     /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
     ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
-    pub fn from_operator<O: LinearOperator<R, F> + ?Sized>(
-        client: &ComputeClient<R>,
+    pub fn from_operator<O: LinearOperator<F> + ?Sized>(
+        client: &Client,
         op: &O,
         mu: f64,
         config: NystromConfig,
@@ -1499,7 +1481,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// preconditioner for `(A + μ I) x = b`.
     ///
     /// # Parameters
-    /// - `client`: Active CubeCL [`ComputeClient`].
+    /// - `client`: Active CubeCL [`Client`].
     /// - `a`: Square SPSD/SPD sparse matrix in CSR format.
     /// - `mu`: Non-negative regularization parameter `μ >= 0`.
     /// - `config`: Sketching and rank parameters ([`NystromConfig`]).
@@ -1515,8 +1497,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
     ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
     pub fn from_csr(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         mu: f64,
         config: NystromConfig,
     ) -> Result<Self> {
@@ -1534,7 +1516,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// preconditioner for `(A + μ I) x = b`.
     ///
     /// # Parameters
-    /// - `client`: Active CubeCL [`ComputeClient`].
+    /// - `client`: Active CubeCL [`Client`].
     /// - `a`: Square SPSD/SPD dense matrix (e.g., a kernel or Gram matrix).
     /// - `mu`: Non-negative regularization parameter `μ >= 0`.
     /// - `config`: Sketching and rank parameters ([`NystromConfig`]).
@@ -1550,8 +1532,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
     ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
     pub fn from_dense(
-        client: &ComputeClient<R>,
-        a: &DenseMatrix<R, F>,
+        client: &Client,
+        a: &DenseMatrix<F>,
         mu: f64,
         config: NystromConfig,
     ) -> Result<Self> {
@@ -1575,7 +1557,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// basis `U` untouched. Ideal for regularization or cross-validation sweeps over `μ`.
     ///
     /// # Parameters
-    /// - `client`: Active CubeCL [`ComputeClient`] used to update the device diagonal buffer.
+    /// - `client`: Active CubeCL [`Client`] used to update the device diagonal buffer.
     /// - `new_mu`: New non-negative regularization parameter `μ >= 0`.
     ///
     /// # Returns
@@ -1589,7 +1571,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     /// # References
     /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
     ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
-    pub fn update_regularization(&mut self, client: &ComputeClient<R>, new_mu: f64) -> Result<()> {
+    pub fn update_regularization(&mut self, client: &Client, new_mu: f64) -> Result<()> {
         let d_host = compute_precond_diag(&self.eigenvalues_host, self.tail_eigenvalue, new_mu)?;
         let d_f: Vec<F> = d_host.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
         self.diag_d.write_slice(client, &d_f)?;
@@ -1673,15 +1655,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for NystromPreconditioner<R, F>
-{
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for NystromPreconditioner<F> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "NystromPreconditioner::apply (r)",
@@ -1704,7 +1679,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         }
 
         // 1. Project w = U^T * r (length k) into preallocated scratch buffer (zero allocations).
-        let mut w = DeviceVec::<R, F>::from_handle(self.scratch_w.clone(), self.rank);
+        let mut w = DeviceVec::<F>::from_handle(self.scratch_w.clone(), self.rank);
         gemv(
             client,
             Transpose::Trans,
@@ -1716,16 +1691,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         )?;
 
         // 2. Fused GPU update: z = r + U * (diag(d) * w).
-        launch_nystrom_apply_update::<R, F>(client, r, &self.u, &w, &self.diag_d, z, true);
+        launch_nystrom_apply_update::<F>(client, r, &self.u, &w, &self.diag_d, z, true);
         Ok(())
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DenseMatrix<R, F>,
-        z: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    fn apply_mat(&self, client: &Client, r: &DenseMatrix<F>, z: &mut DenseMatrix<F>) -> Result<()> {
         if r.nrows() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "NystromPreconditioner::apply_mat (r.nrows)",
@@ -1749,7 +1719,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
             return Ok(());
         }
         // BLAS-3 Woodbury application: W = U^T * R, W <- diag(d) * W, Z <- Z + U * W.
-        let mut w = DenseMatrix::<R, F>::uninit(client, self.rank, nrhs);
+        let mut w = DenseMatrix::<F>::uninit(client, self.rank, nrhs);
         gemm(
             client,
             Transpose::Trans,
@@ -1824,19 +1794,14 @@ impl<'a, O: ?Sized> ShiftedOperator<'a, O> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float, O: LinearOperator<R, F> + ?Sized>
-    LinearOperator<R, F> for ShiftedOperator<'_, O>
+impl<F: Float + CubeElement + num_traits::Float, O: LinearOperator<F> + ?Sized> LinearOperator<F>
+    for ShiftedOperator<'_, O>
 {
     fn nrows(&self) -> usize {
         self.inner.nrows()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         self.inner.apply(client, x, y)?;
         if self.mu != 0.0 {
             axpy(client, f64_to_scalar::<F>(self.mu), x, y)?;
@@ -1844,12 +1809,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float, O: LinearOperator<R
         Ok(())
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
         self.inner.apply_mat(client, x, y)?;
         if self.mu != 0.0 {
             launch_mat_axpy(client, y, x, f64_to_scalar::<F>(self.mu));
@@ -1874,7 +1834,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float, O: LinearOperator<R
 ///    approximate solution into `x`.
 ///
 /// # Parameters
-/// - `client`: Active CubeCL [`ComputeClient`] used for GPU buffer allocation and kernel dispatch.
+/// - `client`: Active CubeCL [`Client`] used for GPU buffer allocation and kernel dispatch.
 /// - `op`: Square SPSD/SPD [`LinearOperator`] `A` of dimension `n × n`.
 /// - `mu`: Non-negative regularization parameter `μ >= 0`.
 /// - `b`: Right-hand-side vector of length `n` on device.
@@ -1898,15 +1858,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float, O: LinearOperator<R
 /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
 ///   *SIAM Journal on Matrix Analysis and Applications*, 44(2), 718–752.
 pub fn nystrom_pcg_solve<
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    O: LinearOperator<R, F> + ?Sized,
+    O: LinearOperator<F> + ?Sized,
 >(
-    client: &ComputeClient<R>,
+    client: &Client,
     op: &O,
     mu: f64,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     nystrom_config: NystromConfig,
     pcg_config: &IterativeConfig,
 ) -> Result<SolveReport> {

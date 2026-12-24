@@ -35,7 +35,7 @@ use crate::types::{
 const TRANSPOSE_BLOCK: usize = 256;
 
 #[cube(launch_unchecked)]
-fn zero_u32_kernel(buf: &mut Array<u32>, len_u32: u32) {
+fn zero_u32_kernel(buf: &mut [u32], len_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
@@ -47,11 +47,7 @@ fn zero_u32_kernel(buf: &mut Array<u32>, len_u32: u32) {
 
 /// Pass 1: count nonzeros per column of `A` (= row lengths of `A^T`) via `u32` atomic histogram.
 #[cube(launch_unchecked)]
-fn transpose_count_cols_kernel(
-    col_ind: &Array<i32>,
-    col_counts: &mut Array<Atomic<u32>>,
-    nnz_u32: u32,
-) {
+fn transpose_count_cols_kernel(col_ind: &[i32], col_counts: &mut [Atomic<u32>], nnz_u32: u32) {
     let mut k = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nnz = nnz_u32 as usize;
@@ -65,9 +61,9 @@ fn transpose_count_cols_kernel(
 /// Convert scanned `u32` row offsets into `t_row_ptr: i32` and initialize atomic write cursors.
 #[cube(launch_unchecked)]
 fn transpose_init_offsets_kernel(
-    scanned: &Array<u32>,
-    t_row_ptr: &mut Array<i32>,
-    write_pos: &mut Array<u32>,
+    scanned: &[u32],
+    t_row_ptr: &mut [i32],
+    write_pos: &mut [u32],
     len_u32: u32,
 ) {
     let mut r = ABSOLUTE_POS;
@@ -86,11 +82,11 @@ fn transpose_init_offsets_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn transpose_scatter_kernel(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    write_pos: &mut Array<Atomic<u32>>,
-    t_col_ind: &mut Array<i32>,
-    perm: &mut Array<u32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    write_pos: &mut [Atomic<u32>],
+    t_col_ind: &mut [i32],
+    perm: &mut [u32],
     nrows_u32: u32,
     nnz_u32: u32,
     num_blocks_u32: u32,
@@ -109,8 +105,8 @@ fn transpose_scatter_kernel(
         k_end = nnz;
     }
 
-    let mut s_bounds = SharedMemory::<u32>::new(2usize);
-    let mut s_rp = SharedMemory::<i32>::new(TRANSPOSE_BLOCK + 1);
+    let mut s_bounds = Shared::<[u32]>::new_slice(2usize);
+    let mut s_rp = Shared::<[i32]>::new_slice(TRANSPOSE_BLOCK + 1);
 
     // Find bounding source rows [r_start, r_end] for this CTA's contiguous nonzero slice.
     if tid == 0 {
@@ -197,8 +193,8 @@ fn transpose_scatter_kernel(
 
 #[cube]
 fn sift_down_row_pairs(
-    t_col_ind: &mut Array<i32>,
-    perm: &mut Array<u32>,
+    t_col_ind: &mut [i32],
+    perm: &mut [u32],
     start: usize,
     root_in: usize,
     heap_len: usize,
@@ -242,7 +238,7 @@ fn sift_down_row_pairs(
 /// Uses insertion sort for typical sparse rows (`len <= 32`) and iterative in-place heapsort
 /// (`O(len log len)` worst-case) for dense rows.
 #[cube]
-fn sort_row_pairs(t_col_ind: &mut Array<i32>, perm: &mut Array<u32>, start: usize, end: usize) {
+fn sort_row_pairs(t_col_ind: &mut [i32], perm: &mut [u32], start: usize, end: usize) {
     let len = end - start;
     if len > 1 {
         if len <= 32 {
@@ -293,9 +289,9 @@ fn sort_row_pairs(t_col_ind: &mut Array<i32>, perm: &mut Array<u32>, start: usiz
 /// Pass 4: sort each transposed row by `(t_col_ind, perm)` for bit-reproducible CSR.
 #[cube(launch_unchecked)]
 fn transpose_sort_rows_kernel(
-    t_row_ptr: &Array<i32>,
-    t_col_ind: &mut Array<i32>,
-    perm: &mut Array<u32>,
+    t_row_ptr: &[i32],
+    t_col_ind: &mut [i32],
+    perm: &mut [u32],
     t_nrows_u32: u32,
 ) {
     let mut r = ABSOLUTE_POS;
@@ -311,12 +307,7 @@ fn transpose_sort_rows_kernel(
 
 /// Single-launch value permutation kernel: `dst[k] = src[perm[k]]`.
 #[cube(launch_unchecked)]
-fn gather_values_perm_kernel<F: Float>(
-    src: &Array<F>,
-    perm: &Array<u32>,
-    dst: &mut Array<F>,
-    nnz_u32: u32,
-) {
+fn gather_values_perm_kernel<F: Float>(src: &[F], perm: &[u32], dst: &mut [F], nnz_u32: u32) {
     let mut k = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nnz = nnz_u32 as usize;
@@ -328,9 +319,9 @@ fn gather_values_perm_kernel<F: Float>(
 }
 
 /// Internal helper: perform counting-sort scatter of `A` into unsorted transposed `(t_row_ptr, t_col_ind, perm)`.
-fn transpose_scatter_structure<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn transpose_scatter_structure<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
 ) -> (Handle, Handle, Handle) {
     let m = a.nrows();
     let n = a.ncols();
@@ -340,19 +331,19 @@ fn transpose_scatter_structure<R: Runtime, F: Float + CubeElement>(
     let (cc_n, cd_n) = launch_config_1d(n + 1);
     let (cc_z, cd_z) = launch_config_1d(nnz);
     unsafe {
-        zero_u32_kernel::launch_unchecked::<R>(
+        zero_u32_kernel::launch_unchecked(
             client,
             cc_n.clone(),
             cd_n,
-            ArrayArg::from_raw_parts(col_counts.clone(), n + 1),
+            BufferArg::from_raw_parts(col_counts.clone(), n + 1),
             (n + 1) as u32,
         );
-        transpose_count_cols_kernel::launch_unchecked::<R>(
+        transpose_count_cols_kernel::launch_unchecked(
             client,
             cc_z,
             cd_z,
             a.col_ind_arg(),
-            ArrayArg::from_raw_parts(col_counts.clone(), n + 1),
+            BufferArg::from_raw_parts(col_counts.clone(), n + 1),
             nnz as u32,
         );
     }
@@ -363,13 +354,13 @@ fn transpose_scatter_structure<R: Runtime, F: Float + CubeElement>(
     let t_row_ptr = client.empty((n + 1) * size_of::<i32>());
     let write_pos = client.empty((n + 1) * size_of::<u32>());
     unsafe {
-        transpose_init_offsets_kernel::launch_unchecked::<R>(
+        transpose_init_offsets_kernel::launch_unchecked(
             client,
             cc_n,
             cd_n,
-            ArrayArg::from_raw_parts(scanned, n + 1),
-            ArrayArg::from_raw_parts(t_row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(write_pos.clone(), n + 1),
+            BufferArg::from_raw_parts(scanned, n + 1),
+            BufferArg::from_raw_parts(t_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(write_pos.clone(), n + 1),
             (n + 1) as u32,
         );
     }
@@ -379,15 +370,15 @@ fn transpose_scatter_structure<R: Runtime, F: Float + CubeElement>(
     let num_blocks = nnz.div_ceil(TRANSPOSE_BLOCK);
     let (grid, gx) = grid_2d_for_blocks(num_blocks);
     unsafe {
-        transpose_scatter_kernel::launch_unchecked::<R>(
+        transpose_scatter_kernel::launch_unchecked(
             client,
             grid,
             CubeDim::new_1d(TRANSPOSE_BLOCK as u32),
             a.row_ptr_arg(),
             a.col_ind_arg(),
-            ArrayArg::from_raw_parts(write_pos, n + 1),
-            ArrayArg::from_raw_parts(t_col_ind.clone(), nnz),
-            ArrayArg::from_raw_parts(perm.clone(), nnz),
+            BufferArg::from_raw_parts(write_pos, n + 1),
+            BufferArg::from_raw_parts(t_col_ind.clone(), nnz),
+            BufferArg::from_raw_parts(perm.clone(), nnz),
             m as u32,
             nnz as u32,
             num_blocks as u32,
@@ -420,7 +411,7 @@ fn transpose_scatter_structure<R: Runtime, F: Float + CubeElement>(
 /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
 ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub struct CsrTransposePlan<R: Runtime> {
+pub struct CsrTransposePlan {
     src_nrows: usize,
     src_ncols: usize,
     nnz: usize,
@@ -428,10 +419,10 @@ pub struct CsrTransposePlan<R: Runtime> {
     t_row_ptr: Handle,
     t_col_ind: Handle,
     perm: Handle,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> CsrTransposePlan<R> {
+impl CsrTransposePlan {
     /// Analyze the CSR sparsity pattern of `a` entirely on the GPU and build a reusable
     /// transpose plan (`A → Aᵀ`).
     ///
@@ -459,10 +450,7 @@ impl<R: Runtime> CsrTransposePlan<R> {
     /// # References
     /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
     ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
-    pub fn analyze<F: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<Self> {
+    pub fn analyze<F: Float + CubeElement>(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         let m = a.nrows();
         let n = a.ncols();
         let nnz = a.nnz();
@@ -487,13 +475,13 @@ impl<R: Runtime> CsrTransposePlan<R> {
         let (t_row_ptr, t_col_ind, perm) = transpose_scatter_structure(client, a);
         let (cc_r, cd_r) = launch_config_1d(n);
         unsafe {
-            transpose_sort_rows_kernel::launch_unchecked::<R>(
+            transpose_sort_rows_kernel::launch_unchecked(
                 client,
                 cc_r,
                 cd_r,
-                ArrayArg::from_raw_parts(t_row_ptr.clone(), n + 1),
-                ArrayArg::from_raw_parts(t_col_ind.clone(), nnz),
-                ArrayArg::from_raw_parts(perm.clone(), nnz),
+                BufferArg::from_raw_parts(t_row_ptr.clone(), n + 1),
+                BufferArg::from_raw_parts(t_col_ind.clone(), nnz),
+                BufferArg::from_raw_parts(perm.clone(), nnz),
                 n as u32,
             );
         }
@@ -527,8 +515,8 @@ impl<R: Runtime> CsrTransposePlan<R> {
     }
 
     #[inline]
-    pub(crate) fn perm_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.perm.clone(), self.nnz.max(1)) }
+    pub(crate) fn perm_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.perm.clone(), self.nnz.max(1)) }
     }
 
     /// Number of columns in the transposed matrix (`src_nrows`).
@@ -568,9 +556,9 @@ impl<R: Runtime> CsrTransposePlan<R> {
     ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
     pub fn transpose<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<CsrMatrix<R, F>> {
+        client: &Client,
+        a: &CsrMatrix<F>,
+    ) -> Result<CsrMatrix<F>> {
         if a.pattern_id() != self.src_pattern_id
             || a.nrows() != self.src_nrows
             || a.ncols() != self.src_ncols
@@ -590,13 +578,13 @@ impl<R: Runtime> CsrTransposePlan<R> {
         if self.nnz > 0 {
             let (cc, cd) = launch_config_1d(self.nnz);
             unsafe {
-                gather_values_perm_kernel::launch_unchecked::<F, R>(
+                gather_values_perm_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(self.perm.clone(), self.nnz),
-                    ArrayArg::from_raw_parts(t_vals.clone(), self.nnz),
+                    BufferArg::from_raw_parts(self.perm.clone(), self.nnz),
+                    BufferArg::from_raw_parts(t_vals.clone(), self.nnz),
                     self.nnz as u32,
                 );
             }
@@ -637,9 +625,9 @@ impl<R: Runtime> CsrTransposePlan<R> {
     ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
     pub fn update_values<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        a_t: &mut CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        a_t: &mut CsrMatrix<F>,
     ) -> Result<()> {
         if a.pattern_id() != self.src_pattern_id
             || a.nrows() != self.src_nrows
@@ -659,12 +647,12 @@ impl<R: Runtime> CsrTransposePlan<R> {
         if self.nnz > 0 {
             let (cc, cd) = launch_config_1d(self.nnz);
             unsafe {
-                gather_values_perm_kernel::launch_unchecked::<F, R>(
+                gather_values_perm_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(self.perm.clone(), self.nnz),
+                    BufferArg::from_raw_parts(self.perm.clone(), self.nnz),
                     a_t.values_arg(),
                     self.nnz as u32,
                 );
@@ -699,10 +687,10 @@ impl<R: Runtime> CsrTransposePlan<R> {
 /// # References
 /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
 ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
-pub fn csr_transpose<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+pub fn csr_transpose<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+) -> Result<CsrMatrix<F>> {
     let plan = CsrTransposePlan::analyze(client, a)?;
     plan.transpose(client, a)
 }
@@ -745,14 +733,14 @@ pub fn csr_transpose<R: Runtime, F: Float + CubeElement>(
 /// - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
 ///   CSR Storage Format*, SC14.
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub fn csr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn csr_spmv_op<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
     alpha: F,
-    a: &CsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &CsrMatrix<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     match trans {
         Transpose::NoTrans => csr_spmv(client, alpha, a, x, beta, y),
@@ -784,19 +772,21 @@ pub fn csr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// Row-coalesced 1-column-per-thread SpMM kernel (`n < 4` or fallback).
 #[cube(launch_unchecked)]
 fn csr_spmm_col1_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     ldb_u32: u32,
     ldc_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let col = CUBE_POS_Y as usize;
     let m = m_u32 as usize;
@@ -832,19 +822,21 @@ fn csr_spmm_col1_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn csr_spmm_col4_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     ldb_u32: u32,
     ldc_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let col0 = (CUBE_POS_Y as usize) * 4;
     let m = m_u32 as usize;
@@ -919,19 +911,21 @@ fn csr_spmm_col4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn csr_spmm_col8_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     ldb_u32: u32,
     ldc_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let col0 = (CUBE_POS_Y as usize) * 8;
     let m = m_u32 as usize;
@@ -1031,13 +1025,13 @@ fn csr_spmm_col8_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn csr_spmm_subwarp_col4_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     ldb_u32: u32,
@@ -1045,6 +1039,8 @@ fn csr_spmm_subwarp_col4_kernel<F: Float + CubeElement>(
     #[comptime] lanes: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let lanes_usize = lanes as usize;
     let rows_per_block = (CUBE_DIM_X / lanes) as usize;
     let sub_lane = (UNIT_POS_X % lanes) as usize;
@@ -1217,14 +1213,14 @@ fn csr_spmm_subwarp_col4_kernel<F: Float + CubeElement>(
 /// - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
 ///   CSR Storage Format*, SC14.
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn csr_spmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans_a: Transpose,
     alpha: F,
-    a: &CsrMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+    a: &CsrMatrix<F>,
+    b: &DenseMatrix<F>,
     beta: F,
-    c: &mut DenseMatrix<R, F>,
+    c: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let (m, k) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
@@ -1284,7 +1280,7 @@ pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let gy = n.div_ceil(4) as u32;
         if gx <= MAX_GRID_BLOCKS && gy <= MAX_GRID_BLOCKS {
             unsafe {
-                csr_spmm_subwarp_col4_kernel::launch_unchecked::<F, R>(
+                csr_spmm_subwarp_col4_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(gx, gy, 1),
                     CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1293,8 +1289,8 @@ pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     a_eff.values_arg(),
                     b.as_array_arg(),
                     c.as_array_arg(),
-                    alpha,
-                    beta,
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
                     m as u32,
                     n as u32,
                     b.ld() as u32,
@@ -1311,7 +1307,7 @@ pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if n >= 8 && gx <= MAX_GRID_BLOCKS && n.div_ceil(8) as u32 <= MAX_GRID_BLOCKS {
         let gy = n.div_ceil(8) as u32;
         unsafe {
-            csr_spmm_col8_kernel::launch_unchecked::<F, R>(
+            csr_spmm_col8_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1320,8 +1316,8 @@ pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a_eff.values_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 b.ld() as u32,
@@ -1332,7 +1328,7 @@ pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     } else if n >= 4 && gx <= MAX_GRID_BLOCKS && n.div_ceil(4) as u32 <= MAX_GRID_BLOCKS {
         let gy = n.div_ceil(4) as u32;
         unsafe {
-            csr_spmm_col4_kernel::launch_unchecked::<F, R>(
+            csr_spmm_col4_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1341,8 +1337,8 @@ pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a_eff.values_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 b.ld() as u32,
@@ -1353,7 +1349,7 @@ pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     } else {
         let gy = n as u32;
         unsafe {
-            csr_spmm_col1_kernel::launch_unchecked::<F, R>(
+            csr_spmm_col1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1362,8 +1358,8 @@ pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a_eff.values_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 b.ld() as u32,

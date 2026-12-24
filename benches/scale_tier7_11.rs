@@ -46,6 +46,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -114,11 +116,11 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
-fn cleanup<R: Runtime>(client: &ComputeClient<R>) {
+fn cleanup(client: &Client) {
     sync_device(client);
     client.memory_cleanup();
 }
@@ -194,18 +196,12 @@ fn build_poisson_2d_host<F: BenchFloat>(g: usize) -> (usize, Vec<i32>, Vec<i32>,
     (n, rp, ci, vals)
 }
 
-fn build_poisson_2d<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-) -> CsrMatrix<R, F> {
+fn build_poisson_2d<F: BenchFloat>(client: &Client, g: usize) -> CsrMatrix<F> {
     let (n, rp, ci, vals) = build_poisson_2d_host::<F>(g);
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_poisson_3d<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-) -> CsrMatrix<R, F> {
+fn build_poisson_3d<F: BenchFloat>(client: &Client, g: usize) -> CsrMatrix<F> {
     let g2 = g * g;
     let n = g2 * g;
     let mut rp = Vec::with_capacity(n + 1);
@@ -251,12 +247,12 @@ fn build_poisson_3d<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_conv_diff_2d_upwind<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_conv_diff_2d_upwind<F: BenchFloat>(
+    client: &Client,
     g: usize,
     cx: f64,
     cy: f64,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let n = g * g;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(5 * n);
@@ -294,13 +290,13 @@ fn build_conv_diff_2d_upwind<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_conv_diff_3d_upwind<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_conv_diff_3d_upwind<F: BenchFloat>(
+    client: &Client,
     g: usize,
     cx: f64,
     cy: f64,
     cz: f64,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let g2 = g * g;
     let n = g2 * g;
     let mut rp = Vec::with_capacity(n + 1);
@@ -351,25 +347,21 @@ fn build_conv_diff_3d_upwind<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn make_rhs<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    n: usize,
-    seed_base: u64,
-) -> DeviceVec<R, F> {
+fn make_rhs<F: BenchFloat>(client: &Client, n: usize, seed_base: u64) -> DeviceVec<F> {
     let h: Vec<F> = (0..n)
         .map(|i| F::from_f64_lossy(det_val(seed_base + i as u64)))
         .collect();
     DeviceVec::from_slice(client, &h)
 }
 
-fn rel_residual<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
+fn rel_residual<F: BenchFloat>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    x: &DeviceVec<F>,
+    b: &DeviceVec<F>,
 ) -> f64 {
     let n = a.nrows();
-    let mut r = DeviceVec::<R, F>::zeros(client, n);
+    let mut r = DeviceVec::<F>::zeros(client, n);
     csr_spmv(
         client,
         F::from_f64_lossy(1.0),
@@ -520,7 +512,7 @@ fn make_dense_ls_host<F: BenchFloat>(m: usize, n: usize, seed_base: u64) -> Vec<
     a
 }
 
-fn bench_tier7_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_tier7_scale<F: BenchFloat>(client: &Client) {
     println!(
         "\n=== [SCALE Tier 7] Out-of-L2 Bundle Adjustment & Rank-Revealing LS ({}) ===",
         F::NAME
@@ -584,8 +576,8 @@ fn bench_tier7_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         let b_csr =
             CsrMatrix::from_host(client, n_b, n_b, &ba.b_rp, &ba.b_ci, &ba.b_csr_vals).unwrap();
         let c_dev = DeviceVec::from_slice(client, &ba.c_flat);
-        let g_b = make_rhs::<R, F>(client, n_b, 100);
-        let g_c = make_rhs::<R, F>(client, n_c, 5000);
+        let g_b = make_rhs::<F>(client, n_b, 100);
+        let g_c = make_rhs::<F>(client, n_c, 5000);
         let mut rhs_s = DeviceVec::zeros(client, n_b);
         let csr_plan = elim
             .build_csr_plan(client, Some((&ba.b_rp, &ba.b_ci)))
@@ -880,7 +872,7 @@ fn build_cd_3d_ir_f64(g: usize) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {
 }
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-fn bench_tier7_ir_scale<R: Runtime>(client: &ComputeClient<R>) {
+fn bench_tier7_ir_scale(client: &Client) {
     println!("\n=== [SCALE Tier 7 IR] Large Sparse Mixed-Precision IR (f32 -> f64) ===");
     let rcfg = RefinementConfig::default();
 
@@ -899,7 +891,7 @@ fn bench_tier7_ir_scale<R: Runtime>(client: &ComputeClient<R>) {
             &(0..ni).map(|i| det_val(i as u64 + 41)).collect::<Vec<_>>(),
         );
         let ord = Ordering::NestedDissection;
-        let mut ldlt64 = SparseLdlt::<R, f64>::analyze_with_config(
+        let mut ldlt64 = SparseLdlt::<f64>::analyze_with_config(
             client,
             ni,
             &rp,
@@ -908,7 +900,7 @@ fn bench_tier7_ir_scale<R: Runtime>(client: &ComputeClient<R>) {
             LdltConfig::default(),
         )
         .unwrap();
-        let mut ldlt32 = SparseLdlt::<R, f32>::analyze_with_config(
+        let mut ldlt32 = SparseLdlt::<f32>::analyze_with_config(
             client,
             ni,
             &rp,
@@ -973,9 +965,9 @@ fn bench_tier7_ir_scale<R: Runtime>(client: &ComputeClient<R>) {
             ..Default::default()
         };
         let mut slu64 =
-            SparseLu::<R, f64>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
+            SparseLu::<f64>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
         let mut slu32 =
-            SparseLu::<R, f32>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
+            SparseLu::<f32>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
         let mut x64 = DeviceVec::zeros(client, nu);
         let mut xmp = DeviceVec::zeros(client, nu);
         let mut xgir = DeviceVec::zeros(client, nu);
@@ -1028,11 +1020,7 @@ fn bench_tier7_ir_scale<R: Runtime>(client: &ComputeClient<R>) {
 // Section 2 — Tier 8 Scale (BSR SpMM 512^2, SA-AMG 2D 1024^2 & 3D 80^3)
 // ============================================================================
 
-fn build_block_2d_spd<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-    b: usize,
-) -> BsrMatrix<R, F> {
+fn build_block_2d_spd<F: BenchFloat>(client: &Client, g: usize, b: usize) -> BsrMatrix<F> {
     let mb = g * g;
     let b2 = b * b;
     let mut k_off = vec![F::from_f64_lossy(0.0); b2];
@@ -1082,7 +1070,7 @@ fn build_block_2d_spd<R: Runtime, F: BenchFloat>(
     BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap()
 }
 
-fn bench_tier8_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_tier8_scale<F: BenchFloat>(client: &Client) {
     println!(
         "\n=== [SCALE Tier 8] Out-of-L2 BSR SpMM (512^2) & 1M-DOF SA-AMG ({}) ===",
         F::NAME
@@ -1091,7 +1079,7 @@ fn bench_tier8_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     // 2a. BSR SpMM on 512x512 block grid (262,144 block rows, 1.31M blocks)
     let g_bsr = 512usize;
     for b in [3usize, 4usize] {
-        let a = build_block_2d_spd::<R, F>(client, g_bsr, b);
+        let a = build_block_2d_spd::<F>(client, g_bsr, b);
         let n = a.nrows();
         let nnz_scalar = a.nnzb() * b * b;
         for nrhs in [8usize, 32usize] {
@@ -1153,12 +1141,12 @@ fn bench_tier8_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         ("3D 80^3  ", true, 80usize),
     ] {
         let a = if is_3d {
-            build_poisson_3d::<R, F>(client, g)
+            build_poisson_3d::<F>(client, g)
         } else {
-            build_poisson_2d::<R, F>(client, g)
+            build_poisson_2d::<F>(client, g)
         };
         let n = a.nrows();
-        let b = make_rhs::<R, F>(client, n, 42);
+        let b = make_rhs::<F>(client, n, 42);
         let cfg = AmgConfig {
             smoother: AmgSmootherKind::Chebyshev {
                 degree: 2,
@@ -1219,12 +1207,12 @@ fn bench_tier8_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
 // Section 3 — Tier 9 Scale (LOBPCG 1024^2 / 64^3, rSVD 500Kx100K & 8192x4096)
 // ============================================================================
 
-fn build_sparse_rsvd_matrix<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_sparse_rsvd_matrix<F: BenchFloat>(
+    client: &Client,
     m: usize,
     n: usize,
     nnz_per_row: usize,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let mut rp = Vec::with_capacity(m + 1);
     let mut ci = Vec::with_capacity(m * nnz_per_row);
     let mut vals = Vec::with_capacity(m * nnz_per_row);
@@ -1259,11 +1247,7 @@ fn build_sparse_rsvd_matrix<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, m, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_dense_rsvd_matrix<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    m: usize,
-    n: usize,
-) -> DenseMatrix<R, F> {
+fn build_dense_rsvd_matrix<F: BenchFloat>(client: &Client, m: usize, n: usize) -> DenseMatrix<F> {
     let mut data = vec![F::from_f64_lossy(0.0); m * n];
     let r = 12usize;
     let mut u_fac = vec![0.0f64; m * r];
@@ -1292,7 +1276,7 @@ fn build_dense_rsvd_matrix<R: Runtime, F: BenchFloat>(
     DenseMatrix::from_col_major(client, m, n, &data).unwrap()
 }
 
-fn bench_tier9_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_tier9_scale<F: BenchFloat>(client: &Client) {
     println!(
         "\n=== [SCALE Tier 9] Out-of-L2 LOBPCG+AMG & Large rSVD ({}) ===",
         F::NAME
@@ -1305,9 +1289,9 @@ fn bench_tier9_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         ("2D 1024^2", false, 1024usize),
     ] {
         let a = if is_3d {
-            build_poisson_3d::<R, F>(client, g)
+            build_poisson_3d::<F>(client, g)
         } else {
-            build_poisson_2d::<R, F>(client, g)
+            build_poisson_2d::<F>(client, g)
         };
         let n = a.nrows();
         let t_s = Instant::now();
@@ -1353,7 +1337,7 @@ fn bench_tier9_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     // 3b. Sparse rSVD 500,000 x 100,000 (16 nnz/row, 8.0M nnz)
     {
         let (m, n) = (500_000usize, 100_000usize);
-        let a = build_sparse_rsvd_matrix::<R, F>(client, m, n, 16);
+        let a = build_sparse_rsvd_matrix::<F>(client, m, n, 16);
         let pair = CsrTransposePair::new(client, a).unwrap();
         sync_device(client);
         for k in [16usize, 32usize] {
@@ -1389,7 +1373,7 @@ fn bench_tier9_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     // 3c. Dense rSVD 8192 x 4096 (256 MB f64 / 128 MB f32)
     {
         let (m, n) = (8192usize, 4096usize);
-        let a = build_dense_rsvd_matrix::<R, F>(client, m, n);
+        let a = build_dense_rsvd_matrix::<F>(client, m, n);
         sync_device(client);
         for k in [16usize, 32usize] {
             let cfg = RsvdConfig {
@@ -1430,14 +1414,14 @@ fn bench_tier9_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
 // Section 4 — Tier 10 Scale (Preconditioners at 512^2 / 64^3 / 1024^2 + Eq/RCM)
 // ============================================================================
 
-fn bench_t10_spd_grid<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn bench_t10_spd_grid<F: BenchFloat>(
+    client: &Client,
     label: &str,
-    a: &CsrMatrix<R, F>,
+    a: &CsrMatrix<F>,
     full_suite: bool,
 ) {
     let n = a.nrows();
-    let b = make_rhs::<R, F>(client, n, 1001);
+    let b = make_rhs::<F>(client, n, 1001);
     let rtol = if F::is_f64() { 1.0e-8 } else { 1.0e-4 };
     let pcg_cfg = IterativeConfig {
         max_iters: 2500,
@@ -1445,7 +1429,7 @@ fn bench_t10_spd_grid<R: Runtime, F: BenchFloat>(
         atol: 0.0,
         check_interval: 1,
     };
-    let mut z = DeviceVec::<R, F>::zeros(client, n);
+    let mut z = DeviceVec::<F>::zeros(client, n);
 
     macro_rules! run_spd {
         ($name:expr, $build:expr, $refac:expr) => {{
@@ -1468,13 +1452,13 @@ fn bench_t10_spd_grid<R: Runtime, F: BenchFloat>(
                 apply_s.push(t0.elapsed().as_secs_f64() * 1e3);
             }
 
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
             let _ = pcg_solve(client, a, &pre, &b, &mut x, &pcg_cfg).unwrap();
             sync_device(client);
             let mut solve_s = Vec::new();
             let mut iters = 0usize;
             for _ in 0..2 {
-                x = DeviceVec::<R, F>::zeros(client, n);
+                x = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let rep = pcg_solve(client, a, &pre, &b, &mut x, &pcg_cfg).unwrap();
@@ -1508,7 +1492,7 @@ fn bench_t10_spd_grid<R: Runtime, F: BenchFloat>(
     run_spd!(
         "ParIc0(nat,Jac4)",
         || ParIc0Preconditioner::from_csr_with_config(client, a, &par_jac_cfg).unwrap(),
-        |pre: &mut ParIc0Preconditioner<R, F>| {
+        |pre: &mut ParIc0Preconditioner<F>| {
             let mut s = Vec::new();
             for _ in 0..5 {
                 let t0 = Instant::now();
@@ -1532,7 +1516,7 @@ fn bench_t10_spd_grid<R: Runtime, F: BenchFloat>(
         run_spd!(
             "ParIc0(MC,SpTrsv)",
             || ParIc0Preconditioner::from_csr_with_config(client, a, &par_mc_cfg).unwrap(),
-            |pre: &mut ParIc0Preconditioner<R, F>| {
+            |pre: &mut ParIc0Preconditioner<F>| {
                 let mut s = Vec::new();
                 for _ in 0..5 {
                     let t0 = Instant::now();
@@ -1555,7 +1539,7 @@ fn bench_t10_spd_grid<R: Runtime, F: BenchFloat>(
         run_spd!(
             "IC(1)(ParIC async)",
             || IckPreconditioner::from_csr_with_config(client, a, &ic1_cfg).unwrap(),
-            |pre: &mut IckPreconditioner<R, F>| {
+            |pre: &mut IckPreconditioner<F>| {
                 let mut s = Vec::new();
                 for _ in 0..5 {
                     let t0 = Instant::now();
@@ -1576,7 +1560,7 @@ fn bench_t10_spd_grid<R: Runtime, F: BenchFloat>(
     run_spd!(
         "SPAI(A)",
         || SpaiPreconditioner::from_csr_with_config(client, a, &spai_cfg).unwrap(),
-        |pre: &mut SpaiPreconditioner<R, F>| {
+        |pre: &mut SpaiPreconditioner<F>| {
             let mut s = Vec::new();
             for _ in 0..5 {
                 let t0 = Instant::now();
@@ -1598,18 +1582,14 @@ fn bench_t10_spd_grid<R: Runtime, F: BenchFloat>(
         run_spd!(
             "SAINV(tau=0.05)",
             || AinvPreconditioner::from_csr_with_config(client, a, &sainv_cfg).unwrap(),
-            |_pre: &mut AinvPreconditioner<R, F>| None
+            |_pre: &mut AinvPreconditioner<F>| None
         );
     }
 }
 
-fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    label: &str,
-    a: &CsrMatrix<R, F>,
-) {
+fn bench_t10_ns_grid<F: BenchFloat>(client: &Client, label: &str, a: &CsrMatrix<F>) {
     let n = a.nrows();
-    let b = make_rhs::<R, F>(client, n, 2002);
+    let b = make_rhs::<F>(client, n, 2002);
     let rtol = if F::is_f64() { 1.0e-8 } else { 1.0e-4 };
     let gmres_cfg = GmresConfig {
         restart: 30,
@@ -1618,7 +1598,7 @@ fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
         atol: 0.0,
         ..Default::default()
     };
-    let mut z = DeviceVec::<R, F>::zeros(client, n);
+    let mut z = DeviceVec::<F>::zeros(client, n);
 
     macro_rules! run_ns {
         ($name:expr, $build:expr, $refac:expr) => {{
@@ -1641,13 +1621,13 @@ fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
                 apply_s.push(t0.elapsed().as_secs_f64() * 1e3);
             }
 
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
             let _ = gmres_solve(client, a, &pre, &b, &mut x, &gmres_cfg).unwrap();
             sync_device(client);
             let mut solve_s = Vec::new();
             let mut iters = 0usize;
             for _ in 0..2 {
-                x = DeviceVec::<R, F>::zeros(client, n);
+                x = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let rep = gmres_solve(client, a, &pre, &b, &mut x, &gmres_cfg).unwrap();
@@ -1680,7 +1660,7 @@ fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
     run_ns!(
         "ParIlu0(nat,SpTrsv)",
         || ParIlu0Preconditioner::from_csr_with_config(client, a, &par_nat_cfg).unwrap(),
-        |pre: &mut ParIlu0Preconditioner<R, F>| {
+        |pre: &mut ParIlu0Preconditioner<F>| {
             let mut s = Vec::new();
             for _ in 0..5 {
                 let t0 = Instant::now();
@@ -1702,7 +1682,7 @@ fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
     run_ns!(
         "ParIlu0(MC,SpTrsv)",
         || ParIlu0Preconditioner::from_csr_with_config(client, a, &par_mc_cfg).unwrap(),
-        |pre: &mut ParIlu0Preconditioner<R, F>| {
+        |pre: &mut ParIlu0Preconditioner<F>| {
             let mut s = Vec::new();
             for _ in 0..5 {
                 let t0 = Instant::now();
@@ -1724,7 +1704,7 @@ fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
     run_ns!(
         "ILU(1)(ParILU async)",
         || IlukPreconditioner::from_csr_with_config(client, a, &ilu1_cfg).unwrap(),
-        |pre: &mut IlukPreconditioner<R, F>| {
+        |pre: &mut IlukPreconditioner<F>| {
             let mut s = Vec::new();
             for _ in 0..5 {
                 let t0 = Instant::now();
@@ -1743,7 +1723,7 @@ fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
     run_ns!(
         "SPAI(A)",
         || SpaiPreconditioner::from_csr_with_config(client, a, &spai_cfg).unwrap(),
-        |pre: &mut SpaiPreconditioner<R, F>| {
+        |pre: &mut SpaiPreconditioner<F>| {
             let mut s = Vec::new();
             for _ in 0..5 {
                 let t0 = Instant::now();
@@ -1763,11 +1743,11 @@ fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
     run_ns!(
         "AINV(tau=0.05)",
         || AinvPreconditioner::from_csr_with_config(client, a, &ainv_cfg).unwrap(),
-        |_pre: &mut AinvPreconditioner<R, F>| None
+        |_pre: &mut AinvPreconditioner<F>| None
     );
 }
 
-fn bench_tier10_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_tier10_scale<F: BenchFloat>(client: &Client) {
     println!(
         "\n=== [SCALE Tier 10] Out-of-L2 Preconditioners, Equilibration & RCM ({}) ===",
         F::NAME
@@ -1775,19 +1755,19 @@ fn bench_tier10_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
 
     // 4a. SPD grids
     {
-        let a = build_poisson_2d::<R, F>(client, 512);
+        let a = build_poisson_2d::<F>(client, 512);
         bench_t10_spd_grid(client, "2D-512^2 (262K)", &a, true);
         drop(a);
         cleanup(client);
     }
     {
-        let a = build_poisson_3d::<R, F>(client, 64);
+        let a = build_poisson_3d::<F>(client, 64);
         bench_t10_spd_grid(client, "3D-64^3  (262K)", &a, true);
         drop(a);
         cleanup(client);
     }
     {
-        let a = build_poisson_2d::<R, F>(client, 1024);
+        let a = build_poisson_2d::<F>(client, 1024);
         bench_t10_spd_grid(client, "2D-1024^2(1.0M)", &a, false);
         drop(a);
         cleanup(client);
@@ -1795,13 +1775,13 @@ fn bench_tier10_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
 
     // 4b. Nonsymmetric grids
     {
-        let a = build_conv_diff_2d_upwind::<R, F>(client, 512, 0.25, 0.15);
+        let a = build_conv_diff_2d_upwind::<F>(client, 512, 0.25, 0.15);
         bench_t10_ns_grid(client, "2D-512^2 (262K)", &a);
         drop(a);
         cleanup(client);
     }
     {
-        let a = build_conv_diff_3d_upwind::<R, F>(client, 64, 0.25, 0.15, 0.10);
+        let a = build_conv_diff_3d_upwind::<F>(client, 64, 0.25, 0.15, 0.10);
         bench_t10_ns_grid(client, "3D-64^3  (262K)", &a);
         drop(a);
         cleanup(client);
@@ -1851,7 +1831,7 @@ fn bench_tier10_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
 
     // 4d. RCM + GPU Symmetric Permute on scrambled 2D 512^2 (262,144 rows)
     {
-        let a = build_poisson_2d::<R, F>(client, 512);
+        let a = build_poisson_2d::<F>(client, 512);
         let n = a.nrows();
         let mut scramble: Vec<usize> = (0..n).collect();
         for i in (1..n).rev() {
@@ -1972,7 +1952,7 @@ fn make_spd_host<F: BenchFloat>(n: usize, seed_base: u64) -> Vec<F> {
     a
 }
 
-fn bench_tier11_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_tier11_scale<F: BenchFloat>(client: &Client) {
     println!(
         "\n=== [SCALE Tier 11] Out-of-L2 Dense Spectral, Bunch-Kaufman, Rank Updates & Batched ({}) ===",
         F::NAME
@@ -2468,7 +2448,7 @@ fn bench_tier11_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn run_backend<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name: &str) {
+fn run_backend<F: BenchFloat>(client: &Client, backend_name: &str) {
     if !want_prec(F::NAME) {
         return;
     }
@@ -2480,49 +2460,49 @@ fn run_backend<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_nam
     println!("======================================================================");
 
     if want_section("tier7") {
-        bench_tier7_scale::<R, F>(client);
+        bench_tier7_scale::<F>(client);
     }
     if want_section("tier8") {
-        bench_tier8_scale::<R, F>(client);
+        bench_tier8_scale::<F>(client);
     }
     if want_section("tier9") {
-        bench_tier9_scale::<R, F>(client);
+        bench_tier9_scale::<F>(client);
     }
     if want_section("tier10") {
-        bench_tier10_scale::<R, F>(client);
+        bench_tier10_scale::<F>(client);
     }
     if want_section("tier11") {
-        bench_tier11_scale::<R, F>(client);
+        bench_tier11_scale::<F>(client);
     }
 }
 
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let client = cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
-        run_backend::<cubecl::cuda::CudaRuntime, f64>(&client, "CUDA");
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        run_backend::<f64>(&client, "CUDA");
         if want_section("tier7") && want_prec("f64") {
-            bench_tier7_ir_scale::<cubecl::cuda::CudaRuntime>(&client);
+            bench_tier7_ir_scale(&client);
         }
         cleanup(&client);
-        run_backend::<cubecl::cuda::CudaRuntime, f32>(&client, "CUDA");
+        run_backend::<f32>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::DefaultDevice);
-        run_backend::<cubecl::wgpu::WgpuRuntime, f64>(&client, "WGPU-SPIRV");
+        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
+        run_backend::<f64>(&client, "WGPU-SPIRV");
         if want_section("tier7") && want_prec("f64") {
-            bench_tier7_ir_scale::<cubecl::wgpu::WgpuRuntime>(&client);
+            bench_tier7_ir_scale(&client);
         }
         cleanup(&client);
-        run_backend::<cubecl::wgpu::WgpuRuntime, f32>(&client, "WGPU-SPIRV");
+        run_backend::<f32>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::DefaultDevice);
-        run_backend::<cubecl::wgpu::WgpuRuntime, f32>(&client, "WGPU-WGSL");
+        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
+        run_backend::<f32>(&client, "WGPU-WGSL");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

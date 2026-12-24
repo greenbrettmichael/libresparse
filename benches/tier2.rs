@@ -43,7 +43,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -93,7 +93,7 @@ fn build_lower_tri<F: BenchFloat>(n: usize) -> Vec<F> {
     out
 }
 
-fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) {
+fn bench_gpu_suite<F: BenchFloat>(label: &str, client: &Client) {
     println!("\n=== GPU Backend: {label} ({}) ===", F::NAME);
     let elem = size_of::<F>() as f64;
 
@@ -447,24 +447,24 @@ fn main() {
     #[cfg(feature = "cuda")]
     {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
-        let client = CudaRuntime::client(&CudaDevice::new(0));
-        bench_gpu_suite::<CudaRuntime, f64>("CUDA", &client);
-        bench_gpu_suite::<CudaRuntime, f32>("CUDA", &client);
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        bench_gpu_suite::<f64>("CUDA", &client);
+        bench_gpu_suite::<f32>("CUDA", &client);
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        bench_gpu_suite::<WgpuRuntime, f64>("WGPU-SPIRV", &client);
-        bench_gpu_suite::<WgpuRuntime, f32>("WGPU-SPIRV", &client);
+        let client = libresparse::GpuContext::wgpu().into_client();
+        bench_gpu_suite::<f64>("WGPU-SPIRV", &client);
+        bench_gpu_suite::<f32>("WGPU-SPIRV", &client);
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        bench_gpu_suite::<WgpuRuntime, f32>("WGPU (WGSL)", &client);
+        let client = libresparse::GpuContext::wgpu().into_client();
+        bench_gpu_suite::<f32>("WGPU (WGSL)", &client);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]

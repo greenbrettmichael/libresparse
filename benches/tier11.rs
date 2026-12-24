@@ -16,6 +16,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -56,7 +58,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -146,7 +148,7 @@ fn make_spd_host<F: BenchFloat>(n: usize, seed_base: u64) -> Vec<F> {
     a.into_iter().map(F::from_f64_lossy).collect()
 }
 
-fn bench_geev_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_geev_suite<F: BenchFloat>(client: &Client) {
     println!("\n--- 1. Non-Symmetric Eigensolver & Real Schur (gehrd / gees / geev) ---");
     for &(n, reps) in &[(256usize, 3usize), (512usize, 3usize)] {
         let a_h = make_nonsym_host::<F>(n, 10_000 + n as u64 * 17);
@@ -204,7 +206,7 @@ fn bench_geev_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn bench_sytrf_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_sytrf_suite<F: BenchFloat>(client: &Client) {
     println!("\n--- 2. Dense Symmetric Indefinite Bunch-Kaufman (sytrf / sytrs, nrhs=32) ---");
     let nrhs = 32usize;
     for &(n, reps) in &[(512usize, 5usize), (1024usize, 5usize), (2048usize, 3usize)] {
@@ -258,7 +260,7 @@ fn bench_sytrf_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn bench_rank_updates_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_rank_updates_suite<F: BenchFloat>(client: &Client) {
     println!("\n--- 3. Low-Rank Cholesky & QR Updates vs Full Refactorization ---");
     let rank_k = 8usize;
     for &(n, reps) in &[(512usize, 5usize), (1024usize, 5usize), (2048usize, 3usize)] {
@@ -382,7 +384,7 @@ fn bench_rank_updates_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>
     }
 }
 
-fn bench_vbatched_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_vbatched_suite<F: BenchFloat>(client: &Client) {
     println!("\n--- 4. Variable-Size Batched BLAS/LAPACK (1,000 heterogeneous 4..64 blocks) ---");
     let batch = 1000usize;
     let table: [usize; 8] = [4, 8, 12, 16, 24, 32, 48, 64];
@@ -534,7 +536,7 @@ fn bench_vbatched_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     );
 }
 
-fn bench_batched_spectral_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_batched_spectral_suite<F: BenchFloat>(client: &Client) {
     println!("\n--- 5. Strided-Batched Spectral Solvers (syevd / gesvd strided batched) ---");
     for &(batch, n, reps) in &[
         (10_000usize, 3usize, 5usize),
@@ -586,37 +588,37 @@ fn bench_batched_spectral_suite<R: Runtime, F: BenchFloat>(client: &ComputeClien
     }
 }
 
-fn run_backend<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name: &str) {
+fn run_backend<F: BenchFloat>(client: &Client, backend_name: &str) {
     println!("\n======================================================================");
     println!("  Tier 11 Benchmark — {backend_name} ({})", F::NAME);
     println!("======================================================================");
 
-    bench_geev_suite::<R, F>(client);
-    bench_sytrf_suite::<R, F>(client);
-    bench_rank_updates_suite::<R, F>(client);
-    bench_vbatched_suite::<R, F>(client);
-    bench_batched_spectral_suite::<R, F>(client);
+    bench_geev_suite::<F>(client);
+    bench_sytrf_suite::<F>(client);
+    bench_rank_updates_suite::<F>(client);
+    bench_vbatched_suite::<F>(client);
+    bench_batched_spectral_suite::<F>(client);
 }
 
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let client = cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
-        run_backend::<cubecl::cuda::CudaRuntime, f64>(&client, "CUDA");
-        run_backend::<cubecl::cuda::CudaRuntime, f32>(&client, "CUDA");
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        run_backend::<f64>(&client, "CUDA");
+        run_backend::<f32>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::DefaultDevice);
-        run_backend::<cubecl::wgpu::WgpuRuntime, f64>(&client, "WGPU-SPIRV");
-        run_backend::<cubecl::wgpu::WgpuRuntime, f32>(&client, "WGPU-SPIRV");
+        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
+        run_backend::<f64>(&client, "WGPU-SPIRV");
+        run_backend::<f32>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::DefaultDevice);
-        run_backend::<cubecl::wgpu::WgpuRuntime, f32>(&client, "WGPU-WGSL");
+        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
+        run_backend::<f32>(&client, "WGPU-WGSL");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

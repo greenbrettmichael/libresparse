@@ -97,10 +97,10 @@ fn f_from_f64<F: num_traits::Float>(v: f64) -> F {
 
 #[cube(launch_unchecked)]
 fn scatter_csr_to_col_major_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_idx: &Array<i32>,
-    values: &Array<F>,
-    out_cm: &mut Array<F>,
+    row_ptr: &[i32],
+    col_idx: &[i32],
+    values: &[F],
+    out_cm: &mut [F],
     nrows: u32,
 ) {
     let r = ABSOLUTE_POS;
@@ -679,12 +679,12 @@ fn validate_square_csr(n: usize, row_ptr: &[i32], col_idx: &[i32]) -> Result<()>
 // ============================================================================
 
 /// Build CSR (`nrows x ncols`) and per-nnz source-index list from COO triples `(r, c, src_idx)`.
-fn build_csr_from_triples<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn build_csr_from_triples<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     nrows: usize,
     ncols: usize,
     triples: &[(usize, usize, usize)],
-) -> Result<(CsrMatrix<R, F>, Vec<usize>)> {
+) -> Result<(CsrMatrix<F>, Vec<usize>)> {
     let mut rows: Vec<Vec<(i32, usize)>> = vec![Vec::new(); nrows];
     for &(r, c, src_idx) in triples {
         rows[r].push((c as i32, src_idx));
@@ -729,24 +729,24 @@ fn build_csr_from_triples<R: Runtime, F: Float + CubeElement + num_traits::Float
 /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
 ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
 /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006.
-pub struct DistributedSparseCholesky<R: Runtime, F: Float + CubeElement> {
+pub struct DistributedSparseCholesky<F: Float + CubeElement> {
     plan: DomainDecompositionPlan,
     rank: usize,
     map: LocalSubdomainMap,
-    local_csr: Option<CsrMatrix<R, F>>,
-    local_chol: Option<SparseCholesky<R, F>>,
+    local_csr: Option<CsrMatrix<F>>,
+    local_chol: Option<SparseCholesky<F>>,
     /// Sparse coupling matrix `B_p` (`n_p × s_p`) on device for `O(nnz(B_p))` solves and GPU scatter.
-    b_p_csr: Option<CsrMatrix<R, F>>,
+    b_p_csr: Option<CsrMatrix<F>>,
     b_p_src_idx: Vec<usize>,
     /// Sparse transpose coupling matrix `B_pᵀ` (`s_p × n_p`) on device for `O(nnz(B_p))` solves.
-    b_p_t_csr: Option<CsrMatrix<R, F>>,
+    b_p_t_csr: Option<CsrMatrix<F>>,
     b_p_t_src_idx: Vec<usize>,
     /// Dense separator Cholesky factor `S_Γ = L_Γ L_Γᵀ` (stored on rank 0).
-    sep_chol: Option<DenseCholesky<R, F>>,
+    sep_chol: Option<DenseCholesky<F>>,
     factorized: bool,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCholesky<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistributedSparseCholesky<F> {
     /// Performs distributed symbolic analysis for an `n × n` symmetric positive-definite CSR
     /// sparsity pattern.
     ///
@@ -783,7 +783,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
     ///   10(2):345–363, 1973.
     /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006, Chapter 4.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         n: usize,
         row_ptr: &[i32],
@@ -900,7 +900,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
     ///   University Press, 2013, Section 4.2.
     pub fn factorize(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
@@ -941,10 +941,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
                     .and_then(|_| {
                         // Scatter sparse B_p directly into dense column-major buffer on GPU
                         // (avoids allocating/uploading an O(n_p * s_p) mostly-zero host matrix).
-                        let b_dev = DenseMatrix::<R, F>::zeros(client, self.map.n_p, sp);
+                        let b_dev = DenseMatrix::<F>::zeros(client, self.map.n_p, sp);
                         let (cube_count, cube_dim) = launch_config_1d(self.map.n_p);
                         unsafe {
-                            scatter_csr_to_col_major_kernel::launch_unchecked::<F, R>(
+                            scatter_csr_to_col_major_kernel::launch_unchecked::<F>(
                                 client,
                                 cube_count,
                                 cube_dim,
@@ -957,8 +957,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
                         }
                         // Compute Z = L_pp^{-1} P B_p (forward solve only: 2x faster than full
                         // solve_mat), then Delta S_p = -Z^T Z = -B_p^T A_pp^{-1} B_p.
-                        let mut z_dev = DenseMatrix::<R, F>::zeros(client, self.map.n_p, sp);
-                        let mut delta_s = DenseMatrix::<R, F>::zeros(client, sp, sp);
+                        let mut z_dev = DenseMatrix::<F>::zeros(client, self.map.n_p, sp);
+                        let mut delta_s = DenseMatrix::<F>::zeros(client, sp, sp);
                         chol.forward_solve_permuted_mat(client, &b_dev, &mut z_dev)?;
                         gemm(
                             client,
@@ -1054,7 +1054,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
     /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006, Section 4.9.
     pub fn refactorize(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
@@ -1092,7 +1092,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
     ///   Section 4.1.
     pub fn solve(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         b_global: &[F],
     ) -> Result<Vec<F>> {
@@ -1128,7 +1128,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
         };
 
         let mut y_p_dev = if self.map.n_p > 0 {
-            Some(DeviceVec::<R, F>::zeros(client, self.map.n_p))
+            Some(DeviceVec::<F>::zeros(client, self.map.n_p))
         } else {
             None
         };
@@ -1138,7 +1138,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
             if sp > 0
                 && let Some(bpt_csr) = &self.b_p_t_csr
             {
-                let mut dg = DeviceVec::<R, F>::zeros(client, sp);
+                let mut dg = DeviceVec::<F>::zeros(client, sp);
                 csr_spmv(client, f_from_f64(-1.0), bpt_csr, yp, F::zero(), &mut dg)?;
                 let dg_host = dg.to_vec(client)?;
                 for (li, &gi) in self.map.active_sep.iter().enumerate() {
@@ -1153,7 +1153,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
             let mut x_sep_host = vec![F::zero(); s_total];
             if self.rank == 0 {
                 let g_dev = DeviceVec::from_slice(client, &g_global);
-                let mut x_sep_dev = DeviceVec::<R, F>::zeros(client, s_total);
+                let mut x_sep_dev = DeviceVec::<F>::zeros(client, s_total);
                 self.sep_chol
                     .as_mut()
                     .expect("sep_chol factorized on rank 0")
@@ -1172,7 +1172,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
             {
                 let x_sp_host: Vec<F> = self.map.active_sep.iter().map(|&gi| x_sep[gi]).collect();
                 let x_sp_dev = DeviceVec::from_slice(client, &x_sp_host);
-                let mut rhs = DeviceVec::<R, F>::zeros(client, self.map.n_p);
+                let mut rhs = DeviceVec::<F>::zeros(client, self.map.n_p);
                 rhs.copy_from(client, bp)?;
                 csr_spmv(
                     client,
@@ -1182,7 +1182,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
                     F::one(),
                     &mut rhs,
                 )?;
-                let mut xp = DeviceVec::<R, F>::zeros(client, self.map.n_p);
+                let mut xp = DeviceVec::<F>::zeros(client, self.map.n_p);
                 chol.solve(client, &rhs, &mut xp)?;
                 xp.to_vec(client)?
             } else {
@@ -1224,7 +1224,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
     ///   Section 4.1.
     pub fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         nrhs: usize,
         b_global_cm: &[F],
@@ -1271,7 +1271,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
         };
 
         let mut y_p_dev = if np > 0 {
-            Some(DenseMatrix::<R, F>::zeros(client, np, nrhs))
+            Some(DenseMatrix::<F>::zeros(client, np, nrhs))
         } else {
             None
         };
@@ -1281,7 +1281,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
             if sp > 0
                 && let Some(bpt_csr) = &self.b_p_t_csr
             {
-                let mut dg = DenseMatrix::<R, F>::zeros(client, sp, nrhs);
+                let mut dg = DenseMatrix::<F>::zeros(client, sp, nrhs);
                 csr_spmm(
                     client,
                     Transpose::NoTrans,
@@ -1306,7 +1306,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
             let mut x_sep_cm = vec![F::zero(); s_total * nrhs];
             if self.rank == 0 {
                 let g_dev = DenseMatrix::from_col_major(client, s_total, nrhs, &g_global)?;
-                let mut x_sep_dev = DenseMatrix::<R, F>::zeros(client, s_total, nrhs);
+                let mut x_sep_dev = DenseMatrix::<F>::zeros(client, s_total, nrhs);
                 self.sep_chol
                     .as_mut()
                     .expect("sep_chol factorized on rank 0")
@@ -1340,7 +1340,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
                     F::one(),
                     &mut rhs,
                 )?;
-                let mut xp = DenseMatrix::<R, F>::zeros(client, np, nrhs);
+                let mut xp = DenseMatrix::<F>::zeros(client, np, nrhs);
                 chol.solve_mat(client, &rhs, &mut xp)?;
                 xp.to_col_major_vec(client)?
             } else {
@@ -1381,19 +1381,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
 ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
 /// - O. Schenk and K. Gärtner, *On Fast Factorization Pivoting Methods for Sparse Symmetric
 ///   Indefinite Systems*, Electron. Trans. Numer. Anal., 23:158–179, 2006.
-pub struct DistributedSparseLdlt<R: Runtime, F: Float + CubeElement> {
+pub struct DistributedSparseLdlt<F: Float + CubeElement> {
     plan: DomainDecompositionPlan,
     rank: usize,
     map: LocalSubdomainMap,
-    local_csr: Option<CsrMatrix<R, F>>,
-    local_ldlt: Option<SparseLdlt<R, F>>,
-    b_p: Option<DenseMatrix<R, F>>,
-    sep_ldlt: Option<DenseLdlt<R, F>>,
+    local_csr: Option<CsrMatrix<F>>,
+    local_ldlt: Option<SparseLdlt<F>>,
+    b_p: Option<DenseMatrix<F>>,
+    sep_ldlt: Option<DenseLdlt<F>>,
     inertia: Inertia,
     factorized: bool,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLdlt<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLdlt<F> {
     /// Performs distributed symbolic analysis for an `n × n` symmetric indefinite CSR sparsity
     /// pattern.
     ///
@@ -1428,7 +1428,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
     /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
     ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         n: usize,
         row_ptr: &[i32],
@@ -1542,7 +1542,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn factorize(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
@@ -1571,8 +1571,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
                     let b_cm = self.map.build_b_p_col_major(global_values);
                     match DenseMatrix::from_col_major(client, self.map.n_p, sp, &b_cm) {
                         Ok(b_dev) => {
-                            let mut w_dev = DenseMatrix::<R, F>::zeros(client, self.map.n_p, sp);
-                            let mut delta_s = DenseMatrix::<R, F>::zeros(client, sp, sp);
+                            let mut w_dev = DenseMatrix::<F>::zeros(client, self.map.n_p, sp);
+                            let mut delta_s = DenseMatrix::<F>::zeros(client, sp, sp);
                             let res = ldlt
                                 .solve_mat(client, &b_dev, &mut w_dev)
                                 .and_then(|_| {
@@ -1677,7 +1677,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
     ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
     pub fn refactorize(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
@@ -1713,7 +1713,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         b_global: &[F],
     ) -> Result<Vec<F>> {
@@ -1748,7 +1748,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
             None
         };
         let mut y_p_dev = if self.map.n_p > 0 {
-            Some(DeviceVec::<R, F>::zeros(client, self.map.n_p))
+            Some(DeviceVec::<F>::zeros(client, self.map.n_p))
         } else {
             None
         };
@@ -1758,7 +1758,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
             if sp > 0
                 && let Some(b_mat) = &self.b_p
             {
-                let mut dg = DeviceVec::<R, F>::zeros(client, sp);
+                let mut dg = DeviceVec::<F>::zeros(client, sp);
                 gemv(
                     client,
                     Transpose::Trans,
@@ -1779,7 +1779,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
             let mut g_global = vec![F::zero(); s_total];
             allreduce_sum_slice(comm, &g_local, &mut g_global)?;
             let g_dev = DeviceVec::from_slice(client, &g_global);
-            let mut x_sep_dev = DeviceVec::<R, F>::zeros(client, s_total);
+            let mut x_sep_dev = DeviceVec::<F>::zeros(client, s_total);
             self.sep_ldlt.as_mut().expect("sep_ldlt factorized").solve(
                 client,
                 &g_dev,
@@ -1794,7 +1794,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
             if sp > 0 {
                 let x_sp_host: Vec<F> = self.map.active_sep.iter().map(|&gi| x_sep[gi]).collect();
                 let x_sp_dev = DeviceVec::from_slice(client, &x_sp_host);
-                let mut rhs = DeviceVec::<R, F>::zeros(client, self.map.n_p);
+                let mut rhs = DeviceVec::<F>::zeros(client, self.map.n_p);
                 rhs.copy_from(client, bp)?;
                 gemv(
                     client,
@@ -1805,7 +1805,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
                     F::one(),
                     &mut rhs,
                 )?;
-                let mut xp = DeviceVec::<R, F>::zeros(client, self.map.n_p);
+                let mut xp = DeviceVec::<F>::zeros(client, self.map.n_p);
                 ldlt.solve(client, &rhs, &mut xp)?;
                 xp.to_vec(client)?
             } else {
@@ -1845,7 +1845,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         nrhs: usize,
         b_global_cm: &[F],
@@ -1891,7 +1891,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
             None
         };
         let mut y_p_dev = if np > 0 {
-            Some(DenseMatrix::<R, F>::zeros(client, np, nrhs))
+            Some(DenseMatrix::<F>::zeros(client, np, nrhs))
         } else {
             None
         };
@@ -1901,7 +1901,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
             if sp > 0
                 && let Some(b_mat) = &self.b_p
             {
-                let mut dg = DenseMatrix::<R, F>::zeros(client, sp, nrhs);
+                let mut dg = DenseMatrix::<F>::zeros(client, sp, nrhs);
                 gemm(
                     client,
                     Transpose::Trans,
@@ -1925,7 +1925,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
             let mut g_global = vec![F::zero(); s_total * nrhs];
             allreduce_sum_slice(comm, &g_local, &mut g_global)?;
             let g_dev = DenseMatrix::from_col_major(client, s_total, nrhs, &g_global)?;
-            let mut x_sep_dev = DenseMatrix::<R, F>::zeros(client, s_total, nrhs);
+            let mut x_sep_dev = DenseMatrix::<F>::zeros(client, s_total, nrhs);
             self.sep_ldlt
                 .as_mut()
                 .expect("sep_ldlt factorized")
@@ -1955,7 +1955,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
                     F::one(),
                     &mut rhs,
                 )?;
-                let mut xp = DenseMatrix::<R, F>::zeros(client, np, nrhs);
+                let mut xp = DenseMatrix::<F>::zeros(client, np, nrhs);
                 ldlt.solve_mat(client, &rhs, &mut xp)?;
                 xp.to_col_major_vec(client)?
             } else {
@@ -1995,19 +1995,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
 /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
 ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
 /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006.
-pub struct DistributedSparseLu<R: Runtime, F: Float> {
+pub struct DistributedSparseLu<F: Float> {
     plan: DomainDecompositionPlan,
     rank: usize,
     map: LocalSubdomainMap,
-    local_csr: Option<CsrMatrix<R, F>>,
-    local_lu: Option<SparseLu<R, F>>,
-    b_p: Option<DenseMatrix<R, F>>,
-    c_p: Option<DenseMatrix<R, F>>,
-    sep_lu: Option<DenseLu<R, F>>,
+    local_csr: Option<CsrMatrix<F>>,
+    local_lu: Option<SparseLu<F>>,
+    b_p: Option<DenseMatrix<F>>,
+    c_p: Option<DenseMatrix<F>>,
+    sep_lu: Option<DenseLu<F>>,
     factorized: bool,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLu<F> {
     /// Performs distributed symbolic analysis for an `n × n` general non-symmetric CSR sparsity
     /// pattern.
     ///
@@ -2046,7 +2046,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
     /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         n: usize,
         row_ptr: &[i32],
@@ -2163,7 +2163,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
     ///   University Press, 2013, Section 3.4.
     pub fn factorize(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
@@ -2191,8 +2191,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
                 let res = DenseMatrix::from_col_major(client, self.map.n_p, sp, &b_cm).and_then(
                     |b_dev| {
                         let c_dev = DenseMatrix::from_col_major(client, sp, self.map.n_p, &c_cm)?;
-                        let mut w_dev = DenseMatrix::<R, F>::zeros(client, self.map.n_p, sp);
-                        let mut delta_s = DenseMatrix::<R, F>::zeros(client, sp, sp);
+                        let mut w_dev = DenseMatrix::<F>::zeros(client, self.map.n_p, sp);
+                        let mut delta_s = DenseMatrix::<F>::zeros(client, sp, sp);
                         lu.solve_mat(client, &b_dev, &mut w_dev)?;
                         gemm(
                             client,
@@ -2270,7 +2270,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn refactorize(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
@@ -2301,7 +2301,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         b_global: &[F],
     ) -> Result<Vec<F>> {
@@ -2334,7 +2334,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_op(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         trans: Transpose,
         b_global: &[F],
@@ -2368,7 +2368,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         nrhs: usize,
         b_global_cm: &[F],
@@ -2413,7 +2413,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve_mat_op(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         trans: Transpose,
         nrhs: usize,
@@ -2471,7 +2471,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
             None
         };
         let mut y_p_dev = if np > 0 {
-            Some(DenseMatrix::<R, F>::zeros(client, np, nrhs))
+            Some(DenseMatrix::<F>::zeros(client, np, nrhs))
         } else {
             None
         };
@@ -2479,7 +2479,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
         if let (Some(lu), Some(bp), Some(yp)) = (&mut self.local_lu, &b_p_dev, &mut y_p_dev) {
             lu.solve_mat_op(client, trans, bp, yp)?;
             if sp > 0 {
-                let mut dg = DenseMatrix::<R, F>::zeros(client, sp, nrhs);
+                let mut dg = DenseMatrix::<F>::zeros(client, sp, nrhs);
                 if !is_trans {
                     gemm(
                         client,
@@ -2516,7 +2516,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
             let mut g_global = vec![F::zero(); s_total * nrhs];
             allreduce_sum_slice(comm, &g_local, &mut g_global)?;
             let g_dev = DenseMatrix::from_col_major(client, s_total, nrhs, &g_global)?;
-            let mut x_sep_dev = DenseMatrix::<R, F>::zeros(client, s_total, nrhs);
+            let mut x_sep_dev = DenseMatrix::<F>::zeros(client, s_total, nrhs);
             self.sep_lu
                 .as_mut()
                 .expect("sep_lu factorized")
@@ -2559,7 +2559,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
                         &mut rhs,
                     )?;
                 }
-                let mut xp = DenseMatrix::<R, F>::zeros(client, np, nrhs);
+                let mut xp = DenseMatrix::<F>::zeros(client, np, nrhs);
                 lu.solve_mat_op(client, trans, &rhs, &mut xp)?;
                 xp.to_col_major_vec(client)?
             } else {
@@ -2578,13 +2578,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
 // ============================================================================
 
 /// Run a mutable per-rank closure concurrently across all GPUs in a [`MultiGpuContext`].
-fn run_spmd_mut<R, S, T, F>(mg: &MultiGpuContext<R>, solvers: &mut [S], f: F) -> Result<Vec<T>>
+fn run_spmd_mut<S, T, F>(mg: &MultiGpuContext, solvers: &mut [S], f: F) -> Result<Vec<T>>
 where
-    R: Runtime,
     S: Send,
     T: Send,
-    F: Fn(usize, &ComputeClient<R>, &crate::distributed::comm::InProcessComm, &mut S) -> Result<T>
-        + Sync,
+    F: Fn(usize, &Client, &crate::distributed::comm::InProcessComm, &mut S) -> Result<T> + Sync,
 {
     let p = mg.num_devices();
     if solvers.len() != p {
@@ -2639,11 +2637,11 @@ where
 ///   10(2):345–363, 1973.
 /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
 ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
-pub struct MultiGpuSparseCholesky<R: Runtime, F: Float + CubeElement> {
-    solvers: Vec<DistributedSparseCholesky<R, F>>,
+pub struct MultiGpuSparseCholesky<F: Float + CubeElement> {
+    solvers: Vec<DistributedSparseCholesky<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseCholesky<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseCholesky<F> {
     /// Performs multi-GPU symbolic analysis across all devices in `mg`.
     ///
     /// Spawns one worker per GPU via [`MultiGpuContext::run_spmd`] and invokes
@@ -2673,7 +2671,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
     /// - A. George, *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer. Anal.,
     ///   10(2):345–363, 1973.
     pub fn analyze(
-        mg: &MultiGpuContext<R>,
+        mg: &MultiGpuContext,
         n: usize,
         row_ptr: &[i32],
         col_idx: &[i32],
@@ -2731,7 +2729,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
     /// # References
     /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
-    pub fn factorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
+    pub fn factorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
         })?;
@@ -2757,7 +2755,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
     ///
     /// # References
     /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006, Section 4.9.
-    pub fn refactorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
+    pub fn refactorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
         self.factorize(mg, global_values)
     }
 
@@ -2782,7 +2780,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
     /// # References
     /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
-    pub fn solve(&mut self, mg: &MultiGpuContext<R>, b_global: &[F]) -> Result<Vec<F>> {
+    pub fn solve(&mut self, mg: &MultiGpuContext, b_global: &[F]) -> Result<Vec<F>> {
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve(client, comm, b_global)
         })?;
@@ -2813,7 +2811,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve_mat(
         &mut self,
-        mg: &MultiGpuContext<R>,
+        mg: &MultiGpuContext,
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
@@ -2838,11 +2836,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
 ///   Symmetric Linear Systems*, Math. Comp., 31(137):163–179, 1977.
 /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
 ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
-pub struct MultiGpuSparseLdlt<R: Runtime, F: Float + CubeElement> {
-    solvers: Vec<DistributedSparseLdlt<R, F>>,
+pub struct MultiGpuSparseLdlt<F: Float + CubeElement> {
+    solvers: Vec<DistributedSparseLdlt<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<F> {
     /// Performs multi-GPU symbolic `L D Lᵀ` analysis across all devices in `mg`.
     ///
     /// Spawns one worker per GPU via [`MultiGpuContext::run_spmd`] and invokes
@@ -2872,7 +2870,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
     /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
     ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
     pub fn analyze(
-        mg: &MultiGpuContext<R>,
+        mg: &MultiGpuContext,
         n: usize,
         row_ptr: &[i32],
         col_idx: &[i32],
@@ -2951,7 +2949,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
     /// # References
     /// - J. R. Bunch and L. Kaufman, *Some Stable Methods for Calculating Inertia and Solving
     ///   Symmetric Linear Systems*, Math. Comp., 31(137):163–179, 1977.
-    pub fn factorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
+    pub fn factorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
         })?;
@@ -2978,7 +2976,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
     /// # References
     /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
     ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
-    pub fn refactorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
+    pub fn refactorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
         self.factorize(mg, global_values)
     }
 
@@ -3004,7 +3002,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
     /// # References
     /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
-    pub fn solve(&mut self, mg: &MultiGpuContext<R>, b_global: &[F]) -> Result<Vec<F>> {
+    pub fn solve(&mut self, mg: &MultiGpuContext, b_global: &[F]) -> Result<Vec<F>> {
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve(client, comm, b_global)
         })?;
@@ -3036,7 +3034,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve_mat(
         &mut self,
-        mg: &MultiGpuContext<R>,
+        mg: &MultiGpuContext,
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
@@ -3060,11 +3058,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
 ///   Graphs*, SIAM J. Comput., 2(4):225–231, 1973.
 /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
 ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
-pub struct MultiGpuSparseLu<R: Runtime, F: Float> {
-    solvers: Vec<DistributedSparseLu<R, F>>,
+pub struct MultiGpuSparseLu<F: Float> {
+    solvers: Vec<DistributedSparseLu<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<F> {
     /// Performs multi-GPU symbolic `LU` analysis (including global Hopcroft–Karp row matching
     /// and Nested Dissection) across all devices in `mg`.
     ///
@@ -3096,7 +3094,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
     /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn analyze(
-        mg: &MultiGpuContext<R>,
+        mg: &MultiGpuContext,
         n: usize,
         row_ptr: &[i32],
         col_idx: &[i32],
@@ -3163,7 +3161,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
     /// # References
     /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
-    pub fn factorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
+    pub fn factorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
         })?;
@@ -3190,7 +3188,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
     /// # References
     /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
-    pub fn refactorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
+    pub fn refactorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
         self.factorize(mg, global_values)
     }
 
@@ -3215,7 +3213,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
     /// # References
     /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
-    pub fn solve(&mut self, mg: &MultiGpuContext<R>, b_global: &[F]) -> Result<Vec<F>> {
+    pub fn solve(&mut self, mg: &MultiGpuContext, b_global: &[F]) -> Result<Vec<F>> {
         self.solve_op(mg, Transpose::NoTrans, b_global)
     }
 
@@ -3245,7 +3243,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_op(
         &mut self,
-        mg: &MultiGpuContext<R>,
+        mg: &MultiGpuContext,
         trans: Transpose,
         b_global: &[F],
     ) -> Result<Vec<F>> {
@@ -3278,7 +3276,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_mat(
         &mut self,
-        mg: &MultiGpuContext<R>,
+        mg: &MultiGpuContext,
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
@@ -3312,7 +3310,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_mat_op(
         &mut self,
-        mg: &MultiGpuContext<R>,
+        mg: &MultiGpuContext,
         trans: Transpose,
         nrhs: usize,
         b_global_cm: &[F],

@@ -22,13 +22,13 @@ use crate::types::{
 // ============================================================================
 
 fn csr_to_sellcs_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: SellCsConfig,
 ) -> FfiResult<LsSellCs>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<F>>,
 {
     let am = a.borrow_typed("ls_csr_to_sellcs")?;
     let sell = csr_to_sellcs_with_config(ctx.client(), am, cfg)?;
@@ -56,12 +56,12 @@ pub unsafe extern "C" fn ls_csr_to_sellcs(
 }
 
 fn sellcs_to_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     sell: &LsSellCs,
 ) -> FfiResult<LsCsr>
 where
-    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let sm = sell.borrow_typed("ls_sellcs_to_csr")?;
     let csr = sellcs_to_csr(ctx.client(), sm)?;
@@ -83,11 +83,11 @@ pub unsafe extern "C" fn ls_sellcs_to_csr(
 }
 
 fn sellcs_meta_impl<R: Backend, F: FfiScalar>(
-    _ctx: &GpuContext<R>,
+    _ctx: &GpuContext,
     sell: &LsSellCs,
 ) -> FfiResult<(usize, usize, usize, f64)>
 where
-    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<R, F>>,
+    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<F>>,
 {
     let sm = sell.borrow_typed("ls_sellcs_meta")?;
     Ok((sm.nrows(), sm.ncols(), sm.nnz(), sm.fill_ratio()))
@@ -129,7 +129,7 @@ pub unsafe extern "C" fn ls_sellcs_destroy(sell: *mut LsSellCs) {
 }
 
 fn sellcs_spmv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     alpha: f64,
     a: &LsSellCs,
@@ -138,8 +138,8 @@ fn sellcs_spmv_impl<R: Backend, F: FfiScalar>(
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_sellcs_spmv")?;
     let xv = x.borrow_typed("ls_sellcs_spmv")?;
@@ -187,7 +187,7 @@ pub unsafe extern "C" fn ls_sellcs_spmv(
 }
 
 fn sellcs_spmm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     alpha: f64,
     a: &LsSellCs,
     b: &LsDense,
@@ -195,8 +195,8 @@ fn sellcs_spmm_impl<R: Backend, F: FfiScalar>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsSellCs: TypedRef<R, F, Target = SellCsMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_sellcs_spmm")?;
     let bm = b.borrow_typed("ls_sellcs_spmm")?;
@@ -235,13 +235,13 @@ pub unsafe extern "C" fn ls_sellcs_spmm(
 // ============================================================================
 
 fn csr_to_blocked_ell_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     block_size: usize,
 ) -> FfiResult<LsBlockedEll>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<F>>,
 {
     let am = a.borrow_typed("ls_csr_to_blocked_ell")?;
     let bell = csr_to_blocked_ell(ctx.client(), am, block_size)?;
@@ -264,12 +264,12 @@ pub unsafe extern "C" fn ls_csr_to_blocked_ell(
 }
 
 fn bsr_to_blocked_ell_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsBsr,
 ) -> FfiResult<LsBlockedEll>
 where
-    LsBsr: TypedRef<R, F, Target = BsrMatrix<R, F>>,
-    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<R, F>>,
+    LsBsr: TypedRef<R, F, Target = BsrMatrix<F>>,
+    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<F>>,
 {
     let am = a.borrow_typed("ls_bsr_to_blocked_ell")?;
     let bell = bsr_to_blocked_ell(ctx.client(), am)?;
@@ -291,12 +291,12 @@ pub unsafe extern "C" fn ls_bsr_to_blocked_ell(
 }
 
 fn blocked_ell_to_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     bell: &LsBlockedEll,
 ) -> FfiResult<LsCsr>
 where
-    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let bm = bell.borrow_typed("ls_blocked_ell_to_csr")?;
     let csr = blocked_ell_to_csr(ctx.client(), bm)?;
@@ -318,11 +318,11 @@ pub unsafe extern "C" fn ls_blocked_ell_to_csr(
 }
 
 fn blocked_ell_meta_impl<R: Backend, F: FfiScalar>(
-    _ctx: &GpuContext<R>,
+    _ctx: &GpuContext,
     bell: &LsBlockedEll,
 ) -> FfiResult<(usize, usize, usize, usize)>
 where
-    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<R, F>>,
+    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<F>>,
 {
     let bm = bell.borrow_typed("ls_blocked_ell_info")?;
     Ok((bm.nrows(), bm.ncols(), bm.block_size(), bm.ell_cols()))
@@ -364,7 +364,7 @@ pub unsafe extern "C" fn ls_blocked_ell_destroy(bell: *mut LsBlockedEll) {
 }
 
 fn blocked_ell_spmv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     alpha: f64,
     a: &LsBlockedEll,
@@ -373,8 +373,8 @@ fn blocked_ell_spmv_impl<R: Backend, F: FfiScalar>(
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_blocked_ell_spmv")?;
     let xv = x.borrow_typed("ls_blocked_ell_spmv")?;
@@ -422,7 +422,7 @@ pub unsafe extern "C" fn ls_blocked_ell_spmv(
 }
 
 fn blocked_ell_spmm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     alpha: f64,
     a: &LsBlockedEll,
     b: &LsDense,
@@ -430,8 +430,8 @@ fn blocked_ell_spmm_impl<R: Backend, F: FfiScalar>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsBlockedEll: TypedRef<R, F, Target = BlockedEllMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_blocked_ell_spmm")?;
     let bm = b.borrow_typed("ls_blocked_ell_spmm")?;
@@ -489,13 +489,13 @@ pub unsafe extern "C" fn ls_k_way_partition_csr(
 }
 
 fn precond_schwarz_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: SchwarzConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_schwarz")?;
     let p = AdditiveSchwarzPreconditioner::build(ctx.client(), am, cfg)?;

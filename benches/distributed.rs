@@ -123,7 +123,7 @@ fn rel_err<F: num_traits::Float>(got: &[F], ref_f64: &[f64]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
-fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>, run_large: bool) {
+fn bench_for_context<F: Scalar>(label: &str, mg: &MultiGpuContext, run_large: bool) {
     let p = mg.num_devices();
     println!("\n======================================================================");
     println!(
@@ -314,7 +314,7 @@ fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>
 
     // --- 2. Multi-GPU Multifrontal Cholesky on 2D 128x128 (N = 16,384) ---
     let ta = Instant::now();
-    let mut chol = MultiGpuSparseCholesky::<R, F>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
+    let mut chol = MultiGpuSparseCholesky::<F>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
     let t_an = ta.elapsed().as_secs_f64() * 1e3;
     // Warmup JIT
     chol.factorize(mg, &vals).unwrap();
@@ -345,7 +345,7 @@ fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>
         .collect();
     let ta3 = Instant::now();
     let mut chol3 =
-        MultiGpuSparseCholesky::<R, F>::analyze(mg, n3, &rp3, &ci3, Ordering::Amd).unwrap();
+        MultiGpuSparseCholesky::<F>::analyze(mg, n3, &rp3, &ci3, Ordering::Amd).unwrap();
     let t_an3 = ta3.elapsed().as_secs_f64() * 1e3;
     chol3.factorize(mg, &vals3).unwrap();
     let _ = chol3.solve(mg, &b3).unwrap();
@@ -373,15 +373,9 @@ fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>
         .iter()
         .map(|&v| F::from(v).unwrap_or_else(F::zero))
         .collect();
-    let mut ldlt = MultiGpuSparseLdlt::<R, F>::analyze(
-        mg,
-        ni,
-        &rpi,
-        &cii,
-        Ordering::Amd,
-        LdltConfig::default(),
-    )
-    .unwrap();
+    let mut ldlt =
+        MultiGpuSparseLdlt::<F>::analyze(mg, ni, &rpi, &cii, Ordering::Amd, LdltConfig::default())
+            .unwrap();
     ldlt.factorize(mg, &valsi).unwrap();
     let _ = ldlt.solve(mg, &bi).unwrap();
     let tfi = Instant::now();
@@ -412,7 +406,7 @@ fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>
         .iter()
         .map(|&v| F::from(v).unwrap_or_else(F::zero))
         .collect();
-    let mut lu = MultiGpuSparseLu::<R, F>::analyze(
+    let mut lu = MultiGpuSparseLu::<F>::analyze(
         mg,
         nl,
         &rpl,
@@ -612,7 +606,7 @@ fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>
             .collect();
         let ta3b = Instant::now();
         let mut chol3b =
-            MultiGpuSparseCholesky::<R, F>::analyze(mg, n3b, &rp3b, &ci3b, Ordering::Amd).unwrap();
+            MultiGpuSparseCholesky::<F>::analyze(mg, n3b, &rp3b, &ci3b, Ordering::Amd).unwrap();
         let t_an3b = ta3b.elapsed().as_secs_f64() * 1e3;
         chol3b.factorize(mg, &vals3b).unwrap();
         let _ = chol3b.solve(mg, &b3b).unwrap();
@@ -642,7 +636,7 @@ fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>
             .collect();
         let ta2b = Instant::now();
         let mut chol2b =
-            MultiGpuSparseCholesky::<R, F>::analyze(mg, n2b, &rp2b, &ci2b, Ordering::Amd).unwrap();
+            MultiGpuSparseCholesky::<F>::analyze(mg, n2b, &rp2b, &ci2b, Ordering::Amd).unwrap();
         let t_an2b = ta2b.elapsed().as_secs_f64() * 1e3;
         chol2b.factorize(mg, &vals2b).unwrap();
         let _ = chol2b.solve(mg, &b2b).unwrap();
@@ -670,7 +664,7 @@ fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>
             .iter()
             .map(|&v| F::from(v).unwrap_or_else(F::zero))
             .collect();
-        let mut ldltb = MultiGpuSparseLdlt::<R, F>::analyze(
+        let mut ldltb = MultiGpuSparseLdlt::<F>::analyze(
             mg,
             nib,
             &rpib,
@@ -708,7 +702,7 @@ fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>
             .iter()
             .map(|&v| F::from(v).unwrap_or_else(F::zero))
             .collect();
-        let mut lub = MultiGpuSparseLu::<R, F>::analyze(
+        let mut lub = MultiGpuSparseLu::<F>::analyze(
             mg,
             nlb,
             &rplb,
@@ -765,29 +759,25 @@ fn main() {
                 "oversubscribed on available CUDA GPU(s)"
             };
             let mg = MultiGpuContext::from_cuda_ordinals(&ords).unwrap();
-            bench_for_context::<libresparse::CudaRuntime, f64>(
-                &format!("CUDA f64 ({note})"),
-                &mg,
-                run_large,
-            );
+            bench_for_context::<f64>(&format!("CUDA f64 ({note})"), &mg, run_large);
         }
     }
 
     #[cfg(all(not(feature = "cuda"), feature = "wgpu-spirv"))]
     {
         for p in [1usize, 2] {
-            let devs = vec![libresparse::WgpuDevice::DefaultDevice; p];
+            let devs = vec![libresparse::WgpuDevice::default(); p];
             let mg = MultiGpuContext::from_wgpu_devices(&devs).unwrap();
-            bench_for_context::<libresparse::WgpuRuntime, f64>("WGPU-SPIRV f64", &mg, force_large);
+            bench_for_context::<f64>("WGPU-SPIRV f64", &mg, force_large);
         }
     }
 
     #[cfg(all(not(feature = "cuda"), not(feature = "wgpu-spirv"), feature = "wgpu"))]
     {
         for p in [1usize, 2] {
-            let devs = vec![libresparse::WgpuDevice::DefaultDevice; p];
+            let devs = vec![libresparse::WgpuDevice::default(); p];
             let mg = MultiGpuContext::from_wgpu_devices(&devs).unwrap();
-            bench_for_context::<libresparse::WgpuRuntime, f32>("WGPU WGSL f32", &mg, force_large);
+            bench_for_context::<f32>("WGPU WGSL f32", &mg, force_large);
         }
     }
 }

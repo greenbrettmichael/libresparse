@@ -49,11 +49,11 @@ const TRSV_PANEL: usize = 32;
 
 #[cube(launch_unchecked)]
 fn gemv_notrans_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     a_offset: u32,
     x_offset: u32,
     y_offset: u32,
@@ -62,6 +62,8 @@ fn gemv_notrans_kernel<F: Float + CubeElement>(
     lda: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let m = nrows as usize;
@@ -71,7 +73,7 @@ fn gemv_notrans_kernel<F: Float + CubeElement>(
     let x_off = x_offset as usize;
     let y_off = y_offset as usize;
 
-    let mut partials = SharedMemory::<F>::new(GEMV_NT_KSLICES * GEMV_NT_STRIDE);
+    let mut partials = Shared::<[F]>::new_slice(GEMV_NT_KSLICES * GEMV_NT_STRIDE);
 
     let mut block_row = (CUBE_POS_X as usize) * GEMV_NT_ROWS;
     let grid_stride = (CUBE_COUNT_X as usize) * GEMV_NT_ROWS;
@@ -121,11 +123,11 @@ fn gemv_notrans_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
-    a: &Array<Vector<F, N>>,
-    x: &Array<F>,
-    y: &mut Array<Vector<F, N>>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, N>],
+    x: &[F],
+    y: &mut [Vector<F, N>],
+    alpha: InputScalar,
+    beta: InputScalar,
     a_offset_v: u32,
     x_offset: u32,
     y_offset_v: u32,
@@ -137,6 +139,8 @@ fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
     #[comptime] smem_stride: usize,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let mv = m_vecs as usize;
@@ -146,7 +150,7 @@ fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
     let x_off = x_offset as usize;
     let y_off = y_offset_v as usize;
 
-    let mut partials = SharedMemory::<F>::new(comptime!(kslices * smem_stride));
+    let mut partials = Shared::<[F]>::new_slice(comptime!(kslices * smem_stride));
 
     let mut block_rv = (CUBE_POS_X as usize) * rows_vecs;
     let grid_stride = (CUBE_COUNT_X as usize) * rows_vecs;
@@ -179,7 +183,7 @@ fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
         let base_p = ty * smem_stride + tx * N::value();
         #[unroll]
         for k in 0..N::value() {
-            partials[base_p + k] = acc[k];
+            partials[base_p + k] = acc.extract(k);
         }
         sync_cube();
 
@@ -193,7 +197,7 @@ fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
                 for s in 1..kslices {
                     s_val += partials[s * smem_stride + row_base + k];
                 }
-                sum_v[k] = s_val;
+                sum_v.insert(k, s_val);
             }
             let yi = y_off + rv;
             let a_v = Vector::<F, N>::new(alpha);
@@ -214,11 +218,11 @@ fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
-    a: &Array<Vector<F, N>>,
-    x: &Array<Vector<F, N>>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, N>],
+    x: &[Vector<F, N>],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     a_offset_v: u32,
     x_offset_v: u32,
     y_offset: u32,
@@ -228,6 +232,8 @@ fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
     #[comptime] warps_per_cta: usize,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
     let mv = m_vecs as usize;
@@ -262,10 +268,10 @@ fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
         let mut s3 = F::new(0.0);
         #[unroll]
         for k in 0..N::value() {
-            s0 += acc0[k];
-            s1 += acc1[k];
-            s2 += acc2[k];
-            s3 += acc3[k];
+            s0 += acc0.extract(k);
+            s1 += acc1.extract(k);
+            s2 += acc2.extract(k);
+            s3 += acc3.extract(k);
         }
         let r0 = plane_sum(s0);
         let r1 = plane_sum(s1);
@@ -298,7 +304,7 @@ fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
             let mut s = F::new(0.0);
             #[unroll]
             for k in 0..N::value() {
-                s += acc[k];
+                s += acc.extract(k);
             }
             let r = plane_sum(s);
             if lane == 0 {
@@ -319,11 +325,11 @@ fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemv_trans_warp_vec_kernel<F: Float + CubeElement, N: Size>(
-    a: &Array<Vector<F, N>>,
-    x: &Array<Vector<F, N>>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, N>],
+    x: &[Vector<F, N>],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     a_offset_v: u32,
     x_offset_v: u32,
     y_offset: u32,
@@ -332,6 +338,8 @@ fn gemv_trans_warp_vec_kernel<F: Float + CubeElement, N: Size>(
     lda_v: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
     let mv = m_vecs as usize;
@@ -360,7 +368,7 @@ fn gemv_trans_warp_vec_kernel<F: Float + CubeElement, N: Size>(
         let mut acc = F::new(0.0);
         #[unroll]
         for k in 0..N::value() {
-            acc += acc_v[k];
+            acc += acc_v.extract(k);
         }
         let sum = plane_sum(acc);
         if lane == 0 {
@@ -378,11 +386,11 @@ fn gemv_trans_warp_vec_kernel<F: Float + CubeElement, N: Size>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemv_trans_vec_kernel<F: Float + CubeElement, N: Size>(
-    a: &Array<Vector<F, N>>,
-    x: &Array<Vector<F, N>>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, N>],
+    x: &[Vector<F, N>],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     a_offset_v: u32,
     x_offset_v: u32,
     y_offset: u32,
@@ -394,6 +402,8 @@ fn gemv_trans_vec_kernel<F: Float + CubeElement, N: Size>(
     #[comptime] num_warps: usize,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tid = UNIT_POS_X as usize;
     let mv = m_vecs as usize;
     let n = ncols as usize;
@@ -424,7 +434,7 @@ fn gemv_trans_vec_kernel<F: Float + CubeElement, N: Size>(
         let mut acc = F::new(0.0);
         #[unroll]
         for k in 0..N::value() {
-            acc += acc_v[k];
+            acc += acc_v.extract(k);
         }
 
         let sum = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
@@ -445,11 +455,11 @@ fn gemv_trans_vec_kernel<F: Float + CubeElement, N: Size>(
 /// doubling workgroup count and K-parallelism on 76-SM GPUs with a single reduction barrier.
 #[cube(launch_unchecked)]
 fn gemv_notrans_small_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     a_offset: u32,
     x_offset: u32,
     y_offset: u32,
@@ -458,6 +468,8 @@ fn gemv_notrans_small_kernel<F: Float + CubeElement>(
     lda: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let m = nrows as usize;
@@ -467,7 +479,7 @@ fn gemv_notrans_small_kernel<F: Float + CubeElement>(
     let x_off = x_offset as usize;
     let y_off = y_offset as usize;
 
-    let mut partials = SharedMemory::<F>::new(GEMV_NT_SM_KSLICES * GEMV_NT_SM_STRIDE);
+    let mut partials = Shared::<[F]>::new_slice(GEMV_NT_SM_KSLICES * GEMV_NT_SM_STRIDE);
 
     let row = (CUBE_POS_X as usize) * GEMV_NT_SM_ROWS + tx;
     let mut acc = F::new(0.0);
@@ -511,11 +523,11 @@ fn gemv_notrans_small_kernel<F: Float + CubeElement>(
 /// zero shared memory, zero `sync_cube()` barriers, and 2x unrolled coalesced column dot products.
 #[cube(launch_unchecked)]
 fn gemv_trans_warp_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     a_offset: u32,
     x_offset: u32,
     y_offset: u32,
@@ -524,6 +536,8 @@ fn gemv_trans_warp_kernel<F: Float + CubeElement>(
     lda: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
     let m = nrows as usize;
@@ -561,11 +575,11 @@ fn gemv_trans_warp_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn gemv_trans_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     a_offset: u32,
     x_offset: u32,
     y_offset: u32,
@@ -577,6 +591,8 @@ fn gemv_trans_kernel<F: Float + CubeElement>(
     #[comptime] num_warps: usize,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tid = UNIT_POS_X as usize;
     let m = nrows as usize;
     let n = ncols as usize;
@@ -623,8 +639,8 @@ fn gemv_trans_kernel<F: Float + CubeElement>(
     clippy::manual_div_ceil
 )]
 fn trsv_fused_panel_kernel<F: Float>(
-    a: &Array<F>,
-    x: &mut Array<F>,
+    a: &[F],
+    x: &mut [F],
     a_offset: u32,
     x_offset: u32,
     n_u32: u32,
@@ -644,8 +660,8 @@ fn trsv_fused_panel_kernel<F: Float>(
     let a_off = a_offset as usize;
     let x_off = x_offset as usize;
 
-    let mut sx = SharedMemory::<F>::new(max_block);
-    let mut sa = SharedMemory::<F>::new(TRSV_PANEL * TRSV_SMEM_STRIDE);
+    let mut sx = Shared::<[F]>::new_slice(max_block);
+    let mut sa = Shared::<[F]>::new_slice(TRSV_PANEL * TRSV_SMEM_STRIDE);
 
     let mut idx = tid;
     while idx < n {
@@ -927,8 +943,8 @@ fn trsv_fused_panel_kernel<F: Float>(
     clippy::manual_div_ceil
 )]
 fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
-    a: &Array<Vector<F, N>>,
-    x: &mut Array<F>,
+    a: &[Vector<F, N>],
+    x: &mut [F],
     a_offset_v: u32,
     x_offset: u32,
     n_u32: u32,
@@ -950,8 +966,8 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
     let x_off = x_offset as usize;
     let zero_v = Vector::<F, N>::new(F::new(0.0));
 
-    let mut sx = SharedMemory::<F>::new(max_block);
-    let mut sa = SharedMemory::<F>::new(TRSV_PANEL * TRSV_SMEM_STRIDE);
+    let mut sx = Shared::<[F]>::new_slice(max_block);
+    let mut sa = Shared::<[F]>::new_slice(TRSV_PANEL * TRSV_SMEM_STRIDE);
 
     let mut idx = tid;
     while idx < n {
@@ -989,7 +1005,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                                 let mut xv = Vector::<F, N>::empty();
                                 #[unroll]
                                 for i in 0..N::value() {
-                                    xv[i] = sx[r0 + i];
+                                    xv.insert(i, sx[r0 + i]);
                                 }
                                 acc0 += a[b0 + rv] * xv;
                                 acc1 += a[b1 + rv] * xv;
@@ -999,8 +1015,8 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                             let mut s1 = F::new(0.0);
                             #[unroll]
                             for i in 0..N::value() {
-                                s0 += acc0[i];
-                                s1 += acc1[i];
+                                s0 += acc0.extract(i);
+                                s1 += acc1.extract(i);
                             }
                             let d0 = plane_sum(s0);
                             let d1 = plane_sum(s1);
@@ -1030,7 +1046,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                                 let mut xv = Vector::<F, N>::empty();
                                 #[unroll]
                                 for i in 0..N::value() {
-                                    xv[i] = sx[r0 + i];
+                                    xv.insert(i, sx[r0 + i]);
                                 }
                                 acc0 += a[b0 + rv] * xv;
                                 acc1 += a[b1 + rv] * xv;
@@ -1044,10 +1060,10 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                             let mut s3 = F::new(0.0);
                             #[unroll]
                             for i in 0..N::value() {
-                                s0 += acc0[i];
-                                s1 += acc1[i];
-                                s2 += acc2[i];
-                                s3 += acc3[i];
+                                s0 += acc0.extract(i);
+                                s1 += acc1.extract(i);
+                                s2 += acc2.extract(i);
+                                s3 += acc3.extract(i);
                             }
                             let d0 = plane_sum(s0);
                             let d1 = plane_sum(s1);
@@ -1074,7 +1090,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                             let mut xv = Vector::<F, N>::empty();
                             #[unroll]
                             for i in 0..N::value() {
-                                xv[i] = sx[r0 + i];
+                                xv.insert(i, sx[r0 + i]);
                             }
                             acc += a[col_base + rv] * xv;
                             rv += 32;
@@ -1082,7 +1098,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                         let mut s = F::new(0.0);
                         #[unroll]
                         for i in 0..N::value() {
-                            s += acc[i];
+                            s += acc.extract(i);
                         }
                         let dot = plane_sum(s);
                         if lane == 0 {
@@ -1104,7 +1120,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                         let dst = c * TRSV_SMEM_STRIDE + r_off;
                         #[unroll]
                         for i in 0..N::value() {
-                            sa[dst + i] = v[i];
+                            sa[dst + i] = v.extract(i);
                         }
                         c += num_warps;
                     }
@@ -1114,7 +1130,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                         let v = a[a_off_v + (c0_v + lane) + (c0 + r) * ldv];
                         #[unroll]
                         for i in 0..N::value() {
-                            sa[(r_off + i) * TRSV_SMEM_STRIDE + r] = v[i];
+                            sa[(r_off + i) * TRSV_SMEM_STRIDE + r] = v.extract(i);
                         }
                         r += num_warps;
                     }
@@ -1170,7 +1186,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                     let mut acc = Vector::<F, N>::empty();
                     #[unroll]
                     for i in 0..N::value() {
-                        acc[i] = sx[r0 + i];
+                        acc.insert(i, sx[r0 + i]);
                     }
                     let base_v = a_off_v + rv + c0 * ldv;
                     if jb == TRSV_PANEL {
@@ -1187,7 +1203,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                     }
                     #[unroll]
                     for i in 0..N::value() {
-                        sx[r0 + i] = acc[i];
+                        sx[r0 + i] = acc.extract(i);
                     }
                     rv += block_size;
                 }
@@ -1229,7 +1245,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                                 let mut xv = Vector::<F, N>::empty();
                                 #[unroll]
                                 for i in 0..N::value() {
-                                    xv[i] = sx[r0 + i];
+                                    xv.insert(i, sx[r0 + i]);
                                 }
                                 acc0 += a[b0 + rv] * xv;
                                 acc1 += a[b1 + rv] * xv;
@@ -1239,8 +1255,8 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                             let mut s1 = F::new(0.0);
                             #[unroll]
                             for i in 0..N::value() {
-                                s0 += acc0[i];
-                                s1 += acc1[i];
+                                s0 += acc0.extract(i);
+                                s1 += acc1.extract(i);
                             }
                             let d0 = plane_sum(s0);
                             let d1 = plane_sum(s1);
@@ -1270,7 +1286,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                                 let mut xv = Vector::<F, N>::empty();
                                 #[unroll]
                                 for i in 0..N::value() {
-                                    xv[i] = sx[r0 + i];
+                                    xv.insert(i, sx[r0 + i]);
                                 }
                                 acc0 += a[b0 + rv] * xv;
                                 acc1 += a[b1 + rv] * xv;
@@ -1284,10 +1300,10 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                             let mut s3 = F::new(0.0);
                             #[unroll]
                             for i in 0..N::value() {
-                                s0 += acc0[i];
-                                s1 += acc1[i];
-                                s2 += acc2[i];
-                                s3 += acc3[i];
+                                s0 += acc0.extract(i);
+                                s1 += acc1.extract(i);
+                                s2 += acc2.extract(i);
+                                s3 += acc3.extract(i);
                             }
                             let d0 = plane_sum(s0);
                             let d1 = plane_sum(s1);
@@ -1314,7 +1330,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                             let mut xv = Vector::<F, N>::empty();
                             #[unroll]
                             for i in 0..N::value() {
-                                xv[i] = sx[r0 + i];
+                                xv.insert(i, sx[r0 + i]);
                             }
                             acc += a[col_base + rv] * xv;
                             rv += 32;
@@ -1322,7 +1338,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                         let mut s = F::new(0.0);
                         #[unroll]
                         for i in 0..N::value() {
-                            s += acc[i];
+                            s += acc.extract(i);
                         }
                         let dot = plane_sum(s);
                         if lane == 0 {
@@ -1344,7 +1360,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                         let dst = c * TRSV_SMEM_STRIDE + r_off;
                         #[unroll]
                         for i in 0..N::value() {
-                            sa[dst + i] = v[i];
+                            sa[dst + i] = v.extract(i);
                         }
                         c += num_warps;
                     }
@@ -1354,7 +1370,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                         let v = a[a_off_v + (c0_v + lane) + (c0 + r) * ldv];
                         #[unroll]
                         for i in 0..N::value() {
-                            sa[(r_off + i) * TRSV_SMEM_STRIDE + r] = v[i];
+                            sa[(r_off + i) * TRSV_SMEM_STRIDE + r] = v.extract(i);
                         }
                         r += num_warps;
                     }
@@ -1411,7 +1427,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                     let mut acc = Vector::<F, N>::empty();
                     #[unroll]
                     for i in 0..N::value() {
-                        acc[i] = sx[r0 + i];
+                        acc.insert(i, sx[r0 + i]);
                     }
                     let base_v = a_off_v + rv + c0 * ldv;
                     if jb == TRSV_PANEL {
@@ -1428,7 +1444,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                     }
                     #[unroll]
                     for i in 0..N::value() {
-                        sx[r0 + i] = acc[i];
+                        sx[r0 + i] = acc.extract(i);
                     }
                     rv += block_size;
                 }
@@ -1449,8 +1465,8 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn trsv_block_kernel<F: Float>(
-    a: &Array<F>,
-    x: &mut Array<F>,
+    a: &[F],
+    x: &mut [F],
     a_offset: u32,
     x_offset: u32,
     jb: u32,
@@ -1465,8 +1481,8 @@ fn trsv_block_kernel<F: Float>(
     let a_off = a_offset as usize;
     let x_off = x_offset as usize;
 
-    let mut sa = SharedMemory::<F>::new(TRSV_BLOCK_SIZE * TRSV_SMEM_STRIDE);
-    let mut sx = SharedMemory::<F>::new(TRSV_BLOCK_SIZE);
+    let mut sa = Shared::<[F]>::new_slice(TRSV_BLOCK_SIZE * TRSV_SMEM_STRIDE);
+    let mut sx = Shared::<[F]>::new_slice(TRSV_BLOCK_SIZE);
 
     if tid < n {
         sx[tid] = x[x_off + tid];
@@ -1525,8 +1541,8 @@ fn trsv_block_kernel<F: Float>(
 
 /// Internal submatrix `gemv`: `y[y_off..] <- alpha * op(A[a_off..]) * x[x_off..] + beta * y[y_off..]`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn gemv_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
     nrows: usize,
     ncols: usize,
@@ -1569,7 +1585,7 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                     .div_ceil(rows_vecs as u64)
                     .clamp(1, MAX_GRID_BLOCKS as u64) as u32;
                 unsafe {
-                    gemv_notrans_vec_kernel::launch_unchecked::<F, R>(
+                    gemv_notrans_vec_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_2d(rows_vecs as u32, kslices as u32),
@@ -1577,8 +1593,8 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         a.as_vec_arg(vec_size),
                         x.as_arg(),
                         y.as_vec_arg(vec_size),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         (a_offset / vec_size) as u32,
                         x_offset as u32,
                         (y_offset / vec_size) as u32,
@@ -1594,15 +1610,15 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             } else if nrows <= 2048 && ncols >= 32 {
                 let blocks = nrows.div_ceil(GEMV_NT_SM_ROWS) as u32;
                 unsafe {
-                    gemv_notrans_small_kernel::launch_unchecked::<F, R>(
+                    gemv_notrans_small_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_2d(GEMV_NT_SM_ROWS as u32, GEMV_NT_SM_KSLICES as u32),
                         a.as_arg(),
                         x.as_arg(),
                         y.as_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         a_offset as u32,
                         x_offset as u32,
                         y_offset as u32,
@@ -1617,15 +1633,15 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                     .div_ceil(GEMV_NT_ROWS as u64)
                     .clamp(1, MAX_GRID_BLOCKS as u64) as u32;
                 unsafe {
-                    gemv_notrans_kernel::launch_unchecked::<F, R>(
+                    gemv_notrans_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_2d(GEMV_NT_ROWS as u32, GEMV_NT_KSLICES as u32),
                         a.as_arg(),
                         x.as_arg(),
                         y.as_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         a_offset as u32,
                         x_offset as u32,
                         y_offset as u32,
@@ -1655,7 +1671,7 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 let warps_per_cta = 4usize;
                 let blocks = ncols.div_ceil(warps_per_cta * 4) as u32;
                 unsafe {
-                    gemv_trans_warp4_vec_kernel::launch_unchecked::<F, R>(
+                    gemv_trans_warp4_vec_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_2d(32, warps_per_cta as u32),
@@ -1663,8 +1679,8 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         a.as_vec_arg(vec_size),
                         x.as_vec_arg(vec_size),
                         y.as_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         (a_offset / vec_size) as u32,
                         (x_offset / vec_size) as u32,
                         y_offset as u32,
@@ -1683,7 +1699,7 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             {
                 let blocks = ncols.div_ceil(GEMV_T_WARPS) as u32;
                 unsafe {
-                    gemv_trans_warp_vec_kernel::launch_unchecked::<F, R>(
+                    gemv_trans_warp_vec_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_2d(32, GEMV_T_WARPS as u32),
@@ -1691,8 +1707,8 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         a.as_vec_arg(vec_size),
                         x.as_vec_arg(vec_size),
                         y.as_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         (a_offset / vec_size) as u32,
                         (x_offset / vec_size) as u32,
                         y_offset as u32,
@@ -1705,7 +1721,7 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             } else if can_vec_t {
                 let blocks = (ncols as u64).clamp(1, MAX_GRID_BLOCKS as u64) as u32;
                 unsafe {
-                    gemv_trans_vec_kernel::launch_unchecked::<F, R>(
+                    gemv_trans_vec_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1713,8 +1729,8 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         a.as_vec_arg(vec_size),
                         x.as_vec_arg(vec_size),
                         y.as_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         (a_offset / vec_size) as u32,
                         (x_offset / vec_size) as u32,
                         y_offset as u32,
@@ -1734,15 +1750,15 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             {
                 let blocks = ncols.div_ceil(GEMV_T_WARPS) as u32;
                 unsafe {
-                    gemv_trans_warp_kernel::launch_unchecked::<F, R>(
+                    gemv_trans_warp_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_2d(32, GEMV_T_WARPS as u32),
                         a.as_arg(),
                         x.as_arg(),
                         y.as_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         a_offset as u32,
                         x_offset as u32,
                         y_offset as u32,
@@ -1755,15 +1771,15 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             } else {
                 let blocks = (ncols as u64).clamp(1, MAX_GRID_BLOCKS as u64) as u32;
                 unsafe {
-                    gemv_trans_kernel::launch_unchecked::<F, R>(
+                    gemv_trans_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                         a.as_arg(),
                         x.as_arg(),
                         y.as_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         a_offset as u32,
                         x_offset as u32,
                         y_offset as u32,
@@ -1822,14 +1838,14 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
 ///   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
 ///   University Press.
-pub fn gemv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn gemv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
     alpha: F,
-    a: &DenseMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &DenseMatrix<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     let (expected_x, expected_y) = match trans {
         Transpose::NoTrans => (a.ncols(), a.nrows()),
@@ -1870,8 +1886,8 @@ pub fn gemv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 /// Internal blocked `trsv` operating on an `n x n` submatrix of `A` and length-`n` slice of `x`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn trsv_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     trans: Transpose,
     diag: Diag,
@@ -1928,7 +1944,7 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 && (is_trans || jb >= (t_threads as usize) * vec_size / 2);
             unsafe {
                 if use_vec_panel {
-                    trsv_fused_panel_vec_kernel::launch_unchecked::<F, R>(
+                    trsv_fused_panel_vec_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(t_threads),
@@ -1947,7 +1963,7 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         is_unit,
                     );
                 } else if use_fused {
-                    trsv_fused_panel_kernel::launch_unchecked::<F, R>(
+                    trsv_fused_panel_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(t_threads),
@@ -1965,7 +1981,7 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         is_unit,
                     );
                 } else {
-                    trsv_block_kernel::launch_unchecked::<F, R>(
+                    trsv_block_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(TRSV_BLOCK_SIZE as u32),
@@ -2039,7 +2055,7 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 && (is_trans || jb >= (t_threads as usize) * vec_size / 2);
             unsafe {
                 if use_vec_panel {
-                    trsv_fused_panel_vec_kernel::launch_unchecked::<F, R>(
+                    trsv_fused_panel_vec_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(t_threads),
@@ -2058,7 +2074,7 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         is_unit,
                     );
                 } else if use_fused {
-                    trsv_fused_panel_kernel::launch_unchecked::<F, R>(
+                    trsv_fused_panel_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(t_threads),
@@ -2076,7 +2092,7 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         is_unit,
                     );
                 } else {
-                    trsv_block_kernel::launch_unchecked::<F, R>(
+                    trsv_block_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(TRSV_BLOCK_SIZE as u32),
@@ -2172,13 +2188,13 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
 /// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
 ///   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.1.
-pub fn trsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn trsv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     trans: Transpose,
     diag: Diag,
-    a: &DenseMatrix<R, F>,
-    x: &mut DeviceVec<R, F>,
+    a: &DenseMatrix<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2194,7 +2210,7 @@ pub fn trsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             actual: x.len(),
         });
     }
-    trsv_submatrix::<R, F>(
+    trsv_submatrix::<F>(
         client,
         uplo,
         trans,
@@ -2209,20 +2225,13 @@ pub fn trsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for DenseMatrix<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for DenseMatrix<F> {
     #[inline]
     fn nrows(&self) -> usize {
         DenseMatrix::nrows(self)
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseMatrix::apply (matrix must be square)",
@@ -2241,12 +2250,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
         )
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -2270,9 +2274,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
-    for DenseMatrix<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for DenseMatrix<F> {
     #[inline]
     fn nrows(&self) -> usize {
         DenseMatrix::nrows(self)
@@ -2283,12 +2285,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         DenseMatrix::ncols(self)
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         gemv(
             client,
             Transpose::NoTrans,
@@ -2302,9 +2299,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
 
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         gemv(
             client,
@@ -2317,12 +2314,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         )
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -2340,9 +2332,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
 
     fn apply_transpose_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
+        client: &Client,
+        x: &DenseMatrix<F>,
+        y: &mut DenseMatrix<F>,
     ) -> Result<()>
     where
         F: CubeElement + num_traits::Float,

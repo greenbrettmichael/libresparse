@@ -50,11 +50,11 @@ mod suite {
     }
 
     #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> ComputeClient<cubecl::wgpu::WgpuRuntime> {
+    fn shared_wgpu_client() -> Client {
         use std::sync::OnceLock;
-        static CLIENT: OnceLock<ComputeClient<cubecl::wgpu::WgpuRuntime>> = OnceLock::new();
+        static CLIENT: OnceLock<Client> = OnceLock::new();
         CLIENT
-            .get_or_init(|| cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default()))
+            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
             .clone()
     }
 
@@ -310,7 +310,7 @@ mod suite {
         (rp, ci, vals)
     }
 
-    fn check_pillar2_schwarz<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar2_schwarz<F: TestFloat>(client: &Client) {
         let rtol = if F::is_f64() { 1e-9 } else { 1e-4 };
         let sol_tol = if F::is_f64() { 1e-7 } else { 5e-3 };
 
@@ -603,8 +603,8 @@ mod suite {
         assert!(rel_err_slice(&got_cd, &exp_cd) < sol_tol);
     }
 
-    pub fn check_schwarz<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar2_schwarz::<R, F>(client);
+    pub fn check_schwarz<F: TestFloat>(client: &Client) {
+        check_pillar2_schwarz::<F>(client);
     }
 }
 
@@ -613,12 +613,12 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn k_way_partition_and_additive_schwarz() {
                 let client = $get_client;
-                suite::check_schwarz::<$runtime, $float>(&client);
+                suite::check_schwarz::<$float>(&client);
             }
         }
     };
@@ -628,7 +628,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -636,7 +636,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

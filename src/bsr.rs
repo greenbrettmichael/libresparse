@@ -56,7 +56,7 @@ use crate::types::{
 /// Implements [`LinearOperator`] so a `BsrMatrix` can be passed directly into Krylov solvers
 /// such as [`crate::pcg_solve`], [`crate::gmres_solve`], and [`crate::bicgstab_solve`].
 #[derive(Debug)]
-pub struct BsrMatrix<R: Runtime, F: Float + CubeElement> {
+pub struct BsrMatrix<F: Float + CubeElement> {
     num_block_rows: usize,
     num_block_cols: usize,
     block_size: usize,
@@ -64,10 +64,10 @@ pub struct BsrMatrix<R: Runtime, F: Float + CubeElement> {
     row_ptr: Handle,
     col_ind: Handle,
     values: Handle,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
+impl<F: Float + CubeElement> BsrMatrix<F> {
     /// Validates host 0-based BSR arrays and uploads them to the GPU.
     ///
     /// # Parameters
@@ -92,7 +92,7 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
     ///   bounds, or if `values.len() != nnzb * block_size²` (or overflows `usize`).
     #[allow(clippy::too_many_arguments)]
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         num_block_rows: usize,
         num_block_cols: usize,
         block_size: usize,
@@ -252,18 +252,18 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
     }
 
     #[inline]
-    pub(crate) fn row_ptr_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.row_ptr.clone(), self.num_block_rows + 1) }
+    pub(crate) fn row_ptr_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.row_ptr.clone(), self.num_block_rows + 1) }
     }
 
     #[inline]
-    pub(crate) fn col_ind_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.col_ind.clone(), self.nnzb.max(1)) }
+    pub(crate) fn col_ind_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.col_ind.clone(), self.nnzb.max(1)) }
     }
 
     #[inline]
-    pub(crate) fn values_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.values.clone(), self.nnz_stored().max(1)) }
+    pub(crate) fn values_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.values.clone(), self.nnz_stored().max(1)) }
     }
 
     /// Downloads the complete BSR representation `(row_ptr, col_ind, values)` back to the host.
@@ -277,7 +277,7 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if any device-to-host read fails.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -311,7 +311,7 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading `row_ptr` or `col_ind` fails.
-    pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>)> {
+    pub fn pattern_to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -343,7 +343,7 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::InvalidCsr`] if `values.len() != self.nnz_stored()`.
-    pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
+    pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
         let expected = self.nnz_stored();
         if values.len() != expected {
             return Err(LibreSparseError::InvalidCsr(format!(
@@ -358,7 +358,7 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrMatrix<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> BsrMatrix<F> {
     /// Converts a scalar [`CsrMatrix`] whose dimensions are divisible by `block_size` into a
     /// [`BsrMatrix`] with sorted block column indices per block row.
     ///
@@ -381,11 +381,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrMatrix<R, F> {
     /// - [`LibreSparseError::DeviceError`] if downloading `a` to the host fails.
     /// - [`LibreSparseError::InvalidCsr`] if constructing the resulting BSR matrix fails
     ///   validation.
-    pub fn from_csr(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        block_size: usize,
-    ) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>, block_size: usize) -> Result<Self> {
         if block_size == 0 {
             return Err(LibreSparseError::InvalidConfig(
                 "BsrMatrix::from_csr block_size must be >= 1".to_string(),
@@ -448,7 +444,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrMatrix<R, F> {
     /// - [`LibreSparseError::DeviceError`] if downloading the BSR arrays to the host fails.
     /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
     ///   validation.
-    pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
+    pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
         let b = self.block_size;
         let mb = self.num_block_rows;
         let (b_rp, b_ci, b_vals) = self.to_host(client)?;
@@ -493,18 +489,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrMatrix<R, F> {
 /// keep `x` slices in L1 across the `b` adjacent threads sharing each block row.
 #[cube(launch_unchecked)]
 fn bsr_spmv_row_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     b_dyn: u32,
     #[comptime] b_const: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let b = b_dyn as usize;
     let b2 = b * b;
 
@@ -553,9 +551,9 @@ fn bsr_spmv_row_kernel<F: Float + CubeElement>(
 /// `dst_vals[dst_blk * b^2 + r * b + c] = src_vals[perm[dst_blk] * b^2 + c * b + r]`.
 #[cube(launch_unchecked)]
 fn bsr_transpose_blocks_kernel<F: Float>(
-    src_vals: &Array<F>,
-    perm: &Array<u32>,
-    dst_vals: &mut Array<F>,
+    src_vals: &[F],
+    perm: &[u32],
+    dst_vals: &mut [F],
     nnzb: u32,
     b_u32: u32,
 ) {
@@ -584,16 +582,18 @@ fn bsr_transpose_blocks_kernel<F: Float>(
 /// instructions with zero shared memory and zero workgroup barriers.
 #[cube(launch_unchecked)]
 fn bsr_spmv_b4_warp_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     num_block_rows: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let gtid = ABSOLUTE_POS;
     let lane16 = gtid & 15usize;
     let lr = lane16 >> 2usize;
@@ -654,13 +654,13 @@ fn bsr_spmv_b4_warp_kernel<F: Float + CubeElement>(
 /// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
 ///   Throughput-Oriented Processors*, SC '09.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
-pub fn bsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn bsr_spmv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    a: &BsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &BsrMatrix<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     if x.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -689,7 +689,7 @@ pub fn bsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let total_threads = a.num_block_rows() * 16;
         let (cc, cd) = launch_config_1d(total_threads);
         unsafe {
-            bsr_spmv_b4_warp_kernel::launch_unchecked::<F, R>(
+            bsr_spmv_b4_warp_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -698,8 +698,8 @@ pub fn bsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a.values_arg(),
                 x.as_array_arg(),
                 y.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 a.num_block_rows() as u32,
                 beta_is_zero,
             );
@@ -714,7 +714,7 @@ pub fn bsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let (cc, cd) = launch_config_1d(nrows);
 
     unsafe {
-        bsr_spmv_row_kernel::launch_unchecked::<F, R>(
+        bsr_spmv_row_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -723,8 +723,8 @@ pub fn bsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             a.values_arg(),
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             nrows as u32,
             b as u32,
             b_const,
@@ -756,10 +756,10 @@ pub fn bsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - F. G. Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and
 ///   Permuted Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
-pub fn bsr_transpose<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &BsrMatrix<R, F>,
-) -> Result<BsrMatrix<R, F>> {
+pub fn bsr_transpose<F: Float + CubeElement>(
+    client: &Client,
+    a: &BsrMatrix<F>,
+) -> Result<BsrMatrix<F>> {
     let mb = a.num_block_rows();
     let nb = a.num_block_cols();
     let b = a.block_size();
@@ -767,7 +767,7 @@ pub fn bsr_transpose<R: Runtime, F: Float + CubeElement>(
 
     // Reuse our 1-pass deterministic GPU CSR transpose plan on the block sparsity structure.
     let dummy_vals = client.empty(nnzb.max(1) * size_of::<f32>());
-    let block_csr = CsrMatrix::<R, f32>::from_raw_parts_unchecked(
+    let block_csr = CsrMatrix::<f32>::from_raw_parts_unchecked(
         mb,
         nb,
         nnzb,
@@ -782,13 +782,13 @@ pub fn bsr_transpose<R: Runtime, F: Float + CubeElement>(
         let total = nnzb * b * b;
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            bsr_transpose_blocks_kernel::launch_unchecked::<F, R>(
+            bsr_transpose_blocks_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 a.values_arg(),
                 plan.perm_arg(),
-                ArrayArg::from_raw_parts(dst_vals.clone(), total),
+                BufferArg::from_raw_parts(dst_vals.clone(), total),
                 nnzb as u32,
                 b as u32,
             );
@@ -834,14 +834,14 @@ pub fn bsr_transpose<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
 ///   Throughput-Oriented Processors*, SC '09.
-pub fn bsr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn bsr_spmv_op<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
     alpha: F,
-    a: &BsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &BsrMatrix<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     match trans {
         Transpose::NoTrans => bsr_spmv(client, alpha, a, x, beta, y),
@@ -852,28 +852,16 @@ pub fn bsr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for BsrMatrix<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for BsrMatrix<F> {
     fn nrows(&self) -> usize {
         self.nrows()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         bsr_spmv(client, F::new(1.0), self, x, F::new(0.0), y)
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -912,13 +900,13 @@ macro_rules! define_bsr_spmm_coln_kernel {
             unused_assignments
         )]
         fn $fn_name<F: Float + CubeElement>(
-            row_ptr: &Array<i32>,
-            col_ind: &Array<i32>,
-            values: &Array<F>,
-            b_mat: &Array<F>,
-            c_mat: &mut Array<F>,
-            alpha: F,
-            beta: F,
+            row_ptr: &[i32],
+            col_ind: &[i32],
+            values: &[F],
+            b_mat: &[F],
+            c_mat: &mut [F],
+            alpha: InputScalar,
+            beta: InputScalar,
             m_u32: u32,
             n_u32: u32,
             ldb_u32: u32,
@@ -927,6 +915,8 @@ macro_rules! define_bsr_spmm_coln_kernel {
             #[comptime] b_const: u32,
             #[comptime] beta_is_zero: bool,
         ) {
+            let alpha = alpha.get::<F>();
+            let beta = beta.get::<F>();
             let row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
             let col0 = (CUBE_POS_Y * ($nc as u32)) as usize;
             let m = m_u32 as usize;
@@ -1156,13 +1146,13 @@ define_bsr_spmm_coln_kernel!(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bsr_spmm_col1_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    b_mat: &Array<F>,
-    c_mat: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    b_mat: &[F],
+    c_mat: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     ldb_u32: u32,
@@ -1171,6 +1161,8 @@ fn bsr_spmm_col1_kernel<F: Float + CubeElement>(
     #[comptime] b_const: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let col = CUBE_POS_Y as usize;
     let m = m_u32 as usize;
     let n = n_u32 as usize;
@@ -1258,14 +1250,14 @@ fn bsr_spmm_col1_kernel<F: Float + CubeElement>(
 /// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
 ///   Throughput-Oriented Processors*, SC '09.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
-pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn bsr_spmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans_a: Transpose,
     alpha: F,
-    a: &BsrMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+    a: &BsrMatrix<F>,
+    b: &DenseMatrix<F>,
     beta: F,
-    c: &mut DenseMatrix<R, F>,
+    c: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let (m, k) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
@@ -1318,7 +1310,7 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if n >= 16 && gx <= MAX_GRID_BLOCKS && n.div_ceil(16) as u32 <= MAX_GRID_BLOCKS {
         let gy = n.div_ceil(16) as u32;
         unsafe {
-            bsr_spmm_col16_kernel::launch_unchecked::<F, R>(
+            bsr_spmm_col16_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1327,8 +1319,8 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a_eff.values_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 b.ld() as u32,
@@ -1341,7 +1333,7 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     } else if n >= 8 && gx <= MAX_GRID_BLOCKS && n.div_ceil(8) as u32 <= MAX_GRID_BLOCKS {
         let gy = n.div_ceil(8) as u32;
         unsafe {
-            bsr_spmm_col8_kernel::launch_unchecked::<F, R>(
+            bsr_spmm_col8_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1350,8 +1342,8 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a_eff.values_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 b.ld() as u32,
@@ -1364,7 +1356,7 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     } else if n >= 4 && gx <= MAX_GRID_BLOCKS && n.div_ceil(4) as u32 <= MAX_GRID_BLOCKS {
         let gy = n.div_ceil(4) as u32;
         unsafe {
-            bsr_spmm_col4_kernel::launch_unchecked::<F, R>(
+            bsr_spmm_col4_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1373,8 +1365,8 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a_eff.values_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 b.ld() as u32,
@@ -1388,7 +1380,7 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let gx_clamped = gx.clamp(1, MAX_GRID_BLOCKS);
         let gy = n as u32;
         unsafe {
-            bsr_spmm_col1_kernel::launch_unchecked::<F, R>(
+            bsr_spmm_col1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx_clamped, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1397,8 +1389,8 @@ pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a_eff.values_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 b.ld() as u32,
@@ -1432,8 +1424,8 @@ pub(crate) enum BsrWaveGroup {
     },
 }
 
-fn build_bsr_wavefront_schedule<R: Runtime>(
-    client: &ComputeClient<R>,
+fn build_bsr_wavefront_schedule(
+    client: &Client,
     mb: usize,
     row_ptr: &[i32],
     col_ind: &[i32],
@@ -1553,11 +1545,11 @@ fn build_bsr_wavefront_schedule<R: Runtime>(
 #[allow(clippy::too_many_arguments)]
 fn bsr_sptrsv_solve_block_row<F: Float>(
     brow: usize,
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    rhs: &Array<F>,
-    x: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    rhs: &[F],
+    x: &mut [F],
     b: usize,
     #[comptime] b_const: u32,
     #[comptime] is_lower: bool,
@@ -1784,12 +1776,12 @@ fn bsr_sptrsv_solve_block_row<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bsr_sptrsv_wide_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    rhs: &Array<F>,
-    x: &mut Array<F>,
-    level_rows: &Array<i32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    rhs: &[F],
+    x: &mut [F],
+    level_rows: &[i32],
     b_u32: u32,
     level_start_u32: u32,
     level_count_u32: u32,
@@ -1814,13 +1806,13 @@ fn bsr_sptrsv_wide_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bsr_sptrsv_fused_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    rhs: &Array<F>,
-    x: &mut Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    rhs: &[F],
+    x: &mut [F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
     b_u32: u32,
     lvl_start_u32: u32,
     lvl_end_u32: u32,
@@ -1866,7 +1858,7 @@ fn bsr_sptrsv_fused_kernel<F: Float>(
 ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
 /// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter (2016), *A Synchronization-Free
 ///   Algorithm for Parallel Sparse Triangular Solves*, Euro-Par 2016.
-pub struct BsrTriangularAnalysis<R: Runtime> {
+pub struct BsrTriangularAnalysis {
     pub(crate) mb: usize,
     pub(crate) block_size: usize,
     pub(crate) uplo: Uplo,
@@ -1874,10 +1866,10 @@ pub struct BsrTriangularAnalysis<R: Runtime> {
     pub(crate) level_rows: Handle,
     pub(crate) level_offsets_dev: Handle,
     pub(crate) groups: Vec<BsrWaveGroup>,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> BsrTriangularAnalysis<R> {
+impl BsrTriangularAnalysis {
     /// Analyzes a square GPU [`BsrMatrix`] and constructs a level-scheduled wavefront plan for
     /// either a lower (`Uplo::Lower`) or upper (`Uplo::Upper`) triangular solve.
     ///
@@ -1899,8 +1891,8 @@ impl<R: Runtime> BsrTriangularAnalysis<R> {
     /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::InvalidCsr`] if internal
     ///   pattern validation fails.
     pub fn analyze_bsr<F: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &BsrMatrix<R, F>,
+        client: &Client,
+        a: &BsrMatrix<F>,
         uplo: Uplo,
     ) -> Result<Self> {
         if a.num_block_rows() != a.num_block_cols() {
@@ -1939,7 +1931,7 @@ impl<R: Runtime> BsrTriangularAnalysis<R> {
     /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`.
     /// - [`LibreSparseError::InvalidCsr`] if `row_ptr.len() != mb + 1`.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         mb: usize,
         block_size: usize,
         row_ptr: &[i32],
@@ -2031,13 +2023,13 @@ impl<R: Runtime> BsrTriangularAnalysis<R> {
 /// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter (2016), *A Synchronization-Free
 ///   Algorithm for Parallel Sparse Triangular Solves*, Euro-Par 2016.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
-pub fn bsr_sptrsv<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    analysis: &BsrTriangularAnalysis<R>,
+pub fn bsr_sptrsv<F: Float + CubeElement>(
+    client: &Client,
+    analysis: &BsrTriangularAnalysis,
     diag: Diag,
-    a: &BsrMatrix<R, F>,
-    rhs: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    a: &BsrMatrix<F>,
+    rhs: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     if a.num_block_rows() != analysis.mb
         || a.num_block_cols() != analysis.mb
@@ -2073,7 +2065,7 @@ pub fn bsr_sptrsv<R: Runtime, F: Float + CubeElement>(
                 lvl_end,
                 threads,
             } => unsafe {
-                bsr_sptrsv_fused_kernel::launch_unchecked::<F, R>(
+                bsr_sptrsv_fused_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(threads),
@@ -2082,8 +2074,8 @@ pub fn bsr_sptrsv<R: Runtime, F: Float + CubeElement>(
                     a.values_arg(),
                     rhs.as_array_arg(),
                     x.as_array_arg(),
-                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), analysis.mb.max(1)),
-                    ArrayArg::from_raw_parts(
+                    BufferArg::from_raw_parts(analysis.level_rows.clone(), analysis.mb.max(1)),
+                    BufferArg::from_raw_parts(
                         analysis.level_offsets_dev.clone(),
                         analysis.num_levels + 1,
                     ),
@@ -2098,7 +2090,7 @@ pub fn bsr_sptrsv<R: Runtime, F: Float + CubeElement>(
             BsrWaveGroup::Wide { start, count } => {
                 let (cc, cd) = launch_config_1d(count);
                 unsafe {
-                    bsr_sptrsv_wide_kernel::launch_unchecked::<F, R>(
+                    bsr_sptrsv_wide_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -2107,7 +2099,7 @@ pub fn bsr_sptrsv<R: Runtime, F: Float + CubeElement>(
                         a.values_arg(),
                         rhs.as_array_arg(),
                         x.as_array_arg(),
-                        ArrayArg::from_raw_parts(analysis.level_rows.clone(), analysis.mb.max(1)),
+                        BufferArg::from_raw_parts(analysis.level_rows.clone(), analysis.mb.max(1)),
                         b_u32,
                         start as u32,
                         count as u32,
@@ -2129,10 +2121,10 @@ pub fn bsr_sptrsv<R: Runtime, F: Float + CubeElement>(
 /// Gather `b x b` blocks from source BSR into sorted factor BSR and reset `status[0] = 0`.
 #[cube(launch_unchecked)]
 fn gather_bsr_factor_blocks_kernel<F: Float>(
-    src_vals: &Array<F>,
-    block_map: &Array<i32>,
-    dst_vals: &mut Array<F>,
-    status: &mut Array<i32>,
+    src_vals: &[F],
+    block_map: &[i32],
+    dst_vals: &mut [F],
+    status: &mut [i32],
     dst_nnzb_u32: u32,
     b2_u32: u32,
 ) {
@@ -2156,11 +2148,11 @@ fn gather_bsr_factor_blocks_kernel<F: Float>(
 fn bsr_ic0_factorize_block_row<F: Float>(
     brow: usize,
     b: usize,
-    l_row_ptr: &Array<i32>,
-    entry_meta: &Array<u32>,
-    dot_pairs: &Array<u32>,
-    l_vals: &mut Array<F>,
-    status: &mut Array<i32>,
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    status: &mut [i32],
 ) {
     let b2 = b * b;
     let row_start = l_row_ptr[brow] as usize;
@@ -2293,12 +2285,12 @@ fn bsr_ic0_factorize_block_row<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bsr_ic0_wide_kernel<F: Float>(
-    l_row_ptr: &Array<i32>,
-    entry_meta: &Array<u32>,
-    dot_pairs: &Array<u32>,
-    l_vals: &mut Array<F>,
-    level_rows: &Array<i32>,
-    status: &mut Array<i32>,
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    level_rows: &[i32],
+    status: &mut [i32],
     b_u32: u32,
     level_start_u32: u32,
     level_count_u32: u32,
@@ -2318,13 +2310,13 @@ fn bsr_ic0_wide_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bsr_ic0_fused_kernel<F: Float>(
-    l_row_ptr: &Array<i32>,
-    entry_meta: &Array<u32>,
-    dot_pairs: &Array<u32>,
-    l_vals: &mut Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
-    status: &mut Array<i32>,
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    status: &mut [i32],
     b_u32: u32,
     lvl_start_u32: u32,
     lvl_end_u32: u32,
@@ -2371,25 +2363,25 @@ fn bsr_ic0_fused_kernel<F: Float>(
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Ch. 10.
 /// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
 ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
-pub struct BsrIc0Preconditioner<R: Runtime, F: Float + CubeElement> {
+pub struct BsrIc0Preconditioner<F: Float + CubeElement> {
     mb: usize,
     b: usize,
     src_nnzb: usize,
-    l: BsrMatrix<R, F>,
-    l_t: BsrMatrix<R, F>,
-    l_transpose_plan: CsrTransposePlan<R>,
+    l: BsrMatrix<F>,
+    l_t: BsrMatrix<F>,
+    l_transpose_plan: CsrTransposePlan,
     lower_block_map: Handle,
     entry_meta: Handle,
     entry_meta_len: usize,
     dot_pairs: Handle,
     dot_pairs_len: usize,
-    l_analysis: BsrTriangularAnalysis<R>,
-    u_analysis: BsrTriangularAnalysis<R>,
+    l_analysis: BsrTriangularAnalysis,
+    u_analysis: BsrTriangularAnalysis,
     status: Handle,
     scratch: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
     /// Analyzes the block sparsity pattern of a symmetric positive-definite [`BsrMatrix`] `a`
     /// and computes its initial GPU wavefront `BSR-IC(0)` factorization `A ≈ L Lᵀ`.
     ///
@@ -2417,7 +2409,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
     /// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
     ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
-    pub fn from_bsr(client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_bsr(client: &Client, a: &BsrMatrix<F>) -> Result<Self> {
         if a.num_block_rows() != a.num_block_cols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BsrIc0Preconditioner::from_bsr (matrix must be square)",
@@ -2515,7 +2507,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
 
         // Precompute transpose plan for L^T so refactorize updates L^T in 1 launch.
         let dummy_vals = client.empty(l_nnzb.max(1) * size_of::<f32>());
-        let l_block_csr = CsrMatrix::<R, f32>::from_raw_parts_unchecked(
+        let l_block_csr = CsrMatrix::<f32>::from_raw_parts_unchecked(
             mb,
             mb,
             l_nnzb,
@@ -2593,11 +2585,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions, block size, or
     ///   `nnzb` disagree with the analyzed matrix.
-    pub fn refactorize_unchecked(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &BsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn refactorize_unchecked(&mut self, client: &Client, a: &BsrMatrix<F>) -> Result<()> {
         if a.num_block_rows() != self.mb
             || a.num_block_cols() != self.mb
             || a.block_size() != self.b
@@ -2618,14 +2606,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
         let total = l_nnzb * b2;
         let (cc_g, cd_g) = launch_config_1d(total.max(1));
         unsafe {
-            gather_bsr_factor_blocks_kernel::launch_unchecked::<F, R>(
+            gather_bsr_factor_blocks_kernel::launch_unchecked::<F>(
                 client,
                 cc_g,
                 cd_g,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(self.lower_block_map.clone(), l_nnzb.max(1)),
+                BufferArg::from_raw_parts(self.lower_block_map.clone(), l_nnzb.max(1)),
                 self.l.values_arg(),
-                ArrayArg::from_raw_parts(self.status.clone(), 1),
+                BufferArg::from_raw_parts(self.status.clone(), 1),
                 l_nnzb as u32,
                 b2 as u32,
             );
@@ -2638,23 +2626,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
                     lvl_end,
                     threads,
                 } => unsafe {
-                    bsr_ic0_fused_kernel::launch_unchecked::<F, R>(
+                    bsr_ic0_fused_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(threads),
                         self.l.row_ptr_arg(),
-                        ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
-                        ArrayArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
+                        BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                        BufferArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
                         self.l.values_arg(),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(
                             self.l_analysis.level_rows.clone(),
                             self.mb.max(1),
                         ),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(
                             self.l_analysis.level_offsets_dev.clone(),
                             self.l_analysis.num_levels + 1,
                         ),
-                        ArrayArg::from_raw_parts(self.status.clone(), 1),
+                        BufferArg::from_raw_parts(self.status.clone(), 1),
                         self.b as u32,
                         lvl_start as u32,
                         lvl_end as u32,
@@ -2663,19 +2651,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
                 BsrWaveGroup::Wide { start, count } => {
                     let (cc, cd) = launch_config_1d(count);
                     unsafe {
-                        bsr_ic0_wide_kernel::launch_unchecked::<F, R>(
+                        bsr_ic0_wide_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
                             self.l.row_ptr_arg(),
-                            ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
-                            ArrayArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
+                            BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                            BufferArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
                             self.l.values_arg(),
-                            ArrayArg::from_raw_parts(
+                            BufferArg::from_raw_parts(
                                 self.l_analysis.level_rows.clone(),
                                 self.mb.max(1),
                             ),
-                            ArrayArg::from_raw_parts(self.status.clone(), 1),
+                            BufferArg::from_raw_parts(self.status.clone(), 1),
                             self.b as u32,
                             start as u32,
                             count as u32,
@@ -2689,7 +2677,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
         if total > 0 {
             let (cc_t, cd_t) = launch_config_1d(total);
             unsafe {
-                bsr_transpose_blocks_kernel::launch_unchecked::<F, R>(
+                bsr_transpose_blocks_kernel::launch_unchecked::<F>(
                     client,
                     cc_t,
                     cd_t,
@@ -2721,7 +2709,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
     /// - [`LibreSparseError::DeviceError`] if reading back the 4-byte device status flag fails.
     /// - [`LibreSparseError::NotPositiveDefinite`] if any diagonal block encountered a
     ///   non-positive pivot (reporting its 1-based scalar pivot index).
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &BsrMatrix<F>) -> Result<()> {
         self.refactorize_unchecked(client, a)?;
         if self.mb == 0 {
             return Ok(());
@@ -2740,20 +2728,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
 
     /// Borrows the lower-triangular `BSR-IC(0)` factor `L` (`A ≈ L Lᵀ`).
     #[inline]
-    pub fn factor_l(&self) -> &BsrMatrix<R, F> {
+    pub fn factor_l(&self) -> &BsrMatrix<F> {
         &self.l
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for BsrIc0Preconditioner<R, F>
-{
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for BsrIc0Preconditioner<F> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         let n = self.mb * self.b;
         if r.len() != n || z.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2765,7 +2746,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         if n == 0 {
             return Ok(());
         }
-        let mut y = DeviceVec::<R, F>::from_handle(self.scratch.clone(), n);
+        let mut y = DeviceVec::<F>::from_handle(self.scratch.clone(), n);
         bsr_sptrsv(client, &self.l_analysis, Diag::NonUnit, &self.l, r, &mut y)?;
         bsr_sptrsv(client, &self.u_analysis, Diag::NonUnit, &self.l_t, &y, z)
     }
@@ -2780,12 +2761,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 fn bsr_ilu0_factorize_block_row<F: Float>(
     brow: usize,
     b: usize,
-    lu_row_ptr: &Array<i32>,
-    diag_pos: &Array<i32>,
-    entry_meta: &Array<u32>,
-    elim_pairs: &Array<u32>,
-    lu_vals: &mut Array<F>,
-    status: &mut Array<i32>,
+    lu_row_ptr: &[i32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [F],
+    status: &mut [i32],
 ) {
     let b2 = b * b;
     let row_start = lu_row_ptr[brow] as usize;
@@ -2899,13 +2880,13 @@ fn bsr_ilu0_factorize_block_row<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bsr_ilu0_wide_kernel<F: Float>(
-    lu_row_ptr: &Array<i32>,
-    diag_pos: &Array<i32>,
-    entry_meta: &Array<u32>,
-    elim_pairs: &Array<u32>,
-    lu_vals: &mut Array<F>,
-    level_rows: &Array<i32>,
-    status: &mut Array<i32>,
+    lu_row_ptr: &[i32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [F],
+    level_rows: &[i32],
+    status: &mut [i32],
     b_u32: u32,
     level_start_u32: u32,
     level_count_u32: u32,
@@ -2927,14 +2908,14 @@ fn bsr_ilu0_wide_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bsr_ilu0_fused_kernel<F: Float>(
-    lu_row_ptr: &Array<i32>,
-    diag_pos: &Array<i32>,
-    entry_meta: &Array<u32>,
-    elim_pairs: &Array<u32>,
-    lu_vals: &mut Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
-    status: &mut Array<i32>,
+    lu_row_ptr: &[i32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    status: &mut [i32],
     b_u32: u32,
     lvl_start_u32: u32,
     lvl_end_u32: u32,
@@ -2981,24 +2962,24 @@ fn bsr_ilu0_fused_kernel<F: Float>(
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Ch. 10.
 /// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
 ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
-pub struct BsrIlu0Preconditioner<R: Runtime, F: Float + CubeElement> {
+pub struct BsrIlu0Preconditioner<F: Float + CubeElement> {
     mb: usize,
     b: usize,
     src_nnzb: usize,
-    lu: BsrMatrix<R, F>,
+    lu: BsrMatrix<F>,
     src_block_map: Handle,
     diag_pos: Handle,
     entry_meta: Handle,
     entry_meta_len: usize,
     elim_pairs: Handle,
     elim_pairs_len: usize,
-    l_analysis: BsrTriangularAnalysis<R>,
-    u_analysis: BsrTriangularAnalysis<R>,
+    l_analysis: BsrTriangularAnalysis,
+    u_analysis: BsrTriangularAnalysis,
     status: Handle,
     scratch: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
     /// Analyzes the block sparsity pattern of a general square [`BsrMatrix`] `a` and computes
     /// its initial GPU wavefront `BSR-ILU(0)` factorization `A ≈ L U`.
     ///
@@ -3025,7 +3006,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
     /// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
     ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
-    pub fn from_bsr(client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_bsr(client: &Client, a: &BsrMatrix<F>) -> Result<Self> {
         if a.num_block_rows() != a.num_block_cols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BsrIlu0Preconditioner::from_bsr (matrix must be square)",
@@ -3181,11 +3162,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions, block size, or
     ///   `nnzb` disagree with the analyzed matrix.
-    pub fn refactorize_unchecked(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &BsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn refactorize_unchecked(&mut self, client: &Client, a: &BsrMatrix<F>) -> Result<()> {
         if a.num_block_rows() != self.mb
             || a.num_block_cols() != self.mb
             || a.block_size() != self.b
@@ -3206,14 +3183,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
         let total = nnzb * b2;
         let (cc_g, cd_g) = launch_config_1d(total.max(1));
         unsafe {
-            gather_bsr_factor_blocks_kernel::launch_unchecked::<F, R>(
+            gather_bsr_factor_blocks_kernel::launch_unchecked::<F>(
                 client,
                 cc_g,
                 cd_g,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(self.src_block_map.clone(), nnzb.max(1)),
+                BufferArg::from_raw_parts(self.src_block_map.clone(), nnzb.max(1)),
                 self.lu.values_arg(),
-                ArrayArg::from_raw_parts(self.status.clone(), 1),
+                BufferArg::from_raw_parts(self.status.clone(), 1),
                 nnzb as u32,
                 b2 as u32,
             );
@@ -3226,24 +3203,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
                     lvl_end,
                     threads,
                 } => unsafe {
-                    bsr_ilu0_fused_kernel::launch_unchecked::<F, R>(
+                    bsr_ilu0_fused_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(threads),
                         self.lu.row_ptr_arg(),
-                        ArrayArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
-                        ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
-                        ArrayArg::from_raw_parts(self.elim_pairs.clone(), self.elim_pairs_len),
+                        BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                        BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                        BufferArg::from_raw_parts(self.elim_pairs.clone(), self.elim_pairs_len),
                         self.lu.values_arg(),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(
                             self.l_analysis.level_rows.clone(),
                             self.mb.max(1),
                         ),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(
                             self.l_analysis.level_offsets_dev.clone(),
                             self.l_analysis.num_levels + 1,
                         ),
-                        ArrayArg::from_raw_parts(self.status.clone(), 1),
+                        BufferArg::from_raw_parts(self.status.clone(), 1),
                         self.b as u32,
                         lvl_start as u32,
                         lvl_end as u32,
@@ -3252,20 +3229,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
                 BsrWaveGroup::Wide { start, count } => {
                     let (cc, cd) = launch_config_1d(count);
                     unsafe {
-                        bsr_ilu0_wide_kernel::launch_unchecked::<F, R>(
+                        bsr_ilu0_wide_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
                             self.lu.row_ptr_arg(),
-                            ArrayArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
-                            ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
-                            ArrayArg::from_raw_parts(self.elim_pairs.clone(), self.elim_pairs_len),
+                            BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                            BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                            BufferArg::from_raw_parts(self.elim_pairs.clone(), self.elim_pairs_len),
                             self.lu.values_arg(),
-                            ArrayArg::from_raw_parts(
+                            BufferArg::from_raw_parts(
                                 self.l_analysis.level_rows.clone(),
                                 self.mb.max(1),
                             ),
-                            ArrayArg::from_raw_parts(self.status.clone(), 1),
+                            BufferArg::from_raw_parts(self.status.clone(), 1),
                             self.b as u32,
                             start as u32,
                             count as u32,
@@ -3293,7 +3270,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
     /// - [`LibreSparseError::DeviceError`] if reading back the 4-byte device status flag fails.
     /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot was encountered during
     ///   diagonal-block factorization.
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &BsrMatrix<F>) -> Result<()> {
         self.refactorize_unchecked(client, a)?;
         if self.mb == 0 {
             return Ok(());
@@ -3316,20 +3293,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
 
     /// Borrows the combined packed `L + U` [`BsrMatrix`] factor (`A ≈ L U`).
     #[inline]
-    pub fn factor_lu(&self) -> &BsrMatrix<R, F> {
+    pub fn factor_lu(&self) -> &BsrMatrix<F> {
         &self.lu
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for BsrIlu0Preconditioner<R, F>
-{
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for BsrIlu0Preconditioner<F> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         let n = self.mb * self.b;
         if r.len() != n || z.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3341,7 +3311,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         if n == 0 {
             return Ok(());
         }
-        let mut y = DeviceVec::<R, F>::from_handle(self.scratch.clone(), n);
+        let mut y = DeviceVec::<F>::from_handle(self.scratch.clone(), n);
         bsr_sptrsv(client, &self.l_analysis, Diag::Unit, &self.lu, r, &mut y)?;
         bsr_sptrsv(client, &self.u_analysis, Diag::NonUnit, &self.lu, &y, z)
     }
@@ -3353,12 +3323,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 
 /// Pack `(brow, bcol)` coordinates per output block into `coords[2*blk..2*blk+2]`.
 #[cube(launch_unchecked)]
-fn pack_block_coords_kernel(
-    c_row_ptr: &Array<i32>,
-    c_col_ind: &Array<i32>,
-    coords: &mut Array<i32>,
-    mb_u32: u32,
-) {
+fn pack_block_coords_kernel(c_row_ptr: &[i32], c_col_ind: &[i32], coords: &mut [i32], mb_u32: u32) {
     let mut brow = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let mb = mb_u32 as usize;
@@ -3379,9 +3344,9 @@ fn pack_block_coords_kernel(
 /// Check if every block row of `B` has strictly ascending `col_ind`.
 #[cube(launch_unchecked)]
 fn check_bsr_sorted_kernel(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    unsorted_flag: &mut Array<u32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    unsorted_flag: &mut [u32],
     mb_u32: u32,
 ) {
     let mut brow = ABSOLUTE_POS;
@@ -3409,14 +3374,14 @@ fn check_bsr_sorted_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bsr_spgemm_numeric_kernel<F: Float + CubeElement>(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    a_vals: &Array<F>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    b_vals: &Array<F>,
-    c_coords: &Array<i32>,
-    c_vals: &mut Array<F>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    a_vals: &[F],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    b_vals: &[F],
+    c_coords: &[i32],
+    c_vals: &mut [F],
     nnzb_c_u32: u32,
     b_dyn: u32,
     #[comptime] b_const: u32,
@@ -3519,7 +3484,7 @@ fn bsr_spgemm_numeric_kernel<F: Float + CubeElement>(
 ///   Permuted Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 /// - S. Dalton, L. Olson, and N. Bell (2015), *Optimizing Sparse Matrix-Matrix Multiplication
 ///   for the GPU*, ACM Trans. Math. Softw. 41(4), Article 25.
-pub struct BsrSpgemmPlan<R: Runtime> {
+pub struct BsrSpgemmPlan {
     mb: usize,
     kb: usize,
     nb: usize,
@@ -3529,10 +3494,10 @@ pub struct BsrSpgemmPlan<R: Runtime> {
     c_row_ptr: Handle,
     c_col_ind: Handle,
     c_coords: Handle,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> BsrSpgemmPlan<R> {
+impl BsrSpgemmPlan {
     /// Analyzes the block sparsity patterns of `a` (`m_b × k_b`, block size `b`) and `b`
     /// (`k_b × n_b`, block size `b`) on the GPU to construct the exact sorted output block
     /// pattern of `C = A B`.
@@ -3562,9 +3527,9 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
     /// - S. Dalton, L. Olson, and N. Bell (2015), *Optimizing Sparse Matrix-Matrix
     ///   Multiplication for the GPU*, ACM Trans. Math. Softw. 41(4), Article 25.
     pub fn analyze<F: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &BsrMatrix<R, F>,
-        b: &BsrMatrix<R, F>,
+        client: &Client,
+        a: &BsrMatrix<F>,
+        b: &BsrMatrix<F>,
     ) -> Result<Self> {
         if a.block_size() != b.block_size() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3591,13 +3556,13 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
         if kb > 0 && b.nnzb() > 0 {
             let (cc_s, cd_s) = launch_config_1d(kb);
             unsafe {
-                check_bsr_sorted_kernel::launch_unchecked::<R>(
+                check_bsr_sorted_kernel::launch_unchecked(
                     client,
                     cc_s,
                     cd_s,
                     b.row_ptr_arg(),
                     b.col_ind_arg(),
-                    ArrayArg::from_raw_parts(unsorted_flag.clone(), 1),
+                    BufferArg::from_raw_parts(unsorted_flag.clone(), 1),
                     kb as u32,
                 );
             }
@@ -3611,7 +3576,7 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
         // wide/large rows get fully populated & strictly sorted c_col_ind.
         let dummy_a = client.create_from_slice(f32::as_bytes(&vec![1.0f32; a.nnzb().max(1)]));
         let dummy_b = client.create_from_slice(f32::as_bytes(&vec![1.0f32; b.nnzb().max(1)]));
-        let a_blk = CsrMatrix::<R, f32>::from_raw_parts_unchecked(
+        let a_blk = CsrMatrix::<f32>::from_raw_parts_unchecked(
             mb,
             kb,
             a.nnzb(),
@@ -3619,7 +3584,7 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
             a.col_ind_handle().clone(),
             dummy_a,
         );
-        let b_blk = CsrMatrix::<R, f32>::from_raw_parts_unchecked(
+        let b_blk = CsrMatrix::<f32>::from_raw_parts_unchecked(
             kb,
             nb,
             b.nnzb(),
@@ -3636,13 +3601,13 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
         if mb > 0 && nnzb_c > 0 {
             let (cc_p, cd_p) = launch_config_1d(mb);
             unsafe {
-                pack_block_coords_kernel::launch_unchecked::<R>(
+                pack_block_coords_kernel::launch_unchecked(
                     client,
                     cc_p,
                     cd_p,
-                    ArrayArg::from_raw_parts(c_row_ptr.clone(), mb + 1),
-                    ArrayArg::from_raw_parts(c_col_ind.clone(), nnzb_c),
-                    ArrayArg::from_raw_parts(c_coords.clone(), 2 * nnzb_c),
+                    BufferArg::from_raw_parts(c_row_ptr.clone(), mb + 1),
+                    BufferArg::from_raw_parts(c_col_ind.clone(), nnzb_c),
+                    BufferArg::from_raw_parts(c_coords.clone(), 2 * nnzb_c),
                     mb as u32,
                 );
             }
@@ -3702,10 +3667,10 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
     ///   dimensions or block size.
     pub fn compute<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
-        a: &BsrMatrix<R, F>,
-        b: &BsrMatrix<R, F>,
-    ) -> Result<BsrMatrix<R, F>> {
+        client: &Client,
+        a: &BsrMatrix<F>,
+        b: &BsrMatrix<F>,
+    ) -> Result<BsrMatrix<F>> {
         let c_vals =
             client.empty((self.nnzb_c * self.block_size * self.block_size).max(1) * size_of::<F>());
         let mut c = BsrMatrix::from_raw_parts_unchecked(
@@ -3743,10 +3708,10 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
     ///   block dimensions, block size, or output `nnzb`.
     pub fn update_values<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
-        a: &BsrMatrix<R, F>,
-        b: &BsrMatrix<R, F>,
-        c: &mut BsrMatrix<R, F>,
+        client: &Client,
+        a: &BsrMatrix<F>,
+        b: &BsrMatrix<F>,
+        c: &mut BsrMatrix<F>,
     ) -> Result<()> {
         if a.num_block_rows() != self.mb
             || a.num_block_cols() != self.kb
@@ -3775,7 +3740,7 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
         let total = self.nnzb_c * bs * bs;
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            bsr_spgemm_numeric_kernel::launch_unchecked::<F, R>(
+            bsr_spgemm_numeric_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -3785,7 +3750,7 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
                 b.row_ptr_arg(),
                 b.col_ind_arg(),
                 b.values_arg(),
-                ArrayArg::from_raw_parts(self.c_coords.clone(), 2 * self.nnzb_c),
+                BufferArg::from_raw_parts(self.c_coords.clone(), 2 * self.nnzb_c),
                 c.values_arg(),
                 self.nnzb_c as u32,
                 bs as u32,
@@ -3836,11 +3801,11 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
 /// - S. Dalton, L. Olson, and N. Bell, *"Optimizing Sparse Matrix-Matrix
 ///   Multiplication for the GPU"*, ACM Transactions on Mathematical Software,
 ///   41(4), Article 25, 2015.
-pub fn bsr_spgemm<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &BsrMatrix<R, F>,
-    b: &BsrMatrix<R, F>,
-) -> Result<BsrMatrix<R, F>> {
+pub fn bsr_spgemm<F: Float + CubeElement>(
+    client: &Client,
+    a: &BsrMatrix<F>,
+    b: &BsrMatrix<F>,
+) -> Result<BsrMatrix<F>> {
     let plan = BsrSpgemmPlan::analyze(client, a, b)?;
     plan.compute(client, a, b)
 }
@@ -3879,10 +3844,7 @@ pub fn bsr_spgemm<R: Runtime, F: Float + CubeElement>(
 ///   4(3):250–269, 1978.
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM,
 ///   2003.
-pub fn bsr_gram<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &BsrMatrix<R, F>,
-) -> Result<BsrMatrix<R, F>> {
+pub fn bsr_gram<F: Float + CubeElement>(client: &Client, a: &BsrMatrix<F>) -> Result<BsrMatrix<F>> {
     let at = bsr_transpose(client, a)?;
     bsr_spgemm(client, &at, a)
 }

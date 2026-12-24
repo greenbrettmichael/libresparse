@@ -129,8 +129,8 @@ fn chol_apply_rot<F: Float>(
 /// Coalesced copy of `kb` contiguous columns `x[:, col0..col0+kb]` into dense scratch `w` (`n x kb`).
 #[cube(launch_unchecked)]
 fn copy_cols_chunk_kernel<F: Float>(
-    x: &Array<F>,
-    w: &mut Array<F>,
+    x: &[F],
+    w: &mut [F],
     n_u32: u32,
     ldx_u32: u32,
     col0_u32: u32,
@@ -161,10 +161,10 @@ fn copy_cols_chunk_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn cholupdate_diag_rk_kernel<F: Float>(
-    factor: &mut Array<F>,
-    w: &Array<F>,
-    rot_buf: &mut Array<F>,
-    status: &mut Array<u32>,
+    factor: &mut [F],
+    w: &[F],
+    rot_buf: &mut [F],
+    status: &mut [u32],
     lda_u32: u32,
     ldw_u32: u32,
     j0_u32: u32,
@@ -179,7 +179,7 @@ fn cholupdate_diag_rk_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_rot = SharedMemory::<F>::new(comptime!(2 * ROT_BLOCK_SIZE * kb));
+    let mut s_rot = Shared::<[F]>::new_slice(comptime!(2 * ROT_BLOCK_SIZE * kb));
     let mut failed = status[0] != 0u32;
 
     let g_idx = j0 + tid;
@@ -338,10 +338,10 @@ fn cholupdate_diag_rk_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn cholupdate_trail_rk_kernel<F: Float>(
-    factor: &mut Array<F>,
-    w: &mut Array<F>,
-    rot_buf: &Array<F>,
-    status: &Array<u32>,
+    factor: &mut [F],
+    w: &mut [F],
+    rot_buf: &[F],
+    status: &[u32],
     n_u32: u32,
     lda_u32: u32,
     ldw_u32: u32,
@@ -360,8 +360,8 @@ fn cholupdate_trail_rk_kernel<F: Float>(
     let jb = jb_u32 as usize;
     let start = j0 + jb;
 
-    let mut s_rot = SharedMemory::<F>::new(comptime!(2 * ROT_BLOCK_SIZE * kb));
-    let mut s_fail = SharedMemory::<u32>::new(2usize);
+    let mut s_rot = Shared::<[F]>::new_slice(comptime!(2 * ROT_BLOCK_SIZE * kb));
+    let mut s_fail = Shared::<[u32]>::new_slice(2usize);
     if tid == 0 {
         s_fail[0] = status[0];
     }
@@ -508,15 +508,15 @@ fn cholupdate_trail_rk_kernel<F: Float>(
 /// Internal driver running one fused rank-`kb` (`1 <= kb <= 8`) Cholesky update/downdate chunk
 /// using pre-allocated scratch buffers.
 #[allow(clippy::too_many_arguments)]
-fn cholupdate_chunk_with_scratch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn cholupdate_chunk_with_scratch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    factor: &mut DenseMatrix<R, F>,
-    w: &mut DeviceVec<R, F>,
+    factor: &mut DenseMatrix<F>,
+    w: &mut DeviceVec<F>,
     ldw: usize,
     kb: usize,
-    rot_buf: &DeviceVec<R, F>,
-    status: &DeviceVec<R, u32>,
+    rot_buf: &DeviceVec<F>,
+    status: &DeviceVec<u32>,
     sign: UpdateSign,
 ) {
     let n = factor.nrows();
@@ -529,7 +529,7 @@ fn cholupdate_chunk_with_scratch<R: Runtime, F: Float + CubeElement + num_traits
         let jb = ROT_BLOCK_SIZE.min(n - j0);
         let rem = n - (j0 + jb);
         unsafe {
-            cholupdate_diag_rk_kernel::launch_unchecked::<F, R>(
+            cholupdate_diag_rk_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(ROT_BLOCK_SIZE as u32),
@@ -551,7 +551,7 @@ fn cholupdate_chunk_with_scratch<R: Runtime, F: Float + CubeElement + num_traits
             let block_dim = if rem <= 4096 { 64usize } else { 256usize };
             let grid_x = rem.div_ceil(block_dim) as u32;
             unsafe {
-                cholupdate_trail_rk_kernel::launch_unchecked::<F, R>(
+                cholupdate_trail_rk_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(grid_x, 1, 1),
                     CubeDim::new_1d(block_dim as u32),
@@ -620,11 +620,11 @@ fn cholupdate_chunk_with_scratch<R: Runtime, F: Float + CubeElement + num_traits
 ///   University of California at Berkeley.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.4.
 ///   Johns Hopkins University Press.
-pub fn cholupdate<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn cholupdate<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    factor: &mut DenseMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    factor: &mut DenseMatrix<F>,
+    x: &DeviceVec<F>,
     sign: UpdateSign,
 ) -> Result<()> {
     let n = factor.nrows();
@@ -647,8 +647,8 @@ pub fn cholupdate<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     let mut w = x.clone_device(client);
-    let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * ROT_BLOCK_SIZE);
-    let status = DeviceVec::<R, u32>::zeros(client, 1);
+    let rot_buf = DeviceVec::<F>::uninit(client, 2 * ROT_BLOCK_SIZE);
+    let status = DeviceVec::<u32>::zeros(client, 1);
 
     cholupdate_chunk_with_scratch(client, uplo, factor, &mut w, n, 1, &rot_buf, &status, sign);
 
@@ -708,11 +708,11 @@ pub fn cholupdate<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   University of California at Berkeley.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.4.
 ///   Johns Hopkins University Press.
-pub fn cholupdate_rank_k<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn cholupdate_rank_k<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    factor: &mut DenseMatrix<R, F>,
-    x: &DenseMatrix<R, F>,
+    factor: &mut DenseMatrix<F>,
+    x: &DenseMatrix<F>,
     sign: UpdateSign,
 ) -> Result<()> {
     let n = factor.nrows();
@@ -736,16 +736,16 @@ pub fn cholupdate_rank_k<R: Runtime, F: Float + CubeElement + num_traits::Float>
     }
 
     let max_kb = k.min(CHOL_FUSED_KB);
-    let mut w = DeviceVec::<R, F>::uninit(client, n * max_kb);
-    let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * ROT_BLOCK_SIZE * max_kb);
-    let status = DeviceVec::<R, u32>::zeros(client, 1);
+    let mut w = DeviceVec::<F>::uninit(client, n * max_kb);
+    let rot_buf = DeviceVec::<F>::uninit(client, 2 * ROT_BLOCK_SIZE * max_kb);
+    let status = DeviceVec::<u32>::zeros(client, 1);
 
     let mut col0 = 0usize;
     while col0 < k {
         let kb = (k - col0).min(CHOL_FUSED_KB);
         let (cc, cd) = launch_config_1d(n * kb);
         unsafe {
-            copy_cols_chunk_kernel::launch_unchecked::<F, R>(
+            copy_cols_chunk_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -800,8 +800,8 @@ fn gpu_givens<F: Float>(a: F, b: F) -> (F, F, F) {
 /// where `row = end_idx - k`.
 #[cube(launch_unchecked)]
 fn precompute_bottom_up_givens_kernel<F: Float>(
-    vec: &mut Array<F>,
-    rot_buf: &mut Array<F>,
+    vec: &mut [F],
+    rot_buf: &mut [F],
     start_idx_u32: u32,
     end_idx_u32: u32,
 ) {
@@ -834,8 +834,8 @@ fn precompute_bottom_up_givens_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn apply_bottom_up_givens_left_r_kernel<F: Float>(
-    r_mat: &mut Array<F>,
-    rot_buf: &Array<F>,
+    r_mat: &mut [F],
+    rot_buf: &[F],
     ldr_u32: u32,
     col_start_u32: u32,
     ncols_u32: u32,
@@ -878,8 +878,8 @@ fn apply_bottom_up_givens_left_r_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn apply_bottom_up_givens_right_q_kernel<F: Float>(
-    q_mat: &mut Array<F>,
-    rot_buf: &Array<F>,
+    q_mat: &mut [F],
+    rot_buf: &[F],
     nrows_u32: u32,
     ldq_u32: u32,
     start_idx_u32: u32,
@@ -915,9 +915,9 @@ fn apply_bottom_up_givens_right_q_kernel<F: Float>(
 /// Add `alpha_vec[0] * v[col]` to row `0` of `R` (`0..ncols`).
 #[cube(launch_unchecked)]
 fn add_row0_rank1_kernel<F: Float>(
-    r_mat: &mut Array<F>,
-    alpha_vec: &Array<F>,
-    v: &Array<F>,
+    r_mat: &mut [F],
+    alpha_vec: &[F],
+    v: &[F],
     ldr_u32: u32,
     ncols_u32: u32,
 ) {
@@ -937,8 +937,8 @@ fn add_row0_rank1_kernel<F: Float>(
 /// Updates `R[j0..j0+jb+1, j0..j0+jb]` and writes the `jb` rotations `(c, s)` into `rot_buf`.
 #[cube(launch_unchecked)]
 fn top_down_hess_diag_kernel<F: Float>(
-    r_mat: &mut Array<F>,
-    rot_buf: &mut Array<F>,
+    r_mat: &mut [F],
+    rot_buf: &mut [F],
     ldr_u32: u32,
     j0_u32: u32,
     jb_u32: u32,
@@ -948,7 +948,7 @@ fn top_down_hess_diag_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_rot = SharedMemory::<F>::new(4usize);
+    let mut s_rot = Shared::<[F]>::new_slice(4usize);
     let mut k = 0usize;
     while k < jb {
         if tid == 0 {
@@ -985,8 +985,8 @@ fn top_down_hess_diag_kernel<F: Float>(
 /// (left application on consecutive row pairs `(j0+k, j0+k+1)`).
 #[cube(launch_unchecked)]
 fn top_down_hess_trail_r_kernel<F: Float>(
-    r_mat: &mut Array<F>,
-    rot_buf: &Array<F>,
+    r_mat: &mut [F],
+    rot_buf: &[F],
     ldr_u32: u32,
     ncols_u32: u32,
     j0_u32: u32,
@@ -998,7 +998,7 @@ fn top_down_hess_trail_r_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_rot = SharedMemory::<F>::new(2 * ROT_BLOCK_SIZE);
+    let mut s_rot = Shared::<[F]>::new_slice(2 * ROT_BLOCK_SIZE);
     if tid < 2 * jb {
         s_rot[tid] = rot_buf[tid];
     }
@@ -1027,8 +1027,8 @@ fn top_down_hess_trail_r_kernel<F: Float>(
 /// on consecutive column pairs `(j0+k, j0+k+1)`, coalesced across rows `0..nrows`.
 #[cube(launch_unchecked)]
 fn top_down_hess_right_q_kernel<F: Float>(
-    q_mat: &mut Array<F>,
-    rot_buf: &Array<F>,
+    q_mat: &mut [F],
+    rot_buf: &[F],
     nrows_u32: u32,
     ldq_u32: u32,
     j0_u32: u32,
@@ -1040,7 +1040,7 @@ fn top_down_hess_right_q_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_rot = SharedMemory::<F>::new(2 * ROT_BLOCK_SIZE);
+    let mut s_rot = Shared::<[F]>::new_slice(2 * ROT_BLOCK_SIZE);
     if tid < 2 * jb {
         s_rot[tid] = rot_buf[tid];
     }
@@ -1065,17 +1065,17 @@ fn top_down_hess_right_q_kernel<F: Float>(
 }
 
 /// Blocked top-down Hessenberg-to-triangular restore on columns `j_start..j_end` of `R` and `Q`.
-fn restore_hessenberg_top_down<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    q: &mut DenseMatrix<R, F>,
-    r: &mut DenseMatrix<R, F>,
+fn restore_hessenberg_top_down<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    q: &mut DenseMatrix<F>,
+    r: &mut DenseMatrix<F>,
     j_start: usize,
     j_end: usize,
 ) {
     if j_start >= j_end {
         return;
     }
-    let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * ROT_BLOCK_SIZE);
+    let rot_buf = DeviceVec::<F>::uninit(client, 2 * ROT_BLOCK_SIZE);
     let m = q.nrows();
     let n = r.ncols();
     let ldq = q.ld();
@@ -1086,7 +1086,7 @@ fn restore_hessenberg_top_down<R: Runtime, F: Float + CubeElement + num_traits::
     while j0 < j_end {
         let jb = ROT_BLOCK_SIZE.min(j_end - j0);
         unsafe {
-            top_down_hess_diag_kernel::launch_unchecked::<F, R>(
+            top_down_hess_diag_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(ROT_BLOCK_SIZE as u32),
@@ -1100,7 +1100,7 @@ fn restore_hessenberg_top_down<R: Runtime, F: Float + CubeElement + num_traits::
         if j0 + jb < n {
             let (r_cc, r_cd) = launch_config_1d(n - (j0 + jb));
             unsafe {
-                top_down_hess_trail_r_kernel::launch_unchecked::<F, R>(
+                top_down_hess_trail_r_kernel::launch_unchecked::<F>(
                     client,
                     r_cc,
                     r_cd,
@@ -1115,7 +1115,7 @@ fn restore_hessenberg_top_down<R: Runtime, F: Float + CubeElement + num_traits::
         }
         if m > 0 {
             unsafe {
-                top_down_hess_right_q_kernel::launch_unchecked::<F, R>(
+                top_down_hess_right_q_kernel::launch_unchecked::<F>(
                     client,
                     q_cc.clone(),
                     q_cd,
@@ -1135,8 +1135,8 @@ fn restore_hessenberg_top_down<R: Runtime, F: Float + CubeElement + num_traits::
 /// Copy submatrix `src[0..rows, 0..cols]` into `dst[0..rows, 0..cols]`.
 #[cube(launch_unchecked)]
 fn copy_rect_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     rows_u32: u32,
     cols_u32: u32,
     ld_src_u32: u32,
@@ -1161,9 +1161,9 @@ fn copy_rect_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn insert_col_kernel<F: Float>(
-    src: &Array<F>,
-    col_vec: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    col_vec: &[F],
+    dst: &mut [F],
     rows_u32: u32,
     ncols_src_u32: u32,
     ld_src_u32: u32,
@@ -1196,8 +1196,8 @@ fn insert_col_kernel<F: Float>(
 /// Delete column `col_idx` from `src` (`rows x ncols_src`) into `dst` (`rows x (ncols_src-1)`).
 #[cube(launch_unchecked)]
 fn delete_col_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     rows_u32: u32,
     ncols_dst_u32: u32,
     ld_src_u32: u32,
@@ -1224,8 +1224,8 @@ fn delete_col_kernel<F: Float>(
 /// Build extended `Q_ext` (`(m+1) x (p+1)`) = `[[Q, 0], [0, 1]]` for `qr_append_row`.
 #[cube(launch_unchecked)]
 fn build_q_append_row_kernel<F: Float>(
-    q_src: &Array<F>,
-    q_dst: &mut Array<F>,
+    q_src: &[F],
+    q_dst: &mut [F],
     m_u32: u32,
     p_u32: u32,
     ld_src_u32: u32,
@@ -1258,9 +1258,9 @@ fn build_q_append_row_kernel<F: Float>(
 /// Build extended `R_ext` (`(p+1) x n`) = `[R; row^T]` for `qr_append_row`.
 #[cube(launch_unchecked)]
 fn build_r_append_row_kernel<F: Float>(
-    r_src: &Array<F>,
-    row_vec: &Array<F>,
-    r_dst: &mut Array<F>,
+    r_src: &[F],
+    row_vec: &[F],
+    r_dst: &mut [F],
     p_u32: u32,
     n_u32: u32,
     ld_src_u32: u32,
@@ -1290,8 +1290,8 @@ fn build_r_append_row_kernel<F: Float>(
 /// `R_ext[j0+k, j0+k]`, updating `R_ext` inside columns `j0..j0+jb` and writing `(c, s)` to `rot_buf`.
 #[cube(launch_unchecked)]
 fn append_row_diag_kernel<F: Float>(
-    r_ext: &mut Array<F>,
-    rot_buf: &mut Array<F>,
+    r_ext: &mut [F],
+    rot_buf: &mut [F],
     ldr_u32: u32,
     bot_row_u32: u32,
     j0_u32: u32,
@@ -1303,7 +1303,7 @@ fn append_row_diag_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_rot = SharedMemory::<F>::new(4usize);
+    let mut s_rot = Shared::<[F]>::new_slice(4usize);
     let mut k = 0usize;
     while k < jb {
         if tid == 0 {
@@ -1340,8 +1340,8 @@ fn append_row_diag_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn append_row_trail_r_kernel<F: Float>(
-    r_ext: &mut Array<F>,
-    rot_buf: &Array<F>,
+    r_ext: &mut [F],
+    rot_buf: &[F],
     ldr_u32: u32,
     n_u32: u32,
     bot_row_u32: u32,
@@ -1355,7 +1355,7 @@ fn append_row_trail_r_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_rot = SharedMemory::<F>::new(2 * ROT_BLOCK_SIZE);
+    let mut s_rot = Shared::<[F]>::new_slice(2 * ROT_BLOCK_SIZE);
     if tid < 2 * jb {
         s_rot[tid] = rot_buf[tid];
     }
@@ -1384,8 +1384,8 @@ fn append_row_trail_r_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn append_row_right_q_kernel<F: Float>(
-    q_ext: &mut Array<F>,
-    rot_buf: &Array<F>,
+    q_ext: &mut [F],
+    rot_buf: &[F],
     nrows_u32: u32,
     ldq_u32: u32,
     bot_col_u32: u32,
@@ -1399,7 +1399,7 @@ fn append_row_right_q_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_rot = SharedMemory::<F>::new(2 * ROT_BLOCK_SIZE);
+    let mut s_rot = Shared::<[F]>::new_slice(2 * ROT_BLOCK_SIZE);
     if tid < 2 * jb {
         s_rot[tid] = rot_buf[tid];
     }
@@ -1426,8 +1426,8 @@ fn append_row_right_q_kernel<F: Float>(
 /// Extract row `row_idx` of `Q` (`m x m`) into vector `out[0..m]`.
 #[cube(launch_unchecked)]
 fn extract_row_kernel<F: Float>(
-    q: &Array<F>,
-    out: &mut Array<F>,
+    q: &[F],
+    out: &mut [F],
     m_u32: u32,
     ldq_u32: u32,
     row_idx_u32: u32,
@@ -1446,8 +1446,8 @@ fn extract_row_kernel<F: Float>(
 /// Drop row `row_idx` and column `0` from `Q` (`m x m`) into `Q_out` (`(m-1) x (m-1)`).
 #[cube(launch_unchecked)]
 fn drop_row_and_col0_kernel<F: Float>(
-    q_src: &Array<F>,
-    q_dst: &mut Array<F>,
+    q_src: &[F],
+    q_dst: &mut [F],
     m_dst_u32: u32,
     ld_src_u32: u32,
     ld_dst_u32: u32,
@@ -1473,8 +1473,8 @@ fn drop_row_and_col0_kernel<F: Float>(
 /// Drop row `0` from `R` (`m x n`) into `R_out` (`(m-1) x n`).
 #[cube(launch_unchecked)]
 fn drop_row0_kernel<F: Float>(
-    r_src: &Array<F>,
-    r_dst: &mut Array<F>,
+    r_src: &[F],
+    r_dst: &mut [F],
     m_dst_u32: u32,
     n_u32: u32,
     ld_src_u32: u32,
@@ -1499,15 +1499,16 @@ fn drop_row0_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn build_thin_qr_ext_kernel<F: Float + CubeElement>(
-    q_src: &Array<F>,
-    u_perp: &Array<F>,
-    q_dst: &mut Array<F>,
+    q_src: &[F],
+    u_perp: &[F],
+    q_dst: &mut [F],
     m_u32: u32,
     p_u32: u32,
     ld_src_u32: u32,
     ld_dst_u32: u32,
-    inv_norm: F,
+    inv_norm: InputScalar,
 ) {
+    let inv_norm = inv_norm.get::<F>();
     let m = m_u32 as usize;
     let p = p_u32 as usize;
     let p1 = p + 1;
@@ -1531,8 +1532,8 @@ fn build_thin_qr_ext_kernel<F: Float + CubeElement>(
 /// Copy `R` (`p x n`) into top `p` rows of `R_ext` (`(p+1) x n`) and zero row `p`.
 #[cube(launch_unchecked)]
 fn build_r_pad_zero_row_kernel<F: Float>(
-    r_src: &Array<F>,
-    r_dst: &mut Array<F>,
+    r_src: &[F],
+    r_dst: &mut [F],
     p_u32: u32,
     n_u32: u32,
     ld_src_u32: u32,
@@ -1561,11 +1562,12 @@ fn build_r_pad_zero_row_kernel<F: Float>(
 /// Build `w_ext` (`p + 1`) = `[w[0..p], tail_val]`.
 #[cube(launch_unchecked)]
 fn build_w_ext_kernel<F: Float + CubeElement>(
-    w_src: &Array<F>,
-    w_dst: &mut Array<F>,
+    w_src: &[F],
+    w_dst: &mut [F],
     p_u32: u32,
-    tail_val: F,
+    tail_val: InputScalar,
 ) {
+    let tail_val = tail_val.get::<F>();
     let p = p_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -1624,12 +1626,12 @@ fn build_w_ext_kernel<F: Float + CubeElement>(
 ///   Computation*, 30(136), 772–795.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.1.
 ///   Johns Hopkins University Press.
-pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    q: &mut DenseMatrix<R, F>,
-    r: &mut DenseMatrix<R, F>,
-    u: &DeviceVec<R, F>,
-    v: &DeviceVec<R, F>,
+pub fn qrupdate_rank1<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    q: &mut DenseMatrix<F>,
+    r: &mut DenseMatrix<F>,
+    u: &DeviceVec<F>,
+    v: &DeviceVec<F>,
 ) -> Result<()> {
     let m = q.nrows();
     let p = q.ncols();
@@ -1666,7 +1668,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // 1. Compute w = Q^T * u (length p).
-    let mut w = DeviceVec::<R, F>::zeros(client, p);
+    let mut w = DeviceVec::<F>::zeros(client, p);
     gemv(
         client,
         Transpose::Trans,
@@ -1680,9 +1682,9 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if p == m {
         // Full QR path: u lies entirely in span(Q).
         if m > 1 {
-            let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * (m - 1));
+            let rot_buf = DeviceVec::<F>::uninit(client, 2 * (m - 1));
             unsafe {
-                precompute_bottom_up_givens_kernel::launch_unchecked::<F, R>(
+                precompute_bottom_up_givens_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(1),
@@ -1694,7 +1696,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             let (r_cc, r_cd) = launch_config_1d(n);
             unsafe {
-                apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F, R>(
+                apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F>(
                     client,
                     r_cc,
                     r_cd,
@@ -1709,7 +1711,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             let (q_cc, q_cd) = launch_config_1d(m);
             unsafe {
-                apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F, R>(
+                apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F>(
                     client,
                     q_cc,
                     q_cd,
@@ -1724,7 +1726,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         let (r0_cc, r0_cd) = launch_config_1d(n);
         unsafe {
-            add_row0_rank1_kernel::launch_unchecked::<F, R>(
+            add_row0_rank1_kernel::launch_unchecked::<F>(
                 client,
                 r0_cc,
                 r0_cd,
@@ -1752,7 +1754,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(1.0),
         &mut u_perp,
     )?;
-    let mut dw = DeviceVec::<R, F>::zeros(client, p);
+    let mut dw = DeviceVec::<F>::zeros(client, p);
     gemv(
         client,
         Transpose::Trans,
@@ -1778,9 +1780,9 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if norm_perp_f64 == 0.0 {
         // u already lies in span(Q): update directly inside `p x n` without extending!
         if p > 1 {
-            let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * (p - 1));
+            let rot_buf = DeviceVec::<F>::uninit(client, 2 * (p - 1));
             unsafe {
-                precompute_bottom_up_givens_kernel::launch_unchecked::<F, R>(
+                precompute_bottom_up_givens_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(1),
@@ -1792,7 +1794,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             let (r_cc, r_cd) = launch_config_1d(n);
             unsafe {
-                apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F, R>(
+                apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F>(
                     client,
                     r_cc,
                     r_cd,
@@ -1807,7 +1809,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             let (q_cc, q_cd) = launch_config_1d(m);
             unsafe {
-                apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F, R>(
+                apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F>(
                     client,
                     q_cc,
                     q_cd,
@@ -1822,7 +1824,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         let (r0_cc, r0_cd) = launch_config_1d(n);
         unsafe {
-            add_row0_rank1_kernel::launch_unchecked::<F, R>(
+            add_row0_rank1_kernel::launch_unchecked::<F>(
                 client,
                 r0_cc,
                 r0_cd,
@@ -1839,15 +1841,15 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Build `(p + 1)`-column extended Q_ext and `(p + 1)`-row extended R_ext, apply Givens, then drop row/col `p`.
     let p1 = p + 1;
-    let mut q_ext = DenseMatrix::<R, F>::uninit(client, m, p1);
-    let mut r_ext = DenseMatrix::<R, F>::uninit(client, p1, n);
-    let w_ext = DeviceVec::<R, F>::uninit(client, p1);
+    let mut q_ext = DenseMatrix::<F>::uninit(client, m, p1);
+    let mut r_ext = DenseMatrix::<F>::uninit(client, p1, n);
+    let w_ext = DeviceVec::<F>::uninit(client, p1);
     let inv_norm =
         F::from(1.0 / norm_perp_f64).unwrap_or_else(|| F::new((1.0 / norm_perp_f64) as f32));
 
     let (qe_cc, qe_cd) = launch_config_1d(m * p1);
     unsafe {
-        build_thin_qr_ext_kernel::launch_unchecked::<F, R>(
+        build_thin_qr_ext_kernel::launch_unchecked::<F>(
             client,
             qe_cc,
             qe_cd,
@@ -1858,12 +1860,12 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             p as u32,
             q.ld() as u32,
             q_ext.ld() as u32,
-            inv_norm,
+            InputScalar::new(inv_norm, F::elem_type_native()),
         );
     }
     let (re_cc, re_cd) = launch_config_1d(p1 * n);
     unsafe {
-        build_r_pad_zero_row_kernel::launch_unchecked::<F, R>(
+        build_r_pad_zero_row_kernel::launch_unchecked::<F>(
             client,
             re_cc,
             re_cd,
@@ -1877,20 +1879,20 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (we_cc, we_cd) = launch_config_1d(p1);
     unsafe {
-        build_w_ext_kernel::launch_unchecked::<F, R>(
+        build_w_ext_kernel::launch_unchecked::<F>(
             client,
             we_cc,
             we_cd,
             w.as_array_arg(),
             w_ext.as_array_arg(),
             p as u32,
-            norm_perp,
+            InputScalar::new(norm_perp, F::elem_type_native()),
         );
     }
 
-    let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * p);
+    let rot_buf = DeviceVec::<F>::uninit(client, 2 * p);
     unsafe {
-        precompute_bottom_up_givens_kernel::launch_unchecked::<F, R>(
+        precompute_bottom_up_givens_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
@@ -1902,7 +1904,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (r_cc, r_cd) = launch_config_1d(n);
     unsafe {
-        apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F, R>(
+        apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F>(
             client,
             r_cc.clone(),
             r_cd,
@@ -1917,7 +1919,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (q_cc, q_cd) = launch_config_1d(m);
     unsafe {
-        apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F, R>(
+        apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F>(
             client,
             q_cc,
             q_cd,
@@ -1930,7 +1932,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         );
     }
     unsafe {
-        add_row0_rank1_kernel::launch_unchecked::<F, R>(
+        add_row0_rank1_kernel::launch_unchecked::<F>(
             client,
             r_cc,
             r_cd,
@@ -1947,7 +1949,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Copy leading `m x p` of `q_ext` back to `q` and top `p x n` of `r_ext` back to `r`.
     let (qc_cc, qc_cd) = launch_config_1d(m * p);
     unsafe {
-        copy_rect_kernel::launch_unchecked::<F, R>(
+        copy_rect_kernel::launch_unchecked::<F>(
             client,
             qc_cc,
             qc_cd,
@@ -1961,7 +1963,7 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (rc_cc, rc_cd) = launch_config_1d(p * n);
     unsafe {
-        copy_rect_kernel::launch_unchecked::<F, R>(
+        copy_rect_kernel::launch_unchecked::<F>(
             client,
             rc_cc,
             rc_cd,
@@ -2022,13 +2024,13 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Computation*, 30(136), 772–795.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.2.
 ///   Johns Hopkins University Press.
-pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    q: &mut DenseMatrix<R, F>,
-    r: &DenseMatrix<R, F>,
+pub fn qr_insert_col<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    q: &mut DenseMatrix<F>,
+    r: &DenseMatrix<F>,
     col_idx: usize,
-    col: &DeviceVec<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+    col: &DeviceVec<F>,
+) -> Result<DenseMatrix<F>> {
     let m = q.nrows();
     let p = q.ncols();
     let n = r.ncols();
@@ -2055,7 +2057,7 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return Ok(DenseMatrix::zeros(client, 0, n + 1));
     }
 
-    let mut c_vec = DeviceVec::<R, F>::zeros(client, p);
+    let mut c_vec = DeviceVec::<F>::zeros(client, p);
     if p > 0 {
         gemv(
             client,
@@ -2081,7 +2083,7 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 F::new(1.0),
                 &mut u_perp,
             )?;
-            let mut dc = DeviceVec::<R, F>::zeros(client, p);
+            let mut dc = DeviceVec::<F>::zeros(client, p);
             gemv(
                 client,
                 Transpose::Trans,
@@ -2105,7 +2107,7 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let norm_perp = nrm2(client, &u_perp)?;
         let norm_f64 = norm_perp.to_f64().unwrap_or(0.0);
         let p1 = p + 1;
-        let q_ext = DenseMatrix::<R, F>::uninit(client, m, p1);
+        let q_ext = DenseMatrix::<F>::uninit(client, m, p1);
         let inv_n = if norm_f64 > 0.0 {
             F::from(1.0 / norm_f64).unwrap_or_else(|| F::new((1.0 / norm_f64) as f32))
         } else {
@@ -2113,7 +2115,7 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         };
         let (qe_cc, qe_cd) = launch_config_1d(m * p1);
         unsafe {
-            build_thin_qr_ext_kernel::launch_unchecked::<F, R>(
+            build_thin_qr_ext_kernel::launch_unchecked::<F>(
                 client,
                 qe_cc,
                 qe_cd,
@@ -2124,16 +2126,16 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 p as u32,
                 q.ld() as u32,
                 q_ext.ld() as u32,
-                inv_n,
+                InputScalar::new(inv_n, F::elem_type_native()),
             );
         }
         *q = q_ext;
 
-        let r_pad = DenseMatrix::<R, F>::uninit(client, p1, n);
+        let r_pad = DenseMatrix::<F>::uninit(client, p1, n);
         if n > 0 {
             let (rp_cc, rp_cd) = launch_config_1d(p1 * n);
             unsafe {
-                build_r_pad_zero_row_kernel::launch_unchecked::<F, R>(
+                build_r_pad_zero_row_kernel::launch_unchecked::<F>(
                     client,
                     rp_cc,
                     rp_cd,
@@ -2146,23 +2148,23 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 );
             }
         }
-        let c_ext = DeviceVec::<R, F>::uninit(client, p1);
+        let c_ext = DeviceVec::<F>::uninit(client, p1);
         let (ce_cc, ce_cd) = launch_config_1d(p1);
         unsafe {
-            build_w_ext_kernel::launch_unchecked::<F, R>(
+            build_w_ext_kernel::launch_unchecked::<F>(
                 client,
                 ce_cc,
                 ce_cd,
                 c_vec.as_array_arg(),
                 c_ext.as_array_arg(),
                 p as u32,
-                norm_perp,
+                InputScalar::new(norm_perp, F::elem_type_native()),
             );
         }
-        let r_ins = DenseMatrix::<R, F>::uninit(client, p1, n + 1);
+        let r_ins = DenseMatrix::<F>::uninit(client, p1, n + 1);
         let (ri_cc, ri_cd) = launch_config_1d(p1 * (n + 1));
         unsafe {
-            insert_col_kernel::launch_unchecked::<F, R>(
+            insert_col_kernel::launch_unchecked::<F>(
                 client,
                 ri_cc,
                 ri_cd,
@@ -2179,10 +2181,10 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         (p1, r_ins, c_ext)
     } else {
         // Full QR (`p == m`): insert `c_vec` directly into `m x (n+1)`.
-        let r_ins = DenseMatrix::<R, F>::uninit(client, m, n + 1);
+        let r_ins = DenseMatrix::<F>::uninit(client, m, n + 1);
         let (ri_cc, ri_cd) = launch_config_1d(m * (n + 1));
         unsafe {
-            insert_col_kernel::launch_unchecked::<F, R>(
+            insert_col_kernel::launch_unchecked::<F>(
                 client,
                 ri_cc,
                 ri_cd,
@@ -2202,9 +2204,9 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Zero entries `col_idx + 1 .. p_new` in column `col_idx` via bottom-up Givens rotations.
     if col_idx + 1 < p_new {
         let num_rot = p_new - 1 - col_idx;
-        let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * num_rot);
+        let rot_buf = DeviceVec::<F>::uninit(client, 2 * num_rot);
         unsafe {
-            precompute_bottom_up_givens_kernel::launch_unchecked::<F, R>(
+            precompute_bottom_up_givens_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
@@ -2217,7 +2219,7 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let n_out = n + 1;
         let (r_cc, r_cd) = launch_config_1d(n_out - col_idx);
         unsafe {
-            apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F, R>(
+            apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F>(
                 client,
                 r_cc,
                 r_cd,
@@ -2232,7 +2234,7 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         let (q_cc, q_cd) = launch_config_1d(m);
         unsafe {
-            apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F, R>(
+            apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F>(
                 client,
                 q_cc,
                 q_cd,
@@ -2288,12 +2290,12 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Computation*, 30(136), 772–795.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.2.
 ///   Johns Hopkins University Press.
-pub fn qr_delete_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    q: &mut DenseMatrix<R, F>,
-    r: &DenseMatrix<R, F>,
+pub fn qr_delete_col<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    q: &mut DenseMatrix<F>,
+    r: &DenseMatrix<F>,
     col_idx: usize,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let m = q.nrows();
     let p = q.ncols();
     let n = r.ncols();
@@ -2320,10 +2322,10 @@ pub fn qr_delete_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return Ok(DenseMatrix::zeros(client, p, 0));
     }
 
-    let mut r_del = DenseMatrix::<R, F>::uninit(client, p, n_new);
+    let mut r_del = DenseMatrix::<F>::uninit(client, p, n_new);
     let (dc_cc, dc_cd) = launch_config_1d(p * n_new);
     unsafe {
-        delete_col_kernel::launch_unchecked::<F, R>(
+        delete_col_kernel::launch_unchecked::<F>(
             client,
             dc_cc,
             dc_cd,
@@ -2343,10 +2345,10 @@ pub fn qr_delete_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     if is_thin {
         // Drop the now-zeroed last row `p - 1` of `r_del` and last column `p - 1` of `q`.
-        let q_shrunk = DenseMatrix::<R, F>::uninit(client, m, n_new);
+        let q_shrunk = DenseMatrix::<F>::uninit(client, m, n_new);
         let (qs_cc, qs_cd) = launch_config_1d(m * n_new);
         unsafe {
-            copy_rect_kernel::launch_unchecked::<F, R>(
+            copy_rect_kernel::launch_unchecked::<F>(
                 client,
                 qs_cc,
                 qs_cd,
@@ -2360,10 +2362,10 @@ pub fn qr_delete_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         *q = q_shrunk;
 
-        let r_shrunk = DenseMatrix::<R, F>::uninit(client, n_new, n_new);
+        let r_shrunk = DenseMatrix::<F>::uninit(client, n_new, n_new);
         let (rs_cc, rs_cd) = launch_config_1d(n_new * n_new);
         unsafe {
-            copy_rect_kernel::launch_unchecked::<F, R>(
+            copy_rect_kernel::launch_unchecked::<F>(
                 client,
                 rs_cc,
                 rs_cd,
@@ -2416,12 +2418,12 @@ pub fn qr_delete_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.3.
 ///   Johns Hopkins University Press.
-pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    q: &DenseMatrix<R, F>,
-    r: &DenseMatrix<R, F>,
-    row: &DeviceVec<R, F>,
-) -> Result<(DenseMatrix<R, F>, DenseMatrix<R, F>)> {
+pub fn qr_append_row<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    q: &DenseMatrix<F>,
+    r: &DenseMatrix<F>,
+    row: &DeviceVec<F>,
+) -> Result<(DenseMatrix<F>, DenseMatrix<F>)> {
     let m = q.nrows();
     let p = q.ncols();
     let n = r.ncols();
@@ -2442,12 +2444,12 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let m1 = m + 1;
     let p1 = p + 1;
-    let q_ext = DenseMatrix::<R, F>::uninit(client, m1, p1);
-    let r_ext = DenseMatrix::<R, F>::uninit(client, p1, n);
+    let q_ext = DenseMatrix::<F>::uninit(client, m1, p1);
+    let r_ext = DenseMatrix::<F>::uninit(client, p1, n);
 
     let (qe_cc, qe_cd) = launch_config_1d(m1 * p1);
     unsafe {
-        build_q_append_row_kernel::launch_unchecked::<F, R>(
+        build_q_append_row_kernel::launch_unchecked::<F>(
             client,
             qe_cc,
             qe_cd,
@@ -2462,7 +2464,7 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if n > 0 {
         let (re_cc, re_cd) = launch_config_1d(p1 * n);
         unsafe {
-            build_r_append_row_kernel::launch_unchecked::<F, R>(
+            build_r_append_row_kernel::launch_unchecked::<F>(
                 client,
                 re_cc,
                 re_cd,
@@ -2480,13 +2482,13 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Zero row `p` of `r_ext` across columns `0 .. min(p, n)` via blocked Givens rotations `(j, p)`.
     let n_rot = p.min(n);
     if n_rot > 0 {
-        let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * ROT_BLOCK_SIZE);
+        let rot_buf = DeviceVec::<F>::uninit(client, 2 * ROT_BLOCK_SIZE);
         let (q_cc, q_cd) = launch_config_1d(m1);
         let mut j0 = 0usize;
         while j0 < n_rot {
             let jb = ROT_BLOCK_SIZE.min(n_rot - j0);
             unsafe {
-                append_row_diag_kernel::launch_unchecked::<F, R>(
+                append_row_diag_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(ROT_BLOCK_SIZE as u32),
@@ -2501,7 +2503,7 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             if j0 + jb < n {
                 let (r_cc, r_cd) = launch_config_1d(n - (j0 + jb));
                 unsafe {
-                    append_row_trail_r_kernel::launch_unchecked::<F, R>(
+                    append_row_trail_r_kernel::launch_unchecked::<F>(
                         client,
                         r_cc,
                         r_cd,
@@ -2516,7 +2518,7 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 }
             }
             unsafe {
-                append_row_right_q_kernel::launch_unchecked::<F, R>(
+                append_row_right_q_kernel::launch_unchecked::<F>(
                     client,
                     q_cc.clone(),
                     q_cd,
@@ -2535,11 +2537,11 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // If thin QR (`p == n && p < m`), drop the now-zeroed row `p` of `r_ext` and column `p` of `q_ext`.
     if p == n && p < m {
-        let q_thin = DenseMatrix::<R, F>::uninit(client, m1, p);
-        let r_thin = DenseMatrix::<R, F>::uninit(client, p, n);
+        let q_thin = DenseMatrix::<F>::uninit(client, m1, p);
+        let r_thin = DenseMatrix::<F>::uninit(client, p, n);
         let (qt_cc, qt_cd) = launch_config_1d(m1 * p);
         unsafe {
-            copy_rect_kernel::launch_unchecked::<F, R>(
+            copy_rect_kernel::launch_unchecked::<F>(
                 client,
                 qt_cc,
                 qt_cd,
@@ -2553,7 +2555,7 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         let (rt_cc, rt_cd) = launch_config_1d(p * n);
         unsafe {
-            copy_rect_kernel::launch_unchecked::<F, R>(
+            copy_rect_kernel::launch_unchecked::<F>(
                 client,
                 rt_cc,
                 rt_cd,
@@ -2608,12 +2610,12 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Johns Hopkins University Press.
 /// - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
 ///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
-pub fn qr_delete_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    q: &DenseMatrix<R, F>,
-    r: &DenseMatrix<R, F>,
+pub fn qr_delete_row<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    q: &DenseMatrix<F>,
+    r: &DenseMatrix<F>,
     row_idx: usize,
-) -> Result<(DenseMatrix<R, F>, DenseMatrix<R, F>)> {
+) -> Result<(DenseMatrix<F>, DenseMatrix<F>)> {
     let m = q.nrows();
     let n = r.ncols();
     if q.ncols() != m {
@@ -2645,10 +2647,10 @@ pub fn qr_delete_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let q_work = q.clone_device(client);
     let r_work = r.clone_device(client);
-    let u_row = DeviceVec::<R, F>::uninit(client, m);
+    let u_row = DeviceVec::<F>::uninit(client, m);
     let (er_cc, er_cd) = launch_config_1d(m);
     unsafe {
-        extract_row_kernel::launch_unchecked::<F, R>(
+        extract_row_kernel::launch_unchecked::<F>(
             client,
             er_cc,
             er_cd,
@@ -2660,9 +2662,9 @@ pub fn qr_delete_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         );
     }
 
-    let rot_buf = DeviceVec::<R, F>::uninit(client, 2 * m_new);
+    let rot_buf = DeviceVec::<F>::uninit(client, 2 * m_new);
     unsafe {
-        precompute_bottom_up_givens_kernel::launch_unchecked::<F, R>(
+        precompute_bottom_up_givens_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
@@ -2675,7 +2677,7 @@ pub fn qr_delete_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if n > 0 {
         let (r_cc, r_cd) = launch_config_1d(n);
         unsafe {
-            apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F, R>(
+            apply_bottom_up_givens_left_r_kernel::launch_unchecked::<F>(
                 client,
                 r_cc,
                 r_cd,
@@ -2691,7 +2693,7 @@ pub fn qr_delete_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (q_cc, q_cd) = launch_config_1d(m);
     unsafe {
-        apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F, R>(
+        apply_bottom_up_givens_right_q_kernel::launch_unchecked::<F>(
             client,
             q_cc,
             q_cd,
@@ -2705,10 +2707,10 @@ pub fn qr_delete_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Row `row_idx` of `q_work` is now `[+/-1, 0, ..., 0]` and `r_work[1..m, :]` is already upper triangular!
-    let q_out = DenseMatrix::<R, F>::uninit(client, m_new, m_new);
+    let q_out = DenseMatrix::<F>::uninit(client, m_new, m_new);
     let (qo_cc, qo_cd) = launch_config_1d(m_new * m_new);
     unsafe {
-        drop_row_and_col0_kernel::launch_unchecked::<F, R>(
+        drop_row_and_col0_kernel::launch_unchecked::<F>(
             client,
             qo_cc,
             qo_cd,
@@ -2721,11 +2723,11 @@ pub fn qr_delete_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         );
     }
 
-    let r_out = DenseMatrix::<R, F>::uninit(client, m_new, n);
+    let r_out = DenseMatrix::<F>::uninit(client, m_new, n);
     if n > 0 {
         let (ro_cc, ro_cd) = launch_config_1d(m_new * n);
         unsafe {
-            drop_row0_kernel::launch_unchecked::<F, R>(
+            drop_row0_kernel::launch_unchecked::<F>(
                 client,
                 ro_cc,
                 ro_cd,

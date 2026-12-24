@@ -6,16 +6,11 @@
 //! Enables matrix-free estimation of `tr(A)`, `tr(f(A))` (e.g., log-determinant,
 //! von Neumann entropy, Schatten norms, Estrada index), and `diag(A)` on GPU.
 
-#[cfg(feature = "cuda")]
-use libresparse::CudaRuntime;
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 use libresparse::{
-    Backend, ComputeClient, CsrTransposePair, DeviceVec, ExpmvConfig, HutchppConfig,
-    LibreSparseError, LinearOperator, MatrixFunTraceConfig, MatrixFunction, ProbeDistribution,
-    Result as CoreResult, Scalar, TraceResult, XTraceConfig, XTraceDiagResult,
-    hutchpp_trace as core_hutchpp_trace, hutchpp_trace_expmv as core_hutchpp_trace_expmv,
-    hutchpp_trace_fun as core_hutchpp_trace_fun,
+    Client, CsrTransposePair, DeviceVec, ExpmvConfig, HutchppConfig, LibreSparseError,
+    LinearOperator, MatrixFunTraceConfig, MatrixFunction, ProbeDistribution, Result as CoreResult,
+    Scalar, TraceResult, XTraceConfig, XTraceDiagResult, hutchpp_trace as core_hutchpp_trace,
+    hutchpp_trace_expmv as core_hutchpp_trace_expmv, hutchpp_trace_fun as core_hutchpp_trace_fun,
     hutchpp_trace_fun_with as core_hutchpp_trace_fun_with, xtrace as core_xtrace,
     xtrace_diag as core_xtrace_diag, xtrace_diag_nonsym as core_xtrace_diag_nonsym,
 };
@@ -260,10 +255,10 @@ impl PyXTraceDiagResult {
     }
 }
 
-fn wrap_xtrace_diag<R: Backend, F: PyTraceScalar<R>>(
+fn wrap_xtrace_diag<F: PyTraceScalar>(
     py: Python<'_>,
     ctx: PyContext,
-    res: XTraceDiagResult<R, F>,
+    res: XTraceDiagResult<F>,
 ) -> PyResult<PyXTraceDiagResult> {
     let diag_vec = Py::new(py, F::wrap_vec(ctx.clone(), res.diag))?;
     let diag_se_vec = Py::new(py, F::wrap_vec(ctx, res.diag_std_error))?;
@@ -281,36 +276,49 @@ fn wrap_xtrace_diag<R: Backend, F: PyTraceScalar<R>>(
 // Python Matrix-Free Callback Operator Adapter
 // ============================================================================
 
-trait PyTraceScalar<R: Backend>: Scalar {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<R, Self>) -> PyDeviceVec;
+trait PyTraceScalar: Scalar {
+    fn wrap_vec(ctx: PyContext, v: DeviceVec<Self>) -> PyDeviceVec;
     fn copy_py_vec_into(
-        client: &ComputeClient<R>,
+        ctx: &PyContext,
+        client: &Client,
         obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<R, Self>,
+        out: &mut DeviceVec<Self>,
     ) -> CoreResult<()>;
 }
 
-#[cfg(feature = "cuda")]
-impl PyTraceScalar<CudaRuntime> for f32 {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<CudaRuntime, f32>) -> PyDeviceVec {
-        PyDeviceVec {
-            ctx,
-            inner: VecInner::CudaF32(v),
-        }
+impl PyTraceScalar for f32 {
+    fn wrap_vec(ctx: PyContext, v: DeviceVec<f32>) -> PyDeviceVec {
+        let inner = match *ctx.handle {
+            #[cfg(feature = "cuda")]
+            ClientHandle::Cuda { .. } => VecInner::CudaF32(v),
+            #[cfg(feature = "wgpu")]
+            ClientHandle::Wgpu { .. } => VecInner::WgpuF32(v),
+        };
+        PyDeviceVec { ctx, inner }
     }
     fn copy_py_vec_into(
-        client: &ComputeClient<CudaRuntime>,
+        ctx: &PyContext,
+        client: &Client,
         obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<CudaRuntime, f32>,
+        out: &mut DeviceVec<f32>,
     ) -> CoreResult<()> {
         if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            if let VecInner::CudaF32(dv) = &v.inner {
-                return out.copy_from(client, dv);
+            match (&*ctx.handle, &v.inner) {
+                #[cfg(feature = "cuda")]
+                (ClientHandle::Cuda { .. }, VecInner::CudaF32(dv)) => {
+                    return out.copy_from(client, dv);
+                }
+                #[cfg(feature = "wgpu")]
+                (ClientHandle::Wgpu { .. }, VecInner::WgpuF32(dv)) => {
+                    return out.copy_from(client, dv);
+                }
+                _ => {
+                    return Err(LibreSparseError::DeviceError(
+                        "callback returned DeviceVec with mismatched backend/dtype (expected f32)"
+                            .into(),
+                    ));
+                }
             }
-            return Err(LibreSparseError::DeviceError(
-                "callback returned DeviceVec with mismatched backend/dtype (expected cuda f32)"
-                    .into(),
-            ));
         }
         if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
             let s = arr
@@ -331,102 +339,44 @@ impl PyTraceScalar<CudaRuntime> for f32 {
     }
 }
 
-#[cfg(feature = "cuda")]
-impl PyTraceScalar<CudaRuntime> for f64 {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<CudaRuntime, f64>) -> PyDeviceVec {
-        PyDeviceVec {
-            ctx,
-            inner: VecInner::CudaF64(v),
-        }
+impl PyTraceScalar for f64 {
+    fn wrap_vec(ctx: PyContext, v: DeviceVec<f64>) -> PyDeviceVec {
+        let inner = match *ctx.handle {
+            #[cfg(feature = "cuda")]
+            ClientHandle::Cuda { .. } => VecInner::CudaF64(v),
+            #[cfg(feature = "wgpu-spirv")]
+            ClientHandle::Wgpu { .. } => VecInner::WgpuF64(v),
+            #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
+            ClientHandle::Wgpu { .. } => {
+                let _ = v;
+                unreachable!("f64 on WGPU requires the `wgpu-spirv` feature")
+            }
+        };
+        PyDeviceVec { ctx, inner }
     }
     fn copy_py_vec_into(
-        client: &ComputeClient<CudaRuntime>,
+        ctx: &PyContext,
+        client: &Client,
         obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<CudaRuntime, f64>,
+        out: &mut DeviceVec<f64>,
     ) -> CoreResult<()> {
         if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            if let VecInner::CudaF64(dv) = &v.inner {
-                return out.copy_from(client, dv);
+            match (&*ctx.handle, &v.inner) {
+                #[cfg(feature = "cuda")]
+                (ClientHandle::Cuda { .. }, VecInner::CudaF64(dv)) => {
+                    return out.copy_from(client, dv);
+                }
+                #[cfg(feature = "wgpu-spirv")]
+                (ClientHandle::Wgpu { .. }, VecInner::WgpuF64(dv)) => {
+                    return out.copy_from(client, dv);
+                }
+                _ => {
+                    return Err(LibreSparseError::DeviceError(
+                        "callback returned DeviceVec with mismatched backend/dtype (expected f64)"
+                            .into(),
+                    ));
+                }
             }
-            return Err(LibreSparseError::DeviceError(
-                "callback returned DeviceVec with mismatched backend/dtype (expected cuda f64)"
-                    .into(),
-            ));
-        }
-        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
-            let s = arr
-                .as_slice()
-                .map_err(|e| LibreSparseError::DeviceError(e.to_string()))?;
-            return out.write_slice(client, s);
-        }
-        Err(LibreSparseError::DeviceError(
-            "matvec callback must return a DeviceVec or 1D float64 NumPy array".into(),
-        ))
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl PyTraceScalar<WgpuRuntime> for f32 {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<WgpuRuntime, f32>) -> PyDeviceVec {
-        PyDeviceVec {
-            ctx,
-            inner: VecInner::WgpuF32(v),
-        }
-    }
-    fn copy_py_vec_into(
-        client: &ComputeClient<WgpuRuntime>,
-        obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<WgpuRuntime, f32>,
-    ) -> CoreResult<()> {
-        if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            if let VecInner::WgpuF32(dv) = &v.inner {
-                return out.copy_from(client, dv);
-            }
-            return Err(LibreSparseError::DeviceError(
-                "callback returned DeviceVec with mismatched backend/dtype (expected wgpu f32)"
-                    .into(),
-            ));
-        }
-        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
-            let s = arr
-                .as_slice()
-                .map_err(|e| LibreSparseError::DeviceError(e.to_string()))?;
-            return out.write_slice(client, s);
-        }
-        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
-            let s = arr
-                .as_slice()
-                .map_err(|e| LibreSparseError::DeviceError(e.to_string()))?;
-            let cast: Vec<f32> = s.iter().map(|&v| v as f32).collect();
-            return out.write_slice(client, &cast);
-        }
-        Err(LibreSparseError::DeviceError(
-            "matvec callback must return a DeviceVec or 1D NumPy array".into(),
-        ))
-    }
-}
-
-#[cfg(feature = "wgpu-spirv")]
-impl PyTraceScalar<WgpuRuntime> for f64 {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<WgpuRuntime, f64>) -> PyDeviceVec {
-        PyDeviceVec {
-            ctx,
-            inner: VecInner::WgpuF64(v),
-        }
-    }
-    fn copy_py_vec_into(
-        client: &ComputeClient<WgpuRuntime>,
-        obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<WgpuRuntime, f64>,
-    ) -> CoreResult<()> {
-        if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            if let VecInner::WgpuF64(dv) = &v.inner {
-                return out.copy_from(client, dv);
-            }
-            return Err(LibreSparseError::DeviceError(
-                "callback returned DeviceVec with mismatched backend/dtype (expected wgpu f64)"
-                    .into(),
-            ));
         }
         if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
             let s = arr
@@ -446,18 +396,13 @@ struct PyCallbackTraceOp {
     matvec: Py<PyAny>,
 }
 
-impl<R: Backend, F: PyTraceScalar<R>> LinearOperator<R, F> for PyCallbackTraceOp {
+impl<F: PyTraceScalar> LinearOperator<F> for PyCallbackTraceOp {
     fn nrows(&self) -> usize {
         self.dim
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
-        Python::with_gil(|py| {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> CoreResult<()> {
+        Python::attach(|py| {
             let x_py = F::wrap_vec(self.ctx.clone(), x.clone_device(client));
             let py_x = Py::new(py, x_py)
                 .map_err(|e| LibreSparseError::DeviceError(format!("Python error: {e}")))?;
@@ -465,7 +410,7 @@ impl<R: Backend, F: PyTraceScalar<R>> LinearOperator<R, F> for PyCallbackTraceOp
                 self.matvec.bind(py).call1((py_x,)).map_err(|e| {
                     LibreSparseError::DeviceError(format!("Python matvec error: {e}"))
                 })?;
-            F::copy_py_vec_into(client, &res, y)
+            F::copy_py_vec_into(&self.ctx, client, &res, y)
         })
     }
 }
@@ -664,25 +609,25 @@ fn hutchpp_trace(
         return match (ctx.handle.as_ref(), dt) {
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
-                Ok(core_hutchpp_trace::<CudaRuntime, f32, _>(client, &op, &cfg)
+                Ok(core_hutchpp_trace::<f32, _>(client, &op, &cfg)
                     .map_err(map_err)?
                     .into())
             }
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F64) => {
-                Ok(core_hutchpp_trace::<CudaRuntime, f64, _>(client, &op, &cfg)
+                Ok(core_hutchpp_trace::<f64, _>(client, &op, &cfg)
                     .map_err(map_err)?
                     .into())
             }
             #[cfg(feature = "wgpu")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F32) => {
-                Ok(core_hutchpp_trace::<WgpuRuntime, f32, _>(client, &op, &cfg)
+                Ok(core_hutchpp_trace::<f32, _>(client, &op, &cfg)
                     .map_err(map_err)?
                     .into())
             }
             #[cfg(feature = "wgpu-spirv")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
-                Ok(core_hutchpp_trace::<WgpuRuntime, f64, _>(client, &op, &cfg)
+                Ok(core_hutchpp_trace::<f64, _>(client, &op, &cfg)
                     .map_err(map_err)?
                     .into())
             }
@@ -882,7 +827,7 @@ fn hutchpp_trace_fun(
     if func.is_callable() {
         let py_fn = func.clone().unbind();
         let eval_fn = |x: f64| -> f64 {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 py_fn
                     .bind(py)
                     .call1((x,))
@@ -1282,25 +1227,25 @@ fn xtrace(
         return match (ctx.handle.as_ref(), dt) {
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
-                Ok(core_xtrace::<CudaRuntime, f32, _>(client, &op, &cfg)
+                Ok(core_xtrace::<f32, _>(client, &op, &cfg)
                     .map_err(map_err)?
                     .into())
             }
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F64) => {
-                Ok(core_xtrace::<CudaRuntime, f64, _>(client, &op, &cfg)
+                Ok(core_xtrace::<f64, _>(client, &op, &cfg)
                     .map_err(map_err)?
                     .into())
             }
             #[cfg(feature = "wgpu")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F32) => {
-                Ok(core_xtrace::<WgpuRuntime, f32, _>(client, &op, &cfg)
+                Ok(core_xtrace::<f32, _>(client, &op, &cfg)
                     .map_err(map_err)?
                     .into())
             }
             #[cfg(feature = "wgpu-spirv")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
-                Ok(core_xtrace::<WgpuRuntime, f64, _>(client, &op, &cfg)
+                Ok(core_xtrace::<f64, _>(client, &op, &cfg)
                     .map_err(map_err)?
                     .into())
             }
@@ -1535,26 +1480,22 @@ fn xtrace_diag(
         return match (ctx.handle.as_ref(), dt) {
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
-                let res =
-                    core_xtrace_diag::<CudaRuntime, f32, _>(client, &op, &cfg).map_err(map_err)?;
+                let res = core_xtrace_diag::<f32, _>(client, &op, &cfg).map_err(map_err)?;
                 wrap_xtrace_diag(py, ctx, res)
             }
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F64) => {
-                let res =
-                    core_xtrace_diag::<CudaRuntime, f64, _>(client, &op, &cfg).map_err(map_err)?;
+                let res = core_xtrace_diag::<f64, _>(client, &op, &cfg).map_err(map_err)?;
                 wrap_xtrace_diag(py, ctx, res)
             }
             #[cfg(feature = "wgpu")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F32) => {
-                let res =
-                    core_xtrace_diag::<WgpuRuntime, f32, _>(client, &op, &cfg).map_err(map_err)?;
+                let res = core_xtrace_diag::<f32, _>(client, &op, &cfg).map_err(map_err)?;
                 wrap_xtrace_diag(py, ctx, res)
             }
             #[cfg(feature = "wgpu-spirv")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
-                let res =
-                    core_xtrace_diag::<WgpuRuntime, f64, _>(client, &op, &cfg).map_err(map_err)?;
+                let res = core_xtrace_diag::<f64, _>(client, &op, &cfg).map_err(map_err)?;
                 wrap_xtrace_diag(py, ctx, res)
             }
             #[allow(unreachable_patterns)]

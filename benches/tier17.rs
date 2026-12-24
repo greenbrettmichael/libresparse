@@ -29,6 +29,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -69,12 +71,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn bench_gpu<R: Runtime, F: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: F,
-) -> f64 {
+fn bench_gpu<F: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: F) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -116,11 +113,11 @@ fn launch_1d(len: usize) -> (CubeCount, CubeDim) {
 /// - rows `n..m`: `r[r] = d + 0.15 * d^3` where `d = x[edge_v[e]] - x[edge_u[e]] - target[r]`
 #[cube(launch_unchecked)]
 fn sparse_grid_res_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    target: &Array<F>,
-    edge_u: &Array<u32>,
-    edge_v: &Array<u32>,
-    r_out: &mut Array<F>,
+    x: &[F],
+    target: &[F],
+    edge_u: &[u32],
+    edge_v: &[u32],
+    r_out: &mut [F],
     n: u32,
     m: u32,
 ) {
@@ -151,11 +148,11 @@ fn sparse_grid_res_kernel<F: Float + CubeElement>(
 ///   `vals[n + 2*e + 1]` (col `edge_v[e]`, `+g`) where `g = 1 + 0.45 * d^2`.
 #[cube(launch_unchecked)]
 fn sparse_grid_jac_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    target: &Array<F>,
-    edge_u: &Array<u32>,
-    edge_v: &Array<u32>,
-    vals_out: &mut Array<F>,
+    x: &[F],
+    target: &[F],
+    edge_u: &[u32],
+    edge_v: &[u32],
+    vals_out: &mut [F],
     n: u32,
     m: u32,
 ) {
@@ -185,12 +182,7 @@ fn sparse_grid_jac_kernel<F: Float + CubeElement>(
 
 /// Dense nonlinear regression residual: `r[i] = u[i] + 0.2 * u[i]^3 - y[i]`.
 #[cube(launch_unchecked)]
-fn dense_reg_res_kernel<F: Float + CubeElement>(
-    u: &Array<F>,
-    y: &Array<F>,
-    r_out: &mut Array<F>,
-    m: u32,
-) {
+fn dense_reg_res_kernel<F: Float + CubeElement>(u: &[F], y: &[F], r_out: &mut [F], m: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m_u = m as usize;
@@ -204,13 +196,7 @@ fn dense_reg_res_kernel<F: Float + CubeElement>(
 
 /// Dense nonlinear regression Jacobian: `J[r + c*m] = (1 + 0.6 * u[r]^2) * A[r + c*m]`.
 #[cube(launch_unchecked)]
-fn dense_reg_jac_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    u: &Array<F>,
-    j_out: &mut Array<F>,
-    m: u32,
-    n: u32,
-) {
+fn dense_reg_jac_kernel<F: Float + CubeElement>(a: &[F], u: &[F], j_out: &mut [F], m: u32, n: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m_u = m as usize;
@@ -248,10 +234,10 @@ fn exp_safe<F: Float + CubeElement>(z: F) -> F {
 /// 2D Bratu residual: `f[i] = lap_u[i] - scale * exp(clamp(u[i], -4, 4))`.
 #[cube(launch_unchecked)]
 fn bratu_res_kernel<F: Float + CubeElement>(
-    lap_u: &Array<F>,
-    u: &Array<F>,
-    f_out: &mut Array<F>,
-    scale: F,
+    lap_u: &[F],
+    u: &[F],
+    f_out: &mut [F],
+    scale: InputScalar,
     n: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -259,6 +245,7 @@ fn bratu_res_kernel<F: Float + CubeElement>(
     let n_u = n as usize;
     let hi = F::new(4.0);
     let lo = F::new(-4.0);
+    let scale = scale.get::<F>();
     while i < n_u {
         let mut ui = u[i];
         if ui > hi {
@@ -275,11 +262,11 @@ fn bratu_res_kernel<F: Float + CubeElement>(
 /// 2D Bratu damped Jacobi fixed-point map: `g[i] = u[i] - omega_inv_diag * (lap_u[i] - scale * exp(u[i]))`.
 #[cube(launch_unchecked)]
 fn bratu_picard_kernel<F: Float + CubeElement>(
-    lap_u: &Array<F>,
-    u: &Array<F>,
-    g_out: &mut Array<F>,
-    scale: F,
-    omega_inv_diag: F,
+    lap_u: &[F],
+    u: &[F],
+    g_out: &mut [F],
+    scale: InputScalar,
+    omega_inv_diag: InputScalar,
     n: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -287,6 +274,8 @@ fn bratu_picard_kernel<F: Float + CubeElement>(
     let n_u = n as usize;
     let hi = F::new(4.0);
     let lo = F::new(-4.0);
+    let scale = scale.get::<F>();
+    let omega_inv_diag = omega_inv_diag.get::<F>();
     while i < n_u {
         let mut ui = u[i];
         if ui > hi {
@@ -305,18 +294,18 @@ fn bratu_picard_kernel<F: Float + CubeElement>(
 // Problem Structs
 // ============================================================================
 
-struct SparseGridNlls<R: Runtime, F: BenchFloat> {
+struct SparseGridNlls<F: BenchFloat> {
     n: usize,
     m: usize,
-    target: DeviceVec<R, F>,
-    edge_u: DeviceVec<R, u32>,
-    edge_v: DeviceVec<R, u32>,
-    jac_template: CsrMatrix<R, F>,
-    jac_vals_buf: DeviceVec<R, F>,
+    target: DeviceVec<F>,
+    edge_u: DeviceVec<u32>,
+    edge_v: DeviceVec<u32>,
+    jac_template: CsrMatrix<F>,
+    jac_vals_buf: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: BenchFloat> SparseGridNlls<R, F> {
-    fn new(client: &ComputeClient<R>, nx: usize, ny: usize, add_outliers: bool) -> (Self, Vec<F>) {
+impl<F: BenchFloat> SparseGridNlls<F> {
+    fn new(client: &Client, nx: usize, ny: usize, add_outliers: bool) -> (Self, Vec<F>) {
         let n = nx * ny;
         let mut edges: Vec<(u32, u32)> = Vec::with_capacity(2 * n);
         for iy in 0..ny {
@@ -401,7 +390,7 @@ impl<R: Runtime, F: BenchFloat> SparseGridNlls<R, F> {
     }
 }
 
-impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for SparseGridNlls<R, F> {
+impl<F: BenchFloat> NllsProblem<F> for SparseGridNlls<F> {
     fn num_residuals(&self) -> usize {
         self.m
     }
@@ -410,13 +399,13 @@ impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for SparseGridNlls<R, F> {
     }
     fn eval_residual(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        r: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        r: &mut DeviceVec<F>,
     ) -> LsResult<()> {
         let (cc, cd) = launch_1d(self.m);
         unsafe {
-            sparse_grid_res_kernel::launch_unchecked::<F, R>(
+            sparse_grid_res_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -432,14 +421,10 @@ impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for SparseGridNlls<R, F> {
         Ok(())
     }
 
-    fn eval_jacobian(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-    ) -> LsResult<NllsJacobian<R, F>> {
+    fn eval_jacobian(&mut self, client: &Client, x: &DeviceVec<F>) -> LsResult<NllsJacobian<F>> {
         let (cc, cd) = launch_1d(self.m);
         unsafe {
-            sparse_grid_jac_kernel::launch_unchecked::<F, R>(
+            sparse_grid_jac_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -458,16 +443,16 @@ impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for SparseGridNlls<R, F> {
     }
 }
 
-struct DenseRegNlls<R: Runtime, F: BenchFloat> {
+struct DenseRegNlls<F: BenchFloat> {
     m: usize,
     n: usize,
-    a: DenseMatrix<R, F>,
-    y: DeviceVec<R, F>,
-    u_buf: DeviceVec<R, F>,
+    a: DenseMatrix<F>,
+    y: DeviceVec<F>,
+    u_buf: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: BenchFloat> DenseRegNlls<R, F> {
-    fn new(client: &ComputeClient<R>, m: usize, n: usize) -> (Self, Vec<F>) {
+impl<F: BenchFloat> DenseRegNlls<F> {
+    fn new(client: &Client, m: usize, n: usize) -> (Self, Vec<F>) {
         let mut st = 0x1702_2026_u64;
         let inv_sqrt_n = 1.0 / (n as f64).sqrt();
         let mut a_col = Vec::with_capacity(m * n);
@@ -509,7 +494,7 @@ impl<R: Runtime, F: BenchFloat> DenseRegNlls<R, F> {
     }
 }
 
-impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for DenseRegNlls<R, F> {
+impl<F: BenchFloat> NllsProblem<F> for DenseRegNlls<F> {
     fn num_residuals(&self) -> usize {
         self.m
     }
@@ -518,9 +503,9 @@ impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for DenseRegNlls<R, F> {
     }
     fn eval_residual(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        r: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        r: &mut DeviceVec<F>,
     ) -> LsResult<()> {
         gemv(
             client,
@@ -533,7 +518,7 @@ impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for DenseRegNlls<R, F> {
         )?;
         let (cc, cd) = launch_1d(self.m);
         unsafe {
-            dense_reg_res_kernel::launch_unchecked::<F, R>(
+            dense_reg_res_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -546,11 +531,7 @@ impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for DenseRegNlls<R, F> {
         Ok(())
     }
 
-    fn eval_jacobian(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-    ) -> LsResult<NllsJacobian<R, F>> {
+    fn eval_jacobian(&mut self, client: &Client, x: &DeviceVec<F>) -> LsResult<NllsJacobian<F>> {
         gemv(
             client,
             Transpose::NoTrans,
@@ -560,10 +541,10 @@ impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for DenseRegNlls<R, F> {
             F::from_f64_lossy(0.0),
             &mut self.u_buf,
         )?;
-        let j_out = DenseMatrix::<R, F>::zeros(client, self.m, self.n);
+        let j_out = DenseMatrix::<F>::zeros(client, self.m, self.n);
         let (cc, cd) = launch_1d(self.m * self.n);
         unsafe {
-            dense_reg_jac_kernel::launch_unchecked::<F, R>(
+            dense_reg_jac_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -578,11 +559,7 @@ impl<R: Runtime, F: BenchFloat> NllsProblem<R, F> for DenseRegNlls<R, F> {
     }
 }
 
-fn laplacian_2d_csr<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    nx: usize,
-    ny: usize,
-) -> CsrMatrix<R, F> {
+fn laplacian_2d_csr<F: BenchFloat>(client: &Client, nx: usize, ny: usize) -> CsrMatrix<F> {
     let n = nx * ny;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(5 * n);
@@ -615,23 +592,23 @@ fn laplacian_2d_csr<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-struct BratuSystem<'a, R: Runtime, F: BenchFloat> {
+struct BratuSystem<'a, F: BenchFloat> {
     n: usize,
-    lap: &'a CsrMatrix<R, F>,
+    lap: &'a CsrMatrix<F>,
     scale: F,
-    tmp: DeviceVec<R, F>,
+    tmp: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: BenchFloat> NonlinearSystem<R, F> for BratuSystem<'_, R, F> {
+impl<F: BenchFloat> NonlinearSystem<F> for BratuSystem<'_, F> {
     fn dim(&self) -> usize {
         self.n
     }
 
     fn eval_residual(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        f_out: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        f_out: &mut DeviceVec<F>,
     ) -> LsResult<()> {
         csr_spmv(
             client,
@@ -643,14 +620,14 @@ impl<R: Runtime, F: BenchFloat> NonlinearSystem<R, F> for BratuSystem<'_, R, F> 
         )?;
         let (cc, cd) = launch_1d(self.n);
         unsafe {
-            bratu_res_kernel::launch_unchecked::<F, R>(
+            bratu_res_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 self.tmp.as_array_arg(),
                 x.as_array_arg(),
                 f_out.as_array_arg(),
-                self.scale,
+                InputScalar::new(self.scale, F::elem_type_native()),
                 self.n as u32,
             );
         }
@@ -658,7 +635,7 @@ impl<R: Runtime, F: BenchFloat> NonlinearSystem<R, F> for BratuSystem<'_, R, F> 
     }
 }
 
-fn identity_csr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, n: usize) -> CsrMatrix<R, F> {
+fn identity_csr<F: BenchFloat>(client: &Client, n: usize) -> CsrMatrix<F> {
     let rp: Vec<i32> = (0..=n).map(|i| i as i32).collect();
     let ci: Vec<i32> = (0..n).map(|i| i as i32).collect();
     let vals = vec![F::from_f64_lossy(1.0); n];
@@ -669,7 +646,7 @@ fn identity_csr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, n: usize) 
 // Suite Runner
 // ============================================================================
 
-fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label: &str) {
+fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
     println!(
         "\n================================================================================\n\
          Tier 17 Benchmark — {backend_label} ({})\n\
@@ -681,7 +658,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
     // ---- Pillar 1a: Sparse 2D Nonlinear Grid NLLS (64x64, n=4096, m=12160) ----
     {
-        let (mut prob, x0_h) = SparseGridNlls::<R, F>::new(client, 64, 64, false);
+        let (mut prob, x0_h) = SparseGridNlls::<F>::new(client, 64, 64, false);
         let lm_cfg = LmConfig {
             max_iters: 30,
             grad_tol: if is_f64 { 1e-8 } else { 1e-4 },
@@ -724,7 +701,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
             rep.iterations, rep.linear_solves, rep.final_cost, rep.converged
         );
 
-        let (mut prob_rob, x0_rob) = SparseGridNlls::<R, F>::new(client, 64, 64, true);
+        let (mut prob_rob, x0_rob) = SparseGridNlls::<F>::new(client, 64, 64, true);
         let lm_rob = LevenbergMarquardtSolver::new(LmConfig {
             loss: RobustLoss::Huber(0.5),
             ..lm_cfg
@@ -743,7 +720,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
     // ---- Pillar 1b: Dense Nonlinear Regression NLLS (m=4096, n=256) ----
     {
-        let (mut prob, x0_h) = DenseRegNlls::<R, F>::new(client, 4096, 256);
+        let (mut prob, x0_h) = DenseRegNlls::<F>::new(client, 4096, 256);
         let lm = LevenbergMarquardtSolver::new(LmConfig {
             max_iters: 30,
             grad_tol: if is_f64 { 1e-8 } else { 1e-4 },
@@ -799,7 +776,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let h = 1.0 / ((nx + 1) as f64);
         let lambda = 3.0;
         let scale = F::from_f64_lossy(lambda * h * h);
-        let lap = laplacian_2d_csr::<R, F>(client, nx, ny);
+        let lap = laplacian_2d_csr::<F>(client, nx, ny);
         let jf_cfg = JfnkConfig {
             max_iters: 25,
             atol: if is_f64 { 1e-9 } else { 1e-4 },
@@ -877,7 +854,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         };
         let omega_inv_diag = F::from_f64_lossy(0.8 / 4.0);
         let mut tmp_lap = DeviceVec::zeros(client, n);
-        let mut aa = AndersonAccelerator::<R, F>::new(client, n, aa_cfg).unwrap();
+        let mut aa = AndersonAccelerator::<F>::new(client, n, aa_cfg).unwrap();
         let mut rep_aa = None;
         let ms_aa = bench_gpu(client, 1, 3, || {
             let mut x = DeviceVec::zeros(client, n);
@@ -895,15 +872,15 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
                         )?;
                         let (cc, cd) = launch_1d(n);
                         unsafe {
-                            bratu_picard_kernel::launch_unchecked::<F, R>(
+                            bratu_picard_kernel::launch_unchecked::<F>(
                                 cl,
                                 cc,
                                 cd,
                                 tmp_lap.as_array_arg(),
                                 x_in.as_array_arg(),
                                 g_out.as_array_arg(),
-                                scale,
-                                omega_inv_diag,
+                                InputScalar::new(scale, F::elem_type_native()),
+                                InputScalar::new(omega_inv_diag, F::elem_type_native()),
                                 n as u32,
                             );
                         }
@@ -927,8 +904,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         (128usize, "P3b QP 128x128 n=16384"),
     ] {
         let n = nx * nx;
-        let p = laplacian_2d_csr::<R, F>(client, nx, nx);
-        let a = identity_csr::<R, F>(client, n);
+        let p = laplacian_2d_csr::<F>(client, nx, nx);
+        let a = identity_csr::<F>(client, n);
         let mut q_h = Vec::with_capacity(n);
         let mut q2_h = Vec::with_capacity(n);
         let mut l_h = Vec::with_capacity(n);
@@ -1032,21 +1009,21 @@ fn main() {
     #[cfg(feature = "cuda")]
     {
         let client = libresparse::CudaRuntime::client(&libresparse::CudaDevice::new(0));
-        run_suite::<libresparse::CudaRuntime, f32>(&client, "CUDA");
-        run_suite::<libresparse::CudaRuntime, f64>(&client, "CUDA");
+        run_suite::<f32>(&client, "CUDA");
+        run_suite::<f64>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         let client = libresparse::WgpuRuntime::client(&libresparse::WgpuDevice::default());
-        run_suite::<libresparse::WgpuRuntime, f32>(&client, "WGPU-SPIRV");
-        run_suite::<libresparse::WgpuRuntime, f64>(&client, "WGPU-SPIRV");
+        run_suite::<f32>(&client, "WGPU-SPIRV");
+        run_suite::<f64>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         let client = libresparse::WgpuRuntime::client(&libresparse::WgpuDevice::default());
-        run_suite::<libresparse::WgpuRuntime, f32>(&client, "WGPU (WGSL)");
+        run_suite::<f32>(&client, "WGPU (WGSL)");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

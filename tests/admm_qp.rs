@@ -55,18 +55,15 @@ mod suite {
     }
 
     #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> ComputeClient<cubecl::wgpu::WgpuRuntime> {
+    fn shared_wgpu_client() -> Client {
         use std::sync::OnceLock;
-        static CLIENT: OnceLock<ComputeClient<cubecl::wgpu::WgpuRuntime>> = OnceLock::new();
+        static CLIENT: OnceLock<Client> = OnceLock::new();
         CLIENT
-            .get_or_init(|| cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default()))
+            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
             .clone()
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -137,7 +134,7 @@ mod suite {
         (rp, ci, vals)
     }
 
-    fn check_pillar3_admm_qp<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar3_admm_qp<F: TestFloat>(client: &Client) {
         let sol_tol = if F::is_f64() { 1e-4 } else { 3e-3 };
 
         // 1. Classic OSQP benchmark problem:
@@ -404,8 +401,8 @@ mod suite {
         );
     }
 
-    pub fn check_admm_qp<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar3_admm_qp::<R, F>(client);
+    pub fn check_admm_qp<F: TestFloat>(client: &Client) {
+        check_pillar3_admm_qp::<F>(client);
     }
 }
 
@@ -414,12 +411,12 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn admm_qp() {
                 let client = $get_client;
-                suite::check_admm_qp::<$runtime, $float>(&client);
+                suite::check_admm_qp::<$float>(&client);
             }
         }
     };
@@ -429,7 +426,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -437,7 +434,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

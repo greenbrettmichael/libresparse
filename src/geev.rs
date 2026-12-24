@@ -95,14 +95,14 @@ pub enum GeevJob {
 /// format. Used as the front-end reduction stage for Francis QR ([`gees`], [`geev`]), frequency
 /// response evaluation `(s I - A)⁻¹` in control theory, and explicit orthogonal basis generation
 /// via [`orghr`].
-pub struct GehrdResult<R: Runtime, F: Float> {
+pub struct GehrdResult<F: Float> {
     /// `n × n` column-major matrix on device storing the upper Hessenberg matrix `H` on and above
     /// the first subdiagonal, and the elementary Householder reflector tails below the first
     /// subdiagonal (matching LAPACK `dgehrd`).
-    pub hessenberg: DenseMatrix<R, F>,
+    pub hessenberg: DenseMatrix<F>,
     /// Scalar factors `τⱼ` (`len = n.saturating_sub(1)`) of the elementary reflectors
     /// `Hⱼ = I - τⱼ vⱼ vⱼᵀ` (`tau[n - 2] = 0` when `n ≥ 2`).
-    pub tau: DeviceVec<R, F>,
+    pub tau: DeviceVec<F>,
 }
 
 /// Output of [`gees`]: real Schur form `T`, optional orthogonal Schur vectors `Q`, and eigenvalues.
@@ -114,17 +114,17 @@ pub struct GehrdResult<R: Runtime, F: Float> {
 /// evaluating matrix functions (`exp(A)`, `sqrt(A)`, `log(A)`), solving Sylvester, Lyapunov, and
 /// algebraic Riccati equations in control theory, and computing invariant subspaces of
 /// non-normal or defective matrices.
-pub struct SchurResult<R: Runtime, F: Float> {
+pub struct SchurResult<F: Float> {
     /// Quasi-upper-triangular real Schur factor `T` (`n × n`) on device.
-    pub schur_form: DenseMatrix<R, F>,
+    pub schur_form: DenseMatrix<F>,
     /// Orthogonal Schur vectors `Q` (`n × n`, `A = Q T Qᵀ`, `Qᵀ Q = I`) when
     /// [`SchurJob::SchurAndVectors`] is requested, or `None` for [`SchurJob::SchurOnly`].
-    pub schur_vectors: Option<DenseMatrix<R, F>>,
+    pub schur_vectors: Option<DenseMatrix<F>>,
     /// Real parts of the `n` eigenvalues on device (in Schur diagonal block order).
-    pub eigenvalues_re: DeviceVec<R, F>,
+    pub eigenvalues_re: DeviceVec<F>,
     /// Imaginary parts of the `n` eigenvalues on device (complex conjugate pairs appear
     /// consecutively with positive imaginary part first).
-    pub eigenvalues_im: DeviceVec<R, F>,
+    pub eigenvalues_im: DeviceVec<F>,
 }
 
 /// Output of [`geev`]: general non-symmetric eigenvalues and optional left/right eigenvectors.
@@ -138,18 +138,18 @@ pub struct SchurResult<R: Runtime, F: Float> {
 /// - If `eigenvalues_im[j] > 0`, `eigenvalues_im[j + 1] == -eigenvalues_im[j]` and columns
 ///   `j` and `j + 1` store `Re(v)` and `Im(v)` for `v = Re(v) + i Im(v)` (normalized so
 ///   `‖Re(v)‖₂² + ‖Im(v)‖₂² = 1`), with the conjugate eigenvector `Re(v) − i Im(v)` for `j + 1`.
-pub struct GeevResult<R: Runtime, F: Float> {
+pub struct GeevResult<F: Float> {
     /// Real parts of the `n` eigenvalues on device.
-    pub eigenvalues_re: DeviceVec<R, F>,
+    pub eigenvalues_re: DeviceVec<F>,
     /// Imaginary parts of the `n` eigenvalues on device (conjugate pairs stored consecutively as
     /// `+β, −β` with `β > 0`).
-    pub eigenvalues_im: DeviceVec<R, F>,
+    pub eigenvalues_im: DeviceVec<F>,
     /// Left eigenvectors (`n × n`, LAPACK column packing, `v_Lᴴ A = λ v_Lᴴ`) when
     /// `job_vl == GeevJob::Compute`, or `None` for [`GeevJob::None`].
-    pub left_eigenvectors: Option<DenseMatrix<R, F>>,
+    pub left_eigenvectors: Option<DenseMatrix<F>>,
     /// Right eigenvectors (`n × n`, LAPACK column packing, `A v_R = λ v_R`) when
     /// `job_vr == GeevJob::Compute`, or `None` for [`GeevJob::None`].
-    pub right_eigenvectors: Option<DenseMatrix<R, F>>,
+    pub right_eigenvectors: Option<DenseMatrix<F>>,
 }
 
 // ============================================================================
@@ -158,7 +158,7 @@ pub struct GeevResult<R: Runtime, F: Float> {
 
 /// Initialize an `n x n` matrix to the identity matrix $I_n$.
 #[cube(launch_unchecked)]
-fn set_identity_kernel<F: Float>(out: &mut Array<F>, n_u32: u32, ld_u32: u32) {
+fn set_identity_kernel<F: Float>(out: &mut [F], n_u32: u32, ld_u32: u32) {
     let n = n_u32 as usize;
     let ld = ld_u32 as usize;
     let total = n * n;
@@ -174,7 +174,7 @@ fn set_identity_kernel<F: Float>(out: &mut Array<F>, n_u32: u32, ld_u32: u32) {
 
 /// Zero out a flat array of `len` elements.
 #[cube(launch_unchecked)]
-fn zero_array_kernel<F: Float>(out: &mut Array<F>, len_u32: u32) {
+fn zero_array_kernel<F: Float>(out: &mut [F], len_u32: u32) {
     let len = len_u32 as usize;
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -187,8 +187,8 @@ fn zero_array_kernel<F: Float>(out: &mut Array<F>, len_u32: u32) {
 /// Copy `n x n` dense matrix with arbitrary `ld_src` into tightly packed `ld_dst = n`.
 #[cube(launch_unchecked)]
 fn copy_square_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     n_u32: u32,
     ld_src_u32: u32,
     ld_dst_u32: u32,
@@ -213,8 +213,8 @@ fn copy_square_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn copy_submatrix_pad_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     src_off_u32: u32,
     ld_src_u32: u32,
     dst_off_u32: u32,
@@ -245,7 +245,7 @@ fn copy_submatrix_pad_kernel<F: Float>(
 
 /// Zero all strict lower-Hessenberg entries `h[r + c * ldh]` (`r >= c + 2`, `0 <= c < n`, `r < n`).
 #[cube(launch_unchecked)]
-fn zero_below_subdiag_kernel<F: Float>(h: &mut Array<F>, n_u32: u32, ldh_u32: u32) {
+fn zero_below_subdiag_kernel<F: Float>(h: &mut [F], n_u32: u32, ldh_u32: u32) {
     let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let c = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
     let n = n_u32 as usize;
@@ -257,7 +257,7 @@ fn zero_below_subdiag_kernel<F: Float>(h: &mut Array<F>, n_u32: u32, ldh_u32: u3
 /// Extract tridiagonal entries of `H[0..n, 0..n]` (`ld = ldh`) into a flat `3 * n` buffer:
 /// `out[0..n]` = diag `H[i, i]`, `out[n..2n]` = subdiag `H[i, i-1]`, `out[2n..3n]` = superdiag `H[i-1, i]`.
 #[cube(launch_unchecked)]
-fn extract_tridiag_kernel<F: Float>(h: &Array<F>, out: &mut Array<F>, n_u32: u32, ldh_u32: u32) {
+fn extract_tridiag_kernel<F: Float>(h: &[F], out: &mut [F], n_u32: u32, ldh_u32: u32) {
     let n = n_u32 as usize;
     let ldh = ldh_u32 as usize;
     let mut i = ABSOLUTE_POS;
@@ -277,7 +277,7 @@ fn extract_tridiag_kernel<F: Float>(h: &Array<F>, out: &mut Array<F>, n_u32: u32
 
 /// Zero a single element `h[idx] = 0.0` (used to deflate a negligible subdiagonal in-place on GPU).
 #[cube(launch_unchecked)]
-fn zero_elem_kernel<F: Float>(h: &mut Array<F>, idx_u32: u32) {
+fn zero_elem_kernel<F: Float>(h: &mut [F], idx_u32: u32) {
     if ABSOLUTE_POS == 0usize {
         h[idx_u32 as usize] = F::new(0.0);
     }
@@ -289,18 +289,24 @@ fn zero_elem_kernel<F: Float>(h: &mut Array<F>, idx_u32: u32) {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn apply_givens_sim_h_kernel<F: Float + CubeElement>(
-    h: &mut Array<F>,
+    h: &mut [F],
     ldh_u32: u32,
     i1_u32: u32,
     row_start_u32: u32,
     col_end_u32: u32,
-    cs: F,
-    sn: F,
-    a_out: F,
-    b_out: F,
-    c_out: F,
-    d_out: F,
+    cs: InputScalar,
+    sn: InputScalar,
+    a_out: InputScalar,
+    b_out: InputScalar,
+    c_out: InputScalar,
+    d_out: InputScalar,
 ) {
+    let cs = cs.get::<F>();
+    let sn = sn.get::<F>();
+    let a_out = a_out.get::<F>();
+    let b_out = b_out.get::<F>();
+    let c_out = c_out.get::<F>();
+    let d_out = d_out.get::<F>();
     let ldh = ldh_u32 as usize;
     let i1 = i1_u32 as usize;
     let i2 = i1 + 1usize;
@@ -346,13 +352,15 @@ fn apply_givens_sim_h_kernel<F: Float + CubeElement>(
 /// Apply Givens right rotation on columns `(i1, i1 + 1)` of `Q[0..n, :]`.
 #[cube(launch_unchecked)]
 fn apply_givens_right_q_kernel<F: Float + CubeElement>(
-    q: &mut Array<F>,
+    q: &mut [F],
     n_u32: u32,
     ldq_u32: u32,
     i1_u32: u32,
-    cs: F,
-    sn: F,
+    cs: InputScalar,
+    sn: InputScalar,
 ) {
+    let cs = cs.get::<F>();
+    let sn = sn.get::<F>();
     let n = n_u32 as usize;
     let ldq = ldq_u32 as usize;
     let i1 = i1_u32 as usize;
@@ -381,12 +389,12 @@ fn apply_givens_right_q_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn lahr2_panel_step_kernel<F: Float>(
-    h: &mut Array<F>,
-    v_panel: &mut Array<F>,
-    y_panel: &Array<F>,
-    t_panel: &mut Array<F>,
-    tau_out: &mut Array<F>,
-    col_work: &mut Array<F>,
+    h: &mut [F],
+    v_panel: &mut [F],
+    y_panel: &[F],
+    t_panel: &mut [F],
+    tau_out: &mut [F],
+    col_work: &mut [F],
     n_u32: u32,
     ldh_u32: u32,
     k0_u32: u32,
@@ -410,7 +418,7 @@ fn lahr2_panel_step_kernel<F: Float>(
     let head_row = k0 + j + 1;
 
     // Small shared buffers: 32*3 + 8 = 104 floats (< 1 KB even in f64).
-    let mut s_small = SharedMemory::<F>::new(128usize);
+    let mut s_small = Shared::<[F]>::new_slice(128usize);
     // Layout inside s_small:
     // [0..32]:  s_vec (right-update weights or T-update dot products)
     // [32..64]: p_vec (left-update V^T * col_work)
@@ -644,10 +652,10 @@ fn lahr2_panel_step_kernel<F: Float>(
 ///   Hopkins University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `dgehrd`/`sgehrd`. SIAM.
-pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-) -> Result<GehrdResult<R, F>> {
+pub fn gehrd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+) -> Result<GehrdResult<F>> {
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -656,11 +664,11 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             a.ncols()
         )));
     }
-    let h = DenseMatrix::<R, F>::uninit(client, n, n);
+    let h = DenseMatrix::<F>::uninit(client, n, n);
     if n > 0 {
         let (cc, cd) = launch_config_1d(n * n);
         unsafe {
-            copy_square_kernel::launch_unchecked::<F, R>(
+            copy_square_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -672,20 +680,20 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
     }
-    let tau = DeviceVec::<R, F>::zeros(client, n.saturating_sub(1));
+    let tau = DeviceVec::<F>::zeros(client, n.saturating_sub(1));
     if n <= 2 {
         return Ok(GehrdResult { hessenberg: h, tau });
     }
 
     let nb = GEHRD_BLOCK_SIZE.min(n - 2);
     let max_mv = n - 1;
-    let v_panel = DeviceVec::<R, F>::uninit(client, max_mv * nb);
-    let y_panel = DeviceVec::<R, F>::uninit(client, n * nb);
-    let t_panel = DeviceVec::<R, F>::zeros(client, nb * nb);
-    let w_buf = DeviceVec::<R, F>::uninit(client, n * nb);
-    let z_buf = DeviceVec::<R, F>::uninit(client, nb * n);
-    let z2_buf = DeviceVec::<R, F>::uninit(client, nb * n);
-    let col_work = DeviceVec::<R, F>::uninit(client, n);
+    let v_panel = DeviceVec::<F>::uninit(client, max_mv * nb);
+    let y_panel = DeviceVec::<F>::uninit(client, n * nb);
+    let t_panel = DeviceVec::<F>::zeros(client, nb * nb);
+    let w_buf = DeviceVec::<F>::uninit(client, n * nb);
+    let z_buf = DeviceVec::<F>::uninit(client, nb * n);
+    let z2_buf = DeviceVec::<F>::uninit(client, nb * n);
+    let col_work = DeviceVec::<F>::uninit(client, n);
 
     let h_buf = RawBuf::new(h.handle(), h.storage_len());
     let v_buf = RawBuf::new(v_panel.handle(), v_panel.len());
@@ -708,7 +716,7 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         // Zero T before each panel (only nb*nb floats).
         let (zt_cc, zt_cd) = launch_config_1d(jb * jb);
         unsafe {
-            zero_array_kernel::launch_unchecked::<F, R>(
+            zero_array_kernel::launch_unchecked::<F>(
                 client,
                 zt_cc,
                 zt_cd,
@@ -719,7 +727,7 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
         for j in 0..jb {
             unsafe {
-                lahr2_panel_step_kernel::launch_unchecked::<F, R>(
+                lahr2_panel_step_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -744,7 +752,7 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // Y[:, j] = H[:, k0 + 1 + j .. n] * V[j .. m_v, j].
             let a_col_start = k0 + 1 + j;
             let a_ncols = n - a_col_start;
-            gemv_submatrix::<R, F>(
+            gemv_submatrix::<F>(
                 client,
                 Transpose::NoTrans,
                 n,
@@ -768,7 +776,7 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // 1. Right update:
             //    W = Y[:, 0..jb] * T[0..jb, 0..jb]  (n x jb)
             //    H[0..n, k_end..n] -= W * V[jb-1..m_v, 0..jb]^T
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::NoTrans,
                 Transpose::NoTrans,
@@ -787,7 +795,7 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 0,
                 n,
             );
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::NoTrans,
                 Transpose::Trans,
@@ -811,7 +819,7 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             //    Z  = V^T * H[k0+1..n, k_end..n]  (jb x n_trail)
             //    Z2 = T^T * Z                     (jb x n_trail)
             //    H[k0+1..n, k_end..n] -= V * Z2
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::Trans,
                 Transpose::NoTrans,
@@ -830,7 +838,7 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 0,
                 jb,
             );
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::Trans,
                 Transpose::NoTrans,
@@ -849,7 +857,7 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 0,
                 jb,
             );
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::NoTrans,
                 Transpose::NoTrans,
@@ -903,10 +911,10 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Johns Hopkins University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `dorghr`/`sorghr`. SIAM.
-pub fn orghr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    gehrd_res: &GehrdResult<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn orghr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    gehrd_res: &GehrdResult<F>,
+) -> Result<DenseMatrix<F>> {
     let n = gehrd_res.hessenberg.nrows();
     if n != gehrd_res.hessenberg.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -915,11 +923,11 @@ pub fn orghr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             gehrd_res.hessenberg.ncols()
         )));
     }
-    let q = DenseMatrix::<R, F>::uninit(client, n, n);
+    let q = DenseMatrix::<F>::uninit(client, n, n);
     if n > 0 {
         let (cc, cd) = launch_config_1d(n * n);
         unsafe {
-            set_identity_kernel::launch_unchecked::<F, R>(
+            set_identity_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -940,7 +948,7 @@ pub fn orghr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let tau_buf = RawBuf::new(gehrd_res.tau.handle(), gehrd_res.tau.len());
     let q_buf = RawBuf::new(q.handle(), q.storage_len());
 
-    ormqr_submatrix::<R, F>(
+    ormqr_submatrix::<F>(
         client,
         Transpose::NoTrans,
         n - 1,
@@ -2333,12 +2341,12 @@ fn choose_schur_params(nh: usize) -> (usize, usize) {
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn gpu_copy_submatrix_pad<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DeviceVec<R, F>,
+fn gpu_copy_submatrix_pad<F: Float + CubeElement>(
+    client: &Client,
+    src: &DeviceVec<F>,
     src_off: usize,
     ld_src: usize,
-    dst: &mut DeviceVec<R, F>,
+    dst: &mut DeviceVec<F>,
     dst_off: usize,
     ld_dst: usize,
     nrows: usize,
@@ -2352,7 +2360,7 @@ fn gpu_copy_submatrix_pad<R: Runtime, F: Float + CubeElement>(
     let gx = nrows_pad.div_ceil(16) as u32;
     let gy = ncols_pad.div_ceil(16) as u32;
     unsafe {
-        copy_submatrix_pad_kernel::launch_unchecked::<F, R>(
+        copy_submatrix_pad_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(gx, gy, 1),
             CubeDim::new_2d(16, 16),
@@ -2370,9 +2378,9 @@ fn gpu_copy_submatrix_pad<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn gpu_zero_below_subdiag<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    h: &mut DeviceVec<R, F>,
+fn gpu_zero_below_subdiag<F: Float + CubeElement>(
+    client: &Client,
+    h: &mut DeviceVec<F>,
     n: usize,
     ldh: usize,
 ) {
@@ -2381,7 +2389,7 @@ fn gpu_zero_below_subdiag<R: Runtime, F: Float + CubeElement>(
     }
     let g = n.div_ceil(16) as u32;
     unsafe {
-        zero_below_subdiag_kernel::launch_unchecked::<F, R>(
+        zero_below_subdiag_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(g, g, 1),
             CubeDim::new_2d(16, 16),
@@ -2393,16 +2401,16 @@ fn gpu_zero_below_subdiag<R: Runtime, F: Float + CubeElement>(
 }
 
 /// Extract tridiagonal vectors `(diag, sub, sup)` of length `n` from GPU `H`.
-fn gpu_extract_tridiag<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    h: &DeviceVec<R, F>,
-    tridiag_dev: &mut DeviceVec<R, F>,
+fn gpu_extract_tridiag<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    h: &DeviceVec<F>,
+    tridiag_dev: &mut DeviceVec<F>,
     n: usize,
     ldh: usize,
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        extract_tridiag_kernel::launch_unchecked::<F, R>(
+        extract_tridiag_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -2425,13 +2433,13 @@ fn gpu_extract_tridiag<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Extract eigenvalues directly from GPU Schur matrix `H` via `3 * n` tridiagonal readback.
-fn gpu_extract_schur_eigenvalues<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    h: &DeviceVec<R, F>,
+fn gpu_extract_schur_eigenvalues<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    h: &DeviceVec<F>,
     n: usize,
     ldh: usize,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
-    let mut tridiag_dev = DeviceVec::<R, F>::uninit(client, (3 * n).max(1));
+    let mut tridiag_dev = DeviceVec::<F>::uninit(client, (3 * n).max(1));
     let (diag, sub, sup) = gpu_extract_tridiag(client, h, &mut tridiag_dev, n, ldh)?;
     let mut re = Vec::with_capacity(n);
     let mut im = Vec::with_capacity(n);
@@ -2456,16 +2464,16 @@ fn gpu_extract_schur_eigenvalues<R: Runtime, F: Float + CubeElement + num_traits
 
 /// Extract a small `nrows x ncols` submatrix `h_dev[row0..row0+nrows, col0..col0+ncols]` to host `f64`.
 #[allow(clippy::too_many_arguments)]
-fn gpu_extract_submatrix_f64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    h_dev: &DeviceVec<R, F>,
+fn gpu_extract_submatrix_f64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    h_dev: &DeviceVec<F>,
     ldh: usize,
     row0: usize,
     col0: usize,
     nrows: usize,
     ncols: usize,
 ) -> Result<Vec<f64>> {
-    let mut tmp = DeviceVec::<R, F>::uninit(client, (nrows * ncols).max(1));
+    let mut tmp = DeviceVec::<F>::uninit(client, (nrows * ncols).max(1));
     gpu_copy_submatrix_pad(
         client,
         h_dev,
@@ -2488,9 +2496,9 @@ fn gpu_extract_submatrix_f64<R: Runtime, F: Float + CubeElement + num_traits::Fl
 
 /// Upload a small `nrows x ncols` host `f64` submatrix into `h_dev[row0..row0+nrows, col0..col0+ncols]`.
 #[allow(clippy::too_many_arguments)]
-fn gpu_insert_submatrix_f64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    h_dev: &mut DeviceVec<R, F>,
+fn gpu_insert_submatrix_f64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    h_dev: &mut DeviceVec<F>,
     ldh: usize,
     row0: usize,
     col0: usize,
@@ -2499,7 +2507,7 @@ fn gpu_insert_submatrix_f64<R: Runtime, F: Float + CubeElement + num_traits::Flo
     data: &[f64],
 ) {
     let host_f: Vec<F> = data.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
-    let tmp = DeviceVec::<R, F>::from_slice(client, &host_f);
+    let tmp = DeviceVec::<F>::from_slice(client, &host_f);
     gpu_copy_submatrix_pad(
         client,
         &tmp,
@@ -2521,14 +2529,14 @@ fn gpu_insert_submatrix_f64<R: Runtime, F: Float + CubeElement + num_traits::Flo
 /// 2. `H[row_top..w_top, w_top..w_bot] <- H[row_top..w_top, w_top..w_bot] * U`
 /// 3. `Q[0..n, w_top..w_bot] <- Q[0..n, w_top..w_bot] * U` (when `q_dev` is `Some`).
 #[allow(clippy::too_many_arguments)]
-fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn gpu_apply_orth_updates<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     ldh: usize,
-    h_dev: &mut DeviceVec<R, F>,
-    q_dev: Option<&mut DeviceVec<R, F>>,
-    src_dev: &mut DeviceVec<R, F>,
-    work_dev: &mut DeviceVec<R, F>,
+    h_dev: &mut DeviceVec<F>,
+    q_dev: Option<&mut DeviceVec<F>>,
+    src_dev: &mut DeviceVec<F>,
+    work_dev: &mut DeviceVec<F>,
     w_top: usize,
     w_bot: usize,
     row_top: usize,
@@ -2555,7 +2563,7 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
             dst_col[r] = f64_to_scalar::<F>(src_col[r]);
         }
     }
-    let u_dev = DeviceVec::<R, F>::from_slice(client, &u_pad);
+    let u_dev = DeviceVec::<F>::from_slice(client, &u_pad);
     let u_buf = RawBuf::new(u_dev.handle(), u_dev.len());
     let work_buf = RawBuf::new(work_dev.handle(), work_dev.len());
     let one = F::new(1.0);
@@ -2577,7 +2585,7 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
             ncols,
         );
         let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
-        gemm_submatrix::<R, F>(
+        gemm_submatrix::<F>(
             client,
             Transpose::Trans,
             Transpose::NoTrans,
@@ -2616,7 +2624,7 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
         let m4 = (nrows + 3) & !3;
         if (row_top & 3) == 0 && nrows == m4 && w == w4 {
             let h_buf = RawBuf::new(h_dev.handle(), h_dev.len());
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::NoTrans,
                 Transpose::NoTrans,
@@ -2650,7 +2658,7 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
                 w4,
             );
             let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::NoTrans,
                 Transpose::NoTrans,
@@ -2690,7 +2698,7 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
         let n4 = ldh;
         if w == w4 {
             let q_buf = RawBuf::new(q_mat.handle(), q_mat.len());
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::NoTrans,
                 Transpose::NoTrans,
@@ -2712,7 +2720,7 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
         } else {
             gpu_copy_submatrix_pad(client, q_mat, w_top * n4, n4, src_dev, 0, n4, n, w, n4, w4);
             let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
-            gemm_submatrix::<R, F>(
+            gemm_submatrix::<F>(
                 client,
                 Transpose::NoTrans,
                 Transpose::NoTrans,
@@ -2740,14 +2748,14 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
 /// trailing corner to CPU `f64`, runs exact `f64` Schur + block reordering + spike reduction,
 /// uploads the updated corner, and executes all off-diagonal `H` and `Q` updates on GPU.
 #[allow(clippy::too_many_arguments)]
-fn gpu_aggressive_early_deflation<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn gpu_aggressive_early_deflation<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     ldh: usize,
-    h_dev: &mut DeviceVec<R, F>,
-    q_dev: Option<&mut DeviceVec<R, F>>,
-    src_dev: &mut DeviceVec<R, F>,
-    work_dev: &mut DeviceVec<R, F>,
+    h_dev: &mut DeviceVec<F>,
+    q_dev: Option<&mut DeviceVec<F>>,
+    src_dev: &mut DeviceVec<F>,
+    work_dev: &mut DeviceVec<F>,
     ilo: usize,
     ihi: usize,
     nw_req: usize,
@@ -2972,14 +2980,14 @@ fn apply_householder_tiny_banded(
 /// double-shift bulges inside small `w x w` diagonal windows in `f64` on CPU, uploads `H_win`
 /// and `U_loc`, and applies all off-diagonal `H` and `Q` updates on GPU via BLAS-3 `gemm`.
 #[allow(clippy::too_many_arguments)]
-fn gpu_multishift_qr_sweep<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     ldh: usize,
-    h_dev: &mut DeviceVec<R, F>,
-    mut q_dev: Option<&mut DeviceVec<R, F>>,
-    src_dev: &mut DeviceVec<R, F>,
-    work_dev: &mut DeviceVec<R, F>,
+    h_dev: &mut DeviceVec<F>,
+    mut q_dev: Option<&mut DeviceVec<F>>,
+    src_dev: &mut DeviceVec<F>,
+    work_dev: &mut DeviceVec<F>,
     ilo: usize,
     ihi: usize,
     shifts_re: &[f64],
@@ -3203,12 +3211,12 @@ fn gpu_multishift_qr_sweep<R: Runtime, F: Float + CubeElement + num_traits::Floa
 /// matrix `h_dev` (`n x n`, `ld = ldh`, 4-aligned) to real Schur form `T` on active range
 /// `ilo_root..ihi_root`, accumulating orthogonal similarity updates directly into GPU `q_dev`.
 #[allow(clippy::too_many_arguments)]
-fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn gpu_multishift_schur<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     ldh: usize,
-    h_dev: &mut DeviceVec<R, F>,
-    mut q_dev: Option<&mut DeviceVec<R, F>>,
+    h_dev: &mut DeviceVec<F>,
+    mut q_dev: Option<&mut DeviceVec<F>>,
     ilo_root: usize,
     ihi_root: usize,
     want_t: bool,
@@ -3221,9 +3229,9 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let max_outer = 40 * (ihi_root - ilo_root).max(10);
 
     let max_w = 256usize;
-    let mut src_dev = DeviceVec::<R, F>::uninit(client, (ldh * max_w).max(4));
-    let mut work_dev = DeviceVec::<R, F>::uninit(client, (ldh * max_w).max(4));
-    let mut tridiag_dev = DeviceVec::<R, F>::uninit(client, (3 * n).max(1));
+    let mut src_dev = DeviceVec::<F>::uninit(client, (ldh * max_w).max(4));
+    let mut work_dev = DeviceVec::<F>::uninit(client, (ldh * max_w).max(4));
+    let mut tridiag_dev = DeviceVec::<F>::uninit(client, (3 * n).max(1));
 
     for _outer in 0..max_outer {
         if ihi <= ilo_root {
@@ -3237,7 +3245,7 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let sub_v = sub[ilo].abs();
             if sub_v <= smlnum {
                 unsafe {
-                    zero_elem_kernel::launch_unchecked::<F, R>(
+                    zero_elem_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(1),
@@ -3258,7 +3266,7 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             if sub_v <= (eps * tst).max(smlnum) {
                 unsafe {
-                    zero_elem_kernel::launch_unchecked::<F, R>(
+                    zero_elem_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(1),
@@ -3286,7 +3294,7 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let total_h = col_end.saturating_sub(i2 + 1) + i1.saturating_sub(row_start);
             let (cc, cd) = launch_config_1d(total_h.max(1));
             unsafe {
-                apply_givens_sim_h_kernel::launch_unchecked::<F, R>(
+                apply_givens_sim_h_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -3295,12 +3303,12 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     i1 as u32,
                     row_start as u32,
                     col_end as u32,
-                    f64_to_scalar::<F>(cs),
-                    f64_to_scalar::<F>(sn),
-                    f64_to_scalar::<F>(a),
-                    f64_to_scalar::<F>(b),
-                    f64_to_scalar::<F>(c),
-                    f64_to_scalar::<F>(d),
+                    InputScalar::new(f64_to_scalar::<F>(cs), F::elem_type_native()),
+                    InputScalar::new(f64_to_scalar::<F>(sn), F::elem_type_native()),
+                    InputScalar::new(f64_to_scalar::<F>(a), F::elem_type_native()),
+                    InputScalar::new(f64_to_scalar::<F>(b), F::elem_type_native()),
+                    InputScalar::new(f64_to_scalar::<F>(c), F::elem_type_native()),
+                    InputScalar::new(f64_to_scalar::<F>(d), F::elem_type_native()),
                 );
             }
             if let Some(q_mat) = q_dev.as_deref_mut()
@@ -3308,7 +3316,7 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             {
                 let (cc_q, cd_q) = launch_config_1d(n);
                 unsafe {
-                    apply_givens_right_q_kernel::launch_unchecked::<F, R>(
+                    apply_givens_right_q_kernel::launch_unchecked::<F>(
                         client,
                         cc_q,
                         cd_q,
@@ -3316,8 +3324,8 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         n as u32,
                         ldh as u32,
                         i1 as u32,
-                        f64_to_scalar::<F>(cs),
-                        f64_to_scalar::<F>(sn),
+                        InputScalar::new(f64_to_scalar::<F>(cs), F::elem_type_native()),
+                        InputScalar::new(f64_to_scalar::<F>(sn), F::elem_type_native()),
                     );
                 }
             }
@@ -4610,20 +4618,20 @@ fn cpu_hessenberg_range(n: usize, h: &mut [f64], q: Option<&mut [f64]>, ilo: usi
 /// GPU helper: back-transform Schur eigenvectors `V = Q * Y` using GPU `gemm` when `n >= GPU_GEHRD_MIN_N`,
 /// or L1-tiled multi-threaded CPU matmul for smaller matrices.
 #[allow(clippy::too_many_arguments)]
-fn backtransform_eigenvectors<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn backtransform_eigenvectors<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     q_host: &[f64],
-    q_gpu: Option<&DenseMatrix<R, F>>,
+    q_gpu: Option<&DenseMatrix<F>>,
     y_host: &[f64],
     eigs_im: &[f64],
     bal: Option<&BalanceInfo>,
     is_left: bool,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let mut v_host = if let Some(q_dev) = q_gpu {
         // Compute V = Q * Y on GPU via BLAS-3 GEMM!
-        let y_dev = f64_col_major_to_dense::<R, F>(client, n, n, y_host)?;
-        let mut v_dev = DenseMatrix::<R, F>::zeros(client, n, n);
+        let y_dev = f64_col_major_to_dense::<F>(client, n, n, y_host)?;
+        let mut v_dev = DenseMatrix::<F>::zeros(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -4648,24 +4656,24 @@ fn backtransform_eigenvectors<R: Runtime, F: Float + CubeElement + num_traits::F
     if let Some(b) = bal {
         cpu_gebak_and_normalize(n, &mut v_host, eigs_im, b, is_left);
     }
-    f64_col_major_to_dense::<R, F>(client, n, n, &v_host)
+    f64_col_major_to_dense::<F>(client, n, n, &v_host)
 }
 
 /// Copy a `DenseMatrix` (`nrows x ncols`, `ld = mat.ld()`) into a 4-aligned padded `DeviceVec`
 /// (`ldh x ncols`), zero-padding rows `nrows..ldh` on device.
-fn dense_to_padded_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    mat: &DenseMatrix<R, F>,
+fn dense_to_padded_vec<F: Float + CubeElement>(
+    client: &Client,
+    mat: &DenseMatrix<F>,
     ldh: usize,
-) -> DeviceVec<R, F> {
+) -> DeviceVec<F> {
     let nrows = mat.nrows();
     let ncols = mat.ncols();
-    let dst = DeviceVec::<R, F>::uninit(client, (ldh * ncols).max(1));
+    let dst = DeviceVec::<F>::uninit(client, (ldh * ncols).max(1));
     if nrows > 0 && ncols > 0 {
         let gx = ldh.div_ceil(16) as u32;
         let gy = ncols.div_ceil(16) as u32;
         unsafe {
-            copy_submatrix_pad_kernel::launch_unchecked::<F, R>(
+            copy_submatrix_pad_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_2d(16, 16),
@@ -4687,17 +4695,17 @@ fn dense_to_padded_vec<R: Runtime, F: Float + CubeElement>(
 
 /// Copy an `n x n` matrix from a 4-aligned padded `DeviceVec` (`ld = ldh`) into a tightly packed
 /// `DenseMatrix` (`ld = n`) on device.
-fn padded_vec_to_dense<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DeviceVec<R, F>,
+fn padded_vec_to_dense<F: Float + CubeElement>(
+    client: &Client,
+    src: &DeviceVec<F>,
     ldh: usize,
     n: usize,
-) -> DenseMatrix<R, F> {
-    let dst = DenseMatrix::<R, F>::uninit(client, n, n);
+) -> DenseMatrix<F> {
+    let dst = DenseMatrix::<F>::uninit(client, n, n);
     if n > 0 {
         let g = n.div_ceil(16) as u32;
         unsafe {
-            copy_submatrix_pad_kernel::launch_unchecked::<F, R>(
+            copy_submatrix_pad_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(g, g, 1),
                 CubeDim::new_2d(16, 16),
@@ -4718,12 +4726,12 @@ fn padded_vec_to_dense<R: Runtime, F: Float + CubeElement>(
 }
 
 /// Upload an `n x n` host `f64` column-major matrix into a 4-aligned padded `DeviceVec` (`ldh x n`).
-fn f64_col_major_to_padded_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn f64_col_major_to_padded_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     ldh: usize,
     data: &[f64],
-) -> DeviceVec<R, F> {
+) -> DeviceVec<F> {
     let mut buf = vec![F::new(0.0); (ldh * n).max(1)];
     for c in 0..n {
         let src_col = &data[c * n..(c + 1) * n];
@@ -4780,11 +4788,11 @@ fn f64_col_major_to_padded_vec<R: Runtime, F: Float + CubeElement + num_traits::
 ///   University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `dgees`/`sgees`. SIAM.
-pub fn gees<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn gees<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     job: SchurJob,
-) -> Result<SchurResult<R, F>> {
+) -> Result<SchurResult<F>> {
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -4868,9 +4876,9 @@ pub fn gees<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     cpu_multishift_schur(n, &mut h_host, q_host.as_deref_mut(), 0, n, true, eps_conv)?;
     let (eigs_re_f64, eigs_im_f64) = extract_schur_eigenvalues(n, &h_host);
 
-    let schur_form = f64_col_major_to_dense::<R, F>(client, n, n, &h_host)?;
+    let schur_form = f64_col_major_to_dense::<F>(client, n, n, &h_host)?;
     let schur_vectors = match q_host {
-        Some(qh) => Some(f64_col_major_to_dense::<R, F>(client, n, n, &qh)?),
+        Some(qh) => Some(f64_col_major_to_dense::<F>(client, n, n, &qh)?),
         None => None,
     };
     let eigs_re_t: Vec<F> = eigs_re_f64.into_iter().map(f64_to_scalar::<F>).collect();
@@ -4933,12 +4941,12 @@ pub fn gees<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Hopkins University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `dgeev`/`sgeev`. SIAM.
-pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn geev<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     job_vl: GeevJob,
     job_vr: GeevJob,
-) -> Result<GeevResult<R, F>> {
+) -> Result<GeevResult<F>> {
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -4988,7 +4996,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let gehrd_res = if bal_is_identity {
                 gehrd(client, a)?
             } else {
-                let b_dev = f64_col_major_to_dense::<R, F>(client, n, n, &h_host)?;
+                let b_dev = f64_col_major_to_dense::<F>(client, n, n, &h_host)?;
                 gehrd(client, &b_dev)?
             };
             let mut hd = dense_to_padded_vec(client, &gehrd_res.hessenberg, n4);
@@ -5009,7 +5017,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     sub[r + c * nh] = h_host[(bal.ilo + r) + (bal.ilo + c) * n];
                 }
             }
-            let sub_dev = f64_col_major_to_dense::<R, F>(client, nh, nh, &sub)?;
+            let sub_dev = f64_col_major_to_dense::<F>(client, nh, nh, &sub)?;
             let gehrd_res = gehrd(client, &sub_dev)?;
             let q_sub_dev = orghr(client, &gehrd_res)?;
             let q_sub = dense_to_f64_col_major(client, &q_sub_dev)?;
@@ -5026,7 +5034,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             apply_right_orth_update(&mut h_host, n, 0, bal.ilo, bal.ilo, &q_sub, nh);
             apply_left_orth_t_update(&mut h_host, n, bal.ilo, bal.ihi, n, &q_sub, nh);
-            let hd = f64_col_major_to_padded_vec::<R, F>(client, n, n4, &h_host);
+            let hd = f64_col_major_to_padded_vec::<F>(client, n, n4, &h_host);
             let qd = if want_q {
                 let mut q_mat = vec![0.0f64; n * n];
                 for i in 0..n {
@@ -5037,7 +5045,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         q_mat[(bal.ilo + r) + (bal.ilo + c) * n] = q_sub[r + c * nh];
                     }
                 }
-                Some(f64_col_major_to_padded_vec::<R, F>(client, n, n4, &q_mat))
+                Some(f64_col_major_to_padded_vec::<F>(client, n, n4, &q_mat))
             } else {
                 None
             };
@@ -5077,7 +5085,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
         let right_eigenvectors = if want_vr {
             let yr = cpu_schur_right_eigenvectors_parallel(n, &h_host);
-            Some(backtransform_eigenvectors::<R, F>(
+            Some(backtransform_eigenvectors::<F>(
                 client,
                 n,
                 &[],
@@ -5093,7 +5101,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
         let left_eigenvectors = if want_vl {
             let yl = cpu_schur_left_eigenvectors_parallel(n, &h_host);
-            Some(backtransform_eigenvectors::<R, F>(
+            Some(backtransform_eigenvectors::<F>(
                 client,
                 n,
                 &[],
@@ -5150,7 +5158,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // 4. Optional left and right eigenvector computation + GPU back-transformation + `gebak`.
     let q_gpu = if want_q && n >= GPU_GEHRD_MIN_N {
-        Some(f64_col_major_to_dense::<R, F>(
+        Some(f64_col_major_to_dense::<F>(
             client,
             n,
             n,
@@ -5162,7 +5170,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let right_eigenvectors = if want_vr {
         let yr = cpu_schur_right_eigenvectors_parallel(n, &h_host);
-        Some(backtransform_eigenvectors::<R, F>(
+        Some(backtransform_eigenvectors::<F>(
             client,
             n,
             q_host.as_ref().unwrap(),
@@ -5178,7 +5186,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let left_eigenvectors = if want_vl {
         let yl = cpu_schur_left_eigenvectors_parallel(n, &h_host);
-        Some(backtransform_eigenvectors::<R, F>(
+        Some(backtransform_eigenvectors::<F>(
             client,
             n,
             q_host.as_ref().unwrap(),

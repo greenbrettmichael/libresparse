@@ -9,8 +9,10 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "wgpu")]
+use libresparse::WgpuDevice;
 use libresparse::{
-    Backend, BlockJacobiLocalSolver, DistBlockJacobiPreconditioner, DistIdentityPreconditioner,
+    BlockJacobiLocalSolver, DistBlockJacobiPreconditioner, DistIdentityPreconditioner,
     DistJacobiPreconditioner, DistRasPreconditioner, DistributedCsrMatrix, DistributedDenseMatrix,
     DistributedVec, GmresConfig, IterativeConfig, LdltConfig, MpiComm, MultiGpuContext,
     MultiGpuSparseCholesky, MultiGpuSparseLdlt, MultiGpuSparseLu, RowPartition, Scalar,
@@ -18,9 +20,7 @@ use libresparse::{
     dist_pcg_solve,
 };
 #[cfg(feature = "cuda")]
-use libresparse::{CudaRuntime, cuda_device_count, cuda_peer_matrix};
-#[cfg(feature = "wgpu")]
-use libresparse::{WgpuDevice, WgpuRuntime};
+use libresparse::{cuda_device_count, cuda_peer_matrix};
 
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
@@ -317,10 +317,10 @@ fn py_mpi_is_available() -> bool {
 
 enum MgCtxInner {
     #[cfg(feature = "cuda")]
-    Cuda(Arc<MultiGpuContext<CudaRuntime>>),
+    Cuda(Arc<MultiGpuContext>),
     #[cfg(feature = "wgpu")]
     Wgpu {
-        ctx: Arc<MultiGpuContext<WgpuRuntime>>,
+        ctx: Arc<MultiGpuContext>,
         spirv: bool,
     },
 }
@@ -451,7 +451,7 @@ impl PyMultiGpuContext {
     fn from_wgpu(num_devices: usize) -> PyResult<Self> {
         #[cfg(feature = "wgpu")]
         {
-            let devices = vec![WgpuDevice::DefaultDevice; num_devices];
+            let devices = vec![WgpuDevice::default(); num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devices).map_err(map_err)?;
             let spirv = cfg!(feature = "wgpu-spirv");
             Ok(Self {
@@ -602,13 +602,13 @@ impl PyMultiGpuContext {
 
 enum MgCholInner {
     #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseCholesky<CudaRuntime, f32>),
+    CudaF32(MultiGpuSparseCholesky<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseCholesky<CudaRuntime, f64>),
+    CudaF64(MultiGpuSparseCholesky<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseCholesky<WgpuRuntime, f32>),
+    WgpuF32(MultiGpuSparseCholesky<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(MultiGpuSparseCholesky<WgpuRuntime, f64>),
+    WgpuF64(MultiGpuSparseCholesky<f64>),
 }
 
 /// Multi-GPU multifrontal sparse Cholesky direct solver (`cuDSS MG` parity).
@@ -707,10 +707,8 @@ impl PyMultiGpuSparseCholesky {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseCholesky::<CudaRuntime, f32>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseCholesky::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgCholInner::CudaF32(s),
                     n,
@@ -727,10 +725,8 @@ impl PyMultiGpuSparseCholesky {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseCholesky::<CudaRuntime, f64>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseCholesky::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgCholInner::CudaF64(s),
                     n,
@@ -747,10 +743,8 @@ impl PyMultiGpuSparseCholesky {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseCholesky::<WgpuRuntime, f32>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseCholesky::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgCholInner::WgpuF32(s),
                     n,
@@ -770,10 +764,8 @@ impl PyMultiGpuSparseCholesky {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseCholesky::<WgpuRuntime, f64>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseCholesky::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgCholInner::WgpuF64(s),
                     n,
@@ -994,13 +986,13 @@ impl PyMultiGpuSparseCholesky {
 
 enum MgLdltInner {
     #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseLdlt<CudaRuntime, f32>),
+    CudaF32(MultiGpuSparseLdlt<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseLdlt<CudaRuntime, f64>),
+    CudaF64(MultiGpuSparseLdlt<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseLdlt<WgpuRuntime, f32>),
+    WgpuF32(MultiGpuSparseLdlt<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(MultiGpuSparseLdlt<WgpuRuntime, f64>),
+    WgpuF64(MultiGpuSparseLdlt<f64>),
 }
 
 /// Multi-GPU symmetric indefinite sparse ``L D Lᵀ`` direct solver with exact inertia.
@@ -1114,10 +1106,8 @@ impl PyMultiGpuSparseLdlt {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseLdlt::<CudaRuntime, f32>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord, cfg,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseLdlt::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgLdltInner::CudaF32(s),
                     n,
@@ -1134,10 +1124,8 @@ impl PyMultiGpuSparseLdlt {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseLdlt::<CudaRuntime, f64>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord, cfg,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseLdlt::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgLdltInner::CudaF64(s),
                     n,
@@ -1154,10 +1142,8 @@ impl PyMultiGpuSparseLdlt {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseLdlt::<WgpuRuntime, f32>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord, cfg,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseLdlt::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgLdltInner::WgpuF32(s),
                     n,
@@ -1177,10 +1163,8 @@ impl PyMultiGpuSparseLdlt {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseLdlt::<WgpuRuntime, f64>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord, cfg,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseLdlt::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgLdltInner::WgpuF64(s),
                     n,
@@ -1411,13 +1395,13 @@ impl PyMultiGpuSparseLdlt {
 
 enum MgLuInner {
     #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseLu<CudaRuntime, f32>),
+    CudaF32(MultiGpuSparseLu<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseLu<CudaRuntime, f64>),
+    CudaF64(MultiGpuSparseLu<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseLu<WgpuRuntime, f32>),
+    WgpuF32(MultiGpuSparseLu<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(MultiGpuSparseLu<WgpuRuntime, f64>),
+    WgpuF64(MultiGpuSparseLu<f64>),
 }
 
 /// Multi-GPU direct sparse LU solver for general non-symmetric linear systems.
@@ -1529,10 +1513,8 @@ impl PyMultiGpuSparseLu {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseLu::<CudaRuntime, f32>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord, cfg,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseLu::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgLuInner::CudaF32(s),
                     n,
@@ -1549,10 +1531,8 @@ impl PyMultiGpuSparseLu {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseLu::<CudaRuntime, f64>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord, cfg,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseLu::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgLuInner::CudaF64(s),
                     n,
@@ -1569,10 +1549,8 @@ impl PyMultiGpuSparseLu {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseLu::<WgpuRuntime, f32>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord, cfg,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseLu::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgLuInner::WgpuF32(s),
                     n,
@@ -1592,10 +1570,8 @@ impl PyMultiGpuSparseLu {
                     ..
                 },
             ) => {
-                let s = MultiGpuSparseLu::<WgpuRuntime, f64>::analyze(
-                    mg, n, &row_ptr, &col_ind, ord, cfg,
-                )
-                .map_err(map_err)?;
+                let s = MultiGpuSparseLu::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
+                    .map_err(map_err)?;
                 Ok(Self {
                     inner: MgLuInner::WgpuF64(s),
                     n,
@@ -1805,8 +1781,8 @@ impl PyMultiGpuSparseLu {
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn run_spmv_typed<R: Backend, F: Scalar>(
-    mg: &MultiGpuContext<R>,
+fn run_spmv_typed<F: Scalar>(
+    mg: &MultiGpuContext,
     n: usize,
     rp: &[i32],
     ci: &[i32],
@@ -1833,8 +1809,8 @@ fn run_spmv_typed<R: Backend, F: Scalar>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_spmm_typed<R: Backend, F: Scalar>(
-    mg: &MultiGpuContext<R>,
+fn run_spmm_typed<F: Scalar>(
+    mg: &MultiGpuContext,
     n: usize,
     nrhs: usize,
     rp: &[i32],
@@ -1864,8 +1840,8 @@ fn run_spmm_typed<R: Backend, F: Scalar>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_krylov_typed<R: Backend, F: Scalar>(
-    mg: &MultiGpuContext<R>,
+fn run_krylov_typed<F: Scalar>(
+    mg: &MultiGpuContext,
     solver_kind: u8, // 0=PCG, 1=GMRES, 2=BiCGSTAB
     precond: PrecondChoice,
     n: usize,

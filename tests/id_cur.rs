@@ -113,10 +113,7 @@ fn frob_rel_err(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
-fn to_f64_vec<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    mat: &DenseMatrix<R, F>,
-) -> Vec<f64> {
+fn to_f64_vec<F: TestFloat>(client: &Client, mat: &DenseMatrix<F>) -> Vec<f64> {
     mat.to_col_major_vec(client)
         .unwrap()
         .into_iter()
@@ -124,10 +121,7 @@ fn to_f64_vec<R: Runtime, F: TestFloat>(
         .collect()
 }
 
-fn vec_to_f64<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    v: &DeviceVec<R, F>,
-) -> Vec<f64> {
+fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
     v.to_vec(client)
         .unwrap()
         .into_iter()
@@ -144,7 +138,7 @@ fn verify_distinct_indices(indices: &[usize], bound: usize) {
 }
 
 /// Exact low-rank matrices (tall, wide, square): Column ID & Row ID, Direct & Randomized (q=0, q=2).
-fn check_id_exact_low_rank_column_and_row<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_id_exact_low_rank_column_and_row<F: TestFloat>(client: &Client) {
     let shapes = [(48usize, 32usize, 6usize), (30, 52, 5), (36, 36, 7)];
     let exact_tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
@@ -264,8 +258,8 @@ fn check_id_exact_low_rank_column_and_row<R: Runtime, F: TestFloat>(client: &Com
                 .map(|i| F::from_f64(((i as f64) * 0.37).sin()))
                 .collect();
             let x_dev = DeviceVec::from_slice(client, &x_vals);
-            let mut y_ref = DeviceVec::<R, F>::zeros(client, m);
-            let mut y_id = DeviceVec::<R, F>::zeros(client, m);
+            let mut y_ref = DeviceVec::<F>::zeros(client, m);
+            let mut y_id = DeviceVec::<F>::zeros(client, m);
             gemv(
                 client,
                 Transpose::NoTrans,
@@ -284,8 +278,8 @@ fn check_id_exact_low_rank_column_and_row<R: Runtime, F: TestFloat>(client: &Com
                 .map(|i| F::from_f64(((i as f64) * 0.53).cos()))
                 .collect();
             let w_dev = DeviceVec::from_slice(client, &w_vals);
-            let mut z_ref = DeviceVec::<R, F>::zeros(client, n);
-            let mut z_id = DeviceVec::<R, F>::zeros(client, n);
+            let mut z_ref = DeviceVec::<F>::zeros(client, n);
+            let mut z_id = DeviceVec::<F>::zeros(client, n);
             gemv(
                 client,
                 Transpose::Trans,
@@ -307,9 +301,7 @@ fn check_id_exact_low_rank_column_and_row<R: Runtime, F: TestFloat>(client: &Com
 }
 
 /// Decaying spectrum matrix: fixed-rank ID approximation quality vs SVD tail & adaptive `tol`.
-fn check_id_decaying_spectrum_and_adaptive_tol<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-) {
+fn check_id_decaying_spectrum_and_adaptive_tol<F: TestFloat>(client: &Client) {
     let m = 160usize;
     let n = 120usize;
     let min_dim = m.min(n);
@@ -392,9 +384,7 @@ fn check_id_decaying_spectrum_and_adaptive_tol<R: Runtime, F: TestFloat>(
 
 /// CUR on exact low-rank non-negative matrix: both LeastSquares & Intersection cores,
 /// both Direct & Randomized, verifying exact skeleton preservation and non-negativity.
-fn check_cur_exact_low_rank_and_nonneg_structure<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-) {
+fn check_cur_exact_low_rank_and_nonneg_structure<F: TestFloat>(client: &Client) {
     let m = 64usize;
     let n = 48usize;
     let r = 8usize;
@@ -457,8 +447,8 @@ fn check_cur_exact_low_rank_and_nonneg_structure<R: Runtime, F: TestFloat>(
             .map(|i| F::from_f64(((i as f64) * 0.29).cos()))
             .collect();
         let x_dev = DeviceVec::from_slice(client, &x_vals);
-        let mut y_ref = DeviceVec::<R, F>::zeros(client, m);
-        let mut y_cur = DeviceVec::<R, F>::zeros(client, m);
+        let mut y_ref = DeviceVec::<F>::zeros(client, m);
+        let mut y_cur = DeviceVec::<F>::zeros(client, m);
         gemv(
             client,
             Transpose::NoTrans,
@@ -477,8 +467,8 @@ fn check_cur_exact_low_rank_and_nonneg_structure<R: Runtime, F: TestFloat>(
             .map(|i| F::from_f64(((i as f64) * 0.41).sin()))
             .collect();
         let w_dev = DeviceVec::from_slice(client, &w_vals);
-        let mut z_ref = DeviceVec::<R, F>::zeros(client, n);
-        let mut z_cur = DeviceVec::<R, F>::zeros(client, n);
+        let mut z_ref = DeviceVec::<F>::zeros(client, n);
+        let mut z_cur = DeviceVec::<F>::zeros(client, n);
         gemv(
             client,
             Transpose::Trans,
@@ -500,9 +490,7 @@ fn check_cur_exact_low_rank_and_nonneg_structure<R: Runtime, F: TestFloat>(
 
 /// Decaying spectrum CUR: LeastSquares core <= Intersection core error, plus rectangular
 /// (oversampled rows `row_rank > col_rank` and undersampled rows `row_rank < col_rank`) & `tol`.
-fn check_cur_full_rank_decaying_and_asymmetric_ranks<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-) {
+fn check_cur_full_rank_decaying_and_asymmetric_ranks<F: TestFloat>(client: &Client) {
     let m = 140usize;
     let n = 100usize;
     let sigmas: Vec<f64> = (0..n).map(|i| 0.6_f64.powi(i as i32)).collect();
@@ -609,7 +597,7 @@ fn check_cur_full_rank_decaying_and_asymmetric_ranks<R: Runtime, F: TestFloat>(
 }
 
 /// Edge cases: rank-deficient over-requested rank, zero matrix, full rank, and validation errors.
-fn check_id_cur_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_id_cur_edge_cases_and_validation<F: TestFloat>(client: &Client) {
     let exact_tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
     // 1. Rank-deficient matrix (true rank 4, requested fixed rank 7).
@@ -641,7 +629,7 @@ fn check_id_cur_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Com
     }
 
     // 2. Identically zero matrix.
-    let a_zero = DenseMatrix::<R, F>::zeros(client, 16, 12);
+    let a_zero = DenseMatrix::<F>::zeros(client, 16, 12);
     let zeros_host = vec![0.0f64; 16 * 12];
     let id_z = interpolative_decomp(client, &a_zero, &IdConfig::direct(4)).unwrap();
     assert_eq!(id_z.numerical_rank, 0);
@@ -712,8 +700,8 @@ fn check_id_cur_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Com
         cur_decomp(client, &a_sq, &CurConfig::new(4).with_rcond(Some(-0.1))),
         Err(LibreSparseError::InvalidConfig(_))
     ));
-    let bad_x = DeviceVec::<R, F>::zeros(client, m_sq + 1);
-    let mut good_y = DeviceVec::<R, F>::zeros(client, m_sq);
+    let bad_x = DeviceVec::<F>::zeros(client, m_sq + 1);
+    let mut good_y = DeviceVec::<F>::zeros(client, m_sq);
     assert!(matches!(
         cur_full.apply(client, &bad_x, &mut good_y),
         Err(LibreSparseError::DimensionMismatch { .. })

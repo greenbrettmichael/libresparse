@@ -45,10 +45,10 @@ const GEQP3_NB: usize = 64;
 /// triangle and the essential Householder reflectors in its strictly lower triangle).
 /// Commonly passed to [`ormqr`] or [`ormqr_vec`] to apply `Q` or `Qᵀ`, and used to
 /// permute/unpermute columns or diagnose numerical rank from the diagonal of `R`.
-pub struct Geqp3Result<R: Runtime, F: Float> {
+pub struct Geqp3Result<F: Float> {
     /// Device vector of Householder scalar factors `τ_0, …, τ_{k-1}` where `k = min(m, n)`,
     /// matching LAPACK `xGEQP3` / [`crate::geqrf`] conventions (`H_j = I - τ_j v_j v_jᵀ`).
-    pub tau: DeviceVec<R, F>,
+    pub tau: DeviceVec<F>,
     /// Host-side 0-based column permutation of length `n` defining the permutation matrix `P`
     /// such that `(A P)[:, j] = A[:, jpvt[j]] = (Q R)[:, j]`.
     pub jpvt: Vec<usize>,
@@ -60,10 +60,10 @@ pub struct Geqp3Result<R: Runtime, F: Float> {
 /// Bundles the basic least-squares solution vector `x`, the detected effective numerical
 /// rank `r`, and the column permutation `jpvt` used to separate the `r` independent pivot
 /// columns from the `n - r` free variables.
-pub struct QrPivotedSolveResult<R: Runtime, F: Float> {
+pub struct QrPivotedSolveResult<F: Float> {
     /// Device vector of length `n` containing the basic least-squares solution `x = P y`,
     /// with the `n - rank` free variables in the permuted coordinates set to zero.
-    pub x: DeviceVec<R, F>,
+    pub x: DeviceVec<F>,
     /// Effective numerical rank `r <= min(m, n)` determined by the threshold
     /// `|R[i, i]| > rcond * |R[0, 0]|`.
     pub rank: usize,
@@ -77,10 +77,10 @@ pub struct QrPivotedSolveResult<R: Runtime, F: Float> {
 ///
 /// Bundles the basic least-squares solution matrix `X`, the detected effective numerical
 /// rank `r`, and the column permutation `jpvt` produced by [`geqp3`].
-pub struct QrPivotedSolveMatResult<R: Runtime, F: Float> {
+pub struct QrPivotedSolveMatResult<F: Float> {
     /// Device matrix of shape `n × nrhs` containing the basic least-squares solution
     /// `X = P Y`, with the `n - rank` free rows in the permuted coordinates set to zero.
-    pub x: DenseMatrix<R, F>,
+    pub x: DenseMatrix<F>,
     /// Effective numerical rank `r <= min(m, n)` determined by the threshold
     /// `|R[i, i]| > rcond * |R[0, 0]|`.
     pub rank: usize,
@@ -98,9 +98,9 @@ pub struct QrPivotedSolveMatResult<R: Runtime, F: Float> {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn col_norms_init_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    vn1: &mut Array<F>,
-    vn2: &mut Array<F>,
+    a: &[F],
+    vn1: &mut [F],
+    vn2: &mut [F],
     m_u32: u32,
     n_u32: u32,
     ld_u32: u32,
@@ -114,7 +114,7 @@ fn col_norms_init_kernel<F: Float + CubeElement>(
     let ld = ld_u32 as usize;
     let grid_stride = CUBE_COUNT_X as usize;
 
-    let mut s_buf = SharedMemory::<F>::new(block_size);
+    let mut s_buf = Shared::<[F]>::new_slice(block_size);
 
     let mut col = CUBE_POS_X as usize;
     while col < n {
@@ -199,13 +199,13 @@ fn col_norms_init_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
-    a: &mut Array<F>,
-    f_mat: &mut Array<F>,
-    tau: &mut Array<F>,
-    aux_v: &mut Array<F>,
-    vn1: &mut Array<F>,
-    vn2: &mut Array<F>,
-    jpvt_u32: &mut Array<u32>,
+    a: &mut [F],
+    f_mat: &mut [F],
+    tau: &mut [F],
+    aux_v: &mut [F],
+    vn1: &mut [F],
+    vn2: &mut [F],
+    jpvt_u32: &mut [u32],
     m_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -225,10 +225,10 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
     let c = c_u32 as usize;
     let col = j0 + c;
 
-    let mut s_buf = SharedMemory::<F>::new(block_size);
-    let mut s_idx = SharedMemory::<u32>::new(block_size);
-    let mut s_f = SharedMemory::<F>::new(GEQP3_NB);
-    let mut s_sc = SharedMemory::<F>::new(4usize);
+    let mut s_buf = Shared::<[F]>::new_slice(block_size);
+    let mut s_idx = Shared::<[u32]>::new_slice(block_size);
+    let mut s_f = Shared::<[F]>::new_slice(GEQP3_NB);
+    let mut s_sc = Shared::<[F]>::new_slice(4usize);
 
     // 1. Argmax_{j in col..n} vn1[j] (tie-break: smallest index j).
     let mut best_v = F::new(-1.0);
@@ -518,19 +518,20 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
-    a: &mut Array<F>,
-    f_mat: &mut Array<F>,
-    tau: &Array<F>,
-    vn1: &mut Array<F>,
-    vn2: &mut Array<F>,
+    a: &mut [F],
+    f_mat: &mut [F],
+    tau: &[F],
+    vn1: &mut [F],
+    vn2: &mut [F],
     m_u32: u32,
     n_u32: u32,
     lda_u32: u32,
     ldf_u32: u32,
     j0_u32: u32,
     c_u32: u32,
-    tol3z: F,
+    tol3z: InputScalar,
 ) {
+    let tol3z = tol3z.get::<F>();
     let tid = UNIT_POS_X as usize;
     let m = m_u32 as usize;
     let n = n_u32 as usize;
@@ -542,8 +543,8 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
     let n_trail = n - (col + 1usize);
     let tau_c = tau[col];
 
-    let mut s_ydot = SharedMemory::<F>::new(GEQP3_NB);
-    let mut s_arow = SharedMemory::<F>::new(GEQP3_NB);
+    let mut s_ydot = Shared::<[F]>::new_slice(GEQP3_NB);
+    let mut s_arow = Shared::<[F]>::new_slice(GEQP3_NB);
 
     if tid < c {
         s_ydot[tid] = f_mat[tid + c * ldf];
@@ -654,12 +655,7 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
 
 /// Extract the diagonal entries `R[i, i]` (`0 <= i < k`) from a dense matrix.
 #[cube(launch_unchecked)]
-fn extract_diag_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    diag: &mut Array<F>,
-    ld_u32: u32,
-    k_u32: u32,
-) {
+fn extract_diag_kernel<F: Float + CubeElement>(a: &[F], diag: &mut [F], ld_u32: u32, k_u32: u32) {
     let ld = ld_u32 as usize;
     let k = k_u32 as usize;
     let mut i = ABSOLUTE_POS;
@@ -673,9 +669,9 @@ fn extract_diag_kernel<F: Float + CubeElement>(
 /// Scatter `x[jpvt[j]] = y[j]` for `j < rank`, `0.0` for `j >= rank`.
 #[cube(launch_unchecked)]
 fn unpermute_vec_kernel<F: Float + CubeElement>(
-    y: &Array<F>,
-    jpvt: &Array<u32>,
-    x: &mut Array<F>,
+    y: &[F],
+    jpvt: &[u32],
+    x: &mut [F],
     n_u32: u32,
     rank_u32: u32,
 ) {
@@ -695,9 +691,9 @@ fn unpermute_vec_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn unpermute_mat_rows_kernel<F: Float + CubeElement>(
-    y: &Array<F>,
-    jpvt: &Array<u32>,
-    x: &mut Array<F>,
+    y: &[F],
+    jpvt: &[u32],
+    x: &mut [F],
     n_u32: u32,
     nrhs_u32: u32,
     rank_u32: u32,
@@ -774,21 +770,21 @@ fn f_from_f64<F: Float>(v: f64) -> F {
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.4.2.
 ///   Johns Hopkins University Press.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGEQP3`. SIAM.
-pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-) -> Result<Geqp3Result<R, F>> {
+pub fn geqp3<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
+) -> Result<Geqp3Result<F>> {
     geqp3_partial(client, a, usize::MAX)
 }
 
 /// Partial blocked BLAS-3 Column-Pivoted Householder QR stopping after `max_steps` pivots
 /// (`k = min(m, n, max_steps)`). Produces exact `R[0..k, 0..n]` and `jpvt[0..n]` matching full
 /// [`geqp3`] on the leading `k` rows and pivots without factoring the remaining trailing columns.
-pub(crate) fn geqp3_partial<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
+pub(crate) fn geqp3_partial<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
     max_steps: usize,
-) -> Result<Geqp3Result<R, F>> {
+) -> Result<Geqp3Result<F>> {
     let m = a.nrows();
     let n = a.ncols();
     let k = m.min(n).min(max_steps);
@@ -800,13 +796,13 @@ pub(crate) fn geqp3_partial<R: Runtime, F: Float + CubeElement + num_traits::Flo
     }
 
     let lda = a.ld();
-    let tau = DeviceVec::<R, F>::zeros(client, k);
-    let vn1 = DeviceVec::<R, F>::zeros(client, n);
-    let vn2 = DeviceVec::<R, F>::zeros(client, n);
+    let tau = DeviceVec::<F>::zeros(client, k);
+    let vn1 = DeviceVec::<F>::zeros(client, n);
+    let vn2 = DeviceVec::<F>::zeros(client, n);
     let jpvt_init: Vec<u32> = (0..n as u32).collect();
     let jpvt_u32 = client.create_from_slice(u32::as_bytes(&jpvt_init));
-    let aux_v = DeviceVec::<R, F>::zeros(client, m);
-    let f_mat = DenseMatrix::<R, F>::zeros(client, n, GEQP3_NB);
+    let aux_v = DeviceVec::<F>::zeros(client, m);
+    let f_mat = DenseMatrix::<F>::zeros(client, n, GEQP3_NB);
 
     let (use_plane, num_warps) = plane_reduce_params(client);
     let eps = if size_of::<F>() == 4 {
@@ -820,7 +816,7 @@ pub(crate) fn geqp3_partial<R: Runtime, F: Float + CubeElement + num_traits::Flo
 
     // Initial exact column 2-norms for all n columns.
     unsafe {
-        col_norms_init_kernel::launch_unchecked::<F, R>(
+        col_norms_init_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static((n as u32).min(65_535), 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -852,7 +848,7 @@ pub(crate) fn geqp3_partial<R: Runtime, F: Float + CubeElement + num_traits::Flo
 
             // 1. Single-CTA fused argmax + column/F swap + delayed column update + Householder.
             unsafe {
-                pivot_swap_update_householder_kernel::launch_unchecked::<F, R>(
+                pivot_swap_update_householder_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -862,7 +858,7 @@ pub(crate) fn geqp3_partial<R: Runtime, F: Float + CubeElement + num_traits::Flo
                     aux_v.as_array_arg(),
                     vn1.as_array_arg(),
                     vn2.as_array_arg(),
-                    ArrayArg::from_raw_parts(jpvt_u32.clone(), n),
+                    BufferArg::from_raw_parts(jpvt_u32.clone(), n),
                     m as u32,
                     n as u32,
                     lda as u32,
@@ -905,7 +901,7 @@ pub(crate) fn geqp3_partial<R: Runtime, F: Float + CubeElement + num_traits::Flo
                 //    norm downdate (with rare exact norm recomputation handled inline).
                 let (cc_t, cd_t) = launch_config_1d(n_trail);
                 unsafe {
-                    fused_f_row_norm_update_kernel::launch_unchecked::<F, R>(
+                    fused_f_row_norm_update_kernel::launch_unchecked::<F>(
                         client,
                         cc_t,
                         cd_t,
@@ -920,7 +916,7 @@ pub(crate) fn geqp3_partial<R: Runtime, F: Float + CubeElement + num_traits::Flo
                         ldf as u32,
                         j0 as u32,
                         c as u32,
-                        tol3z,
+                        InputScalar::new(tol3z, F::elem_type_native()),
                     );
                 }
             }
@@ -1041,12 +1037,12 @@ fn determine_r_rank<F: Float + num_traits::Float>(
 ///   factorization with column pivoting. *SIAM J. Sci. Comput.*, 19(5), 1486–1494.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routines `xGEQP3` and
 ///   `xGELSY`. SIAM.
-pub fn qr_pivoted_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DeviceVec<R, F>,
+pub fn qr_pivoted_solve<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DeviceVec<F>,
     rcond: Option<f64>,
-) -> Result<QrPivotedSolveResult<R, F>> {
+) -> Result<QrPivotedSolveResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if b.len() != m {
@@ -1069,10 +1065,10 @@ pub fn qr_pivoted_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let res = geqp3(client, &mut qr)?;
 
     // Extract diagonal of R to determine numerical rank.
-    let diag_dev = DeviceVec::<R, F>::uninit(client, k);
+    let diag_dev = DeviceVec::<F>::uninit(client, k);
     let (cc_k, cd_k) = launch_config_1d(k);
     unsafe {
-        extract_diag_kernel::launch_unchecked::<F, R>(
+        extract_diag_kernel::launch_unchecked::<F>(
             client,
             cc_k,
             cd_k,
@@ -1097,7 +1093,7 @@ pub fn qr_pivoted_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     ormqr_vec(client, Transpose::Trans, &qr, &res.tau, &mut rhs)?;
 
     // Solve R[0..rank, 0..rank] * y_top = rhs[0..rank].
-    trsv_submatrix::<R, F>(
+    trsv_submatrix::<F>(
         client,
         Uplo::Upper,
         Transpose::NoTrans,
@@ -1113,15 +1109,15 @@ pub fn qr_pivoted_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Unpermute x[jpvt[j]] = (j < rank) ? rhs[j] : 0.
     let jpvt_u32: Vec<u32> = res.jpvt.iter().map(|&p| p as u32).collect();
     let jpvt_handle = client.create_from_slice(u32::as_bytes(&jpvt_u32));
-    let x = DeviceVec::<R, F>::uninit(client, n);
+    let x = DeviceVec::<F>::uninit(client, n);
     let (cc_n, cd_n) = launch_config_1d(n);
     unsafe {
-        unpermute_vec_kernel::launch_unchecked::<F, R>(
+        unpermute_vec_kernel::launch_unchecked::<F>(
             client,
             cc_n,
             cd_n,
             rhs.as_array_arg(),
-            ArrayArg::from_raw_parts(jpvt_handle, n),
+            BufferArg::from_raw_parts(jpvt_handle, n),
             x.as_array_arg(),
             n as u32,
             rank as u32,
@@ -1177,12 +1173,12 @@ pub fn qr_pivoted_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   factorization with column pivoting. *SIAM J. Sci. Comput.*, 19(5), 1486–1494.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routines `xGEQP3` and
 ///   `xGELSY`. SIAM.
-pub fn qr_pivoted_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+pub fn qr_pivoted_solve_mat<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
     rcond: Option<f64>,
-) -> Result<QrPivotedSolveMatResult<R, F>> {
+) -> Result<QrPivotedSolveMatResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
     let nrhs = b.ncols();
@@ -1205,10 +1201,10 @@ pub fn qr_pivoted_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Flo
     let mut qr = a.clone_device(client);
     let res = geqp3(client, &mut qr)?;
 
-    let diag_dev = DeviceVec::<R, F>::uninit(client, k);
+    let diag_dev = DeviceVec::<F>::uninit(client, k);
     let (cc_k, cd_k) = launch_config_1d(k);
     unsafe {
-        extract_diag_kernel::launch_unchecked::<F, R>(
+        extract_diag_kernel::launch_unchecked::<F>(
             client,
             cc_k,
             cd_k,
@@ -1251,15 +1247,15 @@ pub fn qr_pivoted_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Flo
 
     let jpvt_u32: Vec<u32> = res.jpvt.iter().map(|&p| p as u32).collect();
     let jpvt_handle = client.create_from_slice(u32::as_bytes(&jpvt_u32));
-    let x = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+    let x = DenseMatrix::<F>::uninit(client, n, nrhs);
     let (cc, cd) = launch_config_1d(n * nrhs);
     unsafe {
-        unpermute_mat_rows_kernel::launch_unchecked::<F, R>(
+        unpermute_mat_rows_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             rhs.as_array_arg(),
-            ArrayArg::from_raw_parts(jpvt_handle, n),
+            BufferArg::from_raw_parts(jpvt_handle, n),
             x.as_array_arg(),
             n as u32,
             nrhs as u32,

@@ -303,21 +303,21 @@ impl IdConfig {
 /// Widely used for column/row subset selection in genomics and recommender systems,
 /// skeletonization of kernel/integral-equation off-diagonal blocks (H-matrices / BEM / FMM),
 /// and fast `O((m + n) k)` low-rank matrix-vector application via [`Self::apply`].
-pub struct InterpolativeDecomp<R: Runtime, F: Float> {
+pub struct InterpolativeDecomp<F: Float> {
     /// Whether this factorization is a Column ID (`A ≈ C Z`) or Row ID (`A ≈ X R`).
     pub side: IdSide,
     /// Selected 0-based skeleton indices (`J` for Column ID, `I` for Row ID), length `k`.
     pub indices: Vec<usize>,
     /// Skeleton submatrix copied verbatim from `A` (`m × k` for Column ID, `k × n` for Row ID).
-    pub skeleton: DenseMatrix<R, F>,
+    pub skeleton: DenseMatrix<F>,
     /// Interpolation matrix (`k × n` for Column ID, `m × k` for Row ID) containing an
     /// embedded `k × k` identity block at `indices`.
-    pub interp: DenseMatrix<R, F>,
+    pub interp: DenseMatrix<F>,
     /// Effective numerical rank used when solving `R₁₁ T = R₁₂` (`<= indices.len()`).
     pub numerical_rank: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> InterpolativeDecomp<F> {
     /// Number of rows `m` of the approximated matrix `A`.
     ///
     /// # Returns
@@ -362,10 +362,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
     ///
     /// # Errors
     /// Propagates any GPU BLAS-3 [`gemm`] error (such as [`LibreSparseError::DimensionMismatch`]).
-    pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseMatrix<R, F>> {
+    pub fn reconstruct(&self, client: &Client) -> Result<DenseMatrix<F>> {
         let m = self.nrows();
         let n = self.ncols();
-        let mut out = DenseMatrix::<R, F>::uninit(client, m, n);
+        let mut out = DenseMatrix::<F>::uninit(client, m, n);
         let (left, right) = match self.side {
             IdSide::Column => (&self.skeleton, &self.interp),
             IdSide::Row => (&self.interp, &self.skeleton),
@@ -397,12 +397,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.ncols()` or
     ///   `y.len() != self.nrows()`.
-    pub fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         let m = self.nrows();
         let n = self.ncols();
         let k = self.rank();
@@ -428,7 +423,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
             IdSide::Column => (&self.skeleton, &self.interp),
             IdSide::Row => (&self.interp, &self.skeleton),
         };
-        let mut tmp = DeviceVec::<R, F>::uninit(client, k);
+        let mut tmp = DeviceVec::<F>::uninit(client, k);
         gemv(
             client,
             Transpose::NoTrans,
@@ -465,9 +460,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
     ///   `y.len() != self.ncols()`.
     pub fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         let m = self.nrows();
         let n = self.ncols();
@@ -494,7 +489,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
             IdSide::Column => (&self.skeleton, &self.interp),
             IdSide::Row => (&self.interp, &self.skeleton),
         };
-        let mut tmp = DeviceVec::<R, F>::uninit(client, k);
+        let mut tmp = DeviceVec::<F>::uninit(client, k);
         gemv(
             client,
             Transpose::Trans,
@@ -740,20 +735,20 @@ impl CurConfig {
 /// of `A`, linked by a compact `k_c × k_r` core matrix `U`. This preserves sparsity,
 /// non-negativity, and domain interpretability across applications such as genomics,
 /// recommender systems, data summarization, and kernel/BEM H-matrix compression.
-pub struct CurDecomposition<R: Runtime, F: Float> {
+pub struct CurDecomposition<F: Float> {
     /// Selected 0-based skeleton column indices `J` (length `k_c`).
     pub col_indices: Vec<usize>,
     /// Selected 0-based skeleton row indices `I` (length `k_r`).
     pub row_indices: Vec<usize>,
     /// Skeleton column matrix `C = A[:, J]` (`m × k_c`, GPU-resident).
-    pub c: DenseMatrix<R, F>,
+    pub c: DenseMatrix<F>,
     /// Core linking matrix `U` (`k_c × k_r`, GPU-resident).
-    pub u: DenseMatrix<R, F>,
+    pub u: DenseMatrix<F>,
     /// Skeleton row matrix `R = A[I, :]` (`k_r × n`, GPU-resident).
-    pub r: DenseMatrix<R, F>,
+    pub r: DenseMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> CurDecomposition<F> {
     /// Number of rows `m` of the approximated matrix `A`.
     ///
     /// # Returns
@@ -801,7 +796,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
     ///
     /// # Errors
     /// Propagates any GPU BLAS-3 [`gemm`] error.
-    pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseMatrix<R, F>> {
+    pub fn reconstruct(&self, client: &Client) -> Result<DenseMatrix<F>> {
         let m = self.nrows();
         let n = self.ncols();
         let kc = self.col_rank();
@@ -809,7 +804,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
         if kc == 0 || kr == 0 {
             return Ok(DenseMatrix::zeros(client, m, n));
         }
-        let mut out = DenseMatrix::<R, F>::uninit(client, m, n);
+        let mut out = DenseMatrix::<F>::uninit(client, m, n);
         // Compare FLOPs of (C * U) * R vs C * (U * R).
         let cost_left = m
             .saturating_mul(kc)
@@ -820,7 +815,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
             .saturating_mul(n)
             .saturating_add(m.saturating_mul(kc).saturating_mul(n));
         if cost_left <= cost_right {
-            let mut cu = DenseMatrix::<R, F>::uninit(client, m, kr);
+            let mut cu = DenseMatrix::<F>::uninit(client, m, kr);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -842,7 +837,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
                 &mut out,
             )?;
         } else {
-            let mut ur = DenseMatrix::<R, F>::uninit(client, kc, n);
+            let mut ur = DenseMatrix::<F>::uninit(client, kc, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -881,12 +876,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.ncols()` or
     ///   `y.len() != self.nrows()`.
-    pub fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         let m = self.nrows();
         let n = self.ncols();
         let kc = self.col_rank();
@@ -909,8 +899,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
             y.fill_zero(client);
             return Ok(());
         }
-        let mut rx = DeviceVec::<R, F>::uninit(client, kr);
-        let mut urx = DeviceVec::<R, F>::uninit(client, kc);
+        let mut rx = DeviceVec::<F>::uninit(client, kr);
+        let mut urx = DeviceVec::<F>::uninit(client, kc);
         gemv(
             client,
             Transpose::NoTrans,
@@ -956,9 +946,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
     ///   `y.len() != self.ncols()`.
     pub fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         let m = self.nrows();
         let n = self.ncols();
@@ -982,8 +972,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
             y.fill_zero(client);
             return Ok(());
         }
-        let mut ctx_v = DeviceVec::<R, F>::uninit(client, kc);
-        let mut utctx = DeviceVec::<R, F>::uninit(client, kr);
+        let mut ctx_v = DeviceVec::<F>::uninit(client, kc);
+        let mut utctx = DeviceVec::<F>::uninit(client, kr);
         gemv(
             client,
             Transpose::Trans,
@@ -1021,9 +1011,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
 /// Gather `k` columns `out[:, j] = a[:, indices[j]]` (`m x k`, column-major).
 #[cube(launch_unchecked)]
 fn gather_cols_kernel<F: Float>(
-    a: &Array<F>,
-    indices: &Array<u32>,
-    out: &mut Array<F>,
+    a: &[F],
+    indices: &[u32],
+    out: &mut [F],
     m_u32: u32,
     k_u32: u32,
     lda_u32: u32,
@@ -1047,9 +1037,9 @@ fn gather_cols_kernel<F: Float>(
 /// Gather `k` rows `out[i, :] = a[indices[i], :]` (`k x n`, column-major).
 #[cube(launch_unchecked)]
 fn gather_rows_kernel<F: Float>(
-    a: &Array<F>,
-    indices: &Array<u32>,
-    out: &mut Array<F>,
+    a: &[F],
+    indices: &[u32],
+    out: &mut [F],
     k_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -1072,7 +1062,7 @@ fn gather_rows_kernel<F: Float>(
 
 /// Extract leading `k` diagonal entries of `qr`: `diag[i] = qr[i + i * ld]`.
 #[cube(launch_unchecked)]
-fn extract_r_diag_kernel<F: Float>(qr: &Array<F>, diag: &mut Array<F>, ld_u32: u32, k_u32: u32) {
+fn extract_r_diag_kernel<F: Float>(qr: &[F], diag: &mut [F], ld_u32: u32, k_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let ld = ld_u32 as usize;
@@ -1089,9 +1079,9 @@ fn extract_r_diag_kernel<F: Float>(qr: &Array<F>, diag: &mut Array<F>, ld_u32: u
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn assemble_col_id_interp_kernel<F: Float>(
-    t_mat: &Array<F>,
-    jpvt: &Array<u32>,
-    z: &mut Array<F>,
+    t_mat: &[F],
+    jpvt: &[u32],
+    z: &mut [F],
     k_u32: u32,
     k_solve_u32: u32,
     n_u32: u32,
@@ -1132,9 +1122,9 @@ fn assemble_col_id_interp_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn assemble_row_id_interp_kernel<F: Float>(
-    t_mat: &Array<F>,
-    jpvt: &Array<u32>,
-    x: &mut Array<F>,
+    t_mat: &[F],
+    jpvt: &[u32],
+    x: &mut [F],
     k_u32: u32,
     k_solve_u32: u32,
     m_u32: u32,
@@ -1171,9 +1161,9 @@ fn assemble_row_id_interp_kernel<F: Float>(
 /// Scale each column `j` of `a` (`m x k`) by `scales[j]` into `out` (`m x k`).
 #[cube(launch_unchecked)]
 fn scale_cols_kernel<F: Float>(
-    a: &Array<F>,
-    scales: &Array<F>,
-    out: &mut Array<F>,
+    a: &[F],
+    scales: &[F],
+    out: &mut [F],
     m_u32: u32,
     k_u32: u32,
     lda_u32: u32,
@@ -1197,14 +1187,14 @@ fn scale_cols_kernel<F: Float>(
 // Internal GPU Helpers
 // ============================================================================
 
-fn gather_cols_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn gather_cols_gpu<F: Float + CubeElement>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     indices: &[usize],
-) -> DenseMatrix<R, F> {
+) -> DenseMatrix<F> {
     let m = a.nrows();
     let k = indices.len();
-    let out = DenseMatrix::<R, F>::uninit(client, m, k);
+    let out = DenseMatrix::<F>::uninit(client, m, k);
     if m == 0 || k == 0 {
         return out;
     }
@@ -1212,12 +1202,12 @@ fn gather_cols_gpu<R: Runtime, F: Float + CubeElement>(
     let idx_handle = client.create_from_slice(u32::as_bytes(&idx_u32));
     let (cc, cd) = launch_config_1d(m * k);
     unsafe {
-        gather_cols_kernel::launch_unchecked::<F, R>(
+        gather_cols_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             a.as_array_arg(),
-            ArrayArg::from_raw_parts(idx_handle, k),
+            BufferArg::from_raw_parts(idx_handle, k),
             out.as_array_arg(),
             m as u32,
             k as u32,
@@ -1228,14 +1218,14 @@ fn gather_cols_gpu<R: Runtime, F: Float + CubeElement>(
     out
 }
 
-fn gather_rows_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn gather_rows_gpu<F: Float + CubeElement>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     indices: &[usize],
-) -> DenseMatrix<R, F> {
+) -> DenseMatrix<F> {
     let k = indices.len();
     let n = a.ncols();
-    let out = DenseMatrix::<R, F>::uninit(client, k, n);
+    let out = DenseMatrix::<F>::uninit(client, k, n);
     if k == 0 || n == 0 {
         return out;
     }
@@ -1243,12 +1233,12 @@ fn gather_rows_gpu<R: Runtime, F: Float + CubeElement>(
     let idx_handle = client.create_from_slice(u32::as_bytes(&idx_u32));
     let (cc, cd) = launch_config_1d(k * n);
     unsafe {
-        gather_rows_kernel::launch_unchecked::<F, R>(
+        gather_rows_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             a.as_array_arg(),
-            ArrayArg::from_raw_parts(idx_handle, k),
+            BufferArg::from_raw_parts(idx_handle, k),
             out.as_array_arg(),
             k as u32,
             n as u32,
@@ -1259,18 +1249,18 @@ fn gather_rows_gpu<R: Runtime, F: Float + CubeElement>(
     out
 }
 
-fn extract_r_diag<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    qr: &DenseMatrix<R, F>,
+fn extract_r_diag<F: Float + CubeElement>(
+    client: &Client,
+    qr: &DenseMatrix<F>,
     k: usize,
 ) -> Result<Vec<F>> {
     if k == 0 {
         return Ok(Vec::new());
     }
-    let diag = DeviceVec::<R, F>::uninit(client, k);
+    let diag = DeviceVec::<F>::uninit(client, k);
     let (cc, cd) = launch_config_1d(k);
     unsafe {
-        extract_r_diag_kernel::launch_unchecked::<F, R>(
+        extract_r_diag_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1330,15 +1320,15 @@ fn determine_id_ranks<F: Float + num_traits::Float>(
 
 /// Build the `l x n` compressed column sketch `B` for Column ID (or direct copy of `A` if
 /// sketching does not shrink the row dimension).
-fn build_column_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn build_column_sketch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     rank: usize,
     method: IdMethod,
     oversampling: usize,
     power_iters: usize,
     seed: u64,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if method == IdMethod::Direct {
@@ -1351,8 +1341,8 @@ fn build_column_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     if power_iters == 0 {
         // Single-pass sketch: B = Omega^T * A (l x n).
-        let omega = random_gaussian_matrix::<R, F>(client, m, l, seed);
-        let mut b = DenseMatrix::<R, F>::uninit(client, l, n);
+        let omega = random_gaussian_matrix::<F>(client, m, l, seed);
+        let mut b = DenseMatrix::<F>::uninit(client, l, n);
         gemm(
             client,
             Transpose::Trans,
@@ -1367,8 +1357,8 @@ fn build_column_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Randomized range-finder with q power iterations: Q in R^{m x l}, B = Q^T * A (l x n).
-    let omega = random_gaussian_matrix::<R, F>(client, n, l, seed);
-    let mut y = DenseMatrix::<R, F>::uninit(client, m, l);
+    let omega = random_gaussian_matrix::<F>(client, n, l, seed);
+    let mut y = DenseMatrix::<F>::uninit(client, m, l);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1381,7 +1371,7 @@ fn build_column_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     )?;
     let (mut q, _) = thin_qr_orthonormalize_host_r(client, &mut y, false, false)?;
 
-    let mut z = DenseMatrix::<R, F>::uninit(client, n, l);
+    let mut z = DenseMatrix::<F>::uninit(client, n, l);
     for pi in 0..power_iters {
         let is_last = pi + 1 == power_iters;
         gemm(
@@ -1409,7 +1399,7 @@ fn build_column_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         q = q_y;
     }
 
-    let mut b = DenseMatrix::<R, F>::uninit(client, l, n);
+    let mut b = DenseMatrix::<F>::uninit(client, l, n);
     gemm(
         client,
         Transpose::Trans,
@@ -1425,15 +1415,15 @@ fn build_column_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 /// Build the `ℓ × m` compressed row sketch `B` for Row ID (representing columns of `Aᵀ`).
 /// Avoids transposing the full `m × n` matrix `A` when randomized sketching shrinks `n`.
-fn build_row_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn build_row_sketch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     rank: usize,
     method: IdMethod,
     oversampling: usize,
     power_iters: usize,
     seed: u64,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if method == IdMethod::Direct {
@@ -1446,8 +1436,8 @@ fn build_row_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     if power_iters == 0 {
         // Single-pass sketch: Y = A * Omega (m x l), B = Y^T (l x m).
-        let omega = random_gaussian_matrix::<R, F>(client, n, l, seed);
-        let mut y = DenseMatrix::<R, F>::uninit(client, m, l);
+        let omega = random_gaussian_matrix::<F>(client, n, l, seed);
+        let mut y = DenseMatrix::<F>::uninit(client, m, l);
         gemm(
             client,
             Transpose::NoTrans,
@@ -1462,8 +1452,8 @@ fn build_row_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Randomized row-space range-finder with q power iterations: Q in R^{n x l}, Y = A * Q, B = Y^T.
-    let omega = random_gaussian_matrix::<R, F>(client, m, l, seed);
-    let mut z = DenseMatrix::<R, F>::uninit(client, n, l);
+    let omega = random_gaussian_matrix::<F>(client, m, l, seed);
+    let mut z = DenseMatrix::<F>::uninit(client, n, l);
     gemm(
         client,
         Transpose::Trans,
@@ -1476,7 +1466,7 @@ fn build_row_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     )?;
     let (mut q, _) = thin_qr_orthonormalize_host_r(client, &mut z, false, false)?;
 
-    let mut y = DenseMatrix::<R, F>::uninit(client, m, l);
+    let mut y = DenseMatrix::<F>::uninit(client, m, l);
     for pi in 0..power_iters {
         let is_last = pi + 1 == power_iters;
         gemm(
@@ -1580,11 +1570,11 @@ fn cpu_gemm_f64(m: usize, n: usize, k: usize, a: &[f64], b: &[f64]) -> Vec<f64> 
 
 /// Compute GPU truncated Moore–Penrose pseudoinverse `W^+` (`n x m`) of `W` (`m x n`)
 /// using GPU thin SVD [`gesvd`].
-fn gpu_pinv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    w: &DenseMatrix<R, F>,
+fn gpu_pinv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    w: &DenseMatrix<F>,
     rcond: f64,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let m = w.nrows();
     let n = w.ncols();
     if m == 0 || n == 0 {
@@ -1618,10 +1608,10 @@ fn gpu_pinv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let inv_dev = DeviceVec::from_slice(client, &inv_vals);
 
     // U_scaled = U * diag(sigma^+) (m x s)
-    let u_scaled = DenseMatrix::<R, F>::uninit(client, m, s);
+    let u_scaled = DenseMatrix::<F>::uninit(client, m, s);
     let (cc, cd) = launch_config_1d(m * s);
     unsafe {
-        scale_cols_kernel::launch_unchecked::<F, R>(
+        scale_cols_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1636,7 +1626,7 @@ fn gpu_pinv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // W^+ = V * U_scaled^T = Vt^T * U_scaled^T (n x m)
-    let mut pinv = DenseMatrix::<R, F>::uninit(client, n, m);
+    let mut pinv = DenseMatrix::<F>::uninit(client, n, m);
     gemm(
         client,
         Transpose::Trans,
@@ -1659,9 +1649,9 @@ struct SketchPivots {
 }
 
 /// Select `k_eff` column indices from a mutable `sketch_rows x target_dim` matrix via GPU `geqp3`.
-fn factor_sketch_pivots<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    sketch: &mut DenseMatrix<R, F>,
+fn factor_sketch_pivots<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    sketch: &mut DenseMatrix<F>,
     target_rank: usize,
     orig_m: usize,
     orig_n: usize,
@@ -1737,11 +1727,11 @@ fn factor_sketch_pivots<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Voronin, S., & Martinsson, P.-G. (2017).
 ///   *Efficient Algorithms for CUR and Interpolative Matrix Decompositions*. Adv. Comput. Math.,
 ///   43(3), 495–516.
-pub fn interpolative_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn interpolative_decomp<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     config: &IdConfig,
-) -> Result<InterpolativeDecomp<R, F>> {
+) -> Result<InterpolativeDecomp<F>> {
     let m = a.nrows();
     let n = a.ncols();
     config.validate(m, n)?;
@@ -1801,7 +1791,7 @@ pub fn interpolative_decomp<R: Runtime, F: Float + CubeElement + num_traits::Flo
         );
         t
     } else {
-        DenseMatrix::<R, F>::zeros(client, 1, 1)
+        DenseMatrix::<F>::zeros(client, 1, 1)
     };
 
     let jpvt_u32: Vec<u32> = jpvt.iter().map(|&p| p as u32).collect();
@@ -1809,15 +1799,15 @@ pub fn interpolative_decomp<R: Runtime, F: Float + CubeElement + num_traits::Flo
 
     let (skeleton, interp) = match config.side {
         IdSide::Column => {
-            let z = DenseMatrix::<R, F>::uninit(client, k_eff, n);
+            let z = DenseMatrix::<F>::uninit(client, k_eff, n);
             let (cc, cd) = launch_config_1d(k_eff * n);
             unsafe {
-                assemble_col_id_interp_kernel::launch_unchecked::<F, R>(
+                assemble_col_id_interp_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     t_mat.as_array_arg(),
-                    ArrayArg::from_raw_parts(jpvt_handle, n),
+                    BufferArg::from_raw_parts(jpvt_handle, n),
                     z.as_array_arg(),
                     k_eff as u32,
                     k_solve as u32,
@@ -1830,15 +1820,15 @@ pub fn interpolative_decomp<R: Runtime, F: Float + CubeElement + num_traits::Flo
             (c, z)
         }
         IdSide::Row => {
-            let x = DenseMatrix::<R, F>::uninit(client, m, k_eff);
+            let x = DenseMatrix::<F>::uninit(client, m, k_eff);
             let (cc, cd) = launch_config_1d(k_eff * m);
             unsafe {
-                assemble_row_id_interp_kernel::launch_unchecked::<F, R>(
+                assemble_row_id_interp_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     t_mat.as_array_arg(),
-                    ArrayArg::from_raw_parts(jpvt_handle, m),
+                    BufferArg::from_raw_parts(jpvt_handle, m),
                     x.as_array_arg(),
                     k_eff as u32,
                     k_solve as u32,
@@ -1915,11 +1905,11 @@ pub fn interpolative_decomp<R: Runtime, F: Float + CubeElement + num_traits::Flo
 ///   *A DEIM Induced CUR Factorization*. SIAM J. Sci. Comput., 38(3), A1454–A1482.
 /// - Cheng, H., Gimbutas, Z., Martinsson, P.-G., & Rokhlin, V. (2005).
 ///   *On the Compression of Low Rank Matrices*. SIAM J. Sci. Comput., 26(4), 1389–1404.
-pub fn cur_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn cur_decomp<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     config: &CurConfig,
-) -> Result<CurDecomposition<R, F>> {
+) -> Result<CurDecomposition<F>> {
     let m = a.nrows();
     let n = a.ncols();
     config.validate(m, n)?;
@@ -1980,7 +1970,7 @@ pub fn cur_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             if kc.max(kr) <= CPU_SMALL_PINV_MAX_K {
                 let w_host = dense_to_f64_col_major(client, &w)?;
                 let u_host = cpu_pinv_f64(kr, kc, &w_host, rcond_eff);
-                f64_col_major_to_dense::<R, F>(client, kc, kr, &u_host)?
+                f64_col_major_to_dense::<F>(client, kc, kr, &u_host)?
             } else {
                 gpu_pinv(client, &w, rcond_eff)?
             }
@@ -1996,7 +1986,7 @@ pub fn cur_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let r_r_host = r_r_opt.expect("want_r = true");
 
             // Project M = Q_C^T A Q_R (kc x kr) using cheaper contraction order.
-            let mut mid = DenseMatrix::<R, F>::uninit(client, kc, kr);
+            let mut mid = DenseMatrix::<F>::uninit(client, kc, kr);
             let cost_right = m
                 .saturating_mul(n)
                 .saturating_mul(kr)
@@ -2006,7 +1996,7 @@ pub fn cur_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 .saturating_mul(kc)
                 .saturating_add(n.saturating_mul(kc).saturating_mul(kr));
             if cost_right <= cost_left {
-                let mut a_qr = DenseMatrix::<R, F>::uninit(client, m, kr);
+                let mut a_qr = DenseMatrix::<F>::uninit(client, m, kr);
                 gemm(
                     client,
                     Transpose::NoTrans,
@@ -2028,7 +2018,7 @@ pub fn cur_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     &mut mid,
                 )?;
             } else {
-                let mut qct_a = DenseMatrix::<R, F>::uninit(client, kc, n);
+                let mut qct_a = DenseMatrix::<F>::uninit(client, kc, n);
                 gemm(
                     client,
                     Transpose::Trans,
@@ -2064,13 +2054,13 @@ pub fn cur_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 }
                 let tmp = cpu_gemm_f64(kc, kr, kc, &rc_pinv, &m_host);
                 let u_host = cpu_gemm_f64(kc, kr, kr, &tmp, &rr_pinv_t);
-                f64_col_major_to_dense::<R, F>(client, kc, kr, &u_host)?
+                f64_col_major_to_dense::<F>(client, kc, kr, &u_host)?
             } else {
-                let rc_dev = f64_col_major_to_dense::<R, F>(client, kc, kc, &r_c_host)?;
-                let rr_dev = f64_col_major_to_dense::<R, F>(client, kr, kr, &r_r_host)?;
+                let rc_dev = f64_col_major_to_dense::<F>(client, kc, kc, &r_c_host)?;
+                let rr_dev = f64_col_major_to_dense::<F>(client, kr, kr, &r_r_host)?;
                 let rc_pinv = gpu_pinv(client, &rc_dev, rcond_eff)?;
                 let rr_pinv = gpu_pinv(client, &rr_dev, rcond_eff)?;
-                let mut tmp = DenseMatrix::<R, F>::uninit(client, kc, kr);
+                let mut tmp = DenseMatrix::<F>::uninit(client, kc, kr);
                 gemm(
                     client,
                     Transpose::NoTrans,
@@ -2081,7 +2071,7 @@ pub fn cur_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     F::new(0.0),
                     &mut tmp,
                 )?;
-                let mut u_dev = DenseMatrix::<R, F>::uninit(client, kc, kr);
+                let mut u_dev = DenseMatrix::<F>::uninit(client, kc, kr);
                 gemm(
                     client,
                     Transpose::NoTrans,

@@ -23,6 +23,8 @@
 //! - `cargo bench --bench scale --features wgpu-spirv`
 //! - `cargo bench --bench scale --features wgpu`
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -79,11 +81,11 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
-fn cleanup_pool<R: Runtime>(client: &ComputeClient<R>) {
+fn cleanup_pool(client: &Client) {
     sync_device(client);
     client.memory_cleanup();
 }
@@ -562,7 +564,7 @@ fn should_run(section: usize) -> bool {
     }
 }
 
-fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name: &str) {
+fn run_suite<F: BenchFloat>(client: &Client, backend_name: &str) {
     println!("\n======================================================================");
     println!(
         " Scaled-Up Benchmarks — backend={}, dtype={}",
@@ -583,7 +585,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             let b_h = make_nonsym_dense::<F>(n, n, 22);
             let a = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let b = DenseMatrix::from_col_major(client, n, n, &b_h).unwrap();
-            let mut c = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut c = DenseMatrix::<F>::zeros(client, n, n);
 
             gemm(
                 client,
@@ -676,8 +678,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 let b_h = make_nonsym_dense::<F>(n, nrhs, 33);
                 let a_src = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
                 let b_src = DenseMatrix::from_col_major(client, n, nrhs, &b_h).unwrap();
-                let mut a_work = DenseMatrix::<R, F>::uninit(client, n, n);
-                let mut b_work = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+                let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
+                let mut b_work = DenseMatrix::<F>::uninit(client, n, nrhs);
 
                 a_work.copy_from(client, &a_src).unwrap();
                 let _ = potrf_device_status(client, &mut a_work).unwrap();
@@ -722,8 +724,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 let b_h = make_nonsym_dense::<F>(n, nrhs, 55);
                 let a_src = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
                 let b_src = DenseMatrix::from_col_major(client, n, nrhs, &b_h).unwrap();
-                let mut a_work = DenseMatrix::<R, F>::uninit(client, n, n);
-                let mut b_work = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+                let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
+                let mut b_work = DenseMatrix::<F>::uninit(client, n, nrhs);
 
                 a_work.copy_from(client, &a_src).unwrap();
                 let (piv, _) = getrf_device_status(client, &mut a_work).unwrap();
@@ -775,7 +777,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         for &(m, n) in &[(4096usize, 4096usize), (8192, 2048)] {
             let a_h = make_nonsym_dense::<F>(m, n, 66);
             let a_src = DenseMatrix::from_col_major(client, m, n, &a_h).unwrap();
-            let mut a_work = DenseMatrix::<R, F>::uninit(client, m, n);
+            let mut a_work = DenseMatrix::<F>::uninit(client, m, n);
 
             a_work.copy_from(client, &a_src).unwrap();
             let _ = geqrf(client, &mut a_work).unwrap();
@@ -861,7 +863,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 1)))
                 .collect();
             let x = DeviceVec::from_slice(client, &x_h);
-            let mut y = DeviceVec::<R, F>::zeros(client, n);
+            let mut y = DeviceVec::<F>::zeros(client, n);
             csr_spmv(
                 client,
                 F::from_f64_lossy(1.0),
@@ -942,7 +944,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 5)))
                 .collect();
             let x = DeviceVec::from_slice(client, &x_h);
-            let mut y = DeviceVec::<R, F>::zeros(client, n);
+            let mut y = DeviceVec::<F>::zeros(client, n);
             csr_spmv(
                 client,
                 F::from_f64_lossy(1.0),
@@ -1025,7 +1027,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 9)))
                 .collect();
             let x = DeviceVec::from_slice(client, &x_h);
-            let mut y = DeviceVec::<R, F>::zeros(client, n);
+            let mut y = DeviceVec::<F>::zeros(client, n);
             bsr_spmv(
                 client,
                 F::from_f64_lossy(1.0),
@@ -1076,7 +1078,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             let ncols = 64usize;
             let b_h = make_nonsym_dense::<F>(n, ncols, 88);
             let b = DenseMatrix::from_col_major(client, n, ncols, &b_h).unwrap();
-            let mut c = DenseMatrix::<R, F>::zeros(client, n, ncols);
+            let mut c = DenseMatrix::<F>::zeros(client, n, ncols);
             csr_spmm(
                 client,
                 Transpose::NoTrans,
@@ -1209,9 +1211,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             let b_h = make_batched_rect::<F>(batch, n, n, 1001);
             let a_src = BatchedDenseMatrix::from_col_major(client, batch, n, n, &a_h).unwrap();
             let b_src = BatchedDenseMatrix::from_col_major(client, batch, n, n, &b_h).unwrap();
-            let mut a_work = BatchedDenseMatrix::<R, F>::zeros(client, batch, n, n);
-            let mut b_work = BatchedDenseMatrix::<R, F>::zeros(client, batch, n, n);
-            let mut c_work = BatchedDenseMatrix::<R, F>::zeros(client, batch, n, n);
+            let mut a_work = BatchedDenseMatrix::<F>::zeros(client, batch, n, n);
+            let mut b_work = BatchedDenseMatrix::<F>::zeros(client, batch, n, n);
+            let mut c_work = BatchedDenseMatrix::<F>::zeros(client, batch, n, n);
 
             // gemm_strided_batched
             gemm_strided_batched(
@@ -1304,11 +1306,11 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 77)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
 
             for (ord_name, ord) in [("AMD", Ordering::Amd), ("ND ", Ordering::NestedDissection)] {
                 let t_an = Instant::now();
-                let mut solver = SparseCholesky::<R, F>::analyze(client, n, &rp, &ci, ord).unwrap();
+                let mut solver = SparseCholesky::<F>::analyze(client, n, &rp, &ci, ord).unwrap();
                 let an_ms = t_an.elapsed().as_secs_f64() * 1e3;
                 let nnz_l = solver.symbolic().nnz_l();
 
@@ -1367,7 +1369,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 333)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
 
             let ord = if use_nd {
                 Ordering::NestedDissection
@@ -1376,7 +1378,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             };
 
             let t_an = Instant::now();
-            let mut solver = SparseLdlt::<R, F>::analyze(client, n, &rp, &ci, ord).unwrap();
+            let mut solver = SparseLdlt::<F>::analyze(client, n, &rp, &ci, ord).unwrap();
             let an_ms = t_an.elapsed().as_secs_f64() * 1e3;
             let nnz_l = solver.symbolic().nnz_l();
             let inertia = solver.factorize(client, &a).unwrap();
@@ -1420,7 +1422,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 123)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
             let cfg = IterativeConfig {
                 max_iters: 500,
                 rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
@@ -1431,7 +1433,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             sync_device(client);
             let mut times = Vec::with_capacity(3);
             for _ in 0..3 {
-                x = DeviceVec::<R, F>::zeros(client, n);
+                x = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let _ = pcg_solve(client, &a, &precond, &b, &mut x, &cfg).unwrap();
@@ -1455,7 +1457,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 456)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
             let cfg = IterativeConfig {
                 max_iters: 400,
                 rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
@@ -1474,7 +1476,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             }
             let mut t_pcg = Vec::with_capacity(3);
             for _ in 0..3 {
-                x = DeviceVec::<R, F>::zeros(client, n);
+                x = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let _ = pcg_solve(client, &a, &ic0, &b, &mut x, &cfg).unwrap();
@@ -1511,9 +1513,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .collect();
             let x = DeviceVec::from_slice(client, &x_h);
             let y_src = DeviceVec::from_slice(client, &y_h);
-            let mut y = DeviceVec::<R, F>::uninit(client, n_vec);
-            let mut out_s = DeviceScalar::<R, F>::uninit(client);
-            let mut dot_scratch = DotScratch::<R, F>::new(client, n_vec);
+            let mut y = DeviceVec::<F>::uninit(client, n_vec);
+            let mut out_s = DeviceScalar::<F>::uninit(client);
+            let mut dot_scratch = DotScratch::<F>::new(client, n_vec);
             let alpha = F::from_f64_lossy(1.375);
 
             // Warmup
@@ -1630,8 +1632,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                     .map(|i| F::from_f64_lossy(det_val(i as u64 + 19)))
                     .collect();
                 let x_src = DeviceVec::from_slice(client, &x_h);
-                let mut y = DeviceVec::<R, F>::zeros(client, n);
-                let mut x_work = DeviceVec::<R, F>::uninit(client, n);
+                let mut y = DeviceVec::<F>::zeros(client, n);
+                let mut x_work = DeviceVec::<F>::uninit(client, n);
 
                 gemv(
                     client,
@@ -1717,7 +1719,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
 
                 let b_h = make_nonsym_dense::<F>(n, nrhs, 29);
                 let b_src = DenseMatrix::from_col_major(client, n, nrhs, &b_h).unwrap();
-                let mut b_work = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+                let mut b_work = DenseMatrix::<F>::uninit(client, n, nrhs);
                 b_work.copy_from(client, &b_src).unwrap();
                 trsm(
                     client,
@@ -1769,7 +1771,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 );
 
                 // potrf_uplo(Upper) + potrs_uplo(Upper)
-                let mut a_work = DenseMatrix::<R, F>::uninit(client, n, n);
+                let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
                 a_work.copy_from(client, &a).unwrap();
                 let _ = potrf_uplo_device_status(client, Uplo::Upper, &mut a_work).unwrap();
                 b_work.copy_from(client, &b_src).unwrap();
@@ -1815,10 +1817,10 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             let b_h = make_nonsym_dense::<F>(m, nrhs, 77);
             let a_src = DenseMatrix::from_col_major(client, m, n, &a_h).unwrap();
             let b_src = DenseMatrix::from_col_major(client, m, nrhs, &b_h).unwrap();
-            let mut qr = DenseMatrix::<R, F>::uninit(client, m, n);
+            let mut qr = DenseMatrix::<F>::uninit(client, m, n);
             qr.copy_from(client, &a_src).unwrap();
             let tau = geqrf(client, &mut qr).unwrap();
-            let mut c_work = DenseMatrix::<R, F>::uninit(client, m, nrhs);
+            let mut c_work = DenseMatrix::<F>::uninit(client, m, nrhs);
             c_work.copy_from(client, &b_src).unwrap();
             ormqr(client, Transpose::Trans, &qr, &tau, &mut c_work).unwrap();
             let _ = qr_solve_mat(client, &a_src, &b_src).unwrap();
@@ -1897,7 +1899,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             let d_rows = DeviceVec::from_slice(client, &rows_h);
             let d_cols = DeviceVec::from_slice(client, &cols_h);
             let d_vals = DeviceVec::from_slice(client, &vals_h);
-            let csr0 = coo_to_csr_device::<R, F>(client, n, n, &d_rows, &d_cols, &d_vals).unwrap();
+            let csr0 = coo_to_csr_device::<F>(client, n, n, &d_rows, &d_cols, &d_vals).unwrap();
             let nnz_out = csr0.nnz();
             drop(csr0);
             sync_device(client);
@@ -1905,8 +1907,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             let mut times = Vec::with_capacity(5);
             for _ in 0..5 {
                 let t0 = Instant::now();
-                let csr =
-                    coo_to_csr_device::<R, F>(client, n, n, &d_rows, &d_cols, &d_vals).unwrap();
+                let csr = coo_to_csr_device::<F>(client, n, n, &d_rows, &d_cols, &d_vals).unwrap();
                 sync_device(client);
                 times.push(t0.elapsed().as_secs_f64());
                 drop(csr);
@@ -1941,7 +1942,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 55)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
             csr_sptrsv(client, &l_csr, &analysis, Diag::NonUnit, &b, &mut x).unwrap();
             sync_device(client);
 
@@ -1982,7 +1983,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 31)))
                 .collect();
             let x = DeviceVec::from_slice(client, &x_h);
-            let mut y = DeviceVec::<R, F>::zeros(client, n);
+            let mut y = DeviceVec::<F>::zeros(client, n);
             csr_spmv_op(
                 client,
                 Transpose::Trans,
@@ -2078,7 +2079,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 9)))
                 .collect();
             let x = DeviceVec::from_slice(client, &x_h);
-            let mut y = DeviceVec::<R, F>::zeros(client, n);
+            let mut y = DeviceVec::<F>::zeros(client, n);
             let _ = bsr_transpose(client, &bsr).unwrap();
             bsr_spmv_op(
                 client,
@@ -2169,11 +2170,11 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             let b_h = make_batched_rect::<F>(batch, n, n, 2002);
             let a_src = BatchedDenseMatrix::from_col_major(client, batch, n, n, &a_h).unwrap();
             let b_src = BatchedDenseMatrix::from_col_major(client, batch, n, n, &b_h).unwrap();
-            let mut a_chol = BatchedDenseMatrix::<R, F>::uninit(client, batch, n, n);
+            let mut a_chol = BatchedDenseMatrix::<F>::uninit(client, batch, n, n);
             a_chol.copy_from(client, &a_src).unwrap();
             let _ = potrf_strided_batched_device_status(client, &mut a_chol).unwrap();
-            let mut c_work = BatchedDenseMatrix::<R, F>::zeros(client, batch, n, n);
-            let mut b_work = BatchedDenseMatrix::<R, F>::uninit(client, batch, n, n);
+            let mut c_work = BatchedDenseMatrix::<F>::zeros(client, batch, n, n);
+            let mut b_work = BatchedDenseMatrix::<F>::uninit(client, batch, n, n);
 
             syrk_strided_batched(
                 client,
@@ -2257,7 +2258,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 611)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
 
             let mut t_fac = Vec::with_capacity(5);
             for _ in 0..5 {
@@ -2277,7 +2278,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             sync_device(client);
             let mut t_bi = Vec::with_capacity(3);
             for _ in 0..3 {
-                x = DeviceVec::<R, F>::zeros(client, n);
+                x = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let _ = bicgstab_solve(client, &a, &ilu0, &b, &mut x, &kcfg).unwrap();
@@ -2293,12 +2294,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 atol: 0.0,
                 reorthogonalize: true,
             };
-            x = DeviceVec::<R, F>::zeros(client, n);
+            x = DeviceVec::<F>::zeros(client, n);
             let rep_gm = gmres_solve(client, &a, &ilu0, &b, &mut x, &gcfg).unwrap();
             sync_device(client);
             let mut t_gm = Vec::with_capacity(3);
             for _ in 0..3 {
-                x = DeviceVec::<R, F>::zeros(client, n);
+                x = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let _ = gmres_solve(client, &a, &ilu0, &b, &mut x, &gcfg).unwrap();
@@ -2331,7 +2332,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 701)))
                 .collect();
             let r = DeviceVec::from_slice(client, &r_h);
-            let mut z = DeviceVec::<R, F>::zeros(client, n);
+            let mut z = DeviceVec::<F>::zeros(client, n);
             bj.apply(client, &r, &mut z).unwrap();
             sync_device(client);
 
@@ -2369,7 +2370,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 801)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<R, F>::zeros(client, ncols);
+            let mut x = DeviceVec::<F>::zeros(client, ncols);
             let id = IdentityPreconditioner;
             let cfg = IterativeConfig {
                 max_iters: 100,
@@ -2381,7 +2382,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             sync_device(client);
             let mut times = Vec::with_capacity(3);
             for _ in 0..3 {
-                x = DeviceVec::<R, F>::zeros(client, ncols);
+                x = DeviceVec::<F>::zeros(client, ncols);
                 sync_device(client);
                 let t0 = Instant::now();
                 let _ = cgnr_solve(client, &pair, Some(&damp), &id, &b, &mut x, &cfg).unwrap();
@@ -2407,7 +2408,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 901)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
             let id = IdentityPreconditioner;
             let cfg = IterativeConfig {
                 max_iters: 200,
@@ -2419,7 +2420,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             sync_device(client);
             let mut times = Vec::with_capacity(3);
             for _ in 0..3 {
-                x = DeviceVec::<R, F>::zeros(client, n);
+                x = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let _ = minres_solve(client, &a, &id, &b, &mut x, &cfg).unwrap();
@@ -2440,7 +2441,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
 }
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-fn run_mixed_precision<R: Runtime>(client: &ComputeClient<R>, backend_name: &str) {
+fn run_mixed_precision(client: &Client, backend_name: &str) {
     if !should_run(11) {
         return;
     }
@@ -2456,8 +2457,8 @@ fn run_mixed_precision<R: Runtime>(client: &ComputeClient<R>, backend_name: &str
         let b64 = DeviceVec::from_slice(client, &b_h);
 
         // Pure f64 baseline
-        let mut a_work = DenseMatrix::<R, f64>::uninit(client, n, n);
-        let mut x64 = DeviceVec::<R, f64>::uninit(client, n);
+        let mut a_work = DenseMatrix::<f64>::uninit(client, n, n);
+        let mut x64 = DeviceVec::<f64>::uninit(client, n);
         a_work.copy_from(client, &a64).unwrap();
         let _ = potrf_device_status(client, &mut a_work).unwrap();
         x64.copy_from(client, &b64).unwrap();
@@ -2508,10 +2509,10 @@ fn run_mixed_precision<R: Runtime>(client: &ComputeClient<R>, backend_name: &str
         let b64 = DeviceVec::from_slice(client, &b_h);
 
         let mut sp64 =
-            SparseCholesky::<R, f64>::analyze(client, n, &rp, &ci, Ordering::NestedDissection)
+            SparseCholesky::<f64>::analyze(client, n, &rp, &ci, Ordering::NestedDissection)
                 .unwrap();
-        let mut sp32 = SparseCholesky::<R, f32>::from_symbolic(client, sp64.symbolic().clone());
-        let mut x64 = DeviceVec::<R, f64>::zeros(client, n);
+        let mut sp32 = SparseCholesky::<f32>::from_symbolic(client, sp64.symbolic().clone());
+        let mut x64 = DeviceVec::<f64>::zeros(client, n);
 
         sp64.factorize_device_status(client, &a64).unwrap();
         sp64.solve(client, &b64, &mut x64).unwrap();
@@ -2557,24 +2558,24 @@ fn main() {
     {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
         let client = CudaRuntime::client(&CudaDevice::default());
-        run_suite::<CudaRuntime, f64>(&client, "cuda");
-        run_suite::<CudaRuntime, f32>(&client, "cuda");
-        run_mixed_precision::<CudaRuntime>(&client, "cuda");
+        run_suite::<f64>(&client, "cuda");
+        run_suite::<f32>(&client, "cuda");
+        run_mixed_precision(&client, "cuda");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        run_suite::<WgpuRuntime, f64>(&client, "wgpu-spirv");
-        run_suite::<WgpuRuntime, f32>(&client, "wgpu-spirv");
-        run_mixed_precision::<WgpuRuntime>(&client, "wgpu-spirv");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_suite::<f64>(&client, "wgpu-spirv");
+        run_suite::<f32>(&client, "wgpu-spirv");
+        run_mixed_precision(&client, "wgpu-spirv");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        run_suite::<WgpuRuntime, f32>(&client, "wgpu");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_suite::<f32>(&client, "wgpu");
     }
 }

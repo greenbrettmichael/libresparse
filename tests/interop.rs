@@ -11,7 +11,7 @@
 use libresparse::prelude::*;
 
 #[cfg(feature = "nalgebra-interop")]
-fn run_nalgebra_interop<R: Backend>(ctx: &GpuContext<R>) {
+fn run_nalgebra_interop(ctx: &GpuContext) {
     use libresparse::gemv;
     use nalgebra::{DMatrix, DVector, SMatrix, SVector};
 
@@ -62,7 +62,7 @@ fn run_nalgebra_interop<R: Backend>(ctx: &GpuContext<R>) {
 }
 
 #[cfg(feature = "sprs-interop")]
-fn run_sprs_interop<R: Backend>(ctx: &GpuContext<R>) {
+fn run_sprs_interop(ctx: &GpuContext) {
     use sprs::TriMat;
 
     // Build a 4x4 SPD tridiagonal matrix via sprs TriMat -> CSR & CSC.
@@ -109,7 +109,7 @@ fn run_sprs_interop<R: Backend>(ctx: &GpuContext<R>) {
 }
 
 #[cfg(feature = "faer-interop")]
-fn run_faer_interop<R: Backend>(ctx: &GpuContext<R>) {
+fn run_faer_interop(ctx: &GpuContext) {
     use faer::sparse::{SparseRowMat, Triplet};
     use faer::{Col, Mat};
     use libresparse::gemv;
@@ -179,7 +179,7 @@ fn run_faer_interop<R: Backend>(ctx: &GpuContext<R>) {
     assert_eq!(sp_back.compute_nnz(), 7);
 }
 
-fn run_all_enabled<R: Backend>(ctx: &GpuContext<R>) {
+fn run_all_enabled(ctx: &GpuContext) {
     #[cfg(feature = "nalgebra-interop")]
     run_nalgebra_interop(ctx);
     #[cfg(feature = "sprs-interop")]

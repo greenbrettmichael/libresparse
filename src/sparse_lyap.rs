@@ -151,9 +151,9 @@ impl Default for LowRankAdiConfig {
 ///
 /// Stores the compressed Cholesky-like factor `Z` approximating `X ≈ Z Zᵀ` for use in
 /// balanced truncation, Hankel singular-value analysis, and low-rank Riccati/Kalman updates.
-pub struct LowRankLyapResult<R: Runtime, F: Float> {
+pub struct LowRankLyapResult<F: Float> {
     /// Low-rank Cholesky factor `Z ∈ ℝ^(n × r)` such that `X ≈ Z Zᵀ`.
-    pub z: DenseMatrix<R, F>,
+    pub z: DenseMatrix<F>,
     /// Final relative Lyapunov residual norm `‖A Z Zᵀ + Z Zᵀ Aᵀ + B Bᵀ‖_F / ‖B Bᵀ‖_F`.
     pub residual_norm: f64,
     /// Number of outer EKSM or ADI iterations performed.
@@ -168,14 +168,14 @@ pub struct LowRankLyapResult<R: Runtime, F: Float> {
 ///
 /// Stores the SVD-compressed factored representation `X ≈ Z_A Y Z_Bᵀ` for large-scale sparse
 /// Sylvester equations arising in separable PDEs and multi-physics model order reduction.
-pub struct LowRankSylvesterResult<R: Runtime, F: Float> {
+pub struct LowRankSylvesterResult<F: Float> {
     /// Left low-rank factor `Z_A ∈ ℝ^(n_A × r)` with orthonormal columns.
-    pub z_a: DenseMatrix<R, F>,
+    pub z_a: DenseMatrix<F>,
     /// Diagonal core coupling matrix `Y ∈ ℝ^(r × r)` holding the retained singular values.
-    pub y: DenseMatrix<R, F>,
+    pub y: DenseMatrix<F>,
     /// Right low-rank factor `Z_B ∈ ℝ^(n_B × r)` with orthonormal columns, such that
     /// `X ≈ Z_A Y Z_Bᵀ`.
-    pub z_b: DenseMatrix<R, F>,
+    pub z_b: DenseMatrix<F>,
     /// Final relative Sylvester residual norm `‖A X + X B + E Fᵀ‖_F / ‖E Fᵀ‖_F`.
     pub residual_norm: f64,
     /// Number of outer EKSM iterations performed.
@@ -193,11 +193,12 @@ pub struct LowRankSylvesterResult<R: Runtime, F: Float> {
 /// Scale CSR values into a newly allocated values buffer: `dst[i] = alpha * src[i]`.
 #[cube(launch_unchecked)]
 fn csr_scale_vals_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    alpha: F,
+    src: &[F],
+    dst: &mut [F],
+    alpha: InputScalar,
     nnz_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nnz = nnz_u32 as usize;
@@ -210,14 +211,16 @@ fn csr_scale_vals_kernel<F: Float + CubeElement>(
 /// Form `dst_vals = scale * src_vals + shift * I` on a CSR matrix whose diagonal entries exist.
 #[cube(launch_unchecked)]
 fn csr_scale_add_diag_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    src_vals: &Array<F>,
-    dst_vals: &mut Array<F>,
-    scale: F,
-    shift: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    src_vals: &[F],
+    dst_vals: &mut [F],
+    scale: InputScalar,
+    shift: InputScalar,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
+    let shift = shift.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -243,13 +246,14 @@ fn csr_scale_add_diag_kernel<F: Float + CubeElement>(
 /// `alpha`.
 #[cube(launch_unchecked)]
 fn copy_cols_into_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    alpha: F,
+    src: &[F],
+    dst: &mut [F],
+    alpha: InputScalar,
     nrows_u32: u32,
     ncols_u32: u32,
     col_offset_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m = nrows_u32 as usize;
@@ -265,8 +269,8 @@ fn copy_cols_into_kernel<F: Float + CubeElement>(
 /// (`nrows x ncols`).
 #[cube(launch_unchecked)]
 fn slice_cols_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
     col_start_u32: u32,
@@ -285,12 +289,14 @@ fn slice_cols_kernel<F: Float + CubeElement>(
 /// Elementwise `y = alpha * x + beta * y`.
 #[cube(launch_unchecked)]
 fn lyap_axpby_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     total_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;
@@ -303,8 +309,8 @@ fn lyap_axpby_kernel<F: Float + CubeElement>(
 /// Partial sum of squares for Frobenius norm `||A||_F^2`.
 #[cube(launch_unchecked)]
 fn lyap_fro_sq_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    partials: &mut Array<F>,
+    a: &[F],
+    partials: &mut [F],
     total_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -330,9 +336,9 @@ fn f_from<F: Float + CubeElement + num_traits::Float>(v: f64) -> F {
     <F as num_traits::NumCast>::from(v).unwrap_or_else(|| F::new(0.0))
 }
 
-fn dense_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn dense_fro_norm_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
 ) -> Result<f64> {
     let total = a.nrows() * a.ncols();
     if total == 0 {
@@ -340,9 +346,9 @@ fn dense_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (use_plane, num_warps) = plane_reduce_params(client);
     let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 1024);
-    let partials = DeviceVec::<R, F>::zeros(client, num_blocks);
+    let partials = DeviceVec::<F>::zeros(client, num_blocks);
     unsafe {
-        lyap_fro_sq_kernel::launch_unchecked::<F, R>(
+        lyap_fro_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(num_blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -362,12 +368,12 @@ fn dense_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(sum_sq.max(0.0).sqrt())
 }
 
-fn dense_axpby_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn dense_axpby_gpu<F: Float + CubeElement>(
+    client: &Client,
     alpha: F,
-    x: &DenseMatrix<R, F>,
+    x: &DenseMatrix<F>,
     beta: F,
-    y: &mut DenseMatrix<R, F>,
+    y: &mut DenseMatrix<F>,
 ) {
     let total = y.nrows() * y.ncols();
     if total == 0 {
@@ -375,23 +381,23 @@ fn dense_axpby_gpu<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        lyap_axpby_kernel::launch_unchecked::<F, R>(
+        lyap_axpby_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             total as u32,
         );
     }
 }
 
-fn copy_cols_into_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
-    dst: &mut DenseMatrix<R, F>,
+fn copy_cols_into_gpu<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
+    dst: &mut DenseMatrix<F>,
     alpha: F,
     col_offset: usize,
 ) {
@@ -402,13 +408,13 @@ fn copy_cols_into_gpu<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(m * k);
     unsafe {
-        copy_cols_into_kernel::launch_unchecked::<F, R>(
+        copy_cols_into_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             src.as_array_arg(),
             dst.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             m as u32,
             k as u32,
             col_offset as u32,
@@ -416,20 +422,20 @@ fn copy_cols_into_gpu<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn slice_cols_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
+fn slice_cols_gpu<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
     col_start: usize,
     ncols: usize,
-) -> DenseMatrix<R, F> {
+) -> DenseMatrix<F> {
     let m = src.nrows();
-    let out = DenseMatrix::<R, F>::zeros(client, m, ncols);
+    let out = DenseMatrix::<F>::zeros(client, m, ncols);
     if m == 0 || ncols == 0 {
         return out;
     }
     let (cc, cd) = launch_config_1d(m * ncols);
     unsafe {
-        slice_cols_kernel::launch_unchecked::<F, R>(
+        slice_cols_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -444,39 +450,39 @@ fn slice_cols_gpu<R: Runtime, F: Float + CubeElement>(
 }
 
 /// Concatenate `[a, b]` horizontally on GPU (`nrows x (a.ncols() + b.ncols())`).
-fn hstack_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-) -> DenseMatrix<R, F> {
+fn hstack_gpu<F: Float + CubeElement>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+) -> DenseMatrix<F> {
     let m = a.nrows();
     let na = a.ncols();
     let nb = b.ncols();
-    let mut out = DenseMatrix::<R, F>::zeros(client, m, na + nb);
+    let mut out = DenseMatrix::<F>::zeros(client, m, na + nb);
     copy_cols_into_gpu(client, a, &mut out, F::new(1.0), 0);
     copy_cols_into_gpu(client, b, &mut out, F::new(1.0), na);
     out
 }
 
 /// Scale a CSR matrix's values on GPU, reusing the exact sparsity pattern (`pattern_id`).
-fn csr_scale_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn csr_scale_gpu<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     alpha: F,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let nnz = a.nnz();
     let new_vals = client.empty(nnz.max(1) * size_of::<F>());
     if nnz > 0 {
         let (cc, cd) = launch_config_1d(nnz);
         unsafe {
-            let dst_arg: ArrayArg<R> = ArrayArg::from_raw_parts(new_vals.clone(), nnz);
-            csr_scale_vals_kernel::launch_unchecked::<F, R>(
+            let dst_arg: BufferArg = BufferArg::from_raw_parts(new_vals.clone(), nnz);
+            csr_scale_vals_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 a.values_arg(),
                 dst_arg,
-                alpha,
+                InputScalar::new(alpha, F::elem_type_native()),
                 nnz as u32,
             );
         }
@@ -496,10 +502,10 @@ fn csr_scale_gpu<R: Runtime, F: Float + CubeElement>(
 /// Ensure every diagonal entry `(i, i)` is explicitly present in a square CSR matrix (so that
 /// subsequent shifted matrices `scale * A + shift * I` can be generated purely on GPU with
 /// identical `pattern_id` and symbolic-analysis reuse).
-fn csr_ensure_explicit_diagonal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+fn csr_ensure_explicit_diagonal<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+) -> Result<CsrMatrix<F>> {
     let n = a.nrows();
     let (row_ptr, col_ind) = a.pattern_to_host(client)?;
     let mut all_present = true;
@@ -550,20 +556,20 @@ fn csr_ensure_explicit_diagonal<R: Runtime, F: Float + CubeElement + num_traits:
 
 /// Produce `scale * base + shift * I` on GPU, preserving `base`'s exact `pattern_id`.
 /// Requires `base` to have all diagonal entries explicitly stored.
-fn csr_scale_add_diag_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    base: &CsrMatrix<R, F>,
+fn csr_scale_add_diag_gpu<F: Float + CubeElement>(
+    client: &Client,
+    base: &CsrMatrix<F>,
     scale: F,
     shift: F,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let n = base.nrows();
     let nnz = base.nnz();
     let new_vals = client.empty(nnz.max(1) * size_of::<F>());
     if n > 0 && nnz > 0 {
         let (cc, cd) = launch_config_1d(n);
         unsafe {
-            let dst_arg: ArrayArg<R> = ArrayArg::from_raw_parts(new_vals.clone(), nnz);
-            csr_scale_add_diag_kernel::launch_unchecked::<F, R>(
+            let dst_arg: BufferArg = BufferArg::from_raw_parts(new_vals.clone(), nnz);
+            csr_scale_add_diag_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -571,8 +577,8 @@ fn csr_scale_add_diag_gpu<R: Runtime, F: Float + CubeElement>(
                 base.col_ind_arg(),
                 base.values_arg(),
                 dst_arg,
-                scale,
-                shift,
+                InputScalar::new(scale, F::elem_type_native()),
+                InputScalar::new(shift, F::elem_type_native()),
                 n as u32,
             );
         }
@@ -590,15 +596,15 @@ fn csr_scale_add_diag_gpu<R: Runtime, F: Float + CubeElement>(
 }
 
 /// Compute `||B B^T||_F = ||B^T B||_F` on GPU without forming the `n x n` matrix `B B^T`.
-fn low_rank_sym_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    b: &DenseMatrix<R, F>,
+fn low_rank_sym_fro_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    b: &DenseMatrix<F>,
 ) -> Result<f64> {
     let p = b.ncols();
     if p == 0 || b.nrows() == 0 {
         return Ok(0.0);
     }
-    let mut gram = DenseMatrix::<R, F>::zeros(client, p, p);
+    let mut gram = DenseMatrix::<F>::zeros(client, p, p);
     gemm(
         client,
         Transpose::Trans,
@@ -613,17 +619,17 @@ fn low_rank_sym_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>
 }
 
 /// Compute `||E F^T||_F = sqrt(tr((E^T E)(F^T F)))` on GPU without forming `E F^T`.
-fn low_rank_rect_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    e: &DenseMatrix<R, F>,
-    f: &DenseMatrix<R, F>,
+fn low_rank_rect_fro_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    e: &DenseMatrix<F>,
+    f: &DenseMatrix<F>,
 ) -> Result<f64> {
     let p = e.ncols();
     if p == 0 || e.nrows() == 0 || f.nrows() == 0 {
         return Ok(0.0);
     }
-    let mut ge = DenseMatrix::<R, F>::zeros(client, p, p);
-    let mut gf = DenseMatrix::<R, F>::zeros(client, p, p);
+    let mut ge = DenseMatrix::<F>::zeros(client, p, p);
+    let mut gf = DenseMatrix::<F>::zeros(client, p, p);
     gemm(
         client,
         Transpose::Trans,
@@ -665,12 +671,12 @@ fn low_rank_rect_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float
 ///
 /// Returns `(q_new, kept_cols)` where `q_new` has orthonormal columns (`n x kept_cols`), strictly
 /// orthogonal to `v_prev`.
-fn ortho_block_against_basis<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    v_prev: Option<&DenseMatrix<R, F>>,
-    w_in: &DenseMatrix<R, F>,
+fn ortho_block_against_basis<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    v_prev: Option<&DenseMatrix<F>>,
+    w_in: &DenseMatrix<F>,
     drop_tol: f64,
-) -> Result<(DenseMatrix<R, F>, usize)> {
+) -> Result<(DenseMatrix<F>, usize)> {
     let n = w_in.nrows();
     let k = w_in.ncols();
     if n == 0 || k == 0 {
@@ -684,7 +690,7 @@ fn ortho_block_against_basis<R: Runtime, F: Float + CubeElement + num_traits::Fl
     if let Some(vp) = v_prev {
         let d = vp.ncols();
         if d > 0 {
-            let mut h = DenseMatrix::<R, F>::zeros(client, d, k);
+            let mut h = DenseMatrix::<F>::zeros(client, d, k);
             for _ in 0..2 {
                 gemm(
                     client,
@@ -738,8 +744,8 @@ fn ortho_block_against_basis<R: Runtime, F: Float + CubeElement + num_traits::Fl
             u_keep[r + c * k] = u_r[r + c * k];
         }
     }
-    let u_dev = f64_col_major_to_dense::<R, F>(client, k, kept, &u_keep)?;
-    let mut q_new = DenseMatrix::<R, F>::zeros(client, n, kept);
+    let u_dev = f64_col_major_to_dense::<F>(client, k, kept, &u_keep)?;
+    let mut q_new = DenseMatrix::<F>::zeros(client, n, kept);
     gemm(
         client,
         Transpose::NoTrans,
@@ -755,7 +761,7 @@ fn ortho_block_against_basis<R: Runtime, F: Float + CubeElement + num_traits::Fl
     if let Some(vp) = v_prev {
         let d = vp.ncols();
         if d > 0 {
-            let mut h = DenseMatrix::<R, F>::zeros(client, d, kept);
+            let mut h = DenseMatrix::<F>::zeros(client, d, kept);
             gemm(
                 client,
                 Transpose::Trans,
@@ -785,12 +791,12 @@ fn ortho_block_against_basis<R: Runtime, F: Float + CubeElement + num_traits::Fl
 }
 
 /// Compress a low-rank matrix `Z_raw` (`n x c`) via GPU thin QR + host small SVD truncation.
-fn compress_low_rank_factor<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    z_raw: &DenseMatrix<R, F>,
+fn compress_low_rank_factor<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    z_raw: &DenseMatrix<F>,
     trunc_tol: f64,
     max_rank: usize,
-) -> Result<(DenseMatrix<R, F>, usize)> {
+) -> Result<(DenseMatrix<F>, usize)> {
     let n = z_raw.nrows();
     let c = z_raw.ncols();
     if n == 0 || c == 0 {
@@ -798,7 +804,7 @@ fn compress_low_rank_factor<R: Runtime, F: Float + CubeElement + num_traits::Flo
     }
     if c > n {
         // Rare case for very small `n`: form `X = Z_raw * Z_raw^T` (`n x n`) and eigendecompose.
-        let mut gram = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut gram = DenseMatrix::<F>::zeros(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -831,7 +837,7 @@ fn compress_low_rank_factor<R: Runtime, F: Float + CubeElement + num_traits::Flo
                 z_h[row + col * n] = eigvecs[row + idx * n] * s;
             }
         }
-        return Ok((f64_col_major_to_dense::<R, F>(client, n, rank, &z_h)?, rank));
+        return Ok((f64_col_major_to_dense::<F>(client, n, rank, &z_h)?, rank));
     }
     let mut z_work = z_raw.clone_device(client);
     let (q, r_opt) = thin_qr_orthonormalize_host_r(client, &mut z_work, true, true)?;
@@ -858,8 +864,8 @@ fn compress_low_rank_factor<R: Runtime, F: Float + CubeElement + num_traits::Flo
             us[row + col * c] = u_r[row + col * c] * sv;
         }
     }
-    let us_dev = f64_col_major_to_dense::<R, F>(client, c, rank, &us)?;
-    let mut z = DenseMatrix::<R, F>::zeros(client, n, rank);
+    let us_dev = f64_col_major_to_dense::<F>(client, c, rank, &us)?;
+    let mut z = DenseMatrix::<F>::zeros(client, n, rank);
     gemm(
         client,
         Transpose::NoTrans,
@@ -877,15 +883,15 @@ fn compress_low_rank_factor<R: Runtime, F: Float + CubeElement + num_traits::Flo
 // Sparse Direct Solver Wrapper (Cholesky for SPD -A, LU for general A)
 // ============================================================================
 
-enum SparseLinearSolver<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    NegCholesky(Box<SparseCholesky<R, F>>),
-    Lu(Box<SparseLu<R, F>>),
+enum SparseLinearSolver<F: Float + CubeElement + num_traits::Float> {
+    NegCholesky(Box<SparseCholesky<F>>),
+    Lu(Box<SparseLu<F>>),
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLinearSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SparseLinearSolver<F> {
     fn factorize(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         symmetric_neg_def: bool,
         ordering: Ordering,
     ) -> Result<Self> {
@@ -904,10 +910,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLinearSolver<
     /// Solve `op(A) * X = B` on GPU.
     fn solve_mat_op(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         trans: Transpose,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         match self {
             Self::NegCholesky(chol) => {
@@ -1000,11 +1006,11 @@ fn generate_wachspress_shifts(a_min: f64, b_max: f64, num_shifts: usize) -> Vec<
 
 /// Estimate spectral bounds `[a_min, b_max]` of `-A` (`0 < a_min <= b_max`) using short GPU power
 /// iteration on `A` (for `b_max`) and inverse power iteration on `A^{-1}` (for `a_min`).
-fn estimate_spectral_bounds<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    solver: &mut SparseLinearSolver<R, F>,
-    seed_rhs: &DenseMatrix<R, F>,
+fn estimate_spectral_bounds<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    solver: &mut SparseLinearSolver<F>,
+    seed_rhs: &DenseMatrix<F>,
 ) -> Result<(f64, f64)> {
     let n = a.nrows();
     let one = F::new(1.0);
@@ -1025,7 +1031,7 @@ fn estimate_spectral_bounds<R: Runtime, F: Float + CubeElement + num_traits::Flo
     );
 
     // Power iteration on A for largest magnitude eigenvalue b_max.
-    let mut w = DenseMatrix::<R, F>::zeros(client, n, 1);
+    let mut w = DenseMatrix::<F>::zeros(client, n, 1);
     let mut b_est = 1.0_f64;
     let mut v_pow = v.clone_device(client);
     for _ in 0..12 {
@@ -1108,12 +1114,12 @@ fn estimate_spectral_bounds<R: Runtime, F: Float + CubeElement + num_traits::Flo
 ///   Equations*, SIAM Journal on Scientific Computing 29(3), 1268–1288.
 /// - V. Simoncini (2016), *Computational Methods for Linear Matrix Equations*, SIAM Review
 ///   58(3), 377–441.
-pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+pub fn lyap_low_rank_eksm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: &DenseMatrix<F>,
     config: &EksmConfig,
-) -> Result<LowRankLyapResult<R, F>> {
+) -> Result<LowRankLyapResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1188,7 +1194,7 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
             converged: true,
         });
     }
-    let mut a_inv_b = DenseMatrix::<R, F>::zeros(client, n, p);
+    let mut a_inv_b = DenseMatrix::<F>::zeros(client, n, p);
     solver.solve_mat_op(client, Transpose::NoTrans, b, &mut a_inv_b)?;
     let (v_neg0, k_neg0) = ortho_block_against_basis(client, Some(&v_pos0), &a_inv_b, drop_tol)?;
 
@@ -1197,7 +1203,7 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
     } else {
         v_pos0.clone_device(client)
     };
-    let mut av_basis = DenseMatrix::<R, F>::zeros(client, n, v_basis.ncols());
+    let mut av_basis = DenseMatrix::<F>::zeros(client, n, v_basis.ncols());
     csr_spmm(
         client,
         Transpose::NoTrans,
@@ -1221,7 +1227,7 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
         let d = v_basis.ncols();
 
         // Projected operator T = V^T * (A V) (`d x d`) and projected RHS B_proj = V^T * B (`d x p`).
-        let mut t_dev = DenseMatrix::<R, F>::zeros(client, d, d);
+        let mut t_dev = DenseMatrix::<F>::zeros(client, d, d);
         gemm(
             client,
             Transpose::Trans,
@@ -1232,7 +1238,7 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
             zero,
             &mut t_dev,
         )?;
-        let mut bp_dev = DenseMatrix::<R, F>::zeros(client, d, p);
+        let mut bp_dev = DenseMatrix::<F>::zeros(client, d, p);
         gemm(
             client,
             Transpose::Trans,
@@ -1261,12 +1267,12 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
 
         // Solve small projected Lyapunov: T * Y + Y * T^T + Q_proj = 0 on host.
         let y_h = solve_dense_lyap_host_f64(d, &t_h, &q_proj)?;
-        let y_dev = f64_col_major_to_dense::<R, F>(client, d, d, &y_h)?;
+        let y_dev = f64_col_major_to_dense::<F>(client, d, d, &y_h)?;
 
         // Exact Lyapunov residual norm on GPU without forming n x n:
         //   W_perp * Y = (A V) * Y - V * (T * Y)
         //   ||R||_F = sqrt(2) * ||W_perp * Y||_F
-        let mut ty_dev = DenseMatrix::<R, F>::zeros(client, d, d);
+        let mut ty_dev = DenseMatrix::<F>::zeros(client, d, d);
         gemm(
             client,
             Transpose::NoTrans,
@@ -1277,7 +1283,7 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
             zero,
             &mut ty_dev,
         )?;
-        let mut wy = DenseMatrix::<R, F>::zeros(client, n, d);
+        let mut wy = DenseMatrix::<F>::zeros(client, n, d);
         gemm(
             client,
             Transpose::NoTrans,
@@ -1312,11 +1318,11 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
         }
 
         // Expand extended Krylov subspace: W_pos = A * cur_pos, W_neg = A^{-1} * cur_neg.
-        let mut next_pos = DenseMatrix::<R, F>::zeros(client, n, 0);
-        let mut next_neg = DenseMatrix::<R, F>::zeros(client, n, 0);
+        let mut next_pos = DenseMatrix::<F>::zeros(client, n, 0);
+        let mut next_neg = DenseMatrix::<F>::zeros(client, n, 0);
 
         if cur_pos.ncols() > 0 {
-            let mut w_pos = DenseMatrix::<R, F>::zeros(client, n, cur_pos.ncols());
+            let mut w_pos = DenseMatrix::<F>::zeros(client, n, cur_pos.ncols());
             csr_spmm(
                 client,
                 Transpose::NoTrans,
@@ -1329,7 +1335,7 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
             let (q_pos, k_pos) =
                 ortho_block_against_basis(client, Some(&v_basis), &w_pos, drop_tol)?;
             if k_pos > 0 {
-                let mut av_pos = DenseMatrix::<R, F>::zeros(client, n, k_pos);
+                let mut av_pos = DenseMatrix::<F>::zeros(client, n, k_pos);
                 csr_spmm(
                     client,
                     Transpose::NoTrans,
@@ -1346,12 +1352,12 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
         }
 
         if cur_neg.ncols() > 0 && v_basis.ncols() < n {
-            let mut w_neg = DenseMatrix::<R, F>::zeros(client, n, cur_neg.ncols());
+            let mut w_neg = DenseMatrix::<F>::zeros(client, n, cur_neg.ncols());
             solver.solve_mat_op(client, Transpose::NoTrans, &cur_neg, &mut w_neg)?;
             let (q_neg, k_neg) =
                 ortho_block_against_basis(client, Some(&v_basis), &w_neg, drop_tol)?;
             if k_neg > 0 {
-                let mut av_neg = DenseMatrix::<R, F>::zeros(client, n, k_neg);
+                let mut av_neg = DenseMatrix::<F>::zeros(client, n, k_neg);
                 csr_spmm(
                     client,
                     Transpose::NoTrans,
@@ -1407,8 +1413,8 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
             s_h[row + col * d] = eigvecs[row + idx * d] * scale;
         }
     }
-    let s_dev = f64_col_major_to_dense::<R, F>(client, d, rank, &s_h)?;
-    let mut z = DenseMatrix::<R, F>::zeros(client, n, rank);
+    let s_dev = f64_col_major_to_dense::<F>(client, d, rank, &s_h)?;
+    let mut z = DenseMatrix::<F>::zeros(client, n, rank);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1483,12 +1489,12 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
 ///   Truncation for Symmetric Second-Order Systems*, Mathematical and Computer Modelling of
 ///   Dynamical Systems 19(6), 597–615.
 /// - E. L. Wachspress (2013), *The ADI Model Problem*, Springer.
-pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+pub fn lyap_low_rank_adi<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: &DenseMatrix<F>,
     config: &LowRankAdiConfig,
-) -> Result<LowRankLyapResult<R, F>> {
+) -> Result<LowRankLyapResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1546,8 +1552,8 @@ pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>
     let base_a = csr_ensure_explicit_diagonal(client, a)?;
 
     // Build reusable symbolic sparse solver (either SparseCholesky on -A or SparseLu on A).
-    let mut chol_opt: Option<SparseCholesky<R, F>> = None;
-    let mut lu_opt: Option<SparseLu<R, F>> = None;
+    let mut chol_opt: Option<SparseCholesky<F>> = None;
+    let mut lu_opt: Option<SparseLu<F>> = None;
 
     let shifts: Vec<f64> = if !config.shifts.is_empty() {
         if config.shifts.iter().any(|&s| !s.is_finite() || s >= 0.0) {
@@ -1594,8 +1600,8 @@ pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>
     //   W_j = W_{j-1} - 2 p_j V_j
     //   ||R_j||_F = ||W_j^T W_j||_F
     let mut w = b.clone_device(client);
-    let mut v = DenseMatrix::<R, F>::zeros(client, n, p);
-    let mut z_blocks: Vec<DenseMatrix<R, F>> = Vec::with_capacity(max_iters);
+    let mut v = DenseMatrix::<F>::zeros(client, n, p);
+    let mut z_blocks: Vec<DenseMatrix<F>> = Vec::with_capacity(max_iters);
 
     let mut rel_res = 1.0_f64;
     let mut converged = false;
@@ -1622,7 +1628,7 @@ pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>
 
         // Append sqrt(-2 p_j) * V to Z.
         let alpha_z = f_from::<F>((-2.0 * pj).sqrt());
-        let mut z_block = DenseMatrix::<R, F>::zeros(client, n, p);
+        let mut z_block = DenseMatrix::<F>::zeros(client, n, p);
         dense_axpby_gpu(client, alpha_z, &v, F::new(0.0), &mut z_block);
         z_blocks.push(z_block);
 
@@ -1639,7 +1645,7 @@ pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>
 
     // Assemble Z_raw (`n x (iters * p)`) on GPU and compress via thin QR + SVD truncation.
     let total_cols = z_blocks.len() * p;
-    let mut z_raw = DenseMatrix::<R, F>::zeros(client, n, total_cols);
+    let mut z_raw = DenseMatrix::<F>::zeros(client, n, total_cols);
     for (idx, blk) in z_blocks.iter().enumerate() {
         copy_cols_into_gpu(client, blk, &mut z_raw, one, idx * p);
     }
@@ -1710,14 +1716,14 @@ pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>
 ///   58(3), 377–441.
 /// - S. Breitenbach, C. Heinkenschloss & P. Benner (2014), *Extended Krylov Subspace
 ///   Methods for Sylvester Equations*.
-pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: &CsrMatrix<R, F>,
-    e: &DenseMatrix<R, F>,
-    f: &DenseMatrix<R, F>,
+pub fn sylvester_low_rank_eksm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: &CsrMatrix<F>,
+    e: &DenseMatrix<F>,
+    f: &DenseMatrix<F>,
     config: &EksmConfig,
-) -> Result<LowRankSylvesterResult<R, F>> {
+) -> Result<LowRankSylvesterResult<F>> {
     let na = a.nrows();
     let nb = b.nrows();
     if a.ncols() != na {
@@ -1828,11 +1834,11 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
         });
     }
 
-    let mut a_inv_e = DenseMatrix::<R, F>::zeros(client, na, p);
+    let mut a_inv_e = DenseMatrix::<F>::zeros(client, na, p);
     solver_a.solve_mat_op(client, Transpose::NoTrans, e, &mut a_inv_e)?;
     let (v_neg0, kvn0) = ortho_block_against_basis(client, Some(&v_pos0), &a_inv_e, drop_tol)?;
 
-    let mut bt_inv_f = DenseMatrix::<R, F>::zeros(client, nb, p);
+    let mut bt_inv_f = DenseMatrix::<F>::zeros(client, nb, p);
     solver_b.solve_mat_op(client, Transpose::Trans, f, &mut bt_inv_f)?;
     let (w_neg0, kwn0) = ortho_block_against_basis(client, Some(&w_pos0), &bt_inv_f, drop_tol)?;
 
@@ -1841,7 +1847,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
     } else {
         v_pos0.clone_device(client)
     };
-    let mut av_basis = DenseMatrix::<R, F>::zeros(client, na, v_basis.ncols());
+    let mut av_basis = DenseMatrix::<F>::zeros(client, na, v_basis.ncols());
     csr_spmm(
         client,
         Transpose::NoTrans,
@@ -1857,7 +1863,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
     } else {
         w_pos0.clone_device(client)
     };
-    let mut btw_basis = DenseMatrix::<R, F>::zeros(client, nb, w_basis.ncols());
+    let mut btw_basis = DenseMatrix::<F>::zeros(client, nb, w_basis.ncols());
     csr_spmm(
         client,
         Transpose::Trans,
@@ -1884,7 +1890,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
         let db = w_basis.ncols();
 
         // T_A = V^T (A V) (`da x da`), H_B = W^T (B^T W) (`db x db`), so W^T B W = H_B^T.
-        let mut ta_dev = DenseMatrix::<R, F>::zeros(client, da, da);
+        let mut ta_dev = DenseMatrix::<F>::zeros(client, da, da);
         gemm(
             client,
             Transpose::Trans,
@@ -1895,7 +1901,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
             zero,
             &mut ta_dev,
         )?;
-        let mut hb_dev = DenseMatrix::<R, F>::zeros(client, db, db);
+        let mut hb_dev = DenseMatrix::<F>::zeros(client, db, db);
         gemm(
             client,
             Transpose::Trans,
@@ -1907,7 +1913,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
             &mut hb_dev,
         )?;
 
-        let mut ep_dev = DenseMatrix::<R, F>::zeros(client, da, p);
+        let mut ep_dev = DenseMatrix::<F>::zeros(client, da, p);
         gemm(
             client,
             Transpose::Trans,
@@ -1918,7 +1924,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
             zero,
             &mut ep_dev,
         )?;
-        let mut fp_dev = DenseMatrix::<R, F>::zeros(client, db, p);
+        let mut fp_dev = DenseMatrix::<F>::zeros(client, db, p);
         gemm(
             client,
             Transpose::Trans,
@@ -1955,13 +1961,13 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
 
         // Solve T_A * Y + Y * H_B^T = -E_proj * F_proj^T on host.
         let y_h = solve_dense_sylvester_host_f64(da, db, &ta_h, &hb_t, &rhs_h)?;
-        let y_dev = f64_col_major_to_dense::<R, F>(client, da, db, &y_h)?;
+        let y_dev = f64_col_major_to_dense::<F>(client, da, db, &y_h)?;
 
         // Exact Sylvester residual norm on GPU:
         //   P_perp * Y   = (A V) * Y   - V * (T_A * Y)     (`na x db`)
         //   Q_perp * Y^T = (B^T W) Y^T - W * (H_B * Y^T)   (`nb x da`)
         //   ||R||_F = sqrt(||P_perp * Y||_F^2 + ||Q_perp * Y^T||_F^2)
-        let mut tay = DenseMatrix::<R, F>::zeros(client, da, db);
+        let mut tay = DenseMatrix::<F>::zeros(client, da, db);
         gemm(
             client,
             Transpose::NoTrans,
@@ -1972,7 +1978,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
             zero,
             &mut tay,
         )?;
-        let mut py = DenseMatrix::<R, F>::zeros(client, na, db);
+        let mut py = DenseMatrix::<F>::zeros(client, na, db);
         gemm(
             client,
             Transpose::NoTrans,
@@ -1994,7 +2000,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
             &mut py,
         )?;
 
-        let mut hbyt = DenseMatrix::<R, F>::zeros(client, db, da);
+        let mut hbyt = DenseMatrix::<F>::zeros(client, db, da);
         gemm(
             client,
             Transpose::NoTrans,
@@ -2005,7 +2011,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
             zero,
             &mut hbyt,
         )?;
-        let mut qyt = DenseMatrix::<R, F>::zeros(client, nb, da);
+        let mut qyt = DenseMatrix::<F>::zeros(client, nb, da);
         gemm(
             client,
             Transpose::NoTrans,
@@ -2041,14 +2047,14 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
         }
 
         // Expand V basis for (A, E).
-        let mut next_vp = DenseMatrix::<R, F>::zeros(client, na, 0);
-        let mut next_vn = DenseMatrix::<R, F>::zeros(client, na, 0);
+        let mut next_vp = DenseMatrix::<F>::zeros(client, na, 0);
+        let mut next_vn = DenseMatrix::<F>::zeros(client, na, 0);
         if cur_vp.ncols() > 0 && v_basis.ncols() < na {
-            let mut wp = DenseMatrix::<R, F>::zeros(client, na, cur_vp.ncols());
+            let mut wp = DenseMatrix::<F>::zeros(client, na, cur_vp.ncols());
             csr_spmm(client, Transpose::NoTrans, one, a, &cur_vp, zero, &mut wp)?;
             let (qp, kp) = ortho_block_against_basis(client, Some(&v_basis), &wp, drop_tol)?;
             if kp > 0 {
-                let mut avp = DenseMatrix::<R, F>::zeros(client, na, kp);
+                let mut avp = DenseMatrix::<F>::zeros(client, na, kp);
                 csr_spmm(client, Transpose::NoTrans, one, a, &qp, zero, &mut avp)?;
                 v_basis = hstack_gpu(client, &v_basis, &qp);
                 av_basis = hstack_gpu(client, &av_basis, &avp);
@@ -2056,11 +2062,11 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
             }
         }
         if cur_vn.ncols() > 0 && v_basis.ncols() < na {
-            let mut wn = DenseMatrix::<R, F>::zeros(client, na, cur_vn.ncols());
+            let mut wn = DenseMatrix::<F>::zeros(client, na, cur_vn.ncols());
             solver_a.solve_mat_op(client, Transpose::NoTrans, &cur_vn, &mut wn)?;
             let (qn, kn) = ortho_block_against_basis(client, Some(&v_basis), &wn, drop_tol)?;
             if kn > 0 {
-                let mut avn = DenseMatrix::<R, F>::zeros(client, na, kn);
+                let mut avn = DenseMatrix::<F>::zeros(client, na, kn);
                 csr_spmm(client, Transpose::NoTrans, one, a, &qn, zero, &mut avn)?;
                 v_basis = hstack_gpu(client, &v_basis, &qn);
                 av_basis = hstack_gpu(client, &av_basis, &avn);
@@ -2069,14 +2075,14 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
         }
 
         // Expand W basis for (B^T, F).
-        let mut next_wp = DenseMatrix::<R, F>::zeros(client, nb, 0);
-        let mut next_wn = DenseMatrix::<R, F>::zeros(client, nb, 0);
+        let mut next_wp = DenseMatrix::<F>::zeros(client, nb, 0);
+        let mut next_wn = DenseMatrix::<F>::zeros(client, nb, 0);
         if cur_wp.ncols() > 0 && w_basis.ncols() < nb {
-            let mut wp = DenseMatrix::<R, F>::zeros(client, nb, cur_wp.ncols());
+            let mut wp = DenseMatrix::<F>::zeros(client, nb, cur_wp.ncols());
             csr_spmm(client, Transpose::Trans, one, b, &cur_wp, zero, &mut wp)?;
             let (qp, kp) = ortho_block_against_basis(client, Some(&w_basis), &wp, drop_tol)?;
             if kp > 0 {
-                let mut bwp = DenseMatrix::<R, F>::zeros(client, nb, kp);
+                let mut bwp = DenseMatrix::<F>::zeros(client, nb, kp);
                 csr_spmm(client, Transpose::Trans, one, b, &qp, zero, &mut bwp)?;
                 w_basis = hstack_gpu(client, &w_basis, &qp);
                 btw_basis = hstack_gpu(client, &btw_basis, &bwp);
@@ -2084,11 +2090,11 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
             }
         }
         if cur_wn.ncols() > 0 && w_basis.ncols() < nb {
-            let mut wn = DenseMatrix::<R, F>::zeros(client, nb, cur_wn.ncols());
+            let mut wn = DenseMatrix::<F>::zeros(client, nb, cur_wn.ncols());
             solver_b.solve_mat_op(client, Transpose::Trans, &cur_wn, &mut wn)?;
             let (qn, kn) = ortho_block_against_basis(client, Some(&w_basis), &wn, drop_tol)?;
             if kn > 0 {
-                let mut bwn = DenseMatrix::<R, F>::zeros(client, nb, kn);
+                let mut bwn = DenseMatrix::<F>::zeros(client, nb, kn);
                 csr_spmm(client, Transpose::Trans, one, b, &qn, zero, &mut bwn)?;
                 w_basis = hstack_gpu(client, &w_basis, &qn);
                 btw_basis = hstack_gpu(client, &btw_basis, &bwn);
@@ -2158,11 +2164,11 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
         }
     }
 
-    let u_dev = f64_col_major_to_dense::<R, F>(client, da, rank, &u_keep)?;
-    let v_dev = f64_col_major_to_dense::<R, F>(client, db, rank, &v_keep)?;
-    let y_out = f64_col_major_to_dense::<R, F>(client, rank, rank, &y_diag)?;
+    let u_dev = f64_col_major_to_dense::<F>(client, da, rank, &u_keep)?;
+    let v_dev = f64_col_major_to_dense::<F>(client, db, rank, &v_keep)?;
+    let y_out = f64_col_major_to_dense::<F>(client, rank, rank, &y_diag)?;
 
-    let mut z_a = DenseMatrix::<R, F>::zeros(client, na, rank);
+    let mut z_a = DenseMatrix::<F>::zeros(client, na, rank);
     gemm(
         client,
         Transpose::NoTrans,
@@ -2173,7 +2179,7 @@ pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::
         zero,
         &mut z_a,
     )?;
-    let mut z_b = DenseMatrix::<R, F>::zeros(client, nb, rank);
+    let mut z_b = DenseMatrix::<F>::zeros(client, nb, rank);
     gemm(
         client,
         Transpose::NoTrans,

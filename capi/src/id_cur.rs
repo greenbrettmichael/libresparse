@@ -20,44 +20,41 @@ use crate::types::{
 // ============================================================================
 
 fn id_compute_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &IdConfig,
 ) -> FfiResult<LsId>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsId: TypedRef<R, F, Target = InterpolativeDecomp<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsId: TypedRef<R, F, Target = InterpolativeDecomp<F>>,
 {
     let am = a.borrow_typed("ls_interpolative_decomp")?;
     let res = interpolative_decomp(ctx, am, cfg)?;
     Ok(LsId::from_typed(res))
 }
 
-fn id_skeleton_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, id: &LsId) -> FfiResult<LsDense>
+fn id_skeleton_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, id: &LsId) -> FfiResult<LsDense>
 where
-    LsId: TypedRef<R, F, Target = InterpolativeDecomp<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsId: TypedRef<R, F, Target = InterpolativeDecomp<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let inner = id.borrow_typed("ls_id_skeleton")?;
     Ok(LsDense::from_typed(inner.skeleton.clone_device(ctx)))
 }
 
-fn id_interp_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, id: &LsId) -> FfiResult<LsDense>
+fn id_interp_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, id: &LsId) -> FfiResult<LsDense>
 where
-    LsId: TypedRef<R, F, Target = InterpolativeDecomp<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsId: TypedRef<R, F, Target = InterpolativeDecomp<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let inner = id.borrow_typed("ls_id_interp")?;
     Ok(LsDense::from_typed(inner.interp.clone_device(ctx)))
 }
 
-fn id_reconstruct_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    id: &LsId,
-) -> FfiResult<LsDense>
+fn id_reconstruct_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, id: &LsId) -> FfiResult<LsDense>
 where
-    LsId: TypedRef<R, F, Target = InterpolativeDecomp<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsId: TypedRef<R, F, Target = InterpolativeDecomp<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let inner = id.borrow_typed("ls_id_reconstruct")?;
     let mat = inner.reconstruct(ctx)?;
@@ -65,14 +62,14 @@ where
 }
 
 fn id_apply_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     id: &LsId,
     x: &LsVec,
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsId: TypedRef<R, F, Target = InterpolativeDecomp<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsId: TypedRef<R, F, Target = InterpolativeDecomp<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let inner = id.borrow_typed("ls_id_apply")?;
     let xv = x.borrow_typed("ls_id_apply (x)")?;
@@ -82,14 +79,14 @@ where
 }
 
 fn id_apply_transpose_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     id: &LsId,
     x: &LsVec,
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsId: TypedRef<R, F, Target = InterpolativeDecomp<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsId: TypedRef<R, F, Target = InterpolativeDecomp<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let inner = id.borrow_typed("ls_id_apply_transpose")?;
     let xv = x.borrow_typed("ls_id_apply_transpose (x)")?;
@@ -289,53 +286,53 @@ pub unsafe extern "C" fn ls_id_destroy(id: *mut LsId) {
 // ============================================================================
 
 fn cur_compute_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &CurConfig,
 ) -> FfiResult<LsCur>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsCur: TypedRef<R, F, Target = CurDecomposition<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsCur: TypedRef<R, F, Target = CurDecomposition<F>>,
 {
     let am = a.borrow_typed("ls_cur_decomp")?;
     let res = cur_decomp(ctx, am, cfg)?;
     Ok(LsCur::from_typed(res))
 }
 
-fn cur_c_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, cur: &LsCur) -> FfiResult<LsDense>
+fn cur_c_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, cur: &LsCur) -> FfiResult<LsDense>
 where
-    LsCur: TypedRef<R, F, Target = CurDecomposition<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCur: TypedRef<R, F, Target = CurDecomposition<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let inner = cur.borrow_typed("ls_cur_c")?;
     Ok(LsDense::from_typed(inner.c.clone_device(ctx)))
 }
 
-fn cur_u_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, cur: &LsCur) -> FfiResult<LsDense>
+fn cur_u_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, cur: &LsCur) -> FfiResult<LsDense>
 where
-    LsCur: TypedRef<R, F, Target = CurDecomposition<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCur: TypedRef<R, F, Target = CurDecomposition<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let inner = cur.borrow_typed("ls_cur_u")?;
     Ok(LsDense::from_typed(inner.u.clone_device(ctx)))
 }
 
-fn cur_r_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, cur: &LsCur) -> FfiResult<LsDense>
+fn cur_r_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, cur: &LsCur) -> FfiResult<LsDense>
 where
-    LsCur: TypedRef<R, F, Target = CurDecomposition<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCur: TypedRef<R, F, Target = CurDecomposition<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let inner = cur.borrow_typed("ls_cur_r")?;
     Ok(LsDense::from_typed(inner.r.clone_device(ctx)))
 }
 
 fn cur_reconstruct_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     cur: &LsCur,
 ) -> FfiResult<LsDense>
 where
-    LsCur: TypedRef<R, F, Target = CurDecomposition<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCur: TypedRef<R, F, Target = CurDecomposition<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let inner = cur.borrow_typed("ls_cur_reconstruct")?;
     let mat = inner.reconstruct(ctx)?;
@@ -343,14 +340,14 @@ where
 }
 
 fn cur_apply_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     cur: &LsCur,
     x: &LsVec,
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsCur: TypedRef<R, F, Target = CurDecomposition<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCur: TypedRef<R, F, Target = CurDecomposition<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let inner = cur.borrow_typed("ls_cur_apply")?;
     let xv = x.borrow_typed("ls_cur_apply (x)")?;
@@ -360,14 +357,14 @@ where
 }
 
 fn cur_apply_transpose_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     cur: &LsCur,
     x: &LsVec,
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsCur: TypedRef<R, F, Target = CurDecomposition<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCur: TypedRef<R, F, Target = CurDecomposition<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let inner = cur.borrow_typed("ls_cur_apply_transpose")?;
     let xv = x.borrow_typed("ls_cur_apply_transpose (x)")?;

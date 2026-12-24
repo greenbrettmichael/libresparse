@@ -96,14 +96,14 @@ struct VbatGemmBucket {
     max_k_tiles: usize,
 }
 
-struct VbatGemmPlan<R: Runtime> {
+struct VbatGemmPlan {
     a_layout_id: u64,
     b_layout_id: u64,
     trans_a: bool,
     trans_b: bool,
-    small16_bids_dev: Option<DeviceVec<R, u32>>,
+    small16_bids_dev: Option<DeviceVec<u32>>,
     small16_count: usize,
-    tile_meta_dev: Option<DeviceVec<R, u32>>,
+    tile_meta_dev: Option<DeviceVec<u32>>,
     buckets: Vec<VbatGemmBucket>,
 }
 
@@ -119,51 +119,51 @@ enum VbatLuTier {
     General,
 }
 
-struct VbatLuBucket<R: Runtime> {
+struct VbatLuBucket {
     tier: VbatLuTier,
     max_k: usize,
     count: usize,
-    bids_dev: DeviceVec<R, u32>,
+    bids_dev: DeviceVec<u32>,
 }
 
-struct VbatLuSchedule<R: Runtime> {
+struct VbatLuSchedule {
     piv_offsets: Vec<usize>,
     min_dims: Vec<usize>,
     total_piv: usize,
     has_empty: bool,
-    piv_offsets_dev: DeviceVec<R, u32>,
-    min_dims_dev: DeviceVec<R, u32>,
+    piv_offsets_dev: DeviceVec<u32>,
+    min_dims_dev: DeviceVec<u32>,
     allow_tile48: bool,
     allow_tile64: bool,
     elem_bytes: usize,
-    buckets: Vec<VbatLuBucket<R>>,
+    buckets: Vec<VbatLuBucket>,
 }
 
-struct VbatTrsmGenBucket<R: Runtime> {
+struct VbatTrsmGenBucket {
     max_dim: usize,
     num_tiles: usize,
-    tb_dev: DeviceVec<R, u32>,
-    tc_dev: DeviceVec<R, u32>,
+    tb_dev: DeviceVec<u32>,
+    tc_dev: DeviceVec<u32>,
 }
 
-struct VbatTrsmPanelBucket<R: Runtime> {
+struct VbatTrsmPanelBucket {
     tile: usize,
     col_tile: usize,
     num_panels: usize,
     num_tiles: usize,
-    tiles_dev: DeviceVec<R, u32>,
+    tiles_dev: DeviceVec<u32>,
 }
 
-struct VbatTrsmPlan<R: Runtime> {
+struct VbatTrsmPlan {
     a_layout_id: u64,
     is_right: bool,
     elem_bytes: usize,
     smem_slots: usize,
     smem_tile_dim: usize,
     smem_num_tiles: usize,
-    smem_tiles_dev: Option<DeviceVec<R, u32>>,
-    panel_buckets: Vec<VbatTrsmPanelBucket<R>>,
-    gen_buckets: Vec<VbatTrsmGenBucket<R>>,
+    smem_tiles_dev: Option<DeviceVec<u32>>,
+    panel_buckets: Vec<VbatTrsmPanelBucket>,
+    gen_buckets: Vec<VbatTrsmGenBucket>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,22 +178,22 @@ enum VbatPotrfTier {
     General,
 }
 
-struct VbatPotrfBucket<R: Runtime> {
+struct VbatPotrfBucket {
     tier: VbatPotrfTier,
     max_n: usize,
     count: usize,
-    bids_dev: DeviceVec<R, u32>,
+    bids_dev: DeviceVec<u32>,
 }
 
-struct VbatPotrfSchedule<R: Runtime> {
+struct VbatPotrfSchedule {
     has_empty: bool,
     allow_tile48: bool,
     allow_tile64: bool,
     elem_bytes: usize,
-    buckets: Vec<VbatPotrfBucket<R>>,
+    buckets: Vec<VbatPotrfBucket>,
 }
 
-struct VariableBatchedLayout<R: Runtime> {
+struct VariableBatchedLayout {
     id: u64,
     dims: Vec<(usize, usize)>,
     lds: Vec<usize>,
@@ -201,18 +201,18 @@ struct VariableBatchedLayout<R: Runtime> {
     max_nrows: usize,
     max_ncols: usize,
     total_elements: usize,
-    nrows_dev: DeviceVec<R, u32>,
-    ncols_dev: DeviceVec<R, u32>,
-    lds_dev: DeviceVec<R, u32>,
-    offsets_dev: DeviceVec<R, u32>,
-    gemm_plan: Mutex<Option<Arc<VbatGemmPlan<R>>>>,
-    trsm_plan: Mutex<Option<Arc<VbatTrsmPlan<R>>>>,
-    potrf_schedule: Mutex<Option<Arc<VbatPotrfSchedule<R>>>>,
-    lu_schedule: Mutex<Option<Arc<VbatLuSchedule<R>>>>,
+    nrows_dev: DeviceVec<u32>,
+    ncols_dev: DeviceVec<u32>,
+    lds_dev: DeviceVec<u32>,
+    offsets_dev: DeviceVec<u32>,
+    gemm_plan: Mutex<Option<Arc<VbatGemmPlan>>>,
+    trsm_plan: Mutex<Option<Arc<VbatTrsmPlan>>>,
+    potrf_schedule: Mutex<Option<Arc<VbatPotrfSchedule>>>,
+    lu_schedule: Mutex<Option<Arc<VbatLuSchedule>>>,
 }
 
-impl<R: Runtime> VariableBatchedLayout<R> {
-    fn new(client: &ComputeClient<R>, dims: &[(usize, usize)]) -> Arc<Self> {
+impl VariableBatchedLayout {
+    fn new(client: &Client, dims: &[(usize, usize)]) -> Arc<Self> {
         let mut lds = Vec::with_capacity(dims.len());
         let mut offsets = Vec::with_capacity(dims.len());
         let mut nr_u32 = Vec::with_capacity(dims.len());
@@ -274,10 +274,10 @@ impl<R: Runtime> VariableBatchedLayout<R> {
 ///
 /// For batches whose matrices all share the same `(m, n)` shape, prefer
 /// [`BatchedDenseMatrix`] for even tighter strided indexing.
-pub struct VariableBatchedMatrix<R: Runtime, F: Float> {
+pub struct VariableBatchedMatrix<F: Float> {
     handle: Handle,
-    layout: Arc<VariableBatchedLayout<R>>,
-    _marker: PhantomData<(R, F)>,
+    layout: Arc<VariableBatchedLayout>,
+    _marker: PhantomData<F>,
 }
 
 /// Device-resident packed partial-pivoting LU permutation indices returned by [`getrf_vbatched`]
@@ -290,12 +290,12 @@ pub struct VariableBatchedMatrix<R: Runtime, F: Float> {
 /// Stays entirely on GPU between heterogeneous-dimension LU factorizations and subsequent
 /// triangular solves (e.g., multifrontal supernode solves, VBSR non-symmetric block-Jacobi
 /// preconditioners, or irregular FEM local solves).
-pub struct VariableBatchedPivots<R: Runtime> {
-    pivots_dev: DeviceVec<R, i32>,
-    schedule: Arc<VbatLuSchedule<R>>,
+pub struct VariableBatchedPivots {
+    pivots_dev: DeviceVec<i32>,
+    schedule: Arc<VbatLuSchedule>,
 }
 
-impl<R: Runtime> VariableBatchedPivots<R> {
+impl VariableBatchedPivots {
     /// Return the number of matrices (`batch_count`) represented in this pivot buffer.
     #[inline]
     pub fn batch_count(&self) -> usize {
@@ -314,7 +314,7 @@ impl<R: Runtime> VariableBatchedPivots<R> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if reading the device pivot buffer fails.
-    pub fn to_host_vecs(&self, client: &ComputeClient<R>) -> Result<Vec<Vec<i32>>> {
+    pub fn to_host_vecs(&self, client: &Client) -> Result<Vec<Vec<i32>>> {
         let raw = self.pivots_dev.to_vec(client)?;
         let mut out = Vec::with_capacity(self.schedule.piv_offsets.len());
         for (&off, &k) in self
@@ -339,15 +339,15 @@ impl<R: Runtime> VariableBatchedPivots<R> {
 /// Keeps variable-length Householder reflector metadata on GPU across heterogeneous-dimension QR
 /// factorizations and orthogonal applications (`Q_b` or `Q_bᵀ`) in batched least-squares solvers,
 /// multifrontal QR fronts, and irregular FEM/graph orthogonalization workloads.
-pub struct VariableBatchedTau<R: Runtime, F: Float> {
-    tau_dev: DeviceVec<R, F>,
+pub struct VariableBatchedTau<F: Float> {
+    tau_dev: DeviceVec<F>,
     offsets: Vec<usize>,
-    offsets_dev: DeviceVec<R, u32>,
+    offsets_dev: DeviceVec<u32>,
     min_dims: Vec<usize>,
-    min_dims_dev: DeviceVec<R, u32>,
+    min_dims_dev: DeviceVec<u32>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> VariableBatchedTau<R, F> {
+impl<F: Float + CubeElement> VariableBatchedTau<F> {
     /// Return the number of matrices (`batch_count`) represented in this reflector scalar buffer.
     #[inline]
     pub fn batch_count(&self) -> usize {
@@ -366,7 +366,7 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedTau<R, F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if reading the device buffer fails.
-    pub fn to_host_vecs(&self, client: &ComputeClient<R>) -> Result<Vec<Vec<F>>> {
+    pub fn to_host_vecs(&self, client: &Client) -> Result<Vec<Vec<F>>> {
         let raw = self.tau_dev.to_vec(client)?;
         let mut out = Vec::with_capacity(self.offsets.len());
         for (&off, &k) in self.offsets.iter().zip(self.min_dims.iter()) {
@@ -383,11 +383,11 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedTau<R, F> {
 /// Allows variable-size batched Cholesky and LU pipelines (such as multifrontal elimination trees
 /// or VBSR preconditioner setup) to execute asynchronously on GPU without forcing a host-blocking
 /// readback after each factorization stage.
-pub struct VariableBatchedStatus<R: Runtime> {
-    info_dev: DeviceVec<R, i32>,
+pub struct VariableBatchedStatus {
+    info_dev: DeviceVec<i32>,
 }
 
-impl<R: Runtime> VariableBatchedStatus<R> {
+impl VariableBatchedStatus {
     /// Download all per-matrix LAPACK `info` status codes from device to host (`0` = success,
     /// `k > 0` = 1-based failing pivot index).
     ///
@@ -399,7 +399,7 @@ impl<R: Runtime> VariableBatchedStatus<R> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
-    pub fn read_info(&self, client: &ComputeClient<R>) -> Result<Vec<i32>> {
+    pub fn read_info(&self, client: &Client) -> Result<Vec<i32>> {
         self.info_dev.to_vec(client)
     }
 
@@ -416,7 +416,7 @@ impl<R: Runtime> VariableBatchedStatus<R> {
     /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
     /// - [`LibreSparseError::BatchedNotPositiveDefinite`]: for the first batch index `batch` whose
     ///   status code `pivot != 0` indicates a non-positive-definite leading minor.
-    pub fn check_spd(&self, client: &ComputeClient<R>) -> Result<()> {
+    pub fn check_spd(&self, client: &Client) -> Result<()> {
         let info = self.read_info(client)?;
         for (b, &code) in info.iter().enumerate() {
             if code != 0 {
@@ -442,7 +442,7 @@ impl<R: Runtime> VariableBatchedStatus<R> {
     /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
     /// - [`LibreSparseError::SingularMatrix`]: for the first matrix whose status code `pivot != 0`
     ///   reports a 1-based zero-pivot column index.
-    pub fn check_nonsingular(&self, client: &ComputeClient<R>) -> Result<()> {
+    pub fn check_nonsingular(&self, client: &Client) -> Result<()> {
         let info = self.read_info(client)?;
         for &code in &info {
             if code != 0 {
@@ -456,7 +456,8 @@ impl<R: Runtime> VariableBatchedStatus<R> {
 }
 
 #[cube(launch_unchecked)]
-fn vbatch_fill_kernel<F: Float + CubeElement>(out: &mut Array<F>, val: F, len_u32: u32) {
+fn vbatch_fill_kernel<F: Float + CubeElement>(out: &mut [F], val: InputScalar, len_u32: u32) {
+    let val = val.get::<F>();
     let len = len_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -467,7 +468,7 @@ fn vbatch_fill_kernel<F: Float + CubeElement>(out: &mut Array<F>, val: F, len_u3
 }
 
 #[cube(launch_unchecked)]
-fn vbatch_copy_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, len_u32: u32) {
+fn vbatch_copy_kernel<F: Float>(src: &[F], dst: &mut [F], len_u32: u32) {
     let len = len_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -477,7 +478,7 @@ fn vbatch_copy_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, len_u32: u32
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
+impl<F: Float + CubeElement> VariableBatchedMatrix<F> {
     /// Allocate an uninitialized tightly packed variable-size batch on device with per-matrix
     /// column-major dimensions `dims[b] = (m_b, n_b)` (`ld_b = m_b`).
     ///
@@ -492,7 +493,7 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
     ///
     /// # Returns
     /// A newly allocated `VariableBatchedMatrix<R, F>` with uninitialized matrix entries.
-    pub fn uninit(client: &ComputeClient<R>, dims: &[(usize, usize)]) -> Self {
+    pub fn uninit(client: &Client, dims: &[(usize, usize)]) -> Self {
         let layout = VariableBatchedLayout::new(client, dims);
         let bytes = layout.total_elements.max(1) * size_of::<F>();
         Self {
@@ -514,17 +515,17 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
     ///
     /// # Returns
     /// A newly allocated `VariableBatchedMatrix<R, F>` whose entries are all `0.0`.
-    pub fn zeros(client: &ComputeClient<R>, dims: &[(usize, usize)]) -> Self {
+    pub fn zeros(client: &Client, dims: &[(usize, usize)]) -> Self {
         let mat = Self::uninit(client, dims);
         if mat.layout.total_elements > 0 {
             let (cc, cd) = launch_config_1d(mat.layout.total_elements);
             unsafe {
-                vbatch_fill_kernel::launch_unchecked::<F, R>(
+                vbatch_fill_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     mat.as_array_arg(),
-                    F::new(0.0),
+                    InputScalar::new(F::new(0.0), F::elem_type_native()),
                     mat.layout.total_elements as u32,
                 );
             }
@@ -548,10 +549,7 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::InvalidMatrix`]: if any block `b` has `slice.len() != nrows * ncols`.
-    pub fn from_host_blocks(
-        client: &ComputeClient<R>,
-        blocks: &[(usize, usize, &[F])],
-    ) -> Result<Self> {
+    pub fn from_host_blocks(client: &Client, blocks: &[(usize, usize, &[F])]) -> Result<Self> {
         let mut dims = Vec::with_capacity(blocks.len());
         let mut total = 0usize;
         for (b, &(m, n, slice)) in blocks.iter().enumerate() {
@@ -591,7 +589,7 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
     ///
     /// # Returns
     /// A new `VariableBatchedMatrix<R, F>` with independent device storage and identical entries.
-    pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
+    pub fn clone_device(&self, client: &Client) -> Self {
         let bytes = self.layout.total_elements.max(1) * size_of::<F>();
         let dst = Self {
             handle: client.empty(bytes),
@@ -601,7 +599,7 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
         if self.layout.total_elements > 0 {
             let (cc, cd) = launch_config_1d(self.layout.total_elements);
             unsafe {
-                vbatch_copy_kernel::launch_unchecked::<F, R>(
+                vbatch_copy_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -630,7 +628,7 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if the device readback fails or returns fewer elements
     ///   than `self.total_elements()`.
-    pub fn to_host_blocks(&self, client: &ComputeClient<R>) -> Result<Vec<(usize, usize, Vec<F>)>> {
+    pub fn to_host_blocks(&self, client: &Client) -> Result<Vec<(usize, usize, Vec<F>)>> {
         if self.layout.dims.is_empty() {
             return Ok(Vec::new());
         }
@@ -727,8 +725,8 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
     }
 
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.layout.total_elements.max(1)) }
+    pub(crate) fn as_array_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.layout.total_elements.max(1)) }
     }
 }
 
@@ -794,35 +792,37 @@ fn partition_size_buckets<F: Fn(usize) -> usize>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn gemm_vbatched_small16_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    a_off: &Array<u32>,
-    a_ld: &Array<u32>,
-    b_off: &Array<u32>,
-    b_ld: &Array<u32>,
-    c_off: &Array<u32>,
-    c_ld: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    k_arr: &Array<u32>,
-    batch_ids: &Array<u32>,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    a_off: &[u32],
+    a_ld: &[u32],
+    b_off: &[u32],
+    b_ld: &[u32],
+    c_off: &[u32],
+    c_ld: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    k_arr: &[u32],
+    batch_ids: &[u32],
     num_batches_u32: u32,
     grid_x_u32: u32,
-    alpha: F,
-    beta: F,
+    alpha: InputScalar,
+    beta: InputScalar,
     #[comptime] trans_a: bool,
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let valid = bid < num_batches_u32 as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 8 + tx;
 
-    let mut sa = SharedMemory::<F>::new(VGEMM_SMALL_TILE * VGEMM_SMALL_STRIDE);
-    let mut sb = SharedMemory::<F>::new(VGEMM_SMALL_TILE * VGEMM_SMALL_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(VGEMM_SMALL_TILE * VGEMM_SMALL_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(VGEMM_SMALL_TILE * VGEMM_SMALL_STRIDE);
 
     let mut batch = 0usize;
     if valid {
@@ -992,37 +992,39 @@ fn gemm_vbatched_small16_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn gemm_vbatched_tile32_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    a_off: &Array<u32>,
-    a_ld: &Array<u32>,
-    b_off: &Array<u32>,
-    b_ld: &Array<u32>,
-    c_off: &Array<u32>,
-    c_ld: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    k_arr: &Array<u32>,
-    tile_meta: &Array<u32>,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    a_off: &[u32],
+    a_ld: &[u32],
+    b_off: &[u32],
+    b_ld: &[u32],
+    c_off: &[u32],
+    c_ld: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    k_arr: &[u32],
+    tile_meta: &[u32],
     tile_start_u32: u32,
     num_tiles_u32: u32,
     grid_x_u32: u32,
     max_k_tiles_u32: u32,
-    alpha: F,
-    beta: F,
+    alpha: InputScalar,
+    beta: InputScalar,
     #[comptime] trans_a: bool,
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let valid_tile = bid < num_tiles_u32 as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 8 + tx;
 
-    let mut sa = SharedMemory::<F>::new(VGEMM_BK * VGEMM_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(VGEMM_BK * VGEMM_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(VGEMM_BK * VGEMM_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(VGEMM_BK * VGEMM_SMEM_STRIDE);
 
     let mut batch = 0usize;
     let mut tm = 0usize;
@@ -1416,14 +1418,14 @@ fn gemm_vbatched_tile32_kernel<F: Float + CubeElement>(
     }
 }
 
-fn get_or_build_gemm_plan<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &VariableBatchedMatrix<R, F>,
-    b: &VariableBatchedMatrix<R, F>,
-    c: &VariableBatchedMatrix<R, F>,
+fn get_or_build_gemm_plan<F: Float + CubeElement>(
+    client: &Client,
+    a: &VariableBatchedMatrix<F>,
+    b: &VariableBatchedMatrix<F>,
+    c: &VariableBatchedMatrix<F>,
     ta: bool,
     tb: bool,
-) -> Result<Arc<VbatGemmPlan<R>>> {
+) -> Result<Arc<VbatGemmPlan>> {
     if let Ok(guard) = c.layout.gemm_plan.lock()
         && let Some(ref plan) = *guard
         && plan.a_layout_id == a.layout.id
@@ -1592,15 +1594,15 @@ fn get_or_build_gemm_plan<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has incompatible `op(A_b)`, `op(B_b)`,
 ///   and `C_b` dimensions (`am != cm`, `bn != cn`, or `ak != bk`).
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn gemm_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: F,
-    a: &VariableBatchedMatrix<R, F>,
-    b: &VariableBatchedMatrix<R, F>,
+    a: &VariableBatchedMatrix<F>,
+    b: &VariableBatchedMatrix<F>,
     beta: F,
-    c: &mut VariableBatchedMatrix<R, F>,
+    c: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
     let nb = c.batch_count();
     if a.batch_count() != nb || b.batch_count() != nb {
@@ -1633,7 +1635,7 @@ pub fn gemm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if let Some(ref small_bids) = plan.small16_bids_dev {
         let (cc, gx) = grid_2d(plan.small16_count);
         unsafe {
-            gemm_vbatched_small16_kernel::launch_unchecked::<F, R>(
+            gemm_vbatched_small16_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(8, 8),
@@ -1652,8 +1654,8 @@ pub fn gemm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 small_bids.as_array_arg(),
                 plan.small16_count as u32,
                 gx,
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 ta,
                 tb,
                 beta_is_zero,
@@ -1665,7 +1667,7 @@ pub fn gemm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         for bucket in &plan.buckets {
             let (cc, gx) = grid_2d(bucket.num_tiles);
             unsafe {
-                gemm_vbatched_tile32_kernel::launch_unchecked::<F, R>(
+                gemm_vbatched_tile32_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     CubeDim::new_2d(8, 8),
@@ -1686,8 +1688,8 @@ pub fn gemm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     bucket.num_tiles as u32,
                     gx,
                     bucket.max_k_tiles as u32,
-                    alpha,
-                    beta,
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
                     ta,
                     tb,
                     beta_is_zero,
@@ -1713,31 +1715,32 @@ pub fn gemm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     clippy::assign_op_pattern
 )]
 fn trsm_vbatched_left_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    a_off: &Array<u32>,
-    a_ld: &Array<u32>,
-    b_off: &Array<u32>,
-    b_ld: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    tile_batch: &Array<u32>,
-    tile_c0: &Array<u32>,
+    a: &[F],
+    b: &mut [F],
+    a_off: &[u32],
+    a_ld: &[u32],
+    b_off: &[u32],
+    b_ld: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    tile_batch: &[u32],
+    tile_c0: &[u32],
     num_tiles_u32: u32,
     grid_x_u32: u32,
     max_m_u32: u32,
-    alpha: F,
+    alpha: InputScalar,
     #[comptime] is_lower: bool,
     #[comptime] is_trans: bool,
     #[comptime] is_unit: bool,
 ) {
+    let alpha = alpha.get::<F>();
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let num_tiles = num_tiles_u32 as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
 
-    let mut s_bk = SharedMemory::<F>::new(16usize);
-    let mut s_red = SharedMemory::<F>::new(256usize);
+    let mut s_bk = Shared::<[F]>::new_slice(16usize);
+    let mut s_red = Shared::<[F]>::new_slice(256usize);
 
     let valid = bid < num_tiles;
     let mut batch = 0usize;
@@ -1882,31 +1885,32 @@ fn trsm_vbatched_left_kernel<F: Float + CubeElement>(
     clippy::assign_op_pattern
 )]
 fn trsm_vbatched_right_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    a_off: &Array<u32>,
-    a_ld: &Array<u32>,
-    b_off: &Array<u32>,
-    b_ld: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    tile_batch: &Array<u32>,
-    tile_r0: &Array<u32>,
+    a: &[F],
+    b: &mut [F],
+    a_off: &[u32],
+    a_ld: &[u32],
+    b_off: &[u32],
+    b_ld: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    tile_batch: &[u32],
+    tile_r0: &[u32],
     num_tiles_u32: u32,
     grid_x_u32: u32,
     max_n_u32: u32,
-    alpha: F,
+    alpha: InputScalar,
     #[comptime] is_lower: bool,
     #[comptime] is_trans: bool,
     #[comptime] is_unit: bool,
 ) {
+    let alpha = alpha.get::<F>();
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let num_tiles = num_tiles_u32 as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
 
-    let mut s_bk = SharedMemory::<F>::new(16usize);
-    let mut s_red = SharedMemory::<F>::new(256usize);
+    let mut s_bk = Shared::<[F]>::new_slice(16usize);
+    let mut s_red = Shared::<[F]>::new_slice(256usize);
 
     let valid = bid < num_tiles;
     let mut batch = 0usize;
@@ -2061,24 +2065,25 @@ fn trsm_vbatched_right_kernel<F: Float + CubeElement>(
     clippy::assign_op_pattern
 )]
 fn trsm_vbatched_left_smem16_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    a_off: &Array<u32>,
-    a_ld: &Array<u32>,
-    b_off: &Array<u32>,
-    b_ld: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    tile_meta: &Array<u32>,
+    a: &[F],
+    b: &mut [F],
+    a_off: &[u32],
+    a_ld: &[u32],
+    b_off: &[u32],
+    b_ld: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    tile_meta: &[u32],
     num_tiles_u32: u32,
     grid_x_u32: u32,
-    alpha: F,
+    alpha: InputScalar,
     #[comptime] slots: usize,
     #[comptime] is_lower: bool,
     #[comptime] is_trans: bool,
     #[comptime] is_unit: bool,
     #[comptime] alpha_mode: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let cta_id = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
@@ -2121,8 +2126,8 @@ fn trsm_vbatched_left_smem16_kernel<F: Float + CubeElement>(
             }
         }
     } else {
-        let mut s_b = SharedMemory::<F>::new(slots * 16usize * 17usize);
-        let mut s_a = SharedMemory::<F>::new(slots * 16usize * 17usize);
+        let mut s_b = Shared::<[F]>::new_slice(slots * 16usize * 17usize);
+        let mut s_a = Shared::<[F]>::new_slice(slots * 16usize * 17usize);
         let base = ty * 16usize * 17usize;
 
         // 1. Coalesced load of B and active triangle of op(A) (with 1/diag) into SMEM.
@@ -2331,19 +2336,19 @@ fn trsm_vbatched_left_smem16_kernel<F: Float + CubeElement>(
     clippy::assign_op_pattern
 )]
 fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    a_off: &Array<u32>,
-    a_ld: &Array<u32>,
-    b_off: &Array<u32>,
-    b_ld: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    tile_meta: &Array<u32>,
+    a: &[F],
+    b: &mut [F],
+    a_off: &[u32],
+    a_ld: &[u32],
+    b_off: &[u32],
+    b_ld: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    tile_meta: &[u32],
     num_tiles_u32: u32,
     grid_x_u32: u32,
     num_panels_u32: u32,
-    alpha: F,
+    alpha: InputScalar,
     #[comptime] tile: usize,
     #[comptime] col_tile: usize,
     #[comptime] is_lower: bool,
@@ -2351,6 +2356,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
     #[comptime] is_unit: bool,
     #[comptime] alpha_mode: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let tile_idx = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
@@ -2403,8 +2409,8 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
     } else {
         let b_stride = comptime!(col_tile + 1usize);
         let a_stride = comptime!(tile + 1usize);
-        let mut s_b = SharedMemory::<F>::new(tile * b_stride);
-        let mut s_a = SharedMemory::<F>::new(8usize * a_stride);
+        let mut s_b = Shared::<[F]>::new_slice(tile * b_stride);
+        let mut s_a = Shared::<[F]>::new_slice(8usize * a_stride);
 
         // 1. Full-warp coalesced load of B tile into padded SMEM.
         if valid {
@@ -2816,18 +2822,18 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
     clippy::assign_op_pattern
 )]
 fn trsm_vbatched_right_smem_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    a_off: &Array<u32>,
-    a_ld: &Array<u32>,
-    b_off: &Array<u32>,
-    b_ld: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    tile_meta: &Array<u32>,
+    a: &[F],
+    b: &mut [F],
+    a_off: &[u32],
+    a_ld: &[u32],
+    b_off: &[u32],
+    b_ld: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    tile_meta: &[u32],
     num_tiles_u32: u32,
     grid_x_u32: u32,
-    alpha: F,
+    alpha: InputScalar,
     #[comptime] tile: usize,
     #[comptime] slots: usize,
     #[comptime] is_lower: bool,
@@ -2835,6 +2841,7 @@ fn trsm_vbatched_right_smem_kernel<F: Float + CubeElement>(
     #[comptime] is_unit: bool,
     #[comptime] alpha_mode: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let cta_id = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
@@ -2870,8 +2877,8 @@ fn trsm_vbatched_right_smem_kernel<F: Float + CubeElement>(
             }
         }
     } else {
-        let mut s_b = SharedMemory::<F>::new(slots * tile * 17usize);
-        let mut s_inv = SharedMemory::<F>::new(slots * tile);
+        let mut s_b = Shared::<[F]>::new_slice(slots * tile * 17usize);
+        let mut s_inv = Shared::<[F]>::new_slice(slots * tile);
         let base_b = ty * tile * 17usize;
         let base_inv = ty * tile;
         let row_base = base_b + tx;
@@ -3101,12 +3108,12 @@ fn trsm_vbatched_right_smem_kernel<F: Float + CubeElement>(
     }
 }
 
-fn get_or_build_trsm_plan<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn get_or_build_trsm_plan<F: Float + CubeElement>(
+    client: &Client,
     side: Side,
-    a: &VariableBatchedMatrix<R, F>,
-    b: &VariableBatchedMatrix<R, F>,
-) -> Arc<VbatTrsmPlan<R>> {
+    a: &VariableBatchedMatrix<F>,
+    b: &VariableBatchedMatrix<F>,
+) -> Arc<VbatTrsmPlan> {
     let is_right = side == Side::Right;
     let elem_bytes = core::mem::size_of::<F>();
     let hw = &client.properties().hardware;
@@ -3403,15 +3410,15 @@ fn get_or_build_trsm_plan<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::InvalidMatrix`]: if any matrix `A_b` is not square or its order does not
 ///   match `b.nrows(b)` ([`Side::Left`]) or `b.ncols(b)` ([`Side::Right`]).
 #[allow(clippy::too_many_arguments)]
-pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn trsm_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     side: Side,
     uplo: Uplo,
     trans: Transpose,
     diag: Diag,
     alpha: F,
-    a: &VariableBatchedMatrix<R, F>,
-    b: &mut VariableBatchedMatrix<R, F>,
+    a: &VariableBatchedMatrix<F>,
+    b: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
     let nb = b.batch_count();
     if a.batch_count() != nb {
@@ -3455,7 +3462,7 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     for bucket in &plan.panel_buckets {
         let (cc, gx) = grid_2d(bucket.num_tiles);
         unsafe {
-            trsm_vbatched_left_panel8_kernel::launch_unchecked::<F, R>(
+            trsm_vbatched_left_panel8_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(bucket.col_tile as u32, 4),
@@ -3471,7 +3478,7 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 bucket.num_tiles as u32,
                 gx,
                 bucket.num_panels as u32,
-                alpha,
+                InputScalar::new(alpha, F::elem_type_native()),
                 bucket.tile,
                 bucket.col_tile,
                 is_lower,
@@ -3489,7 +3496,7 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let (cc, gx) = grid_2d(num_ctas);
         match side {
             Side::Left => unsafe {
-                trsm_vbatched_left_smem16_kernel::launch_unchecked::<F, R>(
+                trsm_vbatched_left_smem16_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     CubeDim::new_2d(16, slots as u32),
@@ -3504,7 +3511,7 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     tiles_dev.as_array_arg(),
                     plan.smem_num_tiles as u32,
                     gx,
-                    alpha,
+                    InputScalar::new(alpha, F::elem_type_native()),
                     slots,
                     is_lower,
                     is_trans,
@@ -3513,7 +3520,7 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 );
             },
             Side::Right => unsafe {
-                trsm_vbatched_right_smem_kernel::launch_unchecked::<F, R>(
+                trsm_vbatched_right_smem_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     CubeDim::new_2d(16, slots as u32),
@@ -3528,7 +3535,7 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     tiles_dev.as_array_arg(),
                     plan.smem_num_tiles as u32,
                     gx,
-                    alpha,
+                    InputScalar::new(alpha, F::elem_type_native()),
                     tile,
                     slots,
                     is_lower,
@@ -3544,7 +3551,7 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let (cc, gx) = grid_2d(bucket.num_tiles);
         match side {
             Side::Left => unsafe {
-                trsm_vbatched_left_kernel::launch_unchecked::<F, R>(
+                trsm_vbatched_left_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     CubeDim::new_2d(16, 16),
@@ -3561,14 +3568,14 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     bucket.num_tiles as u32,
                     gx,
                     bucket.max_dim as u32,
-                    alpha,
+                    InputScalar::new(alpha, F::elem_type_native()),
                     is_lower,
                     is_trans,
                     is_unit,
                 );
             },
             Side::Right => unsafe {
-                trsm_vbatched_right_kernel::launch_unchecked::<F, R>(
+                trsm_vbatched_right_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     CubeDim::new_2d(16, 16),
@@ -3585,7 +3592,7 @@ pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     bucket.num_tiles as u32,
                     gx,
                     bucket.max_dim as u32,
-                    alpha,
+                    InputScalar::new(alpha, F::elem_type_native()),
                     is_lower,
                     is_trans,
                     is_unit,
@@ -3638,12 +3645,12 @@ fn chol_rsqrt<F: Float>(d: F) -> F {
     clippy::neg_cmp_op_on_partial_ord
 )]
 fn potrf_vbatched_smem_multi_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    n_arr: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    n_arr: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_n_u32: u32,
@@ -3655,9 +3662,9 @@ fn potrf_vbatched_smem_multi_kernel<F: Float>(
     let slot_idx = cta_id * 2usize + ty;
     let valid = slot_idx < num_batches_u32 as usize;
 
-    let mut s_a = SharedMemory::<F>::new(2usize * 16usize * 17usize);
-    let mut s_diag = SharedMemory::<F>::new(20usize);
-    let mut s_fail = SharedMemory::<i32>::new(2usize);
+    let mut s_a = Shared::<[F]>::new_slice(2usize * 16usize * 17usize);
+    let mut s_diag = Shared::<[F]>::new_slice(20usize);
+    let mut s_fail = Shared::<[i32]>::new_slice(2usize);
     if tx == 0 {
         s_fail[ty] = 0i32;
     }
@@ -3982,12 +3989,12 @@ fn potrf_vbatched_smem_multi_kernel<F: Float>(
     clippy::neg_cmp_op_on_partial_ord
 )]
 fn potrf_vbatched_smem_2d_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    n_arr: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    n_arr: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_n_u32: u32,
@@ -4003,9 +4010,9 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
 
     let half = comptime!(tile / 2usize);
     let stride = comptime!(tile + 1usize);
-    let mut s_a = SharedMemory::<F>::new(half * stride);
-    let mut s_diag = SharedMemory::<F>::new(10usize);
-    let mut s_fail = SharedMemory::<i32>::new(2usize);
+    let mut s_a = Shared::<[F]>::new_slice(half * stride);
+    let mut s_diag = Shared::<[F]>::new_slice(10usize);
+    let mut s_fail = Shared::<[i32]>::new_slice(2usize);
     if tx == 0 && ty == 0 {
         s_fail[0] = 0i32;
     }
@@ -4405,12 +4412,12 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
     clippy::neg_cmp_op_on_partial_ord
 )]
 fn potrf_vbatched_l2_2d_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    n_arr: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    n_arr: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_n_u32: u32,
@@ -4425,9 +4432,9 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
     let valid = bid < num_batches_u32 as usize;
 
     let panel_stride = comptime!(max_tile + 1usize);
-    let mut s_panel = SharedMemory::<F>::new(comptime!(4usize * panel_stride));
-    let mut s_diag = SharedMemory::<F>::new(10usize);
-    let mut s_fail = SharedMemory::<i32>::new(2usize);
+    let mut s_panel = Shared::<[F]>::new_slice(comptime!(4usize * panel_stride));
+    let mut s_diag = Shared::<[F]>::new_slice(10usize);
+    let mut s_fail = Shared::<[i32]>::new_slice(2usize);
     if tx == 0 && ty == 0 {
         s_fail[0] = 0i32;
     }
@@ -4949,12 +4956,12 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
     clippy::neg_cmp_op_on_partial_ord
 )]
 fn potrf_vbatched_general_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    n_arr: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    n_arr: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_n_u32: u32,
@@ -4966,7 +4973,7 @@ fn potrf_vbatched_general_kernel<F: Float>(
     let tid = ty * 32usize + tx;
     let valid = bid < num_batches_u32 as usize;
 
-    let mut s_fail = SharedMemory::<i32>::new(2usize);
+    let mut s_fail = Shared::<[i32]>::new_slice(2usize);
     if tid == 0 {
         s_fail[0] = 0i32;
     }
@@ -5053,10 +5060,10 @@ fn potrf_vbatched_general_kernel<F: Float>(
     }
 }
 
-fn get_or_build_potrf_schedule<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &VariableBatchedMatrix<R, F>,
-) -> Arc<VbatPotrfSchedule<R>> {
+fn get_or_build_potrf_schedule<F: Float + CubeElement>(
+    client: &Client,
+    a: &VariableBatchedMatrix<F>,
+) -> Arc<VbatPotrfSchedule> {
     let elem_bytes = core::mem::size_of::<F>();
     let hw = &client.properties().hardware;
     let max_smem = hw.max_shared_memory_size;
@@ -5206,11 +5213,11 @@ fn get_or_build_potrf_schedule<R: Runtime, F: Float + CubeElement>(
 /// # Errors
 /// - [`LibreSparseError::InvalidMatrix`]: if any matrix in `a` is not square
 ///   (`a.nrows(b) != a.ncols(b)`).
-pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn potrf_vbatched_device_status<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    a: &mut VariableBatchedMatrix<R, F>,
-) -> Result<VariableBatchedStatus<R>> {
+    a: &mut VariableBatchedMatrix<F>,
+) -> Result<VariableBatchedStatus> {
     let nb = a.batch_count();
     for idx in 0..nb {
         if a.nrows(idx) != a.ncols(idx) {
@@ -5222,15 +5229,15 @@ pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
         }
     }
     if nb == 0 {
-        let info_dev = DeviceVec::<R, i32>::zeros(client, 1);
+        let info_dev = DeviceVec::<i32>::zeros(client, 1);
         return Ok(VariableBatchedStatus { info_dev });
     }
 
     let sched = get_or_build_potrf_schedule(client, a);
     let info_dev = if sched.has_empty {
-        DeviceVec::<R, i32>::zeros(client, nb)
+        DeviceVec::<i32>::zeros(client, nb)
     } else {
-        DeviceVec::<R, i32>::uninit(client, nb)
+        DeviceVec::<i32>::uninit(client, nb)
     };
     let is_lower = uplo == Uplo::Lower;
     let is_f64 = core::mem::size_of::<F>() > 4;
@@ -5247,7 +5254,7 @@ pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
                 let num_ctas = bucket.count.div_ceil(2);
                 let (cc, gx) = grid_2d(num_ctas);
                 unsafe {
-                    potrf_vbatched_smem_multi_kernel::launch_unchecked::<F, R>(
+                    potrf_vbatched_smem_multi_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(16, 2),
@@ -5274,7 +5281,7 @@ pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
                 let single_thread_diag = is_f64 && tile > 32;
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    potrf_vbatched_smem_2d_kernel::launch_unchecked::<F, R>(
+                    potrf_vbatched_smem_2d_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(tile as u32, cw as u32),
@@ -5302,7 +5309,7 @@ pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
                 };
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    potrf_vbatched_l2_2d_kernel::launch_unchecked::<F, R>(
+                    potrf_vbatched_l2_2d_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(64, cw as u32),
@@ -5325,7 +5332,7 @@ pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
             VbatPotrfTier::General => {
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    potrf_vbatched_general_kernel::launch_unchecked::<F, R>(
+                    potrf_vbatched_general_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(32, 8),
@@ -5380,10 +5387,10 @@ pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
 /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
 /// - [`LibreSparseError::BatchedNotPositiveDefinite`]: if any batch matrix encounters a
 ///   non-positive pivot (reports the first failing `batch` index and 1-based `pivot` index).
-pub fn potrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn potrf_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    a: &mut VariableBatchedMatrix<R, F>,
+    a: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
     let status = potrf_vbatched_device_status(client, uplo, a)?;
     status.check_spd(client)
@@ -5421,11 +5428,11 @@ pub fn potrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`]: if `factor.batch_count() != b.batch_count()`.
 /// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has a non-square factor or
 ///   `b.nrows(b) != factor.nrows(b)`.
-pub fn potrs_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn potrs_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    factor: &VariableBatchedMatrix<R, F>,
-    b: &mut VariableBatchedMatrix<R, F>,
+    factor: &VariableBatchedMatrix<F>,
+    b: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
     let one = F::new(1.0);
     match uplo {
@@ -5488,8 +5495,8 @@ fn vbatch_reduce_argmax_tid<F: Float>(
     tid: usize,
     #[comptime] block_size: usize,
 ) -> (F, u32) {
-    let mut sv = SharedMemory::<F>::new(block_size);
-    let mut si = SharedMemory::<u32>::new(block_size);
+    let mut sv = Shared::<[F]>::new_slice(block_size);
+    let mut si = Shared::<[u32]>::new_slice(block_size);
     sv[tid] = val;
     si[tid] = idx;
     sync_cube();
@@ -5521,15 +5528,15 @@ fn vbatch_reduce_argmax_tid<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn getrf_vbatched_smem_multi_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    piv_out: &mut Array<i32>,
-    piv_off: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    piv_out: &mut [i32],
+    piv_off: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_k_u32: u32,
@@ -5544,9 +5551,9 @@ fn getrf_vbatched_smem_multi_kernel<F: Float>(
 
     let ld_s = comptime!(tile + 1);
     let mat_stride = comptime!(tile * (tile + 1));
-    let mut s_a = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_piv_inv = SharedMemory::<F>::new(m_per_cta);
-    let mut s_meta = SharedMemory::<u32>::new(comptime!(m_per_cta * 2));
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_piv_inv = Shared::<[F]>::new_slice(m_per_cta);
+    let mut s_meta = Shared::<[u32]>::new_slice(comptime!(m_per_cta * 2));
 
     let a_base = sub * mat_stride;
     if tx == 0 {
@@ -5672,15 +5679,15 @@ fn getrf_vbatched_smem_multi_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn getrf_vbatched_smem_2d_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    piv_out: &mut Array<i32>,
-    piv_off: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    piv_out: &mut [i32],
+    piv_off: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_k_u32: u32,
@@ -5693,9 +5700,9 @@ fn getrf_vbatched_smem_2d_kernel<F: Float>(
     let valid = bid < num_batches_u32 as usize;
 
     let ld_s = comptime!(tile + 1);
-    let mut s_a = SharedMemory::<F>::new(comptime!(tile * (tile + 1)));
-    let mut s_piv_inv = SharedMemory::<F>::new(2usize);
-    let mut s_meta = SharedMemory::<u32>::new(4usize); // [0]=piv_row, [1]=first_zero_1based
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(tile * (tile + 1)));
+    let mut s_piv_inv = Shared::<[F]>::new_slice(2usize);
+    let mut s_meta = Shared::<[u32]>::new_slice(4usize); // [0]=piv_row, [1]=first_zero_1based
 
     if tx == 0 && ty == 0 {
         s_meta[0] = 0u32;
@@ -5846,15 +5853,15 @@ fn getrf_vbatched_smem_2d_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn getrf_vbatched_l2_2d_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    piv_out: &mut Array<i32>,
-    piv_off: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    piv_out: &mut [i32],
+    piv_off: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_k_u32: u32,
@@ -5864,11 +5871,11 @@ fn getrf_vbatched_l2_2d_kernel<F: Float>(
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let valid = bid < num_batches_u32 as usize;
 
-    let mut s_col = SharedMemory::<F>::new(64usize);
-    let mut s_l = SharedMemory::<F>::new(64usize);
-    let mut s_row = SharedMemory::<F>::new(64usize);
-    let mut s_piv_inv = SharedMemory::<F>::new(2usize);
-    let mut s_meta = SharedMemory::<u32>::new(4usize); // [0]=piv_row, [1]=first_zero_1based
+    let mut s_col = Shared::<[F]>::new_slice(64usize);
+    let mut s_l = Shared::<[F]>::new_slice(64usize);
+    let mut s_row = Shared::<[F]>::new_slice(64usize);
+    let mut s_piv_inv = Shared::<[F]>::new_slice(2usize);
+    let mut s_meta = Shared::<[u32]>::new_slice(4usize); // [0]=piv_row, [1]=first_zero_1based
 
     if tx == 0 && ty == 0 {
         s_meta[0] = 0u32;
@@ -6012,15 +6019,15 @@ fn getrf_vbatched_l2_2d_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn getrf_vbatched_l2_panel4_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    piv_out: &mut Array<i32>,
-    piv_off: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    piv_out: &mut [i32],
+    piv_off: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_k_u32: u32,
@@ -6033,13 +6040,13 @@ fn getrf_vbatched_l2_panel4_kernel<F: Float>(
     let valid = bid < num_batches_u32 as usize;
 
     let panel_stride = comptime!(max_tile + 1usize);
-    let mut s_l = SharedMemory::<F>::new(comptime!(4usize * panel_stride));
-    let mut s_u = SharedMemory::<F>::new(comptime!(4usize * panel_stride));
-    let mut s_v = SharedMemory::<F>::new(16usize);
-    let mut s_i = SharedMemory::<u32>::new(16usize);
-    let mut s_inv = SharedMemory::<F>::new(4usize);
-    let mut s_piv = SharedMemory::<u32>::new(4usize);
-    let mut s_meta = SharedMemory::<u32>::new(2usize); // [0] = first_zero_1based
+    let mut s_l = Shared::<[F]>::new_slice(comptime!(4usize * panel_stride));
+    let mut s_u = Shared::<[F]>::new_slice(comptime!(4usize * panel_stride));
+    let mut s_v = Shared::<[F]>::new_slice(16usize);
+    let mut s_i = Shared::<[u32]>::new_slice(16usize);
+    let mut s_inv = Shared::<[F]>::new_slice(4usize);
+    let mut s_piv = Shared::<[u32]>::new_slice(4usize);
+    let mut s_meta = Shared::<[u32]>::new_slice(2usize); // [0] = first_zero_1based
 
     if tx == 0 && ty == 0 {
         s_meta[0] = 0u32;
@@ -6297,15 +6304,15 @@ fn getrf_vbatched_l2_panel4_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn getrf_vbatched_general_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    piv_out: &mut Array<i32>,
-    piv_off: &Array<u32>,
-    batch_ids: &Array<u32>,
-    info_out: &mut Array<i32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    piv_out: &mut [i32],
+    piv_off: &[u32],
+    batch_ids: &[u32],
+    info_out: &mut [i32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_k_u32: u32,
@@ -6316,8 +6323,8 @@ fn getrf_vbatched_general_kernel<F: Float>(
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let valid = bid < num_batches_u32 as usize;
 
-    let mut s_piv_inv = SharedMemory::<F>::new(2usize);
-    let mut s_meta = SharedMemory::<u32>::new(4usize);
+    let mut s_piv_inv = Shared::<[F]>::new_slice(2usize);
+    let mut s_meta = Shared::<[u32]>::new_slice(4usize);
     if tid == 0 {
         s_meta[0] = 0u32;
         s_meta[1] = 0u32;
@@ -6433,15 +6440,15 @@ fn getrf_vbatched_general_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn laswp_vbatched_kernel<F: Float>(
-    b: &mut Array<F>,
-    b_off: &Array<u32>,
-    b_ld: &Array<u32>,
-    n_arr: &Array<u32>,
-    piv: &Array<i32>,
-    piv_off: &Array<u32>,
-    k_arr: &Array<u32>,
-    tile_batch: &Array<u32>,
-    tile_col: &Array<u32>,
+    b: &mut [F],
+    b_off: &[u32],
+    b_ld: &[u32],
+    n_arr: &[u32],
+    piv: &[i32],
+    piv_off: &[u32],
+    k_arr: &[u32],
+    tile_batch: &[u32],
+    tile_col: &[u32],
     num_cols_u32: u32,
     grid_x_u32: u32,
     #[comptime] forward: bool,
@@ -6488,10 +6495,10 @@ fn laswp_vbatched_kernel<F: Float>(
     }
 }
 
-fn get_or_build_lu_schedule<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &VariableBatchedMatrix<R, F>,
-) -> Arc<VbatLuSchedule<R>> {
+fn get_or_build_lu_schedule<F: Float + CubeElement>(
+    client: &Client,
+    a: &VariableBatchedMatrix<F>,
+) -> Arc<VbatLuSchedule> {
     let hw = &client.properties().hardware;
     let max_smem = hw.max_shared_memory_size;
     let elem_bytes = size_of::<F>();
@@ -6667,18 +6674,18 @@ fn get_or_build_lu_schedule<R: Runtime, F: Float + CubeElement>(
 /// Currently infallible for all valid [`VariableBatchedMatrix`] inputs (singularity is recorded
 /// per-matrix inside the returned [`VariableBatchedStatus`]; call
 /// [`VariableBatchedStatus::check_nonsingular`] to surface errors on host).
-pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut VariableBatchedMatrix<R, F>,
-) -> Result<(VariableBatchedPivots<R>, VariableBatchedStatus<R>)> {
+pub fn getrf_vbatched_device_status<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut VariableBatchedMatrix<F>,
+) -> Result<(VariableBatchedPivots, VariableBatchedStatus)> {
     let nb = a.batch_count();
     let schedule = get_or_build_lu_schedule(client, a);
 
-    let pivots_dev = DeviceVec::<R, i32>::uninit(client, schedule.total_piv.max(1));
+    let pivots_dev = DeviceVec::<i32>::uninit(client, schedule.total_piv.max(1));
     let info_dev = if nb == 0 || schedule.has_empty {
-        DeviceVec::<R, i32>::zeros(client, nb.max(1))
+        DeviceVec::<i32>::zeros(client, nb.max(1))
     } else {
-        DeviceVec::<R, i32>::uninit(client, nb)
+        DeviceVec::<i32>::uninit(client, nb)
     };
 
     let hw = &client.properties().hardware;
@@ -6703,7 +6710,7 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
                 let num_ctas = bucket.count.div_ceil(m_per_cta);
                 let (cc, gx) = grid_2d(num_ctas);
                 unsafe {
-                    getrf_vbatched_smem_multi_kernel::launch_unchecked::<F, R>(
+                    getrf_vbatched_smem_multi_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(16, m_per_cta as u32),
@@ -6728,7 +6735,7 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
                 let cw = choose_col_workers(32);
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    getrf_vbatched_smem_2d_kernel::launch_unchecked::<F, R>(
+                    getrf_vbatched_smem_2d_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(32, cw as u32),
@@ -6753,7 +6760,7 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
                 let cw = choose_col_workers(48);
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    getrf_vbatched_smem_2d_kernel::launch_unchecked::<F, R>(
+                    getrf_vbatched_smem_2d_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(48, cw as u32),
@@ -6778,7 +6785,7 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
                 let cw = choose_col_workers(64);
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    getrf_vbatched_smem_2d_kernel::launch_unchecked::<F, R>(
+                    getrf_vbatched_smem_2d_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(64, cw as u32),
@@ -6802,7 +6809,7 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
             VbatLuTier::L2Panel64 => {
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    getrf_vbatched_l2_2d_kernel::launch_unchecked::<F, R>(
+                    getrf_vbatched_l2_2d_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(64, 4),
@@ -6828,7 +6835,7 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
                 };
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    getrf_vbatched_l2_panel4_kernel::launch_unchecked::<F, R>(
+                    getrf_vbatched_l2_panel4_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(64, l2_big_cw as u32),
@@ -6852,7 +6859,7 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
             VbatLuTier::General => {
                 let (cc, gx) = grid_2d(bucket.count);
                 unsafe {
-                    getrf_vbatched_general_kernel::launch_unchecked::<F, R>(
+                    getrf_vbatched_general_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(32, 8),
@@ -6914,10 +6921,10 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
 /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
 /// - [`LibreSparseError::SingularMatrix`]: if any matrix in the batch encounters an exact zero
 ///   pivot (`pivot` gives the 1-based column index of the first singular pivot).
-pub fn getrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut VariableBatchedMatrix<R, F>,
-) -> Result<VariableBatchedPivots<R>> {
+pub fn getrf_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut VariableBatchedMatrix<F>,
+) -> Result<VariableBatchedPivots> {
     let (piv, status) = getrf_vbatched_device_status(client, a)?;
     status.check_nonsingular(client)?;
     Ok(piv)
@@ -6962,12 +6969,12 @@ pub fn getrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   does not equal `b.batch_count()`.
 /// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has a non-square factor or
 ///   `b.nrows(b) != factor.nrows(b)`.
-pub fn getrs_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn getrs_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
-    factor: &VariableBatchedMatrix<R, F>,
-    pivots: &VariableBatchedPivots<R>,
-    b: &mut VariableBatchedMatrix<R, F>,
+    factor: &VariableBatchedMatrix<F>,
+    pivots: &VariableBatchedPivots,
+    b: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
     let nb = b.batch_count();
     if factor.batch_count() != nb || pivots.batch_count() != nb {
@@ -7014,7 +7021,7 @@ pub fn getrs_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     match trans {
         Transpose::NoTrans => {
             unsafe {
-                laswp_vbatched_kernel::launch_unchecked::<F, R>(
+                laswp_vbatched_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     CubeDim::new_1d(128),
@@ -7075,7 +7082,7 @@ pub fn getrs_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 b,
             )?;
             unsafe {
-                laswp_vbatched_kernel::launch_unchecked::<F, R>(
+                laswp_vbatched_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     CubeDim::new_1d(128),
@@ -7106,7 +7113,7 @@ pub fn getrs_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[cube]
 fn vbatch_reduce_sum<F: Float>(val: F, #[comptime] block_size: usize) -> F {
     let tid = UNIT_POS_X as usize;
-    let mut s = SharedMemory::<F>::new(block_size);
+    let mut s = Shared::<[F]>::new_slice(block_size);
     s[tid] = val;
     sync_cube();
     #[unroll]
@@ -7126,7 +7133,7 @@ fn vbatch_reduce_sum<F: Float>(val: F, #[comptime] block_size: usize) -> F {
 #[cube]
 fn vbatch_reduce_max<F: Float>(val: F, #[comptime] block_size: usize) -> F {
     let tid = UNIT_POS_X as usize;
-    let mut s = SharedMemory::<F>::new(block_size);
+    let mut s = Shared::<[F]>::new_slice(block_size);
     s[tid] = val;
     sync_cube();
     #[unroll]
@@ -7150,14 +7157,14 @@ fn vbatch_reduce_max<F: Float>(val: F, #[comptime] block_size: usize) -> F {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn geqrf_vbatched_kernel<F: Float>(
-    a: &mut Array<F>,
-    offsets: &Array<u32>,
-    lds: &Array<u32>,
-    m_arr: &Array<u32>,
-    n_arr: &Array<u32>,
-    tau_out: &mut Array<F>,
-    tau_off: &Array<u32>,
-    batch_ids: &Array<u32>,
+    a: &mut [F],
+    offsets: &[u32],
+    lds: &[u32],
+    m_arr: &[u32],
+    n_arr: &[u32],
+    tau_out: &mut [F],
+    tau_off: &[u32],
+    batch_ids: &[u32],
     num_batches_u32: u32,
     grid_x_u32: u32,
     max_k_u32: u32,
@@ -7167,7 +7174,7 @@ fn geqrf_vbatched_kernel<F: Float>(
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let valid = bid < num_batches_u32 as usize;
 
-    let mut s_sc = SharedMemory::<F>::new(8usize);
+    let mut s_sc = Shared::<[F]>::new_slice(8usize);
     let mut batch = 0usize;
     if valid {
         batch = batch_ids[bid] as usize;
@@ -7298,18 +7305,18 @@ fn geqrf_vbatched_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ormqr_vbatched_kernel<F: Float>(
-    qr: &Array<F>,
-    qr_off: &Array<u32>,
-    qr_ld: &Array<u32>,
-    m_arr: &Array<u32>,
-    tau: &Array<F>,
-    tau_off: &Array<u32>,
-    k_arr: &Array<u32>,
-    c_mat: &mut Array<F>,
-    c_off: &Array<u32>,
-    c_ld: &Array<u32>,
-    tile_batch: &Array<u32>,
-    tile_col: &Array<u32>,
+    qr: &[F],
+    qr_off: &[u32],
+    qr_ld: &[u32],
+    m_arr: &[u32],
+    tau: &[F],
+    tau_off: &[u32],
+    k_arr: &[u32],
+    c_mat: &mut [F],
+    c_off: &[u32],
+    c_ld: &[u32],
+    tile_batch: &[u32],
+    tile_col: &[u32],
     num_cols_u32: u32,
     grid_x_u32: u32,
     #[comptime] is_trans: bool,
@@ -7390,10 +7397,10 @@ fn ormqr_vbatched_kernel<F: Float>(
 /// # Errors
 /// Currently infallible for all valid [`VariableBatchedMatrix`] inputs (returns `Ok` with an empty
 /// [`VariableBatchedTau`] when `batch_count == 0`).
-pub fn geqrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut VariableBatchedMatrix<R, F>,
-) -> Result<VariableBatchedTau<R, F>> {
+pub fn geqrf_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut VariableBatchedMatrix<F>,
+) -> Result<VariableBatchedTau<F>> {
     let nb = a.batch_count();
     let mut offsets = Vec::with_capacity(nb);
     let mut off_u32 = Vec::with_capacity(nb);
@@ -7408,7 +7415,7 @@ pub fn geqrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         md_u32.push(k as u32);
         total_tau += k;
     }
-    let tau_dev = DeviceVec::<R, F>::zeros(client, total_tau.max(1));
+    let tau_dev = DeviceVec::<F>::zeros(client, total_tau.max(1));
     let offsets_dev = DeviceVec::from_slice(client, &off_u32);
     let min_dims_dev = DeviceVec::from_slice(client, &md_u32);
 
@@ -7426,7 +7433,7 @@ pub fn geqrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 256usize
             };
             unsafe {
-                geqrf_vbatched_kernel::launch_unchecked::<F, R>(
+                geqrf_vbatched_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     CubeDim::new_1d(bs as u32),
@@ -7494,12 +7501,12 @@ pub fn geqrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`]: if `qr.batch_count()` or `tau.batch_count()` does
 ///   not match `c.batch_count()`.
 /// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has `c.nrows(b) != qr.nrows(b)`.
-pub fn ormqr_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn ormqr_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
-    qr: &VariableBatchedMatrix<R, F>,
-    tau: &VariableBatchedTau<R, F>,
-    c: &mut VariableBatchedMatrix<R, F>,
+    qr: &VariableBatchedMatrix<F>,
+    tau: &VariableBatchedTau<F>,
+    c: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
     let nb = c.batch_count();
     if qr.batch_count() != nb || tau.batch_count() != nb {
@@ -7535,7 +7542,7 @@ pub fn ormqr_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let tc_dev = DeviceVec::from_slice(client, &t_col);
     let (cc, gx) = grid_2d(num_cols.div_ceil(128));
     unsafe {
-        ormqr_vbatched_kernel::launch_unchecked::<F, R>(
+        ormqr_vbatched_kernel::launch_unchecked::<F>(
             client,
             cc,
             CubeDim::new_1d(128),
@@ -7564,14 +7571,14 @@ pub fn ormqr_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn extract_top_blocks_vbatched_kernel<F: Float>(
-    src: &Array<F>,
-    src_off: &Array<u32>,
-    src_ld: &Array<u32>,
-    dst: &mut Array<F>,
-    dst_off: &Array<u32>,
-    dst_ld: &Array<u32>,
-    rows_arr: &Array<u32>,
-    cols_arr: &Array<u32>,
+    src: &[F],
+    src_off: &[u32],
+    src_ld: &[u32],
+    dst: &mut [F],
+    dst_off: &[u32],
+    dst_ld: &[u32],
+    rows_arr: &[u32],
+    cols_arr: &[u32],
     batch_count_u32: u32,
 ) {
     let batch_count = batch_count_u32 as usize;
@@ -7634,11 +7641,11 @@ fn extract_top_blocks_vbatched_kernel<F: Float>(
 /// - [`LibreSparseError::DimensionMismatch`]: if `b.batch_count() != a.batch_count()`.
 /// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has `m_b < n_b` or
 ///   `b.nrows(b) != a.nrows(b)`.
-pub fn qr_solve_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &VariableBatchedMatrix<R, F>,
-    b: &VariableBatchedMatrix<R, F>,
-) -> Result<VariableBatchedMatrix<R, F>> {
+pub fn qr_solve_vbatched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &VariableBatchedMatrix<F>,
+    b: &VariableBatchedMatrix<F>,
+) -> Result<VariableBatchedMatrix<F>> {
     let nb = a.batch_count();
     if b.batch_count() != nb {
         return Err(LibreSparseError::DimensionMismatch {
@@ -7670,11 +7677,11 @@ pub fn qr_solve_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>
     let mut qt_b = b.clone_device(client);
     ormqr_vbatched(client, Transpose::Trans, &qr, &tau, &mut qt_b)?;
 
-    let r_top = VariableBatchedMatrix::<R, F>::uninit(client, &r_dims);
-    let mut x_out = VariableBatchedMatrix::<R, F>::uninit(client, &x_dims);
+    let r_top = VariableBatchedMatrix::<F>::uninit(client, &r_dims);
+    let mut x_out = VariableBatchedMatrix::<F>::uninit(client, &x_dims);
     let (cc, cd) = launch_config_1d(nb);
     unsafe {
-        extract_top_blocks_vbatched_kernel::launch_unchecked::<F, R>(
+        extract_top_blocks_vbatched_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -7688,7 +7695,7 @@ pub fn qr_solve_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>
             r_top.layout.ncols_dev.as_array_arg(),
             nb as u32,
         );
-        extract_top_blocks_vbatched_kernel::launch_unchecked::<F, R>(
+        extract_top_blocks_vbatched_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -7729,15 +7736,15 @@ pub fn qr_solve_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>
 /// allocations on GPU for downstream batched spectral workflows such as principal stress/strain
 /// analysis in continuum mechanics and FEM elasticity, batched covariance PCA / point-cloud normal
 /// estimation, diffusion tensor imaging (DTI), and spectral projection onto the SPD cone.
-pub struct BatchedEigenResult<R: Runtime, F: Float> {
+pub struct BatchedEigenResult<F: Float> {
     /// Ascending eigenvalues (`λ_0 <= λ_1 <= ... <= λ_{n-1}`) per batch matrix, stored as a
     /// `(batch_count, n, 1)` [`BatchedDenseMatrix`].
-    pub eigenvalues: BatchedDenseMatrix<R, F>,
+    pub eigenvalues: BatchedDenseMatrix<F>,
     /// Optional orthonormal eigenvectors `Q_b` stored as a `(batch_count, n, n)`
     /// [`BatchedDenseMatrix`] satisfying `A_b = Q_b diag(λ_b) Q_bᵀ` (column `j` corresponds to
     /// eigenvalue `j`) when [`EigJob::ValuesAndVectors`] is requested, or `None` for
     /// [`EigJob::ValuesOnly`].
-    pub eigenvectors: Option<BatchedDenseMatrix<R, F>>,
+    pub eigenvectors: Option<BatchedDenseMatrix<F>>,
 }
 
 /// Exact symmetric `2×2` Jacobi angle `(c, s)` zeroing `a_pq` in
@@ -7767,9 +7774,9 @@ fn sym_jacobi_cs<F: Float>(a_pp: F, a_qq: F, a_pq: F, eps: F) -> (F, F) {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn syevd_batched_tiny_kernel<F: Float + CubeElement>(
-    a_in: &Array<F>,
-    w_out: &mut Array<F>,
-    v_out: &mut Array<F>,
+    a_in: &[F],
+    w_out: &mut [F],
+    v_out: &mut [F],
     batch_count_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -7778,11 +7785,12 @@ fn syevd_batched_tiny_kernel<F: Float + CubeElement>(
     ldv_u32: u32,
     stride_v_u32: u32,
     grid_x_u32: u32,
-    eps: F,
+    eps: InputScalar,
     #[comptime] is_lower: bool,
     #[comptime] want_v: bool,
     #[comptime] sweeps: usize,
 ) {
+    let eps = eps.get::<F>();
     let tid = UNIT_POS_X as usize;
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let b = bid * 32 + tid;
@@ -7798,8 +7806,8 @@ fn syevd_batched_tiny_kernel<F: Float + CubeElement>(
     let v_base = b * (stride_v_u32 as usize);
 
     // 32 matrices * 16 entries each = 512 floats (2 KB f32, 4 KB f64).
-    let mut s_a = SharedMemory::<F>::new(512usize);
-    let mut s_v = SharedMemory::<F>::new(512usize);
+    let mut s_a = Shared::<[F]>::new_slice(512usize);
+    let mut s_v = Shared::<[F]>::new_slice(512usize);
     let off = tid * 16;
 
     // Load symmetric A into s_a[off .. off + n*n] and initialize V = I.
@@ -7930,9 +7938,9 @@ fn syevd_batched_tiny_kernel<F: Float + CubeElement>(
     clippy::manual_div_ceil
 )]
 fn syevd_batched_smem_kernel<F: Float + CubeElement>(
-    a_in: &Array<F>,
-    w_out: &mut Array<F>,
-    v_out: &mut Array<F>,
+    a_in: &[F],
+    w_out: &mut [F],
+    v_out: &mut [F],
     batch_count_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -7941,7 +7949,7 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
     ldv_u32: u32,
     stride_v_u32: u32,
     grid_x_u32: u32,
-    eps: F,
+    eps: InputScalar,
     #[comptime] max_n: usize,
     #[comptime] kt_dim: usize,
     #[comptime] num_pairs: usize,
@@ -7949,6 +7957,7 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
     #[comptime] want_v: bool,
     #[comptime] sweeps: usize,
 ) {
+    let eps = eps.get::<F>();
     let kt = UNIT_POS_X as usize;
     let pair = UNIT_POS_Y as usize;
     let tid = pair * comptime!(kt_dim) + kt;
@@ -7969,15 +7978,15 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
 
     let s_a_len = comptime!(ld_s * max_n);
     let s_v_len = comptime!(if want_v { ld_s * max_n } else { 1usize });
-    let mut s_a = SharedMemory::<F>::new(s_a_len);
-    let mut s_v = SharedMemory::<F>::new(s_v_len);
-    let mut s_p = SharedMemory::<u32>::new(num_pairs);
-    let mut s_q = SharedMemory::<u32>::new(num_pairs);
-    let mut s_c = SharedMemory::<F>::new(num_pairs);
-    let mut s_s = SharedMemory::<F>::new(num_pairs);
-    let mut s_perm = SharedMemory::<u32>::new(max_n);
-    let mut s_rot_any = SharedMemory::<u32>::new(num_pairs);
-    let mut s_done = SharedMemory::<u32>::new(2usize);
+    let mut s_a = Shared::<[F]>::new_slice(s_a_len);
+    let mut s_v = Shared::<[F]>::new_slice(s_v_len);
+    let mut s_p = Shared::<[u32]>::new_slice(num_pairs);
+    let mut s_q = Shared::<[u32]>::new_slice(num_pairs);
+    let mut s_c = Shared::<[F]>::new_slice(num_pairs);
+    let mut s_s = Shared::<[F]>::new_slice(num_pairs);
+    let mut s_perm = Shared::<[u32]>::new_slice(max_n);
+    let mut s_rot_any = Shared::<[u32]>::new_slice(num_pairs);
+    let mut s_done = Shared::<[u32]>::new_slice(2usize);
 
     if tid == 0 {
         s_done[0] = 0u32;
@@ -8110,7 +8119,7 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
         }
 
         if valid && s_done[0] == 0u32 && tid == 0 {
-            let mut any: u32 = 0u32;
+            let mut any = 0u32;
             let mut i = 0usize;
             while i < half {
                 any |= s_rot_any[i];
@@ -8221,12 +8230,12 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
 /// - [`LibreSparseError::InvalidMatrix`]: if `a` is not square (`a.nrows() != a.ncols()`).
 /// - [`LibreSparseError::DeviceError`] / [`LibreSparseError::NonConvergence`]: propagated from
 ///   host readback or per-matrix [`syevd`] in the `n > 32` fallback path.
-pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn syevd_strided_batched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     job: EigJob,
-    a: &BatchedDenseMatrix<R, F>,
-) -> Result<BatchedEigenResult<R, F>> {
+    a: &BatchedDenseMatrix<F>,
+) -> Result<BatchedEigenResult<F>> {
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -8237,9 +8246,9 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
     }
     let nb = a.batch_count();
     let want_v = job == EigJob::ValuesAndVectors;
-    let eigenvalues = BatchedDenseMatrix::<R, F>::uninit(client, nb, n, 1);
+    let eigenvalues = BatchedDenseMatrix::<F>::uninit(client, nb, n, 1);
     let eigenvectors = if want_v {
-        Some(BatchedDenseMatrix::<R, F>::uninit(client, nb, n, n))
+        Some(BatchedDenseMatrix::<F>::uninit(client, nb, n, n))
     } else {
         None
     };
@@ -8259,7 +8268,7 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
     };
     let is_lower = uplo == Uplo::Lower;
     let dummy_v = if !want_v {
-        Some(BatchedDenseMatrix::<R, F>::uninit(client, 1, 1, 1))
+        Some(BatchedDenseMatrix::<F>::uninit(client, 1, 1, 1))
     } else {
         None
     };
@@ -8272,7 +8281,7 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
         let (cc, gx) = grid_2d(num_blocks);
         let sweeps = if is_f32 { 7usize } else { 10usize };
         unsafe {
-            syevd_batched_tiny_kernel::launch_unchecked::<F, R>(
+            syevd_batched_tiny_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_1d(32),
@@ -8287,7 +8296,7 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 v_ref.ld() as u32,
                 v_ref.stride() as u32,
                 gx,
-                eps,
+                InputScalar::new(eps, F::elem_type_native()),
                 is_lower,
                 want_v,
                 sweeps,
@@ -8310,7 +8319,7 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
         };
         let sweeps = if is_f32 { 8usize } else { 11usize };
         unsafe {
-            syevd_batched_smem_kernel::launch_unchecked::<F, R>(
+            syevd_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(kt_dim as u32, num_pairs as u32),
@@ -8325,7 +8334,7 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 v_ref.ld() as u32,
                 v_ref.stride() as u32,
                 gx,
-                eps,
+                InputScalar::new(eps, F::elem_type_native()),
                 max_n,
                 kt_dim,
                 num_pairs,
@@ -8383,18 +8392,18 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
 /// hyperelasticity / polar decomposition (`R = U Vᵀ`), batched Procrustes / ICP point-cloud
 /// alignment, robotics kinematics, computer-vision essential/homography matrix decomposition, and
 /// batched PCA—can consume `u`, `s`, and `vt` directly without host round-trips.
-pub struct BatchedSvdResult<R: Runtime, F: Float> {
+pub struct BatchedSvdResult<F: Float> {
     /// Optional left singular vectors `U_b` with orthonormal columns, stored as a
     /// `(batch_count, m, k)` [`BatchedDenseMatrix`] (`k = min(m, n)`) when [`SvdJob::Thin`] is
     /// requested, or `None` for [`SvdJob::ValuesOnly`].
-    pub u: Option<BatchedDenseMatrix<R, F>>,
+    pub u: Option<BatchedDenseMatrix<F>>,
     /// Descending non-negative singular values (`σ_0 >= σ_1 >= ... >= σ_{k-1} >= 0`) for each
     /// batch matrix, stored as a `(batch_count, k, 1)` [`BatchedDenseMatrix`] (`k = min(m, n)`).
-    pub s: BatchedDenseMatrix<R, F>,
+    pub s: BatchedDenseMatrix<F>,
     /// Optional transposed right singular vectors `V_bᵀ` with orthonormal rows, stored as a
     /// `(batch_count, k, n)` [`BatchedDenseMatrix`] (`k = min(m, n)`) when [`SvdJob::Thin`] is
     /// requested, or `None` for [`SvdJob::ValuesOnly`].
-    pub vt: Option<BatchedDenseMatrix<R, F>>,
+    pub vt: Option<BatchedDenseMatrix<F>>,
 }
 
 /// 1-thread-per-matrix one-sided Hestenes Jacobi SVD for tiny matrices (`m >= n`, `m <= 4`,
@@ -8403,10 +8412,10 @@ pub struct BatchedSvdResult<R: Runtime, F: Float> {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
-    a_in: &Array<F>,
-    u_out: &mut Array<F>,
-    s_out: &mut Array<F>,
-    vt_out: &mut Array<F>,
+    a_in: &[F],
+    u_out: &mut [F],
+    s_out: &mut [F],
+    vt_out: &mut [F],
     batch_count_u32: u32,
     m_u32: u32,
     n_u32: u32,
@@ -8418,13 +8427,14 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
     ldvt_u32: u32,
     stride_vt_u32: u32,
     grid_x_u32: u32,
-    eps: F,
+    eps: InputScalar,
     #[comptime] want_u: bool,
     #[comptime] u_all: bool,
     #[comptime] want_vt: bool,
     #[comptime] transposed_input: bool,
     #[comptime] sweeps: usize,
 ) {
+    let eps = eps.get::<F>();
     let tid = UNIT_POS_X as usize;
     let bid = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
     let b = bid * 32 + tid;
@@ -8444,9 +8454,9 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
     let vt_base = b * (stride_vt_u32 as usize);
 
     // 32 matrices * 16 floats each = 512 floats (2 KB f32, 4 KB f64).
-    let mut s_u = SharedMemory::<F>::new(512usize);
-    let mut s_v = SharedMemory::<F>::new(512usize);
-    let mut s_sig = SharedMemory::<F>::new(128usize); // 32 * 4
+    let mut s_u = Shared::<[F]>::new_slice(512usize);
+    let mut s_v = Shared::<[F]>::new_slice(512usize);
+    let mut s_sig = Shared::<[F]>::new_slice(128usize); // 32 * 4
     let off = tid * 16;
     let soff = tid * 4;
 
@@ -8722,10 +8732,10 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
     clippy::manual_div_ceil
 )]
 fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
-    a_in: &Array<F>,
-    u_out: &mut Array<F>,
-    s_out: &mut Array<F>,
-    vt_out: &mut Array<F>,
+    a_in: &[F],
+    u_out: &mut [F],
+    s_out: &mut [F],
+    vt_out: &mut [F],
     batch_count_u32: u32,
     m_u32: u32,
     n_u32: u32,
@@ -8737,7 +8747,7 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
     ldvt_u32: u32,
     stride_vt_u32: u32,
     grid_x_u32: u32,
-    eps: F,
+    eps: InputScalar,
     #[comptime] max_dim: usize,
     #[comptime] kt_dim: usize,
     #[comptime] num_pairs: usize,
@@ -8747,6 +8757,7 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
     #[comptime] transposed_input: bool,
     #[comptime] sweeps: usize,
 ) {
+    let eps = eps.get::<F>();
     let kt = UNIT_POS_X as usize;
     let pair = UNIT_POS_Y as usize;
     let tid = pair * comptime!(kt_dim) + kt;
@@ -8770,17 +8781,17 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
 
     let s_u_len = comptime!(ld_s * max_dim);
     let s_v_len = comptime!(if want_vt { ld_s * max_dim } else { 1usize });
-    let mut s_u = SharedMemory::<F>::new(s_u_len);
-    let mut s_v = SharedMemory::<F>::new(s_v_len);
-    let mut s_gpp = SharedMemory::<F>::new(total_threads);
-    let mut s_gqq = SharedMemory::<F>::new(total_threads);
-    let mut s_gpq = SharedMemory::<F>::new(total_threads);
-    let mut s_c = SharedMemory::<F>::new(num_pairs);
-    let mut s_s = SharedMemory::<F>::new(num_pairs);
-    let mut s_sig = SharedMemory::<F>::new(max_dim);
-    let mut s_perm = SharedMemory::<u32>::new(max_dim);
-    let mut s_rot_any = SharedMemory::<u32>::new(num_pairs);
-    let mut s_done = SharedMemory::<u32>::new(2usize);
+    let mut s_u = Shared::<[F]>::new_slice(s_u_len);
+    let mut s_v = Shared::<[F]>::new_slice(s_v_len);
+    let mut s_gpp = Shared::<[F]>::new_slice(total_threads);
+    let mut s_gqq = Shared::<[F]>::new_slice(total_threads);
+    let mut s_gpq = Shared::<[F]>::new_slice(total_threads);
+    let mut s_c = Shared::<[F]>::new_slice(num_pairs);
+    let mut s_s = Shared::<[F]>::new_slice(num_pairs);
+    let mut s_sig = Shared::<[F]>::new_slice(max_dim);
+    let mut s_perm = Shared::<[u32]>::new_slice(max_dim);
+    let mut s_rot_any = Shared::<[u32]>::new_slice(num_pairs);
+    let mut s_done = Shared::<[u32]>::new_slice(2usize);
 
     if tid == 0 {
         s_done[0] = 0u32;
@@ -8916,7 +8927,7 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
         }
 
         if valid && s_done[0] == 0u32 && tid == 0 {
-            let mut any: u32 = 0u32;
+            let mut any = 0u32;
             let mut i = 0usize;
             while i < half {
                 any |= s_rot_any[i];
@@ -9195,11 +9206,11 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
 /// # Errors
 /// - [`LibreSparseError::DeviceError`] / [`LibreSparseError::NonConvergence`]: propagated from
 ///   host readback or per-matrix [`gesvd`] in the `max(m, n) > 32` fallback path.
-pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn gesvd_strided_batched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     job: SvdJob,
-    a: &BatchedDenseMatrix<R, F>,
-) -> Result<BatchedSvdResult<R, F>> {
+    a: &BatchedDenseMatrix<F>,
+) -> Result<BatchedSvdResult<F>> {
     let nb = a.batch_count();
     let m_orig = a.nrows();
     let n_orig = a.ncols();
@@ -9209,18 +9220,14 @@ pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let u_cols = if want_vecs { k } else { 0 };
     let vt_rows = if want_vecs { k } else { 0 };
 
-    let s = BatchedDenseMatrix::<R, F>::uninit(client, nb, k, 1);
+    let s = BatchedDenseMatrix::<F>::uninit(client, nb, k, 1);
     let u = if want_vecs {
-        Some(BatchedDenseMatrix::<R, F>::uninit(
-            client, nb, m_orig, u_cols,
-        ))
+        Some(BatchedDenseMatrix::<F>::uninit(client, nb, m_orig, u_cols))
     } else {
         None
     };
     let vt = if want_vecs {
-        Some(BatchedDenseMatrix::<R, F>::uninit(
-            client, nb, vt_rows, n_orig,
-        ))
+        Some(BatchedDenseMatrix::<F>::uninit(client, nb, vt_rows, n_orig))
     } else {
         None
     };
@@ -9245,12 +9252,12 @@ pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
     };
 
     let dummy_u = if u.is_none() {
-        Some(BatchedDenseMatrix::<R, F>::uninit(client, 1, 1, 1))
+        Some(BatchedDenseMatrix::<F>::uninit(client, 1, 1, 1))
     } else {
         None
     };
     let dummy_vt = if vt.is_none() {
-        Some(BatchedDenseMatrix::<R, F>::uninit(client, 1, 1, 1))
+        Some(BatchedDenseMatrix::<F>::uninit(client, 1, 1, 1))
     } else {
         None
     };
@@ -9262,7 +9269,7 @@ pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
         let (cc, gx) = grid_2d(num_blocks);
         let sweeps = if is_f32 { 8usize } else { 12usize };
         unsafe {
-            gesvd_batched_tiny_kernel::launch_unchecked::<F, R>(
+            gesvd_batched_tiny_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_1d(32),
@@ -9281,7 +9288,7 @@ pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 vt_ref.ld() as u32,
                 vt_ref.stride() as u32,
                 gx,
-                eps,
+                InputScalar::new(eps, F::elem_type_native()),
                 want_int_u,
                 int_u_all,
                 want_int_vt,
@@ -9303,7 +9310,7 @@ pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
         };
         let sweeps = if is_f32 { 10usize } else { 14usize };
         unsafe {
-            gesvd_batched_smem_kernel::launch_unchecked::<F, R>(
+            gesvd_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(kt_dim as u32, num_pairs as u32),
@@ -9322,7 +9329,7 @@ pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 vt_ref.ld() as u32,
                 vt_ref.stride() as u32,
                 gx,
-                eps,
+                InputScalar::new(eps, F::elem_type_native()),
                 max_dim,
                 kt_dim,
                 num_pairs,

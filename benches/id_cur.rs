@@ -20,6 +20,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -64,12 +66,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn bench_gpu<R: Runtime, F: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: F,
-) -> f64 {
+fn bench_gpu<F: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: F) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -133,7 +130,7 @@ fn frob_rel_err<F: BenchFloat>(a: &[F], b: &[F]) -> f64 {
     (diff_sq / ref_sq.max(1e-30)).sqrt()
 }
 
-fn run_suite<R: Backend, F: BenchFloat>(backend_name: &str, client: &ComputeClient<R>) {
+fn run_suite<F: BenchFloat>(backend_name: &str, client: &Client) {
     println!(
         "\n==================== ID & CUR Benchmark ({backend_name}, {}) ====================",
         F::NAME
@@ -391,8 +388,8 @@ fn run_suite<R: Backend, F: BenchFloat>(backend_name: &str, client: &ComputeClie
             .map(|i| F::from_f64_lossy(((i as f64) * 0.13).sin()))
             .collect();
         let x_dev = DeviceVec::from_slice(client, &x_vals);
-        let mut y_dense = DeviceVec::<R, F>::zeros(client, m);
-        let mut y_cur = DeviceVec::<R, F>::zeros(client, m);
+        let mut y_dense = DeviceVec::<F>::zeros(client, m);
+        let mut y_cur = DeviceVec::<F>::zeros(client, m);
 
         let ms_dense_mv = bench_gpu(client, 2, 10, || {
             gemv(
@@ -426,20 +423,20 @@ fn main() {
     {
         let device = libresparse::CudaDevice::new(0);
         let client = libresparse::CudaRuntime::client(&device);
-        run_suite::<libresparse::CudaRuntime, f64>("CUDA", &client);
-        run_suite::<libresparse::CudaRuntime, f32>("CUDA", &client);
+        run_suite::<f64>("CUDA", &client);
+        run_suite::<f32>("CUDA", &client);
     }
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         let device = libresparse::WgpuDevice::default();
         let client = libresparse::WgpuRuntime::client(&device);
-        run_suite::<libresparse::WgpuRuntime, f64>("WGPU-SPIRV", &client);
-        run_suite::<libresparse::WgpuRuntime, f32>("WGPU-SPIRV", &client);
+        run_suite::<f64>("WGPU-SPIRV", &client);
+        run_suite::<f32>("WGPU-SPIRV", &client);
     }
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         let device = libresparse::WgpuDevice::default();
         let client = libresparse::WgpuRuntime::client(&device);
-        run_suite::<libresparse::WgpuRuntime, f32>("WGPU", &client);
+        run_suite::<f32>("WGPU", &client);
     }
 }

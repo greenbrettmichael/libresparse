@@ -5,14 +5,10 @@
 //! Targets symmetric positive semi-definite (SPSD) kernel, graph Laplacian, covariance,
 //! and regularized least-squares operators `(A + μ I) x = b`.
 
-#[cfg(feature = "cuda")]
-use libresparse::CudaRuntime;
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 use libresparse::{
-    Backend, ComputeClient, DeviceVec, IterativeConfig, LibreSparseError, LinearOperator,
-    NystromApprox, NystromConfig, NystromPreconditioner, NystromSketch, Result as CoreResult,
-    Scalar, nystrom_approx as core_nystrom_approx, nystrom_approx_csr, nystrom_approx_dense,
+    Client, DeviceVec, IterativeConfig, LibreSparseError, LinearOperator, NystromApprox,
+    NystromConfig, NystromPreconditioner, NystromSketch, Result as CoreResult, Scalar,
+    nystrom_approx as core_nystrom_approx, nystrom_approx_csr, nystrom_approx_dense,
     nystrom_pcg_solve,
 };
 
@@ -58,37 +54,50 @@ pub(crate) fn build_nystrom_config(
 // Python Matrix-Free Callback Operator Adapter
 // ============================================================================
 
-trait PyNystromScalar<R: Backend>: Scalar {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<R, Self>) -> PyDeviceVec;
+trait PyNystromScalar: Scalar {
+    fn wrap_vec(ctx: PyContext, v: DeviceVec<Self>) -> PyDeviceVec;
     fn copy_py_vec_into(
-        client: &ComputeClient<R>,
+        ctx: &PyContext,
+        client: &Client,
         obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<R, Self>,
+        out: &mut DeviceVec<Self>,
     ) -> CoreResult<()>;
 }
 
-#[cfg(feature = "cuda")]
-impl PyNystromScalar<CudaRuntime> for f32 {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<CudaRuntime, f32>) -> PyDeviceVec {
-        PyDeviceVec {
-            ctx,
-            inner: VecInner::CudaF32(v),
-        }
+impl PyNystromScalar for f32 {
+    fn wrap_vec(ctx: PyContext, v: DeviceVec<f32>) -> PyDeviceVec {
+        let inner = match *ctx.handle {
+            #[cfg(feature = "cuda")]
+            ClientHandle::Cuda { .. } => VecInner::CudaF32(v),
+            #[cfg(feature = "wgpu")]
+            ClientHandle::Wgpu { .. } => VecInner::WgpuF32(v),
+        };
+        PyDeviceVec { ctx, inner }
     }
 
     fn copy_py_vec_into(
-        client: &ComputeClient<CudaRuntime>,
+        ctx: &PyContext,
+        client: &Client,
         obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<CudaRuntime, f32>,
+        out: &mut DeviceVec<f32>,
     ) -> CoreResult<()> {
         if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            if let VecInner::CudaF32(dv) = &v.inner {
-                return out.copy_from(client, dv);
+            match (&*ctx.handle, &v.inner) {
+                #[cfg(feature = "cuda")]
+                (ClientHandle::Cuda { .. }, VecInner::CudaF32(dv)) => {
+                    return out.copy_from(client, dv);
+                }
+                #[cfg(feature = "wgpu")]
+                (ClientHandle::Wgpu { .. }, VecInner::WgpuF32(dv)) => {
+                    return out.copy_from(client, dv);
+                }
+                _ => {
+                    return Err(LibreSparseError::DeviceError(
+                        "callback returned DeviceVec with mismatched backend/dtype (expected f32)"
+                            .into(),
+                    ));
+                }
             }
-            return Err(LibreSparseError::DeviceError(
-                "callback returned DeviceVec with mismatched backend/dtype (expected cuda f32)"
-                    .into(),
-            ));
         }
         if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
             let s = arr
@@ -109,105 +118,45 @@ impl PyNystromScalar<CudaRuntime> for f32 {
     }
 }
 
-#[cfg(feature = "cuda")]
-impl PyNystromScalar<CudaRuntime> for f64 {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<CudaRuntime, f64>) -> PyDeviceVec {
-        PyDeviceVec {
-            ctx,
-            inner: VecInner::CudaF64(v),
-        }
+impl PyNystromScalar for f64 {
+    fn wrap_vec(ctx: PyContext, v: DeviceVec<f64>) -> PyDeviceVec {
+        let inner = match *ctx.handle {
+            #[cfg(feature = "cuda")]
+            ClientHandle::Cuda { .. } => VecInner::CudaF64(v),
+            #[cfg(feature = "wgpu-spirv")]
+            ClientHandle::Wgpu { .. } => VecInner::WgpuF64(v),
+            #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
+            ClientHandle::Wgpu { .. } => {
+                let _ = v;
+                unreachable!("f64 on WGPU requires the `wgpu-spirv` feature")
+            }
+        };
+        PyDeviceVec { ctx, inner }
     }
 
     fn copy_py_vec_into(
-        client: &ComputeClient<CudaRuntime>,
+        ctx: &PyContext,
+        client: &Client,
         obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<CudaRuntime, f64>,
+        out: &mut DeviceVec<f64>,
     ) -> CoreResult<()> {
         if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            if let VecInner::CudaF64(dv) = &v.inner {
-                return out.copy_from(client, dv);
+            match (&*ctx.handle, &v.inner) {
+                #[cfg(feature = "cuda")]
+                (ClientHandle::Cuda { .. }, VecInner::CudaF64(dv)) => {
+                    return out.copy_from(client, dv);
+                }
+                #[cfg(feature = "wgpu-spirv")]
+                (ClientHandle::Wgpu { .. }, VecInner::WgpuF64(dv)) => {
+                    return out.copy_from(client, dv);
+                }
+                _ => {
+                    return Err(LibreSparseError::DeviceError(
+                        "callback returned DeviceVec with mismatched backend/dtype (expected f64)"
+                            .into(),
+                    ));
+                }
             }
-            return Err(LibreSparseError::DeviceError(
-                "callback returned DeviceVec with mismatched backend/dtype (expected cuda f64)"
-                    .into(),
-            ));
-        }
-        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
-            let s = arr
-                .as_slice()
-                .map_err(|e| LibreSparseError::DeviceError(e.to_string()))?;
-            return out.write_slice(client, s);
-        }
-        Err(LibreSparseError::DeviceError(
-            "matvec callback must return a DeviceVec or 1D float64 NumPy array".into(),
-        ))
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl PyNystromScalar<WgpuRuntime> for f32 {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<WgpuRuntime, f32>) -> PyDeviceVec {
-        PyDeviceVec {
-            ctx,
-            inner: VecInner::WgpuF32(v),
-        }
-    }
-
-    fn copy_py_vec_into(
-        client: &ComputeClient<WgpuRuntime>,
-        obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<WgpuRuntime, f32>,
-    ) -> CoreResult<()> {
-        if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            if let VecInner::WgpuF32(dv) = &v.inner {
-                return out.copy_from(client, dv);
-            }
-            return Err(LibreSparseError::DeviceError(
-                "callback returned DeviceVec with mismatched backend/dtype (expected wgpu f32)"
-                    .into(),
-            ));
-        }
-        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
-            let s = arr
-                .as_slice()
-                .map_err(|e| LibreSparseError::DeviceError(e.to_string()))?;
-            return out.write_slice(client, s);
-        }
-        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
-            let s = arr
-                .as_slice()
-                .map_err(|e| LibreSparseError::DeviceError(e.to_string()))?;
-            let cast: Vec<f32> = s.iter().map(|&v| v as f32).collect();
-            return out.write_slice(client, &cast);
-        }
-        Err(LibreSparseError::DeviceError(
-            "matvec callback must return a DeviceVec or 1D NumPy array".into(),
-        ))
-    }
-}
-
-#[cfg(feature = "wgpu-spirv")]
-impl PyNystromScalar<WgpuRuntime> for f64 {
-    fn wrap_vec(ctx: PyContext, v: DeviceVec<WgpuRuntime, f64>) -> PyDeviceVec {
-        PyDeviceVec {
-            ctx,
-            inner: VecInner::WgpuF64(v),
-        }
-    }
-
-    fn copy_py_vec_into(
-        client: &ComputeClient<WgpuRuntime>,
-        obj: &Bound<'_, PyAny>,
-        out: &mut DeviceVec<WgpuRuntime, f64>,
-    ) -> CoreResult<()> {
-        if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            if let VecInner::WgpuF64(dv) = &v.inner {
-                return out.copy_from(client, dv);
-            }
-            return Err(LibreSparseError::DeviceError(
-                "callback returned DeviceVec with mismatched backend/dtype (expected wgpu f64)"
-                    .into(),
-            ));
         }
         if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
             let s = arr
@@ -227,18 +176,13 @@ struct PyCallbackLinearOp {
     matvec: Py<PyAny>,
 }
 
-impl<R: Backend, F: PyNystromScalar<R>> LinearOperator<R, F> for PyCallbackLinearOp {
+impl<F: PyNystromScalar> LinearOperator<F> for PyCallbackLinearOp {
     fn nrows(&self) -> usize {
         self.dim
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
-        Python::with_gil(|py| {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> CoreResult<()> {
+        Python::attach(|py| {
             let x_py = F::wrap_vec(self.ctx.clone(), x.clone_device(client));
             let py_x = Py::new(py, x_py)
                 .map_err(|e| LibreSparseError::DeviceError(format!("Python error: {e}")))?;
@@ -246,7 +190,7 @@ impl<R: Backend, F: PyNystromScalar<R>> LinearOperator<R, F> for PyCallbackLinea
                 self.matvec.bind(py).call1((py_x,)).map_err(|e| {
                     LibreSparseError::DeviceError(format!("Python matvec error: {e}"))
                 })?;
-            F::copy_py_vec_into(client, &res, y)
+            F::copy_py_vec_into(&self.ctx, client, &res, y)
         })
     }
 }
@@ -257,13 +201,13 @@ impl<R: Backend, F: PyNystromScalar<R>> LinearOperator<R, F> for PyCallbackLinea
 
 enum NystromInner {
     #[cfg(feature = "cuda")]
-    CudaF32(NystromApprox<CudaRuntime, f32>),
+    CudaF32(NystromApprox<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(NystromApprox<CudaRuntime, f64>),
+    CudaF64(NystromApprox<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(NystromApprox<WgpuRuntime, f32>),
+    WgpuF32(NystromApprox<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(NystromApprox<WgpuRuntime, f64>),
+    WgpuF64(NystromApprox<f64>),
 }
 
 /// Result of a GPU Randomized Nyström low-rank approximation.
@@ -507,7 +451,7 @@ impl PyNystromResult {
                 VecInner::CudaF32(xv),
                 ClientHandle::Cuda { client, .. },
             ) => {
-                let mut y = DeviceVec::<CudaRuntime, f32>::zeros(client, n);
+                let mut y = DeviceVec::<f32>::zeros(client, n);
                 a.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF32(y)
             }
@@ -517,7 +461,7 @@ impl PyNystromResult {
                 VecInner::CudaF64(xv),
                 ClientHandle::Cuda { client, .. },
             ) => {
-                let mut y = DeviceVec::<CudaRuntime, f64>::zeros(client, n);
+                let mut y = DeviceVec::<f64>::zeros(client, n);
                 a.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF64(y)
             }
@@ -527,7 +471,7 @@ impl PyNystromResult {
                 VecInner::WgpuF32(xv),
                 ClientHandle::Wgpu { client, .. },
             ) => {
-                let mut y = DeviceVec::<WgpuRuntime, f32>::zeros(client, n);
+                let mut y = DeviceVec::<f32>::zeros(client, n);
                 a.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF32(y)
             }
@@ -537,7 +481,7 @@ impl PyNystromResult {
                 VecInner::WgpuF64(xv),
                 ClientHandle::Wgpu { client, .. },
             ) => {
-                let mut y = DeviceVec::<WgpuRuntime, f64>::zeros(client, n);
+                let mut y = DeviceVec::<f64>::zeros(client, n);
                 a.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF64(y)
             }
@@ -880,15 +824,15 @@ fn nystrom_approx(
         let inner = match (ctx.handle.as_ref(), dt) {
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F32) => NystromInner::CudaF32(
-                core_nystrom_approx::<CudaRuntime, f32, _>(client, &op, cfg).map_err(map_err)?,
+                core_nystrom_approx::<f32, _>(client, &op, cfg).map_err(map_err)?,
             ),
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F64) => NystromInner::CudaF64(
-                core_nystrom_approx::<CudaRuntime, f64, _>(client, &op, cfg).map_err(map_err)?,
+                core_nystrom_approx::<f64, _>(client, &op, cfg).map_err(map_err)?,
             ),
             #[cfg(feature = "wgpu")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F32) => NystromInner::WgpuF32(
-                core_nystrom_approx::<WgpuRuntime, f32, _>(client, &op, cfg).map_err(map_err)?,
+                core_nystrom_approx::<f32, _>(client, &op, cfg).map_err(map_err)?,
             ),
             #[cfg(feature = "wgpu-spirv")]
             (
@@ -898,7 +842,7 @@ fn nystrom_approx(
                 },
                 Dtype::F64,
             ) => NystromInner::WgpuF64(
-                core_nystrom_approx::<WgpuRuntime, f64, _>(client, &op, cfg).map_err(map_err)?,
+                core_nystrom_approx::<f64, _>(client, &op, cfg).map_err(map_err)?,
             ),
             _ => {
                 return Err(PyRuntimeError::new_err(
@@ -1103,28 +1047,28 @@ fn nystrom_pcg(
         let (x_inner, rep) = match (&csr.inner, &b.inner, csr.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
             (CsrInner::CudaF32(am), VecInner::CudaF32(bv), ClientHandle::Cuda { client, .. }) => {
-                let mut x = DeviceVec::<CudaRuntime, f32>::zeros(client, am.nrows());
+                let mut x = DeviceVec::<f32>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::CudaF32(x), rep)
             }
             #[cfg(feature = "cuda")]
             (CsrInner::CudaF64(am), VecInner::CudaF64(bv), ClientHandle::Cuda { client, .. }) => {
-                let mut x = DeviceVec::<CudaRuntime, f64>::zeros(client, am.nrows());
+                let mut x = DeviceVec::<f64>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::CudaF64(x), rep)
             }
             #[cfg(feature = "wgpu")]
             (CsrInner::WgpuF32(am), VecInner::WgpuF32(bv), ClientHandle::Wgpu { client, .. }) => {
-                let mut x = DeviceVec::<WgpuRuntime, f32>::zeros(client, am.nrows());
+                let mut x = DeviceVec::<f32>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::WgpuF32(x), rep)
             }
             #[cfg(feature = "wgpu-spirv")]
             (CsrInner::WgpuF64(am), VecInner::WgpuF64(bv), ClientHandle::Wgpu { client, .. }) => {
-                let mut x = DeviceVec::<WgpuRuntime, f64>::zeros(client, am.nrows());
+                let mut x = DeviceVec::<f64>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::WgpuF64(x), rep)
@@ -1148,28 +1092,28 @@ fn nystrom_pcg(
         let (x_inner, rep) = match (&dense.inner, &b.inner, dense.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
             (DenseInner::CudaF32(am), VecInner::CudaF32(bv), ClientHandle::Cuda { client, .. }) => {
-                let mut x = DeviceVec::<CudaRuntime, f32>::zeros(client, am.nrows());
+                let mut x = DeviceVec::<f32>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::CudaF32(x), rep)
             }
             #[cfg(feature = "cuda")]
             (DenseInner::CudaF64(am), VecInner::CudaF64(bv), ClientHandle::Cuda { client, .. }) => {
-                let mut x = DeviceVec::<CudaRuntime, f64>::zeros(client, am.nrows());
+                let mut x = DeviceVec::<f64>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::CudaF64(x), rep)
             }
             #[cfg(feature = "wgpu")]
             (DenseInner::WgpuF32(am), VecInner::WgpuF32(bv), ClientHandle::Wgpu { client, .. }) => {
-                let mut x = DeviceVec::<WgpuRuntime, f32>::zeros(client, am.nrows());
+                let mut x = DeviceVec::<f32>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::WgpuF32(x), rep)
             }
             #[cfg(feature = "wgpu-spirv")]
             (DenseInner::WgpuF64(am), VecInner::WgpuF64(bv), ClientHandle::Wgpu { client, .. }) => {
-                let mut x = DeviceVec::<WgpuRuntime, f64>::zeros(client, am.nrows());
+                let mut x = DeviceVec::<f64>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::WgpuF64(x), rep)

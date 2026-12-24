@@ -68,23 +68,23 @@ pub enum SvdJob {
 ///
 /// Used for low-rank approximation, pseudoinverse computation, orthogonal Procrustes problems,
 /// total least squares, principal component analysis (PCA), and numerical rank determination.
-pub struct SvdResult<R: Runtime, F: Float> {
+pub struct SvdResult<F: Float> {
     /// Singular values on device in descending non-negative order (`σ₀ ≥ … ≥ σₖ₋₁ ≥ 0`),
     /// length `k = min(m, n)`.
-    pub singular_values: DeviceVec<R, F>,
+    pub singular_values: DeviceVec<F>,
     /// Left singular vectors `U` (`m × k`, orthonormal columns `Uᵀ U = Iₖ`) when [`SvdJob::Thin`]
     /// is requested, or `None` for [`SvdJob::ValuesOnly`].
-    pub u: Option<DenseMatrix<R, F>>,
+    pub u: Option<DenseMatrix<F>>,
     /// Transposed right singular vectors `Vᵀ` (`k × n`, orthonormal rows `Vᵀ V = Iₖ`) when
     /// [`SvdJob::Thin`] is requested, or `None` for [`SvdJob::ValuesOnly`].
-    pub vt: Option<DenseMatrix<R, F>>,
+    pub vt: Option<DenseMatrix<F>>,
 }
 
 /// Transpose column-major `src` (`m x n`, `ld_src`) into tightly-packed `dst` (`n x m`, `ld = n`).
 #[cube(launch_unchecked)]
 fn dense_transpose_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     m_u32: u32,
     n_u32: u32,
     ld_src_u32: u32,
@@ -105,12 +105,7 @@ fn dense_transpose_kernel<F: Float>(
 
 /// Extract upper-triangular `R` (`n x n`, tightly packed) from a `geqrf` matrix (`m x n`, `ld_qr`).
 #[cube(launch_unchecked)]
-fn extract_upper_r_kernel<F: Float>(
-    qr: &Array<F>,
-    r_out: &mut Array<F>,
-    n_u32: u32,
-    ld_qr_u32: u32,
-) {
+fn extract_upper_r_kernel<F: Float>(qr: &[F], r_out: &mut [F], n_u32: u32, ld_qr_u32: u32) {
     let n = n_u32 as usize;
     let ld_qr = ld_qr_u32 as usize;
     let total = n * n;
@@ -131,13 +126,7 @@ fn extract_upper_r_kernel<F: Float>(
 /// Copy `src` (`n x k`, tightly packed) into the top `n` rows of `dst` (`m x k`, tightly packed),
 /// zeroing rows `n..m`.
 #[cube(launch_unchecked)]
-fn pad_top_rows_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    m_u32: u32,
-    n_u32: u32,
-    k_u32: u32,
-) {
+fn pad_top_rows_kernel<F: Float>(src: &[F], dst: &mut [F], m_u32: u32, n_u32: u32, k_u32: u32) {
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let k = k_u32 as usize;
@@ -156,12 +145,7 @@ fn pad_top_rows_kernel<F: Float>(
 /// the first superdiagonal, `a[j, j+2..n]`) transposed into column-major `p_ref` (`(n-1) x (n-1)`)
 /// so `ormqr_submatrix` can apply `P_B` directly to `V[1..n, 0..n]`.
 #[cube(launch_unchecked)]
-fn extract_right_reflectors_kernel<F: Float>(
-    a: &Array<F>,
-    p_ref: &mut Array<F>,
-    m_u32: u32,
-    nm1_u32: u32,
-) {
+fn extract_right_reflectors_kernel<F: Float>(a: &[F], p_ref: &mut [F], m_u32: u32, nm1_u32: u32) {
     let m = m_u32 as usize;
     let nm1 = nm1_u32 as usize;
     let total = nm1 * nm1;
@@ -185,7 +169,7 @@ fn warp_reduce_sum_svd<F: Float>(
     val: F,
     lane: usize,
     warp: usize,
-    sred: &mut SharedMemory<F>,
+    sred: &mut Shared<[F]>,
     #[comptime] use_plane: bool,
 ) -> F {
     if comptime!(use_plane) {
@@ -223,10 +207,10 @@ fn warp_reduce_sum_svd<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn labrd_col0_householder_kernel<F: Float>(
-    a: &mut Array<F>,
-    vx_panel: &mut Array<F>,
-    d_out: &mut Array<F>,
-    tauq_out: &mut Array<F>,
+    a: &mut [F],
+    vx_panel: &mut [F],
+    d_out: &mut [F],
+    tauq_out: &mut [F],
     m_u32: u32,
     j0_u32: u32,
     #[comptime] block_size: usize,
@@ -239,7 +223,7 @@ fn labrd_col0_householder_kernel<F: Float>(
     let pm = m - j0;
     let col_base = j0 * m;
 
-    let mut s_scalar = SharedMemory::<F>::new(4usize);
+    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
 
     let mut local_max = F::new(0.0);
     let mut r = tid;
@@ -327,12 +311,12 @@ fn labrd_col0_householder_kernel<F: Float>(
     clippy::collapsible_if
 )]
 fn labrd_finish_y_and_row_hh_kernel<F: Float>(
-    a: &mut Array<F>,
-    vx_panel: &Array<F>,
-    yu_panel: &mut Array<F>,
-    tauq: &Array<F>,
-    e_out: &mut Array<F>,
-    taup_out: &mut Array<F>,
+    a: &mut [F],
+    vx_panel: &[F],
+    yu_panel: &mut [F],
+    tauq: &[F],
+    e_out: &mut [F],
+    taup_out: &mut [F],
     m_u32: u32,
     n_u32: u32,
     j0_u32: u32,
@@ -356,10 +340,10 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
     let pn = n - j0;
     let tau_c = tauq[j];
 
-    let mut s_t1 = SharedMemory::<F>::new(GEBRD_BLOCK_SIZE);
-    let mut s_t2 = SharedMemory::<F>::new(GEBRD_BLOCK_SIZE);
-    let mut s_scalar = SharedMemory::<F>::new(4usize);
-    let mut sred = SharedMemory::<F>::new(sred_len);
+    let mut s_t1 = Shared::<[F]>::new_slice(GEBRD_BLOCK_SIZE);
+    let mut s_t2 = Shared::<[F]>::new_slice(GEBRD_BLOCK_SIZE);
+    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
+    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
     // Phase 1: finish y_c in yu_panel[:, c].
     let y_col_base = c * pn;
@@ -542,12 +526,12 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
     clippy::collapsible_if
 )]
 fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
-    a: &mut Array<F>,
-    vx_panel: &mut Array<F>,
-    yu_panel: &Array<F>,
-    taup: &Array<F>,
-    d_out: &mut Array<F>,
-    tauq_out: &mut Array<F>,
+    a: &mut [F],
+    vx_panel: &mut [F],
+    yu_panel: &[F],
+    taup: &[F],
+    d_out: &mut [F],
+    tauq_out: &mut [F],
     m_u32: u32,
     n_u32: u32,
     j0_u32: u32,
@@ -572,10 +556,10 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
     let pn = n - j0;
     let tau_c = taup[j];
 
-    let mut s_t1 = SharedMemory::<F>::new(GEBRD_BLOCK_SIZE);
-    let mut s_t2 = SharedMemory::<F>::new(GEBRD_BLOCK_SIZE);
-    let mut s_scalar = SharedMemory::<F>::new(4usize);
-    let mut sred = SharedMemory::<F>::new(sred_len);
+    let mut s_t1 = Shared::<[F]>::new_slice(GEBRD_BLOCK_SIZE);
+    let mut s_t2 = Shared::<[F]>::new_slice(GEBRD_BLOCK_SIZE);
+    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
+    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
     // Phase 1: finish x_c in vx_panel[:, nb + c].
     let x_col_base = (nb + c) * pm;
@@ -751,24 +735,19 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
 /// and right Householder reflectors strictly above the first superdiagonal, returning
 /// `(d_dev, e_dev, tauq_dev, taup_dev)`.
 #[allow(clippy::type_complexity)]
-fn gebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    work: &mut DenseMatrix<R, F>,
-) -> (
-    DeviceVec<R, F>,
-    DeviceVec<R, F>,
-    DeviceVec<R, F>,
-    DeviceVec<R, F>,
-) {
+fn gebrd_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    work: &mut DenseMatrix<F>,
+) -> (DeviceVec<F>, DeviceVec<F>, DeviceVec<F>, DeviceVec<F>) {
     let m = work.nrows();
     let n = work.ncols();
     debug_assert!(m >= n);
     debug_assert_eq!(work.ld(), m);
 
-    let d_dev = DeviceVec::<R, F>::uninit(client, n);
-    let e_dev = DeviceVec::<R, F>::uninit(client, n.saturating_sub(1).max(1));
-    let tauq_dev = DeviceVec::<R, F>::uninit(client, n.max(1));
-    let taup_dev = DeviceVec::<R, F>::uninit(client, n.saturating_sub(1).max(1));
+    let d_dev = DeviceVec::<F>::uninit(client, n);
+    let e_dev = DeviceVec::<F>::uninit(client, n.saturating_sub(1).max(1));
+    let tauq_dev = DeviceVec::<F>::uninit(client, n.max(1));
+    let taup_dev = DeviceVec::<F>::uninit(client, n.saturating_sub(1).max(1));
 
     if n == 0 {
         return (d_dev, e_dev, tauq_dev, taup_dev);
@@ -779,8 +758,8 @@ fn gebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Packed double-width panels: vx_panel = [V, X] (pm x 2*nb), yu_panel = [Y, U] (pn x 2*nb).
     // Enables a single K = 2*nb trailing GEMM: A_trail -= vx_trail * yu_trail^T.
-    let vx_panel = DeviceVec::<R, F>::uninit(client, m * 2 * GEBRD_BLOCK_SIZE);
-    let yu_panel = DeviceVec::<R, F>::uninit(client, n * 2 * GEBRD_BLOCK_SIZE);
+    let vx_panel = DeviceVec::<F>::uninit(client, m * 2 * GEBRD_BLOCK_SIZE);
+    let yu_panel = DeviceVec::<F>::uninit(client, n * 2 * GEBRD_BLOCK_SIZE);
 
     let a_buf = work.raw_buf();
     let vx_buf = RawBuf::new(vx_panel.handle(), vx_panel.len());
@@ -802,7 +781,7 @@ fn gebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
         // Initial left Householder reflector for column c = 0.
         unsafe {
-            labrd_col0_householder_kernel::launch_unchecked::<F, R>(
+            labrd_col0_householder_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -841,7 +820,7 @@ fn gebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
                 // Fused step 2b+3: finish y_c + update row j + right Householder reflector u_c.
                 unsafe {
-                    labrd_finish_y_and_row_hh_kernel::launch_unchecked::<F, R>(
+                    labrd_finish_y_and_row_hh_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -885,7 +864,7 @@ fn gebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     // Fused step 4b+1(next): finish x_c + update & Householder next col (c + 1 < nb).
                     let do_next = c + 1 < nb;
                     unsafe {
-                        labrd_finish_x_and_next_col_hh_kernel::launch_unchecked::<F, R>(
+                        labrd_finish_x_and_next_col_hh_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(1, 1, 1),
                             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1001,8 +980,8 @@ fn complete_orthonormal_basis(
 /// via the Jordan–Wielandt symmetric tridiagonal matrix $T_{2n}$.
 ///
 /// Returns `(sigma_desc, U_B_col_major, V_B_col_major)` (empty vecs if `!compute_vecs`).
-pub(crate) fn bidiag_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn bidiag_svd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     d: &[f64],
     e: &[f64],
     compute_vecs: bool,
@@ -1040,7 +1019,7 @@ pub(crate) fn bidiag_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>
     let (vals, q) = if n <= 24 {
         tridiag_ql(&td, &te, true)
     } else {
-        tridiag_stedc::<R, F>(client, &td, &te)
+        tridiag_stedc::<F>(client, &td, &te)
     };
 
     let sigma_max = vals[n2 - 1].abs();
@@ -1145,11 +1124,11 @@ pub(crate) fn bidiag_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>
 }
 
 /// Core SVD for `m >= n` (no transposition needed).
-fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     job: SvdJob,
-    a: &DenseMatrix<R, F>,
-) -> Result<SvdResult<R, F>> {
+    a: &DenseMatrix<F>,
+) -> Result<SvdResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
     debug_assert!(m >= n);
@@ -1173,10 +1152,10 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let mut qr = a.clone_device(client);
         let tau = geqrf(client, &mut qr)?;
 
-        let r_mat = DenseMatrix::<R, F>::uninit(client, n, n);
+        let r_mat = DenseMatrix::<F>::uninit(client, n, n);
         let (grid, dim) = launch_config_1d(n * n);
         unsafe {
-            extract_upper_r_kernel::launch_unchecked::<F, R>(
+            extract_upper_r_kernel::launch_unchecked::<F>(
                 client,
                 grid,
                 dim,
@@ -1190,10 +1169,10 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let r_svd = gesvd_tall_or_square(client, job, &r_mat)?;
         let u = match (job, r_svd.u) {
             (SvdJob::Thin, Some(u_r)) => {
-                let mut u_full = DenseMatrix::<R, F>::uninit(client, m, n);
+                let mut u_full = DenseMatrix::<F>::uninit(client, m, n);
                 let (g2, d2) = launch_config_1d(m * n);
                 unsafe {
-                    pad_top_rows_kernel::launch_unchecked::<F, R>(
+                    pad_top_rows_kernel::launch_unchecked::<F>(
                         client,
                         g2,
                         d2,
@@ -1238,7 +1217,7 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
 
     let compute_vecs = job == SvdJob::Thin;
-    let (sigma_f64, u_b_f64, v_b_f64) = bidiag_svd::<R, F>(client, &d_f64, &e_f64, compute_vecs);
+    let (sigma_f64, u_b_f64, v_b_f64) = bidiag_svd::<F>(client, &d_f64, &e_f64, compute_vecs);
 
     let sigma_f: Vec<F> = sigma_f64
         .iter()
@@ -1263,10 +1242,10 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         DenseMatrix::from_col_major(client, n, n, &u_b_f)?
     } else {
         let u_b_dev = DenseMatrix::from_col_major(client, n, n, &u_b_f)?;
-        let u_padded = DenseMatrix::<R, F>::uninit(client, m, n);
+        let u_padded = DenseMatrix::<F>::uninit(client, m, n);
         let (g, d) = launch_config_1d(m * n);
         unsafe {
-            pad_top_rows_kernel::launch_unchecked::<F, R>(
+            pad_top_rows_kernel::launch_unchecked::<F>(
                 client,
                 g,
                 d,
@@ -1281,7 +1260,7 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
 
     let tauq_buf = RawBuf::new(tauq_dev.handle(), n);
-    ormqr_submatrix::<R, F>(
+    ormqr_submatrix::<F>(
         client,
         Transpose::NoTrans,
         m,
@@ -1305,10 +1284,10 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     if n > 1 {
         let nm1 = n - 1;
-        let p_ref = DenseMatrix::<R, F>::uninit(client, nm1, nm1);
+        let p_ref = DenseMatrix::<F>::uninit(client, nm1, nm1);
         let (g, d) = launch_config_1d(nm1 * nm1);
         unsafe {
-            extract_right_reflectors_kernel::launch_unchecked::<F, R>(
+            extract_right_reflectors_kernel::launch_unchecked::<F>(
                 client,
                 g,
                 d,
@@ -1319,7 +1298,7 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         let taup_buf = RawBuf::new(taup_dev.handle(), nm1);
-        ormqr_submatrix::<R, F>(
+        ormqr_submatrix::<F>(
             client,
             Transpose::NoTrans,
             nm1,
@@ -1335,10 +1314,10 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         );
     }
 
-    let vt_dev = DenseMatrix::<R, F>::uninit(client, n, n);
+    let vt_dev = DenseMatrix::<F>::uninit(client, n, n);
     let (gt, dt) = launch_config_1d(n * n);
     unsafe {
-        dense_transpose_kernel::launch_unchecked::<F, R>(
+        dense_transpose_kernel::launch_unchecked::<F>(
             client,
             gt,
             dt,
@@ -1398,11 +1377,11 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   *SIAM Journal on Matrix Analysis and Applications*, 16(1), 79–92.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `dgesvd`/`sgesvd`. SIAM.
-pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn gesvd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     job: SvdJob,
-    a: &DenseMatrix<R, F>,
-) -> Result<SvdResult<R, F>> {
+    a: &DenseMatrix<F>,
+) -> Result<SvdResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
 
@@ -1411,11 +1390,11 @@ pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Wide matrix (m < n): transpose A -> At (n x m, tall), compute SVD(At), transpose factors.
-    let at = DenseMatrix::<R, F>::uninit(client, n, m);
+    let at = DenseMatrix::<F>::uninit(client, n, m);
     if m * n > 0 {
         let (g, d) = launch_config_1d(m * n);
         unsafe {
-            dense_transpose_kernel::launch_unchecked::<F, R>(
+            dense_transpose_kernel::launch_unchecked::<F>(
                 client,
                 g,
                 d,
@@ -1441,11 +1420,11 @@ pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let vt_t = at_svd.vt.unwrap(); // m x m
 
     // U = vt_t^T (m x m), Vt = u_t^T (m x n).
-    let u = DenseMatrix::<R, F>::uninit(client, m, m);
+    let u = DenseMatrix::<F>::uninit(client, m, m);
     if m * m > 0 {
         let (g, d) = launch_config_1d(m * m);
         unsafe {
-            dense_transpose_kernel::launch_unchecked::<F, R>(
+            dense_transpose_kernel::launch_unchecked::<F>(
                 client,
                 g,
                 d,
@@ -1458,11 +1437,11 @@ pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    let vt = DenseMatrix::<R, F>::uninit(client, m, n);
+    let vt = DenseMatrix::<F>::uninit(client, m, n);
     if m * n > 0 {
         let (g, d) = launch_config_1d(n * m);
         unsafe {
-            dense_transpose_kernel::launch_unchecked::<F, R>(
+            dense_transpose_kernel::launch_unchecked::<F>(
                 client,
                 g,
                 d,
@@ -1492,13 +1471,13 @@ pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// rank-deficient or ill-conditioned linear systems where normal equations or QR without column
 /// pivoting lose accuracy. Computes `x = A⁺ b = V Σ⁺ Uᵀ b` using a truncated singular value
 /// threshold `rcond`.
-pub struct GelsdResult<R: Runtime, F: Float> {
+pub struct GelsdResult<F: Float> {
     /// Minimum-2-norm solution vector `x` on device (length `n`) minimizing `‖A x - b‖₂` and,
     /// among all minimizers, minimizing `‖x‖₂`.
-    pub x: DeviceVec<R, F>,
+    pub x: DeviceVec<F>,
     /// Singular values of `A` on device in descending order (`σ₀ ≥ … ≥ σₖ₋₁ ≥ 0`, length
     /// `k = min(m, n)`).
-    pub singular_values: DeviceVec<R, F>,
+    pub singular_values: DeviceVec<F>,
     /// Effective numerical rank of `A`: the number of singular values strictly greater than
     /// `rcond_eff · σ₀`.
     pub rank: usize,
@@ -1509,13 +1488,13 @@ pub struct GelsdResult<R: Runtime, F: Float> {
 /// Used for batch rank-deficient least-squares regression, multivariate calibration, and
 /// Moore–Penrose pseudoinverse application `X = A⁺ B = V Σ⁺ Uᵀ B` across `nrhs` right-hand sides
 /// simultaneously while sharing a single SVD of `A`.
-pub struct GelsdMatResult<R: Runtime, F: Float> {
+pub struct GelsdMatResult<F: Float> {
     /// Minimum-Frobenius-norm solution matrix `X` on device (`n × nrhs`) minimizing `‖A X - B‖_F`
     /// with each column `X[:, j]` having minimum 2-norm among all minimizers of `‖A x - B[:, j]‖₂`.
-    pub x: DenseMatrix<R, F>,
+    pub x: DenseMatrix<F>,
     /// Singular values of `A` on device in descending order (`σ₀ ≥ … ≥ σₖ₋₁ ≥ 0`, length
     /// `k = min(m, n)`).
-    pub singular_values: DeviceVec<R, F>,
+    pub singular_values: DeviceVec<F>,
     /// Effective numerical rank of `A`: the number of singular values strictly greater than
     /// `rcond_eff · σ₀`.
     pub rank: usize,
@@ -1523,11 +1502,7 @@ pub struct GelsdMatResult<R: Runtime, F: Float> {
 
 /// Scale vector `y[i] *= scale[i]`.
 #[cube(launch_unchecked)]
-fn scale_vec_elemwise_kernel<F: Float + CubeElement>(
-    scale: &Array<F>,
-    y: &mut Array<F>,
-    k_u32: u32,
-) {
+fn scale_vec_elemwise_kernel<F: Float + CubeElement>(scale: &[F], y: &mut [F], k_u32: u32) {
     let k = k_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -1540,8 +1515,8 @@ fn scale_vec_elemwise_kernel<F: Float + CubeElement>(
 /// Scale rows of column-major `Y` (`k x nrhs`, `ld = k`): `Y[r + c * k] *= scale[r]`.
 #[cube(launch_unchecked)]
 fn scale_mat_rows_kernel<F: Float + CubeElement>(
-    scale: &Array<F>,
-    y: &mut Array<F>,
+    scale: &[F],
+    y: &mut [F],
     k_u32: u32,
     nrhs_u32: u32,
 ) {
@@ -1629,12 +1604,12 @@ fn compute_svd_inv_scale<F: Float + num_traits::Float>(
 ///   University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `dgelsd`/`sgelsd`. SIAM.
-pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DeviceVec<R, F>,
+pub fn gelsd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DeviceVec<F>,
     rcond: Option<f64>,
-) -> Result<GelsdResult<R, F>> {
+) -> Result<GelsdResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if b.len() != m {
@@ -1668,7 +1643,7 @@ pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // y = U^T * b (length k)
-    let mut y = DeviceVec::<R, F>::zeros(client, k);
+    let mut y = DeviceVec::<F>::zeros(client, k);
     gemv(
         client,
         Transpose::Trans,
@@ -1680,10 +1655,10 @@ pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     )?;
 
     // y[i] *= inv_sigma[i]
-    let inv_dev = DeviceVec::<R, F>::from_slice(client, &inv_host);
+    let inv_dev = DeviceVec::<F>::from_slice(client, &inv_host);
     let (cc, cd) = launch_config_1d(k);
     unsafe {
-        scale_vec_elemwise_kernel::launch_unchecked::<F, R>(
+        scale_vec_elemwise_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1694,7 +1669,7 @@ pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // x = V * y = (Vt)^T * y (length n)
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     gemv(
         client,
         Transpose::Trans,
@@ -1745,12 +1720,12 @@ pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `dgelsd`/`sgelsd`. SIAM.
-pub fn gelsd_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+pub fn gelsd_mat<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
     rcond: Option<f64>,
-) -> Result<GelsdMatResult<R, F>> {
+) -> Result<GelsdMatResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
     let nrhs = b.ncols();
@@ -1785,7 +1760,7 @@ pub fn gelsd_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Y = U^T * B (k x nrhs)
-    let mut y = DenseMatrix::<R, F>::zeros(client, k, nrhs);
+    let mut y = DenseMatrix::<F>::zeros(client, k, nrhs);
     gemm(
         client,
         Transpose::Trans,
@@ -1798,10 +1773,10 @@ pub fn gelsd_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     )?;
 
     // Y[i, :] *= inv_sigma[i]
-    let inv_dev = DeviceVec::<R, F>::from_slice(client, &inv_host);
+    let inv_dev = DeviceVec::<F>::from_slice(client, &inv_host);
     let (cc, cd) = launch_config_1d(k * nrhs);
     unsafe {
-        scale_mat_rows_kernel::launch_unchecked::<F, R>(
+        scale_mat_rows_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1813,7 +1788,7 @@ pub fn gelsd_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // X = (Vt)^T * Y (n x nrhs)
-    let mut x = DenseMatrix::<R, F>::zeros(client, n, nrhs);
+    let mut x = DenseMatrix::<F>::zeros(client, n, nrhs);
     gemm(
         client,
         Transpose::Trans,

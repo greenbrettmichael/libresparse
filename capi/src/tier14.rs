@@ -40,13 +40,13 @@ fn complex_dense_dtype(m: &LsComplexDense) -> LsDtype {
 // ============================================================================
 
 fn sylvester_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsDense,
     c: &LsDense,
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_sylvester(a)")?;
     let b = b.borrow_typed("ls_sylvester(b)")?;
@@ -73,13 +73,13 @@ pub unsafe extern "C" fn ls_sylvester(
 }
 
 fn dsylvester_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsDense,
     c: &LsDense,
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_dsylvester(a)")?;
     let b = b.borrow_typed("ls_dsylvester(b)")?;
@@ -106,12 +106,12 @@ pub unsafe extern "C" fn ls_dsylvester(
 }
 
 fn lyap_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     q: &LsDense,
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_lyap(a)")?;
     let q = q.borrow_typed("ls_lyap(q)")?;
@@ -135,12 +135,12 @@ pub unsafe extern "C" fn ls_lyap(
 }
 
 fn lyap_chol_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsDense,
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_lyap_chol(a)")?;
     let b = b.borrow_typed("ls_lyap_chol(b)")?;
@@ -164,12 +164,12 @@ pub unsafe extern "C" fn ls_lyap_chol(
 }
 
 fn dlyap_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     q: &LsDense,
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_dlyap(a)")?;
     let q = q.borrow_typed("ls_dlyap(q)")?;
@@ -197,7 +197,7 @@ pub unsafe extern "C" fn ls_dlyap(
 // ============================================================================
 
 fn care_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsDense,
     q: &LsDense,
@@ -205,7 +205,7 @@ fn care_impl<R: Backend, F: FfiScalar>(
     cfg: &RiccatiConfig,
 ) -> FfiResult<(LsDense, LsDense, LsRiccatiReport)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_care(a)")?;
     let b = b.borrow_typed("ls_care(b)")?;
@@ -261,7 +261,7 @@ pub unsafe extern "C" fn ls_care(
 }
 
 fn dare_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsDense,
     q: &LsDense,
@@ -269,7 +269,7 @@ fn dare_impl<R: Backend, F: FfiScalar>(
     cfg: &RiccatiConfig,
 ) -> FfiResult<(LsDense, LsDense, LsRiccatiReport)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_dare(a)")?;
     let b = b.borrow_typed("ls_dare(b)")?;
@@ -329,12 +329,12 @@ pub unsafe extern "C" fn ls_dare(
 // ============================================================================
 
 fn logm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &LogmConfig,
 ) -> FfiResult<(LsDense, usize, usize)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_logm(a)")?;
     let res = logm(ctx.client(), a, cfg)?;
@@ -377,12 +377,12 @@ pub unsafe extern "C" fn ls_logm(
 }
 
 fn zlogm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsComplexDense,
     cfg: &LogmConfig,
 ) -> FfiResult<(LsComplexDense, usize, usize)>
 where
-    LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<R, F>>,
+    LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_zlogm(a)")?;
     let res = zlogm(ctx.client(), a, cfg)?;
@@ -426,13 +426,13 @@ pub unsafe extern "C" fn ls_zlogm(
 }
 
 fn powm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     p: f64,
     cfg: &PowmConfig,
 ) -> FfiResult<(LsDense, usize)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_powm(a)")?;
     let res = powm(ctx.client(), a, p, cfg)?;
@@ -470,13 +470,13 @@ pub unsafe extern "C" fn ls_powm(
 }
 
 fn zpowm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsComplexDense,
     p: f64,
     cfg: &PowmConfig,
 ) -> FfiResult<(LsComplexDense, usize)>
 where
-    LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<R, F>>,
+    LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_zpowm(a)")?;
     let res = zpowm(ctx.client(), a, p, cfg)?;
@@ -514,12 +514,12 @@ pub unsafe extern "C" fn ls_zpowm(
 }
 
 fn expm_frechet_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     e: &LsDense,
 ) -> FfiResult<(LsDense, LsDense, u32)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_expm_frechet(a)")?;
     let e = e.borrow_typed("ls_expm_frechet(e)")?;
@@ -563,14 +563,14 @@ pub unsafe extern "C" fn ls_expm_frechet(
 // ============================================================================
 
 fn lyap_eksm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     b: &LsDense,
     cfg: &EksmConfig,
 ) -> FfiResult<(LsDense, LsLowRankReport)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_lyap_low_rank_eksm(a)")?;
     let b = b.borrow_typed("ls_lyap_low_rank_eksm(b)")?;
@@ -616,14 +616,14 @@ pub unsafe extern "C" fn ls_lyap_low_rank_eksm(
 }
 
 fn lyap_adi_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     b: &LsDense,
     cfg: &LowRankAdiConfig,
 ) -> FfiResult<(LsDense, LsLowRankReport)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_lyap_low_rank_adi(a)")?;
     let b = b.borrow_typed("ls_lyap_low_rank_adi(b)")?;
@@ -679,7 +679,7 @@ pub unsafe extern "C" fn ls_lyap_low_rank_adi(
 }
 
 fn sylv_eksm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     b: &LsCsr,
     e: &LsDense,
@@ -687,8 +687,8 @@ fn sylv_eksm_impl<R: Backend, F: FfiScalar>(
     cfg: &EksmConfig,
 ) -> FfiResult<(LsDense, LsDense, LsDense, LsLowRankReport)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_sylvester_low_rank_eksm(a)")?;
     let b = b.borrow_typed("ls_sylvester_low_rank_eksm(b)")?;

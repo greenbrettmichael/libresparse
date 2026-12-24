@@ -62,11 +62,7 @@ use crate::types::launch_config_1d;
 /// Extract the upper triangle of an `n x n` column-major matrix (zeroing strict lower entries)
 /// and flip rows whose diagonal entry is negative so `R` has a non-negative diagonal.
 #[cube(launch_unchecked)]
-fn extract_upper_nonneg_diag_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    out: &mut Array<F>,
-    n_u32: u32,
-) {
+fn extract_upper_nonneg_diag_kernel<F: Float + CubeElement>(a: &[F], out: &mut [F], n_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -87,7 +83,7 @@ fn extract_upper_nonneg_diag_kernel<F: Float + CubeElement>(
 
 /// Symmetrize an `n x n` column-major matrix in place: `out = 0.5 * (a + a^T)`.
 #[cube(launch_unchecked)]
-fn symmetrize_dense_kernel<F: Float + CubeElement>(a: &Array<F>, out: &mut Array<F>, n_u32: u32) {
+fn symmetrize_dense_kernel<F: Float + CubeElement>(a: &[F], out: &mut [F], n_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -100,19 +96,19 @@ fn symmetrize_dense_kernel<F: Float + CubeElement>(a: &Array<F>, out: &mut Array
     }
 }
 
-pub(crate) fn symmetrize_dense_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-) -> DenseMatrix<R, F> {
+pub(crate) fn symmetrize_dense_gpu<F: Float + CubeElement>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+) -> DenseMatrix<F> {
     let n = a.nrows();
     debug_assert_eq!(n, a.ncols());
-    let out = DenseMatrix::<R, F>::zeros(client, n, n);
+    let out = DenseMatrix::<F>::zeros(client, n, n);
     if n == 0 {
         return out;
     }
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        symmetrize_dense_kernel::launch_unchecked::<F, R>(
+        symmetrize_dense_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1171,12 +1167,12 @@ fn hammarling_schur_f64(n: usize, s: &[f64], g_in: &[f64]) -> Result<Vec<f64>> {
 ///   AX + XB = C*, Communications of the ACM 15(9), 820–826.
 /// - G. H. Golub, S. Nash & C. Van Loan (1979), *A Hessenberg–Schur Method for the
 ///   Problem AX + XB = C*, IEEE Transactions on Automatic Control 24(6), 909–913.
-pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-    c: &DenseMatrix<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn sylvester<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+    c: &DenseMatrix<F>,
+) -> Result<DenseMatrix<F>> {
     let m = a.nrows();
     let n = b.nrows();
     if a.ncols() != m {
@@ -1201,7 +1197,7 @@ pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
     if m == 0 || n == 0 {
-        return Ok(DenseMatrix::<R, F>::zeros(client, m, n));
+        return Ok(DenseMatrix::<F>::zeros(client, m, n));
     }
 
     let schur_a = gees(client, a, SchurJob::SchurAndVectors)?;
@@ -1216,7 +1212,7 @@ pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         .expect("SchurAndVectors produces V");
 
     // C_tilde = U^T * C * V on GPU.
-    let mut tmp = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut tmp = DenseMatrix::<F>::zeros(client, m, n);
     gemm(
         client,
         Transpose::Trans,
@@ -1227,7 +1223,7 @@ pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut tmp,
     )?;
-    let mut c_tilde = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut c_tilde = DenseMatrix::<F>::zeros(client, m, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1244,7 +1240,7 @@ pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let s_h = dense_to_f64_col_major(client, &schur_b.schur_form)?;
     let mut y_h = dense_to_f64_col_major(client, &c_tilde)?;
     solve_quasi_tri_sylvester_f64(m, n, &r_h, &s_h, &mut y_h)?;
-    let y = f64_col_major_to_dense::<R, F>(client, m, n, &y_h)?;
+    let y = f64_col_major_to_dense::<F>(client, m, n, &y_h)?;
 
     // X = U * Y * V^T on GPU.
     gemm(
@@ -1257,7 +1253,7 @@ pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut tmp,
     )?;
-    let mut x = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut x = DenseMatrix::<F>::zeros(client, m, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1308,12 +1304,12 @@ pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - A. Barraud (1977), *A Numerical Algorithm to Solve Aᵀ X A - X = Q*, IEEE Transactions
 ///   on Automatic Control 22(5), 883–885.
 /// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM.
-pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-    c: &DenseMatrix<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn dsylvester<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+    c: &DenseMatrix<F>,
+) -> Result<DenseMatrix<F>> {
     let m = a.nrows();
     let n = b.nrows();
     if a.ncols() != m {
@@ -1338,7 +1334,7 @@ pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
     if m == 0 || n == 0 {
-        return Ok(DenseMatrix::<R, F>::zeros(client, m, n));
+        return Ok(DenseMatrix::<F>::zeros(client, m, n));
     }
 
     let schur_a = gees(client, a, SchurJob::SchurAndVectors)?;
@@ -1352,7 +1348,7 @@ pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         .as_ref()
         .expect("SchurAndVectors produces V");
 
-    let mut tmp = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut tmp = DenseMatrix::<F>::zeros(client, m, n);
     gemm(
         client,
         Transpose::Trans,
@@ -1363,7 +1359,7 @@ pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut tmp,
     )?;
-    let mut c_tilde = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut c_tilde = DenseMatrix::<F>::zeros(client, m, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1379,7 +1375,7 @@ pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let s_h = dense_to_f64_col_major(client, &schur_b.schur_form)?;
     let mut y_h = dense_to_f64_col_major(client, &c_tilde)?;
     solve_quasi_tri_dsylvester_f64(m, n, &r_h, &s_h, &mut y_h)?;
-    let y = f64_col_major_to_dense::<R, F>(client, m, n, &y_h)?;
+    let y = f64_col_major_to_dense::<F>(client, m, n, &y_h)?;
 
     gemm(
         client,
@@ -1391,7 +1387,7 @@ pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut tmp,
     )?;
-    let mut x = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut x = DenseMatrix::<F>::zeros(client, m, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1441,11 +1437,11 @@ pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - R. H. Bartels & G. W. Stewart (1972), *Algorithm 432: Solution of the Matrix Equation
 ///   AX + XB = C*, Communications of the ACM 15(9), 820–826.
 /// - B. N. Datta (2004), *Numerical Methods for Linear Control Systems*, Elsevier.
-pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    q: &DenseMatrix<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn lyap<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    q: &DenseMatrix<F>,
+) -> Result<DenseMatrix<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1462,7 +1458,7 @@ pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
     if n == 0 {
-        return Ok(DenseMatrix::<R, F>::zeros(client, 0, 0));
+        return Ok(DenseMatrix::<F>::zeros(client, 0, 0));
     }
 
     let schur = gees(client, a, SchurJob::SchurAndVectors)?;
@@ -1472,7 +1468,7 @@ pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         .expect("SchurAndVectors produces U");
 
     // C = -U^T * Q * U on GPU.
-    let mut tmp = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut tmp = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::Trans,
@@ -1483,7 +1479,7 @@ pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut tmp,
     )?;
-    let mut c = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut c = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1499,7 +1495,7 @@ pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let mut y_h = dense_to_f64_col_major(client, &c)?;
     let sym = is_symmetric_f64(n, &y_h);
     solve_quasi_tri_lyap_f64(n, &r_h, &mut y_h, sym)?;
-    let y = f64_col_major_to_dense::<R, F>(client, n, n, &y_h)?;
+    let y = f64_col_major_to_dense::<F>(client, n, n, &y_h)?;
 
     // X = U * Y * U^T on GPU.
     gemm(
@@ -1512,7 +1508,7 @@ pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut tmp,
     )?;
-    let mut x = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut x = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1569,11 +1565,11 @@ pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - S. J. Hammarling (1982), *Numerical Solution of the Stable, Non-Negative Definite
 ///   Lyapunov Equation*, IMA Journal of Numerical Analysis 2(3), 303–323.
 /// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM.
-pub fn lyap_chol<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn lyap_chol<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+) -> Result<DenseMatrix<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1591,10 +1587,10 @@ pub fn lyap_chol<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let p = b.ncols();
     if n == 0 {
-        return Ok(DenseMatrix::<R, F>::zeros(client, 0, 0));
+        return Ok(DenseMatrix::<F>::zeros(client, 0, 0));
     }
     if p == 0 {
-        return Ok(DenseMatrix::<R, F>::zeros(client, n, n));
+        return Ok(DenseMatrix::<F>::zeros(client, n, n));
     }
 
     // Rewrite A (R^T R) + (R^T R) A^T + B B^T = 0 as M^T (R^T R) + (R^T R) M + C^T C = 0
@@ -1615,7 +1611,7 @@ pub fn lyap_chol<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // C_tilde = B^T * U (`p x n`) on GPU.
-    let mut c_tilde = DenseMatrix::<R, F>::zeros(client, p, n);
+    let mut c_tilde = DenseMatrix::<F>::zeros(client, p, n);
     gemm(
         client,
         Transpose::Trans,
@@ -1629,10 +1625,10 @@ pub fn lyap_chol<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let c_tilde_h = dense_to_f64_col_major(client, &c_tilde)?;
     let g_h = host_qr_upper_factor(p, n, &c_tilde_h);
     let us_h = hammarling_schur_f64(n, &s_h, &g_h)?;
-    let us = f64_col_major_to_dense::<R, F>(client, n, n, &us_h)?;
+    let us = f64_col_major_to_dense::<F>(client, n, n, &us_h)?;
 
     // P = U_s * U^T on GPU, then GPU QR P = Q_f * R => R^T R = U * U_s^T * U_s * U^T = X.
-    let mut p_mat = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut p_mat = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1645,10 +1641,10 @@ pub fn lyap_chol<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     )?;
     let _tau = geqrf(client, &mut p_mat)?;
 
-    let r_out = DenseMatrix::<R, F>::zeros(client, n, n);
+    let r_out = DenseMatrix::<F>::zeros(client, n, n);
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        extract_upper_nonneg_diag_kernel::launch_unchecked::<F, R>(
+        extract_upper_nonneg_diag_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1696,11 +1692,11 @@ pub fn lyap_chol<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - A. Barraud (1977), *A Numerical Algorithm to Solve Aᵀ X A - X = Q*, IEEE Transactions
 ///   on Automatic Control 22(5), 883–885.
 /// - B. N. Datta (2004), *Numerical Methods for Linear Control Systems*, Elsevier.
-pub fn dlyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    q: &DenseMatrix<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn dlyap<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    q: &DenseMatrix<F>,
+) -> Result<DenseMatrix<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1717,7 +1713,7 @@ pub fn dlyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
     if n == 0 {
-        return Ok(DenseMatrix::<R, F>::zeros(client, 0, 0));
+        return Ok(DenseMatrix::<F>::zeros(client, 0, 0));
     }
 
     let schur = gees(client, a, SchurJob::SchurAndVectors)?;
@@ -1727,7 +1723,7 @@ pub fn dlyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         .expect("SchurAndVectors produces U");
 
     // Q_tilde = U^T * Q * U on GPU.
-    let mut tmp = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut tmp = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::Trans,
@@ -1738,7 +1734,7 @@ pub fn dlyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut tmp,
     )?;
-    let mut q_tilde = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut q_tilde = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1754,7 +1750,7 @@ pub fn dlyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let mut y_h = dense_to_f64_col_major(client, &q_tilde)?;
     let sym = is_symmetric_f64(n, &y_h);
     solve_quasi_tri_dlyap_f64(n, &s_h, &mut y_h, sym)?;
-    let y = f64_col_major_to_dense::<R, F>(client, n, n, &y_h)?;
+    let y = f64_col_major_to_dense::<F>(client, n, n, &y_h)?;
 
     // X = U * Y * U^T on GPU.
     gemm(
@@ -1767,7 +1763,7 @@ pub fn dlyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut tmp,
     )?;
-    let mut x = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut x = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,

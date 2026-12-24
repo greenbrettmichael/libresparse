@@ -217,7 +217,7 @@ mod strided_blas_chol_suite {
         num.sqrt() / den.sqrt().max(1e-30)
     }
 
-    pub fn check_strided_blas_cholesky<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    pub fn check_strided_blas_cholesky<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 1e-4 };
         // ------------------------------------------------------------------------
         // 2. Strided-Batched Dense BLAS & LAPACK (GEMM, SYRK, POTRF, TRSM, POTRS)
@@ -704,7 +704,7 @@ mod strided_lu_qr_suite {
     // 2. Strided-Batched Dense LU (getrf/getrs/getrs_vec_strided_batched)
     // ============================================================================
 
-    fn test_batched_lu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_batched_lu<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
         // Test both SMEM small-batch path (n <= 32) and general global-memory path (n = 48).
@@ -853,7 +853,7 @@ mod strided_lu_qr_suite {
     // 3. Strided-Batched Dense QR (geqrf / ormqr / qr_solve_strided_batched)
     // ============================================================================
 
-    fn test_batched_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_batched_qr<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
         // Exercises both SMEM path (m<=32 && n<=32) and general global path (40x40, 48x20).
@@ -1045,11 +1045,11 @@ mod strided_lu_qr_suite {
         }
     }
 
-    pub fn check_batched_lu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_batched_lu::<R, F>(client);
+    pub fn check_batched_lu<F: TestFloat>(client: &Client) {
+        test_batched_lu::<F>(client);
     }
-    pub fn check_batched_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_batched_qr::<R, F>(client);
+    pub fn check_batched_qr<F: TestFloat>(client: &Client) {
+        test_batched_qr::<F>(client);
     }
 }
 
@@ -1159,10 +1159,7 @@ mod vbatched_and_spectral_suite {
         err_sq.sqrt()
     }
 
-    fn dense_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        m: &DenseMatrix<R, F>,
-    ) -> Vec<f64> {
+    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
         m.to_col_major_vec(client)
             .unwrap()
             .into_iter()
@@ -1170,10 +1167,7 @@ mod vbatched_and_spectral_suite {
             .collect()
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -1181,12 +1175,12 @@ mod vbatched_and_spectral_suite {
             .collect()
     }
 
-    fn make_random_dense<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn make_random_dense<F: TestFloat>(
+        client: &Client,
         m: usize,
         n: usize,
         seed_base: u64,
-    ) -> (DenseMatrix<R, F>, Vec<f64>) {
+    ) -> (DenseMatrix<F>, Vec<f64>) {
         let mut data_f64 = Vec::with_capacity(m * n);
         let mut data_f = Vec::with_capacity(m * n);
         for idx in 0..(m * n) {
@@ -1198,12 +1192,12 @@ mod vbatched_and_spectral_suite {
         (mat, data_f64)
     }
 
-    fn make_spd<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn make_spd<F: TestFloat>(
+        client: &Client,
         n: usize,
         seed_base: u64,
         diag_shift: f64,
-    ) -> (DenseMatrix<R, F>, Vec<f64>) {
+    ) -> (DenseMatrix<F>, Vec<f64>) {
         let mut b = vec![0.0f64; n * n];
         for (idx, v) in b.iter_mut().enumerate() {
             *v = det_val(seed_base + idx as u64 * 13 + 7) / (n as f64).sqrt();
@@ -1222,7 +1216,7 @@ mod vbatched_and_spectral_suite {
     // Pillar 4a: Variable-Size Batched BLAS/LAPACK
     // ============================================================================
 
-    fn check_vbatched<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_vbatched<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1.0e-11 } else { 8.0e-4 };
 
         // 1. gemm_vbatched across heterogeneous sizes spanning multiple buckets & all 4 transpose modes
@@ -1492,7 +1486,7 @@ mod vbatched_and_spectral_suite {
             let mut b_blocks_f = Vec::new();
             let mut x_true_all = Vec::new();
             for (bi, &n) in sq_sizes.iter().enumerate() {
-                let (_, a64) = make_spd::<R, F>(client, n, 300000 + bi as u64 * 10000, 4.0);
+                let (_, a64) = make_spd::<F>(client, n, 300000 + bi as u64 * 10000, 4.0);
                 let nrhs = (bi % 4) + 1;
                 let x64: Vec<f64> = (0..(n * nrhs))
                     .map(|i| det_val(360000 + (bi * 1000 + i) as u64))
@@ -1540,7 +1534,7 @@ mod vbatched_and_spectral_suite {
                 let mut b48_f = Vec::new();
                 let mut x48_all = Vec::new();
                 for (bi, &n) in s48_sizes.iter().enumerate() {
-                    let (_, a64) = make_spd::<R, F>(client, n, 380000 + bi as u64 * 10000, 4.0);
+                    let (_, a64) = make_spd::<F>(client, n, 380000 + bi as u64 * 10000, 4.0);
                     let x64: Vec<f64> = (0..(n * 2))
                         .map(|i| det_val(390000 + (bi * 1000 + i) as u64))
                         .collect();
@@ -1782,7 +1776,7 @@ mod vbatched_and_spectral_suite {
     // Pillar 4b: Strided-Batched Spectral Solvers (syevd & gesvd)
     // ============================================================================
 
-    fn check_batched_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_batched_spectral<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1.0e-11 } else { 1.0e-3 };
 
         // 1. syevd_strided_batched across tiny (3x3, 4x4), SMEM (8x8, 16x16, 32x32), and fallback (40x40)
@@ -2011,11 +2005,11 @@ mod vbatched_and_spectral_suite {
         }
     }
 
-    pub fn check_vbatched_blas_lapack<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_vbatched::<R, F>(client);
+    pub fn check_vbatched_blas_lapack<F: TestFloat>(client: &Client) {
+        check_vbatched::<F>(client);
     }
-    pub fn check_strided_batched_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_batched_spectral::<R, F>(client);
+    pub fn check_strided_batched_spectral<F: TestFloat>(client: &Client) {
+        check_batched_spectral::<F>(client);
     }
 }
 
@@ -2024,40 +2018,36 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn strided_batched_blas_cholesky() {
                 let client = $get_client;
-                strided_blas_chol_suite::check_strided_blas_cholesky::<$runtime, $float>(&client);
+                strided_blas_chol_suite::check_strided_blas_cholesky::<$float>(&client);
             }
 
             #[test]
             fn strided_batched_lu() {
                 let client = $get_client;
-                strided_lu_qr_suite::check_batched_lu::<$runtime, $float>(&client);
+                strided_lu_qr_suite::check_batched_lu::<$float>(&client);
             }
 
             #[test]
             fn strided_batched_qr() {
                 let client = $get_client;
-                strided_lu_qr_suite::check_batched_qr::<$runtime, $float>(&client);
+                strided_lu_qr_suite::check_batched_qr::<$float>(&client);
             }
 
             #[test]
             fn vbatched_blas_lapack() {
                 let client = $get_client;
-                vbatched_and_spectral_suite::check_vbatched_blas_lapack::<$runtime, $float>(
-                    &client,
-                );
+                vbatched_and_spectral_suite::check_vbatched_blas_lapack::<$float>(&client);
             }
 
             #[test]
             fn batched_spectral() {
                 let client = $get_client;
-                vbatched_and_spectral_suite::check_strided_batched_spectral::<$runtime, $float>(
-                    &client,
-                );
+                vbatched_and_spectral_suite::check_strided_batched_spectral::<$float>(&client);
             }
         }
     };
@@ -2067,7 +2057,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -2075,7 +2065,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

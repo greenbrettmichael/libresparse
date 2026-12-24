@@ -94,14 +94,14 @@ pub enum NonSymEigenTarget {
 /// Carries the converged (or best available) eigenvalues on host in `f64`, the corresponding
 /// column-major eigenvector matrix on device, per-eigenpair residual norms, and convergence
 /// telemetry.
-pub struct SparseEigenResult<R: Runtime, F: Float> {
+pub struct SparseEigenResult<F: Float> {
     /// Computed eigenvalues on host (`f64`), sorted according to the requested [`EigenTarget`]
     /// (or ascending distance `|λ - σ|` from the shift `σ` for shift-and-invert).
     pub eigenvalues: Vec<f64>,
     /// Column-major GPU matrix (`n × k`) whose column `j` is the eigenvector corresponding to
     /// `eigenvalues[j]`: Euclidean-orthonormal (`Vᵀ V = I`) for standard problems `A x = λ x`, or
     /// `B`-orthonormal (`Vᵀ B V = I`) for generalized symmetric-definite problems `A x = λ B x`.
-    pub eigenvectors: DenseMatrix<R, F>,
+    pub eigenvectors: DenseMatrix<F>,
     /// Residual 2-norms `‖A xⱼ - λⱼ B xⱼ‖₂` (with `B = I` for standard problems) for each
     /// returned eigenpair.
     pub residual_norms: Vec<f64>,
@@ -131,7 +131,7 @@ pub struct SparseEigenResult<R: Runtime, F: Float> {
 ///
 /// Note that when the requested `k` cuts across a complex conjugate pair, the solver includes both
 /// members of the pair so the returned count (`eigenvalues_re.len()`) may be `k + 1`.
-pub struct NonSymEigenResult<R: Runtime, F: Float> {
+pub struct NonSymEigenResult<F: Float> {
     /// Real parts of the computed eigenvalues on host (`f64`), ordered by [`NonSymEigenTarget`]
     /// (or ascending `|λ - σ|` for shift-and-invert).
     pub eigenvalues_re: Vec<f64>,
@@ -140,7 +140,7 @@ pub struct NonSymEigenResult<R: Runtime, F: Float> {
     pub eigenvalues_im: Vec<f64>,
     /// Column-major GPU matrix (`n × ncols`) storing real and complex-conjugate eigenvectors in
     /// LAPACK `dgeev` real/imaginary column packing.
-    pub eigenvectors: DenseMatrix<R, F>,
+    pub eigenvectors: DenseMatrix<F>,
     /// Residual 2-norms `‖A vⱼ - λⱼ vⱼ‖₂` (evaluated over complex arithmetic for conjugate pairs)
     /// for each returned eigenpair.
     pub residual_norms: Vec<f64>,
@@ -176,7 +176,7 @@ fn hash_u32(x_in: u32) -> u32 {
 /// Transcendentals (`ln`, `cos`, `sqrt`) execute in `f32` before casting to `F` because Vulkan
 /// SPIR-V `GLSL.std.450` restricts `Log`/`Cos` to 16/32-bit floats (not `f64`).
 #[cube(launch_unchecked)]
-fn fill_gaussian_1d_kernel<F: Float>(out: &mut Array<F>, len_u32: u32, seed_lo: u32, seed_hi: u32) {
+fn fill_gaussian_1d_kernel<F: Float>(out: &mut [F], len_u32: u32, seed_lo: u32, seed_hi: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
@@ -202,7 +202,7 @@ fn fill_gaussian_1d_kernel<F: Float>(out: &mut Array<F>, len_u32: u32, seed_lo: 
 /// Deterministic GPU standard-normal `N(0, 1)` fill for a column-major matrix (`nrows x ncols`, `ld`).
 #[cube(launch_unchecked)]
 fn fill_gaussian_mat_kernel<F: Float>(
-    out: &mut Array<F>,
+    out: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
     ld_u32: u32,
@@ -236,16 +236,16 @@ fn fill_gaussian_mat_kernel<F: Float>(
 }
 
 /// Allocate and fill a GPU vector of length `n` with deterministic standard-normal `N(0, 1)` draws.
-pub(crate) fn random_gaussian_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub(crate) fn random_gaussian_vec<F: Float + CubeElement>(
+    client: &Client,
     n: usize,
     seed: u64,
-) -> DeviceVec<R, F> {
-    let out = DeviceVec::<R, F>::uninit(client, n);
+) -> DeviceVec<F> {
+    let out = DeviceVec::<F>::uninit(client, n);
     if n > 0 {
         let (cc, cd) = launch_config_1d(n);
         unsafe {
-            fill_gaussian_1d_kernel::launch_unchecked::<F, R>(
+            fill_gaussian_1d_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -260,18 +260,18 @@ pub(crate) fn random_gaussian_vec<R: Runtime, F: Float + CubeElement>(
 }
 
 /// Allocate and fill a tightly packed `nrows x ncols` GPU matrix with deterministic `N(0, 1)` draws.
-pub(crate) fn random_gaussian_matrix<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub(crate) fn random_gaussian_matrix<F: Float + CubeElement>(
+    client: &Client,
     nrows: usize,
     ncols: usize,
     seed: u64,
-) -> DenseMatrix<R, F> {
-    let out = DenseMatrix::<R, F>::uninit(client, nrows, ncols);
+) -> DenseMatrix<F> {
+    let out = DenseMatrix::<F>::uninit(client, nrows, ncols);
     let total = nrows * ncols;
     if total > 0 {
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            fill_gaussian_mat_kernel::launch_unchecked::<F, R>(
+            fill_gaussian_mat_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -290,8 +290,8 @@ pub(crate) fn random_gaussian_matrix<R: Runtime, F: Float + CubeElement>(
 /// Transpose column-major `src` (`m x n`, `ld_src`) into tightly packed `dst` (`n x m`, `ld = n`).
 #[cube(launch_unchecked)]
 fn spectral_transpose_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     m_u32: u32,
     n_u32: u32,
     ld_src_u32: u32,
@@ -311,18 +311,18 @@ fn spectral_transpose_kernel<F: Float>(
 }
 
 /// Transpose `src` (`m x n`) into a new tightly packed `n x m` [`DenseMatrix`] on GPU.
-pub(crate) fn dense_transpose_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
-) -> DenseMatrix<R, F> {
+pub(crate) fn dense_transpose_gpu<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
+) -> DenseMatrix<F> {
     let m = src.nrows();
     let n = src.ncols();
-    let dst = DenseMatrix::<R, F>::uninit(client, n, m);
+    let dst = DenseMatrix::<F>::uninit(client, n, m);
     let total = m * n;
     if total > 0 {
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            spectral_transpose_kernel::launch_unchecked::<F, R>(
+            spectral_transpose_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -339,7 +339,7 @@ pub(crate) fn dense_transpose_gpu<R: Runtime, F: Float + CubeElement>(
 
 /// Fill an `m x k` (`m >= k`) matrix with the first `k` columns of the `m x m` identity matrix.
 #[cube(launch_unchecked)]
-fn thin_identity_kernel<F: Float>(out: &mut Array<F>, m_u32: u32, k_u32: u32, ld_u32: u32) {
+fn thin_identity_kernel<F: Float>(out: &mut [F], m_u32: u32, k_u32: u32, ld_u32: u32) {
     let m = m_u32 as usize;
     let k = k_u32 as usize;
     let ld = ld_u32 as usize;
@@ -356,12 +356,7 @@ fn thin_identity_kernel<F: Float>(out: &mut Array<F>, m_u32: u32, k_u32: u32, ld
 
 /// Extract upper-triangular `R` (`k x k`, tightly packed) from a `geqrf` matrix (`m x k`, `ld_qr`).
 #[cube(launch_unchecked)]
-fn extract_upper_r_small_kernel<F: Float>(
-    qr: &Array<F>,
-    r_out: &mut Array<F>,
-    k_u32: u32,
-    ld_qr_u32: u32,
-) {
+fn extract_upper_r_small_kernel<F: Float>(qr: &[F], r_out: &mut [F], k_u32: u32, ld_qr_u32: u32) {
     let k = k_u32 as usize;
     let ld_qr = ld_qr_u32 as usize;
     let total = k * k;
@@ -469,15 +464,12 @@ fn cpu_upper_tri_mul(k: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
 /// pass is accepted if `cond(Y) < 20` (`f64`) / `< 4` (`f32`); otherwise Pass 2 always runs for
 /// full machine-precision orthogonality $\|Q^T Q - I\|_F = O(\epsilon)$.
 #[allow(clippy::type_complexity)]
-pub(crate) fn thin_qr_orthonormalize_host_r<
-    R: Runtime,
-    F: Float + CubeElement + num_traits::Float,
->(
-    client: &ComputeClient<R>,
-    y: &mut DenseMatrix<R, F>,
+pub(crate) fn thin_qr_orthonormalize_host_r<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    y: &mut DenseMatrix<F>,
     want_r: bool,
     strict_ortho: bool,
-) -> Result<(DenseMatrix<R, F>, Option<Vec<f64>>)> {
+) -> Result<(DenseMatrix<F>, Option<Vec<f64>>)> {
     let m = y.nrows();
     let k = y.ncols();
     if m < k {
@@ -486,7 +478,7 @@ pub(crate) fn thin_qr_orthonormalize_host_r<
         )));
     }
     if m == 0 || k == 0 {
-        let q = DenseMatrix::<R, F>::zeros(client, m, k);
+        let q = DenseMatrix::<F>::zeros(client, m, k);
         return Ok((q, if want_r { Some(Vec::new()) } else { None }));
     }
 
@@ -502,7 +494,7 @@ pub(crate) fn thin_qr_orthonormalize_host_r<
         // kappa(Q1) <= 500 in f32 (kappa(Q1)^2 * eps ~ 0.03) or <= 1e6 in f64.
         let shifted_p2_floor = if is_f32 { 2.0e-3 } else { 1.0e-6 };
 
-        let mut g_dev = DenseMatrix::<R, F>::uninit(client, k, k);
+        let mut g_dev = DenseMatrix::<F>::uninit(client, k, k);
         crate::blas3::gemm(
             client,
             Transpose::Trans,
@@ -562,8 +554,8 @@ pub(crate) fn thin_qr_orthonormalize_host_r<
         };
 
         if let Some((r1, r1_inv, d_min1, d_max1)) = pass1 {
-            let r1_inv_dev = f64_col_major_to_dense::<R, F>(client, k, k, &r1_inv)?;
-            let mut q1 = DenseMatrix::<R, F>::uninit(client, m, k);
+            let r1_inv_dev = f64_col_major_to_dense::<F>(client, k, k, &r1_inv)?;
+            let mut q1 = DenseMatrix::<F>::uninit(client, m, k);
             crate::blas3::gemm(
                 client,
                 Transpose::NoTrans,
@@ -596,8 +588,8 @@ pub(crate) fn thin_qr_orthonormalize_host_r<
                 && d_min2 > p2_floor * d_max2
                 && let Some(r2_inv) = cpu_invert_upper_tri(k, &r2)
             {
-                let r2_inv_dev = f64_col_major_to_dense::<R, F>(client, k, k, &r2_inv)?;
-                let mut q2 = DenseMatrix::<R, F>::uninit(client, m, k);
+                let r2_inv_dev = f64_col_major_to_dense::<F>(client, k, k, &r2_inv)?;
+                let mut q2 = DenseMatrix::<F>::uninit(client, m, k);
                 crate::blas3::gemm(
                     client,
                     Transpose::NoTrans,
@@ -626,8 +618,8 @@ pub(crate) fn thin_qr_orthonormalize_host_r<
                         && d_min3 > 1.0e-2 * d_max3
                         && let Some(r3_inv) = cpu_invert_upper_tri(k, &r3)
                     {
-                        let r3_inv_dev = f64_col_major_to_dense::<R, F>(client, k, k, &r3_inv)?;
-                        let mut q3 = DenseMatrix::<R, F>::uninit(client, m, k);
+                        let r3_inv_dev = f64_col_major_to_dense::<F>(client, k, k, &r3_inv)?;
+                        let mut q3 = DenseMatrix::<F>::uninit(client, m, k);
                         crate::blas3::gemm(
                             client,
                             Transpose::NoTrans,
@@ -683,10 +675,10 @@ pub(crate) fn thin_qr_orthonormalize_host_r<
     // Unconditionally stable Householder QR fallback.
     let tau = geqrf(client, y)?;
     let r_host = if want_r {
-        let r_out = DenseMatrix::<R, F>::uninit(client, k, k);
+        let r_out = DenseMatrix::<F>::uninit(client, k, k);
         let (cc, cd) = launch_config_1d(k * k);
         unsafe {
-            extract_upper_r_small_kernel::launch_unchecked::<F, R>(
+            extract_upper_r_small_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -701,10 +693,10 @@ pub(crate) fn thin_qr_orthonormalize_host_r<
         None
     };
 
-    let mut q = DenseMatrix::<R, F>::uninit(client, m, k);
+    let mut q = DenseMatrix::<F>::uninit(client, m, k);
     let (cc, cd) = launch_config_1d(m * k);
     unsafe {
-        thin_identity_kernel::launch_unchecked::<F, R>(
+        thin_identity_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -721,15 +713,15 @@ pub(crate) fn thin_qr_orthonormalize_host_r<
 /// Compute thin QR orthonormalization of tall-skinny `y` (`m x k`, `m >= k`) on GPU, returning
 /// GPU `(Q, Option<R>)`.
 #[allow(dead_code, clippy::type_complexity)]
-pub(crate) fn thin_qr_orthonormalize<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    y: &mut DenseMatrix<R, F>,
+pub(crate) fn thin_qr_orthonormalize<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    y: &mut DenseMatrix<F>,
     want_r: bool,
-) -> Result<(DenseMatrix<R, F>, Option<DenseMatrix<R, F>>)> {
+) -> Result<(DenseMatrix<F>, Option<DenseMatrix<F>>)> {
     let k = y.ncols();
     let (q, r_host) = thin_qr_orthonormalize_host_r(client, y, want_r, true)?;
     let r_mat = match r_host {
-        Some(r_f64) => Some(f64_col_major_to_dense::<R, F>(client, k, k, &r_f64)?),
+        Some(r_f64) => Some(f64_col_major_to_dense::<F>(client, k, k, &r_f64)?),
         None => None,
     };
     Ok((q, r_mat))
@@ -747,9 +739,9 @@ pub(crate) const ASYNC_CHOL_MAX_K: usize = 56;
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn tall_skinny_gram_splitk_kernel<F: Float>(
-    a: &Array<F>,
-    b: &Array<F>,
-    partials: &mut Array<F>,
+    a: &[F],
+    b: &[F],
+    partials: &mut [F],
     m_u32: u32,
     k_u32: u32,
     lda_u32: u32,
@@ -795,8 +787,8 @@ fn tall_skinny_gram_splitk_kernel<F: Float>(
     let col_b_base = by * 16;
 
     // 32 rows × 16 cols with padded stride 33 (zero bank conflicts, 4.2 KB total smem in f32).
-    let mut sa = SharedMemory::<F>::new(528usize);
-    let mut sb = SharedMemory::<F>::new(528usize);
+    let mut sa = Shared::<[F]>::new_slice(528usize);
+    let mut sb = Shared::<[F]>::new_slice(528usize);
 
     let r_off = tid & 31;
     let c_off0 = tid >> 5usize;
@@ -872,9 +864,9 @@ fn tall_skinny_gram_splitk_kernel<F: Float>(
 /// `status[0]` failure flag into `out[k*k]` so the host performs a SINGLE readback synchronization.
 #[cube(launch_unchecked)]
 fn tall_skinny_gram_reduce_final_r_kernel<F: Float>(
-    partials: &Array<F>,
-    status: &Array<u32>,
-    out: &mut Array<F>,
+    partials: &[F],
+    status: &[u32],
+    out: &mut [F],
     k_u32: u32,
     slices_u32: u32,
 ) {
@@ -911,9 +903,9 @@ fn tall_skinny_gram_reduce_final_r_kernel<F: Float>(
 /// 4 KB shared memory (`f32`), and processes `128 rows × 16 cols` per CTA (halving `Y` reads).
 #[cube(launch_unchecked)]
 fn tall_skinny_trmm_upper_kernel<F: Float>(
-    y: &Array<F>,
-    r_inv: &Array<F>,
-    q: &mut Array<F>,
+    y: &[F],
+    r_inv: &[F],
+    q: &mut [F],
     m_u32: u32,
     k_u32: u32,
     ldy_u32: u32,
@@ -933,7 +925,7 @@ fn tall_skinny_trmm_upper_kernel<F: Float>(
     }
 
     // 16 cols × 64 rows = 1024 elements (4 KB in f32, 8 KB in f64 — strictly < 16 KB WebGPU limit).
-    let mut s_rinv = SharedMemory::<F>::new(1024usize);
+    let mut s_rinv = Shared::<[F]>::new_slice(1024usize);
     let mut l_idx = tid;
     while l_idx < 1024 {
         let j = l_idx >> 6usize;
@@ -1051,16 +1043,18 @@ fn tall_skinny_trmm_upper_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
-    partials: &Array<F>,
-    r_inv_out: &mut Array<F>,
-    status: &mut Array<u32>,
+    partials: &[F],
+    r_inv_out: &mut [F],
+    status: &mut [u32],
     k_u32: u32,
     slices_u32: u32,
-    shift_scale: F,
-    cond_floor: F,
+    shift_scale: InputScalar,
+    cond_floor: InputScalar,
     #[comptime] allow_shift: bool,
     #[comptime] reset_status: bool,
 ) {
+    let shift_scale = shift_scale.get::<F>();
+    let cond_floor = cond_floor.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
@@ -1070,10 +1064,10 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
 
     // 56 × 56 = 3136 elements (12.5 KB in f32, strictly < 16 KB WebGPU limit).
     // Upper triangle (row <= col) stores G -> R; strict lower triangle caches columns of R^{-1}.
-    let mut s_r = SharedMemory::<F>::new(3136usize);
-    let mut s_diag = SharedMemory::<F>::new(64usize);
+    let mut s_r = Shared::<[F]>::new_slice(3136usize);
+    let mut s_diag = Shared::<[F]>::new_slice(64usize);
     // s_meta[0] = ok (1.0 or 0.0)
-    let mut s_meta = SharedMemory::<F>::new(4usize);
+    let mut s_meta = Shared::<[F]>::new_slice(4usize);
 
     if comptime!(reset_status) && tid == 0 {
         status[0] = 0u32;
@@ -1232,9 +1226,9 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
 
 /// Reusable GPU workspace for zero-host-sync Shifted Cholesky-QR3 orthonormalization
 /// (`k <= ASYNC_CHOL_MAX_K`).
-pub(crate) struct AsyncCholQrWorkspace<R: Runtime, F: Float> {
+pub(crate) struct AsyncCholQrWorkspace<F: Float> {
     k: usize,
-    r_inv_dev: DenseMatrix<R, F>,
+    r_inv_dev: DenseMatrix<F>,
     r_and_status: cubecl::server::Handle,
     partials: cubecl::server::Handle,
     max_slices: usize,
@@ -1242,8 +1236,8 @@ pub(crate) struct AsyncCholQrWorkspace<R: Runtime, F: Float> {
     _marker: core::marker::PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspace<R, F> {
-    pub(crate) fn new(client: &ComputeClient<R>, max_rows: usize, k: usize) -> Self {
+impl<F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspace<F> {
+    pub(crate) fn new(client: &Client, max_rows: usize, k: usize) -> Self {
         let nb = k.div_ceil(16);
         let blocks_2d = nb * (nb + 1) / 2;
         // Keep partials small (~16-32 slices) so single-CTA reduction stays under ~5 us while
@@ -1268,9 +1262,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
 
     fn launch_gram_splitk(
         &self,
-        client: &ComputeClient<R>,
-        a: &DenseMatrix<R, F>,
-        b: &DenseMatrix<R, F>,
+        client: &Client,
+        a: &DenseMatrix<F>,
+        b: &DenseMatrix<F>,
         same_ab: bool,
     ) -> usize {
         let m = a.nrows();
@@ -1282,14 +1276,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
             .clamp(1, (m / 128).clamp(1, self.max_slices));
         let m_chunk = m.div_ceil(slices).div_ceil(32) * 32;
         let p_len = slices * k * k;
-        let p_arg = unsafe { ArrayArg::from_raw_parts(self.partials.clone(), p_len.max(1)) };
+        let p_arg = unsafe { BufferArg::from_raw_parts(self.partials.clone(), p_len.max(1)) };
         let grid = if same_ab {
             CubeCount::Static(blocks_2d as u32, slices as u32, 1)
         } else {
             CubeCount::Static(nb as u32, nb as u32, slices as u32)
         };
         unsafe {
-            tall_skinny_gram_splitk_kernel::launch_unchecked::<F, R>(
+            tall_skinny_gram_splitk_kernel::launch_unchecked::<F>(
                 client,
                 grid,
                 CubeDim::new_2d(16, 16),
@@ -1310,8 +1304,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
 
     fn gram_chol_inv(
         &self,
-        client: &ComputeClient<R>,
-        a: &DenseMatrix<R, F>,
+        client: &Client,
+        a: &DenseMatrix<F>,
         shift_scale: f64,
         cond_floor: f64,
         allow_shift: bool,
@@ -1319,10 +1313,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
     ) {
         let slices = self.launch_gram_splitk(client, a, a, true);
         let p_len = slices * self.k * self.k;
-        let p_arg = unsafe { ArrayArg::from_raw_parts(self.partials.clone(), p_len.max(1)) };
-        let status_arg = unsafe { ArrayArg::from_raw_parts(self.status.clone(), 1) };
+        let p_arg = unsafe { BufferArg::from_raw_parts(self.partials.clone(), p_len.max(1)) };
+        let status_arg = unsafe { BufferArg::from_raw_parts(self.status.clone(), 1) };
         unsafe {
-            gram_reduce_and_chol_inv_kernel::launch_unchecked::<F, R>(
+            gram_reduce_and_chol_inv_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_2d(16, 16),
@@ -1331,19 +1325,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
                 status_arg,
                 self.k as u32,
                 slices as u32,
-                f64_to_scalar::<F>(shift_scale),
-                f64_to_scalar::<F>(cond_floor),
+                InputScalar::new(f64_to_scalar::<F>(shift_scale), F::elem_type_native()),
+                InputScalar::new(f64_to_scalar::<F>(cond_floor), F::elem_type_native()),
                 allow_shift,
                 reset_status,
             );
         }
     }
 
-    fn trmm_upper(&self, client: &ComputeClient<R>, y: &DenseMatrix<R, F>, q: &DenseMatrix<R, F>) {
+    fn trmm_upper(&self, client: &Client, y: &DenseMatrix<F>, q: &DenseMatrix<F>) {
         let m = y.nrows();
         let k = self.k;
         unsafe {
-            tall_skinny_trmm_upper_kernel::launch_unchecked::<F, R>(
+            tall_skinny_trmm_upper_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(m.div_ceil(128) as u32, k.div_ceil(16) as u32, 1),
                 CubeDim::new_1d(128),
@@ -1373,10 +1367,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn orthonormalize_async(
         &self,
-        client: &ComputeClient<R>,
-        src: &DenseMatrix<R, F>,
-        tmp: &DenseMatrix<R, F>,
-        dst: &DenseMatrix<R, F>,
+        client: &Client,
+        src: &DenseMatrix<F>,
+        tmp: &DenseMatrix<F>,
+        dst: &DenseMatrix<F>,
         strict: bool,
         preserve_src: bool,
         reset_status: bool,
@@ -1427,19 +1421,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
     /// both back in a SINGLE host synchronization (`client.read_one`).
     pub(crate) fn finalize_r_and_check(
         &self,
-        client: &ComputeClient<R>,
-        q: &DenseMatrix<R, F>,
-        src: &DenseMatrix<R, F>,
+        client: &Client,
+        q: &DenseMatrix<F>,
+        src: &DenseMatrix<F>,
     ) -> Result<(bool, Vec<f64>)> {
         let k = self.k;
         let kk = k * k;
         let slices = self.launch_gram_splitk(client, q, src, false);
         let p_len = slices * kk;
-        let p_arg = unsafe { ArrayArg::from_raw_parts(self.partials.clone(), p_len.max(1)) };
-        let status_arg = unsafe { ArrayArg::from_raw_parts(self.status.clone(), 1) };
-        let out_arg = unsafe { ArrayArg::from_raw_parts(self.r_and_status.clone(), kk + 1) };
+        let p_arg = unsafe { BufferArg::from_raw_parts(self.partials.clone(), p_len.max(1)) };
+        let status_arg = unsafe { BufferArg::from_raw_parts(self.status.clone(), 1) };
+        let out_arg = unsafe { BufferArg::from_raw_parts(self.r_and_status.clone(), kk + 1) };
         unsafe {
-            tall_skinny_gram_reduce_final_r_kernel::launch_unchecked::<F, R>(
+            tall_skinny_gram_reduce_final_r_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static((kk + 1).div_ceil(256) as u32, 1, 1),
                 CubeDim::new_1d(256),
@@ -1476,10 +1470,10 @@ pub(crate) fn f64_to_scalar<F: Float + num_traits::Float>(v: f64) -> F {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn block_residual_kernel<F: Float>(
-    ax: &Array<F>,
-    bx: &Array<F>,
-    lambdas: &Array<F>,
-    r_out: &mut Array<F>,
+    ax: &[F],
+    bx: &[F],
+    lambdas: &[F],
+    r_out: &mut [F],
     n_u32: u32,
     k_u32: u32,
     ld_ax_u32: u32,
@@ -1504,12 +1498,12 @@ fn block_residual_kernel<F: Float>(
 }
 
 /// Compute `R[:, j] = AX[:, j] - lambdas[j] * BX[:, j]` on GPU in a single launch.
-pub(crate) fn compute_block_residual<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    ax: &DenseMatrix<R, F>,
-    bx: &DenseMatrix<R, F>,
+pub(crate) fn compute_block_residual<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    ax: &DenseMatrix<F>,
+    bx: &DenseMatrix<F>,
     lambdas: &[f64],
-    r_out: &mut DenseMatrix<R, F>,
+    r_out: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let n = ax.nrows();
     let k = ax.ncols();
@@ -1529,10 +1523,10 @@ pub(crate) fn compute_block_residual<R: Runtime, F: Float + CubeElement + num_tr
         return Ok(());
     }
     let lam_f: Vec<F> = lambdas.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
-    let lam_dev = DeviceVec::<R, F>::from_slice(client, &lam_f);
+    let lam_dev = DeviceVec::<F>::from_slice(client, &lam_f);
     let (cc, cd) = launch_config_1d(n * k);
     unsafe {
-        block_residual_kernel::launch_unchecked::<F, R>(
+        block_residual_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1553,9 +1547,9 @@ pub(crate) fn compute_block_residual<R: Runtime, F: Float + CubeElement + num_tr
 /// Gather selected columns `cols[0..k_out]` of `src` into tightly packed `dst` (`n x k_out`).
 #[cube(launch_unchecked)]
 fn gather_cols_kernel<F: Float>(
-    src: &Array<F>,
-    cols: &Array<u32>,
-    dst: &mut Array<F>,
+    src: &[F],
+    cols: &[u32],
+    dst: &mut [F],
     n_u32: u32,
     k_out_u32: u32,
     ld_src_u32: u32,
@@ -1578,11 +1572,11 @@ fn gather_cols_kernel<F: Float>(
 }
 
 /// Gather selected column indices from `src` into a new tightly packed [`DenseMatrix`] on GPU.
-pub(crate) fn gather_dense_cols<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
+pub(crate) fn gather_dense_cols<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
     cols: &[usize],
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let n = src.nrows();
     let k_out = cols.len();
     for &c in cols {
@@ -1594,7 +1588,7 @@ pub(crate) fn gather_dense_cols<R: Runtime, F: Float + CubeElement>(
             });
         }
     }
-    let dst = DenseMatrix::<R, F>::uninit(client, n, k_out);
+    let dst = DenseMatrix::<F>::uninit(client, n, k_out);
     if n == 0 || k_out == 0 {
         return Ok(dst);
     }
@@ -1602,12 +1596,12 @@ pub(crate) fn gather_dense_cols<R: Runtime, F: Float + CubeElement>(
     let cols_handle = client.create_from_slice(u32::as_bytes(&cols_u32));
     let (cc, cd) = launch_config_1d(n * k_out);
     unsafe {
-        gather_cols_kernel::launch_unchecked::<F, R>(
+        gather_cols_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             src.as_array_arg(),
-            ArrayArg::from_raw_parts(cols_handle, k_out),
+            BufferArg::from_raw_parts(cols_handle, k_out),
             dst.as_array_arg(),
             n as u32,
             k_out as u32,
@@ -1621,8 +1615,8 @@ pub(crate) fn gather_dense_cols<R: Runtime, F: Float + CubeElement>(
 /// One-CTA-per-column squared Euclidean norm reduction for `k` columns of `mat` (`n x k`).
 #[cube(launch_unchecked)]
 fn dense_col_norms_sq_kernel<F: Float>(
-    mat: &Array<F>,
-    out_sq: &mut Array<F>,
+    mat: &[F],
+    out_sq: &mut [F],
     n_u32: u32,
     ld_u32: u32,
     #[comptime] block_size: usize,
@@ -1650,9 +1644,9 @@ fn dense_col_norms_sq_kernel<F: Float>(
 }
 
 /// Compute Euclidean 2-norms of all `k` columns of `mat` in one GPU launch + single `k`-float read.
-pub(crate) fn dense_col_norms<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    mat: &DenseMatrix<R, F>,
+pub(crate) fn dense_col_norms<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    mat: &DenseMatrix<F>,
 ) -> Result<Vec<f64>> {
     let n = mat.nrows();
     let k = mat.ncols();
@@ -1663,10 +1657,10 @@ pub(crate) fn dense_col_norms<R: Runtime, F: Float + CubeElement + num_traits::F
         return Ok(vec![0.0; k]);
     }
     if k <= MAX_GRID_BLOCKS as usize {
-        let out_sq = DeviceVec::<R, F>::uninit(client, k);
+        let out_sq = DeviceVec::<F>::uninit(client, k);
         let (use_plane, num_warps) = plane_reduce_params(client);
         unsafe {
-            dense_col_norms_sq_kernel::launch_unchecked::<F, R>(
+            dense_col_norms_sq_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(k as u32, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1690,7 +1684,7 @@ pub(crate) fn dense_col_norms<R: Runtime, F: Float + CubeElement + num_traits::F
     } else {
         // Fallback for > 65535 columns (not expected for spectral blocks).
         let mut norms = Vec::with_capacity(k);
-        let mut col_vec = DeviceVec::<R, F>::uninit(client, n);
+        let mut col_vec = DeviceVec::<F>::uninit(client, n);
         for j in 0..k {
             mat.copy_col_to_vec(client, j, &mut col_vec)?;
             let nrm = crate::blas1::nrm2(client, &col_vec)?;
@@ -1701,9 +1695,9 @@ pub(crate) fn dense_col_norms<R: Runtime, F: Float + CubeElement + num_traits::F
 }
 
 /// Helper to convert a `DenseMatrix<R, F>` to a host `Vec<f64>` in column-major order.
-pub(crate) fn dense_to_f64_col_major<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    mat: &DenseMatrix<R, F>,
+pub(crate) fn dense_to_f64_col_major<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    mat: &DenseMatrix<F>,
 ) -> Result<Vec<f64>> {
     let raw = mat.to_col_major_vec(client)?;
     Ok(raw
@@ -1713,12 +1707,12 @@ pub(crate) fn dense_to_f64_col_major<R: Runtime, F: Float + CubeElement + num_tr
 }
 
 /// Helper to upload a host `f64` column-major slice into a GPU `DenseMatrix<R, F>`.
-pub(crate) fn f64_col_major_to_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn f64_col_major_to_dense<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     nrows: usize,
     ncols: usize,
     data: &[f64],
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let converted: Vec<F> = data.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
     DenseMatrix::from_col_major(client, nrows, ncols, &converted)
 }

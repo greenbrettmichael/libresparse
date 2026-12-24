@@ -94,9 +94,9 @@ fn csr64_dtype(csr: &LsCsr64) -> LsDtype {
 // Pillar 1: Matrix Functions & Sparse Krylov Exponential Actions
 // ============================================================================
 
-fn expm_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, a: &LsDense) -> FfiResult<LsDense>
+fn expm_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, a: &LsDense) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_expm(a)")?;
     Ok(LsDense::from_typed(expm(ctx.client(), a)?))
@@ -117,11 +117,11 @@ pub unsafe extern "C" fn ls_expm(
 }
 
 fn zexpm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsComplexDense,
 ) -> FfiResult<LsComplexDense>
 where
-    LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<R, F>>,
+    LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_zexpm(a)")?;
     Ok(LsComplexDense::from_typed(zexpm(ctx.client(), a)?))
@@ -142,12 +142,12 @@ pub unsafe extern "C" fn ls_zexpm(
 }
 
 fn sqrtm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &SqrtmConfig,
 ) -> FfiResult<(LsDense, LsDense, usize, f64, c_int)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_sqrtm(a)")?;
     let res = sqrtm(ctx.client(), a, cfg)?;
@@ -200,12 +200,12 @@ pub unsafe extern "C" fn ls_sqrtm(
 }
 
 fn zsqrtm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsComplexDense,
     cfg: &SqrtmConfig,
 ) -> FfiResult<(LsComplexDense, LsComplexDense, usize, f64, c_int)>
 where
-    LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<R, F>>,
+    LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_zsqrtm(a)")?;
     let res = zsqrtm(ctx.client(), a, cfg)?;
@@ -259,12 +259,12 @@ pub unsafe extern "C" fn ls_zsqrtm(
 }
 
 fn polar_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &PolarConfig,
 ) -> FfiResult<(LsDense, LsDense, usize, f64, f64, c_int)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_polar(a)")?;
     let res = polar(ctx.client(), a, cfg)?;
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn ls_polar(
 }
 
 fn expmv_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     t: f64,
     v: &LsVec,
@@ -329,8 +329,8 @@ fn expmv_csr_impl<R: Backend, F: FfiScalar>(
     symmetric: bool,
 ) -> FfiResult<(LsVec, LsExpmvReport)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let a = a.borrow_typed("ls_expmv_csr(a)")?;
     let v = v.borrow_typed("ls_expmv_csr(v)")?;
@@ -410,15 +410,15 @@ pub unsafe extern "C" fn ls_expmv_symmetric_csr(
 }
 
 fn zexpmv_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsComplexCsr,
     t: Complex<f64>,
     v: &LsComplexVec,
     cfg: &ExpmvConfig,
 ) -> FfiResult<(LsComplexVec, LsExpmvReport)>
 where
-    LsComplexCsr: TypedRef<R, F, Target = ComplexCsrMatrix<R, F>>,
-    LsComplexVec: TypedRef<R, F, Target = ComplexDeviceVec<R, F>>,
+    LsComplexCsr: TypedRef<R, F, Target = ComplexCsrMatrix<F>>,
+    LsComplexVec: TypedRef<R, F, Target = ComplexDeviceVec<F>>,
 {
     let a = a.borrow_typed("ls_zexpmv_csr(a)")?;
     let v = v.borrow_typed("ls_zexpmv_csr(v)")?;
@@ -475,7 +475,7 @@ pub unsafe extern "C" fn ls_zexpmv_csr(
 // ============================================================================
 
 fn csr64_create_f32_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
     row_ptr: &[i64],
@@ -483,7 +483,7 @@ fn csr64_create_f32_impl<R: Backend>(
     values: &[f32],
 ) -> FfiResult<LsCsr64>
 where
-    LsCsr64: TypedRef<R, f32, Target = CsrMatrix64<R, f32>>,
+    LsCsr64: TypedRef<R, f32, Target = CsrMatrix64<f32>>,
 {
     Ok(LsCsr64::from_typed(
         ctx.csr64_from_host(nrows, ncols, row_ptr, col_idx, values)?,
@@ -512,7 +512,7 @@ pub unsafe extern "C" fn ls_csr64_create_f32(
 }
 
 fn csr64_create_f64_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
     row_ptr: &[i64],
@@ -520,7 +520,7 @@ fn csr64_create_f64_impl<R: Backend>(
     values: &[f64],
 ) -> FfiResult<LsCsr64>
 where
-    LsCsr64: TypedRef<R, f64, Target = CsrMatrix64<R, f64>>,
+    LsCsr64: TypedRef<R, f64, Target = CsrMatrix64<f64>>,
 {
     Ok(LsCsr64::from_typed(
         ctx.csr64_from_host(nrows, ncols, row_ptr, col_idx, values)?,
@@ -550,12 +550,12 @@ pub unsafe extern "C" fn ls_csr64_create_f64(
 }
 
 fn csr64_update_f32_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &mut LsCsr64,
     values: &[f32],
 ) -> FfiResult<()>
 where
-    LsCsr64: TypedRef<R, f32, Target = CsrMatrix64<R, f32>>,
+    LsCsr64: TypedRef<R, f32, Target = CsrMatrix64<f32>>,
 {
     let m = csr.borrow_typed_mut("ls_csr64_update_values_f32")?;
     m.update_values(ctx.client(), values)?;
@@ -578,12 +578,12 @@ pub unsafe extern "C" fn ls_csr64_update_values_f32(
 }
 
 fn csr64_update_f64_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &mut LsCsr64,
     values: &[f64],
 ) -> FfiResult<()>
 where
-    LsCsr64: TypedRef<R, f64, Target = CsrMatrix64<R, f64>>,
+    LsCsr64: TypedRef<R, f64, Target = CsrMatrix64<f64>>,
 {
     let m = csr.borrow_typed_mut("ls_csr64_update_values_f64")?;
     m.update_values(ctx.client(), values)?;
@@ -669,7 +669,7 @@ pub unsafe extern "C" fn ls_csr64_destroy(csr: *mut LsCsr64) {
 }
 
 fn csr64_spmv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     op: Transpose,
     alpha: f64,
     a: &LsCsr64,
@@ -678,8 +678,8 @@ fn csr64_spmv_impl<R: Backend, F: FfiScalar>(
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let a = a.borrow_typed("ls_csr64_spmv(a)")?;
     let x = x.borrow_typed("ls_csr64_spmv(x)")?;
@@ -717,7 +717,7 @@ pub unsafe extern "C" fn ls_csr64_spmv(
 }
 
 fn csr64_spmm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     op: Transpose,
     alpha: f64,
     a: &LsCsr64,
@@ -726,8 +726,8 @@ fn csr64_spmm_impl<R: Backend, F: FfiScalar>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let a = a.borrow_typed("ls_csr64_spmm(a)")?;
     let b = b.borrow_typed("ls_csr64_spmm(b)")?;
@@ -765,11 +765,11 @@ pub unsafe extern "C" fn ls_csr64_spmm(
 }
 
 fn csr64_transpose_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr64,
 ) -> FfiResult<LsCsr64>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
 {
     let a = a.borrow_typed("ls_csr64_transpose(a)")?;
     Ok(LsCsr64::from_typed(csr_transpose_i64(ctx.client(), a)?))
@@ -790,14 +790,14 @@ pub unsafe extern "C" fn ls_csr64_transpose(
 }
 
 fn csr64_geam_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     alpha: f64,
     a: &LsCsr64,
     beta: f64,
     b: &LsCsr64,
 ) -> FfiResult<LsCsr64>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
 {
     let a = a.borrow_typed("ls_csr64_geam(a)")?;
     let b = b.borrow_typed("ls_csr64_geam(b)")?;
@@ -829,12 +829,12 @@ pub unsafe extern "C" fn ls_csr64_geam(
 }
 
 fn csr64_spgemm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr64,
     b: &LsCsr64,
 ) -> FfiResult<LsCsr64>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
 {
     let a = a.borrow_typed("ls_csr64_spgemm(a)")?;
     let b = b.borrow_typed("ls_csr64_spgemm(b)")?;
@@ -858,13 +858,13 @@ pub unsafe extern "C" fn ls_csr64_spgemm(
 }
 
 fn tri_analysis64_create_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr64,
     uplo: Uplo,
 ) -> FfiResult<LsTriAnalysis64>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
-    LsTriAnalysis64: BackendRef<R, Target = CsrTriangularAnalysis64<R>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
+    LsTriAnalysis64: BackendRef<R, Target = CsrTriangularAnalysis64>,
 {
     let a = a.borrow_typed("ls_tri_analysis64_create(a)")?;
     Ok(LsTriAnalysis64::from_backend(
@@ -894,7 +894,7 @@ pub unsafe extern "C" fn ls_tri_analysis64_destroy(analysis: *mut LsTriAnalysis6
 }
 
 fn csr64_sptrsv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr64,
     analysis: &LsTriAnalysis64,
     diag: Diag,
@@ -902,9 +902,9 @@ fn csr64_sptrsv_impl<R: Backend, F: FfiScalar>(
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
-    LsTriAnalysis64: BackendRef<R, Target = CsrTriangularAnalysis64<R>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
+    LsTriAnalysis64: BackendRef<R, Target = CsrTriangularAnalysis64>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let a = a.borrow_typed("ls_csr64_sptrsv(a)")?;
     let an = analysis.borrow_backend("ls_csr64_sptrsv(analysis)")?;
@@ -937,13 +937,13 @@ pub unsafe extern "C" fn ls_csr64_sptrsv(
 // ---- SparseCholesky64 ----
 
 fn chol64_analyze_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr64,
     ordering: Ordering,
 ) -> FfiResult<LsSparseCholesky64>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
-    LsSparseCholesky64: TypedRef<R, F, Target = SparseCholesky64<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
+    LsSparseCholesky64: TypedRef<R, F, Target = SparseCholesky64<F>>,
 {
     let a = a.borrow_typed("ls_sparse_cholesky64_analyze(a)")?;
     Ok(LsSparseCholesky64::from_typed(
@@ -968,13 +968,13 @@ pub unsafe extern "C" fn ls_sparse_cholesky64_analyze(
 }
 
 fn chol64_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseCholesky64,
     a: &LsCsr64,
 ) -> FfiResult<()>
 where
-    LsSparseCholesky64: TypedRef<R, F, Target = SparseCholesky64<R, F>>,
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
+    LsSparseCholesky64: TypedRef<R, F, Target = SparseCholesky64<F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_cholesky64_factorize(solver)")?;
     let a = a.borrow_typed("ls_sparse_cholesky64_factorize(a)")?;
@@ -997,14 +997,14 @@ pub unsafe extern "C" fn ls_sparse_cholesky64_factorize(
 }
 
 fn chol64_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseCholesky64,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSparseCholesky64: TypedRef<R, F, Target = SparseCholesky64<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSparseCholesky64: TypedRef<R, F, Target = SparseCholesky64<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_cholesky64_solve(solver)")?;
     let b = b.borrow_typed("ls_sparse_cholesky64_solve(b)")?;
@@ -1037,14 +1037,14 @@ pub unsafe extern "C" fn ls_sparse_cholesky64_destroy(solver: *mut LsSparseChole
 // ---- SparseLdlt64 ----
 
 fn ldlt64_analyze_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr64,
     ordering: Ordering,
     cfg: LdltConfig,
 ) -> FfiResult<LsSparseLdlt64>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
-    LsSparseLdlt64: TypedRef<R, F, Target = SparseLdlt64<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
+    LsSparseLdlt64: TypedRef<R, F, Target = SparseLdlt64<F>>,
 {
     let a = a.borrow_typed("ls_sparse_ldlt64_analyze(a)")?;
     Ok(LsSparseLdlt64::from_typed(
@@ -1075,13 +1075,13 @@ pub unsafe extern "C" fn ls_sparse_ldlt64_analyze(
 }
 
 fn ldlt64_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLdlt64,
     a: &LsCsr64,
 ) -> FfiResult<LsInertia>
 where
-    LsSparseLdlt64: TypedRef<R, F, Target = SparseLdlt64<R, F>>,
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
+    LsSparseLdlt64: TypedRef<R, F, Target = SparseLdlt64<F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_ldlt64_factorize(solver)")?;
     let a = a.borrow_typed("ls_sparse_ldlt64_factorize(a)")?;
@@ -1109,14 +1109,14 @@ pub unsafe extern "C" fn ls_sparse_ldlt64_factorize(
 }
 
 fn ldlt64_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLdlt64,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSparseLdlt64: TypedRef<R, F, Target = SparseLdlt64<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSparseLdlt64: TypedRef<R, F, Target = SparseLdlt64<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_ldlt64_solve(solver)")?;
     let b = b.borrow_typed("ls_sparse_ldlt64_solve(b)")?;
@@ -1149,13 +1149,13 @@ pub unsafe extern "C" fn ls_sparse_ldlt64_destroy(solver: *mut LsSparseLdlt64) {
 // ---- SparseLu64 ----
 
 fn lu64_analyze_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr64,
     cfg: SparseLuConfig,
 ) -> FfiResult<LsSparseLu64>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
-    LsSparseLu64: TypedRef<R, F, Target = SparseLu64<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
+    LsSparseLu64: TypedRef<R, F, Target = SparseLu64<F>>,
 {
     let a = a.borrow_typed("ls_sparse_lu64_analyze(a)")?;
     Ok(LsSparseLu64::from_typed(SparseLu64::analyze_csr64(
@@ -1186,13 +1186,13 @@ pub unsafe extern "C" fn ls_sparse_lu64_analyze(
 }
 
 fn lu64_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLu64,
     a: &LsCsr64,
 ) -> FfiResult<()>
 where
-    LsSparseLu64: TypedRef<R, F, Target = SparseLu64<R, F>>,
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
+    LsSparseLu64: TypedRef<R, F, Target = SparseLu64<F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_lu64_factorize(solver)")?;
     let a = a.borrow_typed("ls_sparse_lu64_factorize(a)")?;
@@ -1215,15 +1215,15 @@ pub unsafe extern "C" fn ls_sparse_lu64_factorize(
 }
 
 fn lu64_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLu64,
     op: Transpose,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSparseLu64: TypedRef<R, F, Target = SparseLu64<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSparseLu64: TypedRef<R, F, Target = SparseLu64<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_lu64_solve(solver)")?;
     let b = b.borrow_typed("ls_sparse_lu64_solve(b)")?;
@@ -1258,13 +1258,13 @@ pub unsafe extern "C" fn ls_sparse_lu64_destroy(solver: *mut LsSparseLu64) {
 // ---- SparseQr64 ----
 
 fn qr64_analyze_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr64,
     ordering: Ordering,
 ) -> FfiResult<LsSparseQr64>
 where
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
-    LsSparseQr64: TypedRef<R, F, Target = SparseQr64<R, F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
+    LsSparseQr64: TypedRef<R, F, Target = SparseQr64<F>>,
 {
     let a = a.borrow_typed("ls_sparse_qr64_analyze(a)")?;
     Ok(LsSparseQr64::from_typed(SparseQr64::analyze_csr64(
@@ -1291,13 +1291,13 @@ pub unsafe extern "C" fn ls_sparse_qr64_analyze(
 }
 
 fn qr64_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseQr64,
     a: &LsCsr64,
 ) -> FfiResult<()>
 where
-    LsSparseQr64: TypedRef<R, F, Target = SparseQr64<R, F>>,
-    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<R, F>>,
+    LsSparseQr64: TypedRef<R, F, Target = SparseQr64<F>>,
+    LsCsr64: TypedRef<R, F, Target = CsrMatrix64<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_qr64_factorize(solver)")?;
     let a = a.borrow_typed("ls_sparse_qr64_factorize(a)")?;
@@ -1320,14 +1320,14 @@ pub unsafe extern "C" fn ls_sparse_qr64_factorize(
 }
 
 fn qr64_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseQr64,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSparseQr64: TypedRef<R, F, Target = SparseQr64<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSparseQr64: TypedRef<R, F, Target = SparseQr64<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_qr64_solve(solver)")?;
     let b = b.borrow_typed("ls_sparse_qr64_solve(b)")?;

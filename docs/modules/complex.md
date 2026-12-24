@@ -4,8 +4,8 @@
 
 ## Containers & Descriptors
 
-- `ComplexDeviceVec<R, F>`, `ComplexDenseMatrix<R, F>`
-- `ComplexCsrMatrix<R, F>`, `ComplexCsrMatrix64<R, F>`, `ComplexCscMatrix<R, F>`, `ComplexBsrMatrix<R, F>`
+- `ComplexDeviceVec<F>`, `ComplexDenseMatrix<F>`
+- `ComplexCsrMatrix<F>`, `ComplexCsrMatrix64<F>`, `ComplexCscMatrix<F>`, `ComplexBsrMatrix<F>`
 - `ComplexOp` (`NoTrans`, `Trans`, `ConjTrans`), `ComplexSymmetry` (`Hermitian`, `Symmetric`)
 
 ## Complex BLAS & Sparse Algebra

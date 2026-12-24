@@ -286,11 +286,7 @@ fn make_tt_tensor_host(shape: &[usize], bond_ranks: &[usize], seed: u64) -> Vec<
 }
 
 /// Check that a GPU column-major matrix `u` (`m x r`) satisfies `||U^T U - I||_F < tol`.
-fn assert_orthonormal<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    u: &DenseMatrix<R, F>,
-    tol: f64,
-) {
+fn assert_orthonormal<F: TestFloat>(client: &Client, u: &DenseMatrix<F>, tol: f64) {
     let m = u.nrows();
     let r = u.ncols();
     let data: Vec<f64> = u
@@ -318,7 +314,7 @@ fn assert_orthonormal<R: Runtime, F: TestFloat>(
 // ---------------------------------------------------------------------------
 // Test 1: DenseTensor layout (col-major & row-major), unfold/fold, norms
 // ---------------------------------------------------------------------------
-fn check_dense_tensor_unfold_fold_and_layout<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_dense_tensor_unfold_fold_and_layout<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-12 } else { 1e-5 };
     let mut rng = Lcg::new(0x1111_2222);
 
@@ -335,8 +331,8 @@ fn check_dense_tensor_unfold_fold_and_layout<R: Runtime, F: TestFloat>(client: &
             host_row_f[ravel(&coords, &r_strides)] = val;
         }
 
-        let t_col = DenseTensor::<R, F>::from_slice(client, &shape, &host_col_f).unwrap();
-        let t_row = DenseTensor::<R, F>::from_row_major_slice(client, &shape, &host_row_f).unwrap();
+        let t_col = DenseTensor::<F>::from_slice(client, &shape, &host_col_f).unwrap();
+        let t_row = DenseTensor::<F>::from_row_major_slice(client, &shape, &host_row_f).unwrap();
 
         let back_col: Vec<f64> = t_col
             .to_vec(client)
@@ -402,7 +398,7 @@ fn check_dense_tensor_unfold_fold_and_layout<R: Runtime, F: TestFloat>(client: &
 // ---------------------------------------------------------------------------
 // Test 2: Mode-n TTM (NoTrans & Trans, boundary & interior modes) and ttm_chain
 // ---------------------------------------------------------------------------
-fn check_ttm_and_ttm_chain<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_ttm_and_ttm_chain<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
     let mut rng = Lcg::new(0x3333_4444);
 
@@ -410,7 +406,7 @@ fn check_ttm_and_ttm_chain<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         let total: usize = shape.iter().product();
         let host_x: Vec<f64> = (0..total).map(|_| rng.next_f64()).collect();
         let x_f: Vec<F> = host_x.iter().map(|&v| F::from_f64(v)).collect();
-        let x = DenseTensor::<R, F>::from_slice(client, &shape, &x_f).unwrap();
+        let x = DenseTensor::<F>::from_slice(client, &shape, &x_f).unwrap();
 
         // Single-mode TTM on every mode, both NoTrans and Trans.
         for mode in 0..shape.len() {
@@ -501,7 +497,7 @@ fn check_ttm_and_ttm_chain<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
 // ---------------------------------------------------------------------------
 // Test 3: Tucker / ST-HOSVD (exact, adaptive tol, rSVD) and HOOI refinement
 // ---------------------------------------------------------------------------
-fn check_hosvd_and_hooi<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_hosvd_and_hooi<F: TestFloat>(client: &Client) {
     let exact_tol = if F::is_f64() { 1e-10 } else { 1e-3 };
     let ortho_tol = if F::is_f64() { 1e-11 } else { 1e-4 };
 
@@ -510,7 +506,7 @@ fn check_hosvd_and_hooi<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let ranks3 = [4usize, 3, 5];
     let host3 = make_tucker_tensor_host(&shape3, &ranks3, 0xAAAA_0001);
     let x3_f: Vec<F> = host3.iter().map(|&v| F::from_f64(v)).collect();
-    let x3 = DenseTensor::<R, F>::from_slice(client, &shape3, &x3_f).unwrap();
+    let x3 = DenseTensor::<F>::from_slice(client, &shape3, &x3_f).unwrap();
 
     let tucker = hosvd(client, &x3, &ranks3).unwrap();
     assert_eq!(tucker.shape(), shape3);
@@ -557,7 +553,7 @@ fn check_hosvd_and_hooi<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let ranks4 = [3usize, 2, 3, 2];
     let host4 = make_tucker_tensor_host(&shape4, &ranks4, 0xAAAA_0002);
     let x4_f: Vec<F> = host4.iter().map(|&v| F::from_f64(v)).collect();
-    let x4 = DenseTensor::<R, F>::from_slice(client, &shape4, &x4_f).unwrap();
+    let x4 = DenseTensor::<F>::from_slice(client, &shape4, &x4_f).unwrap();
     let tucker4 = hosvd(client, &x4, &ranks4).unwrap();
     let rec4 = tucker4.reconstruct(client).unwrap();
     let err4 = x4.relative_error(client, &rec4).unwrap();
@@ -570,7 +566,7 @@ fn check_hosvd_and_hooi<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         .iter()
         .map(|&v| F::from_f64(v + 0.25 * rng.next_f64()))
         .collect();
-    let x_noisy = DenseTensor::<R, F>::from_slice(client, &[16, 14, 12], &noisy).unwrap();
+    let x_noisy = DenseTensor::<F>::from_slice(client, &[16, 14, 12], &noisy).unwrap();
 
     let st = hosvd(client, &x_noisy, &[3, 3, 3]).unwrap();
     let st_rec = st.reconstruct(client).unwrap();
@@ -595,7 +591,7 @@ fn check_hosvd_and_hooi<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 // ---------------------------------------------------------------------------
 // Test 4: MTTKRP (exact GPU vs CPU reference) and CP-ALS (3D & 4D)
 // ---------------------------------------------------------------------------
-fn check_mttkrp_and_cp_als<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_mttkrp_and_cp_als<F: TestFloat>(client: &Client) {
     let mttkrp_tol = if F::is_f64() { 1e-11 } else { 1e-4 };
     let mut rng = Lcg::new(0x5555_6666);
 
@@ -607,13 +603,13 @@ fn check_mttkrp_and_cp_als<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         let total: usize = shape.iter().product();
         let host_x: Vec<f64> = (0..total).map(|_| rng.next_f64()).collect();
         let x_f: Vec<F> = host_x.iter().map(|&v| F::from_f64(v)).collect();
-        let x = DenseTensor::<R, F>::from_slice(client, &shape, &x_f).unwrap();
+        let x = DenseTensor::<F>::from_slice(client, &shape, &x_f).unwrap();
 
         let factors_host: Vec<Vec<f64>> = shape
             .iter()
             .map(|&d| (0..d * rank).map(|_| rng.next_f64()).collect())
             .collect();
-        let factors_dev: Vec<DenseMatrix<R, F>> = shape
+        let factors_dev: Vec<DenseMatrix<F>> = shape
             .iter()
             .zip(factors_host.iter())
             .map(|(&d, f)| {
@@ -661,7 +657,7 @@ fn check_mttkrp_and_cp_als<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
     let rank3 = 3usize;
     let host_cp3 = make_cp_tensor_host(&shape3, rank3, 0x7777_0001);
     let x_cp3_f: Vec<F> = host_cp3.iter().map(|&v| F::from_f64(v)).collect();
-    let x_cp3 = DenseTensor::<R, F>::from_slice(client, &shape3, &x_cp3_f).unwrap();
+    let x_cp3 = DenseTensor::<F>::from_slice(client, &shape3, &x_cp3_f).unwrap();
 
     for init in [CpInit::Hosvd, CpInit::Random] {
         let cfg = CpConfig::new(rank3)
@@ -720,7 +716,7 @@ fn check_mttkrp_and_cp_als<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
     let rank4 = 3usize;
     let host_cp4 = make_cp_tensor_host(&shape4, rank4, 0x7777_0002);
     let x_cp4_f: Vec<F> = host_cp4.iter().map(|&v| F::from_f64(v)).collect();
-    let x_cp4 = DenseTensor::<R, F>::from_slice(client, &shape4, &x_cp4_f).unwrap();
+    let x_cp4 = DenseTensor::<F>::from_slice(client, &shape4, &x_cp4_f).unwrap();
     let cfg4 = CpConfig::new(rank4)
         .with_init(CpInit::Hosvd)
         .with_max_iters(250)
@@ -734,7 +730,7 @@ fn check_mttkrp_and_cp_als<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
 // ---------------------------------------------------------------------------
 // Test 5: Tensor-Train SVD, compressed norm/dot, smooth compression, TT-rounding
 // ---------------------------------------------------------------------------
-fn check_tt_svd_and_tt_round<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_tt_svd_and_tt_round<F: TestFloat>(client: &Client) {
     let exact_tol = if F::is_f64() { 1e-10 } else { 1e-3 };
 
     // Exact 4D TT tensor recovery.
@@ -745,8 +741,8 @@ fn check_tt_svd_and_tt_round<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
 
     let xa_f: Vec<F> = host_a.iter().map(|&v| F::from_f64(v)).collect();
     let xb_f: Vec<F> = host_b.iter().map(|&v| F::from_f64(v)).collect();
-    let xa = DenseTensor::<R, F>::from_slice(client, &shape4, &xa_f).unwrap();
-    let xb = DenseTensor::<R, F>::from_slice(client, &shape4, &xb_f).unwrap();
+    let xa = DenseTensor::<F>::from_slice(client, &shape4, &xa_f).unwrap();
+    let xb = DenseTensor::<F>::from_slice(client, &shape4, &xb_f).unwrap();
 
     let svd_tol = if F::is_f64() { 1e-11 } else { 1e-4 };
     let tt_a = tt_svd(client, &xa, &TtConfig::with_rel_tol(svd_tol)).unwrap();
@@ -781,7 +777,7 @@ fn check_tt_svd_and_tt_round<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
     let true_ranks5 = [1usize, 2, 3, 3, 2, 1];
     let host5 = make_tt_tensor_host(&shape5, &true_ranks5, 0x8888_0003);
     let x5_f: Vec<F> = host5.iter().map(|&v| F::from_f64(v)).collect();
-    let x5 = DenseTensor::<R, F>::from_slice(client, &shape5, &x5_f).unwrap();
+    let x5 = DenseTensor::<F>::from_slice(client, &shape5, &x5_f).unwrap();
     let tt5 = tt_svd(client, &x5, &TtConfig::with_rel_tol(svd_tol)).unwrap();
     let rec5 = tt5.reconstruct(client).unwrap();
     assert!(x5.relative_error(client, &rec5).unwrap() < exact_tol);
@@ -799,7 +795,7 @@ fn check_tt_svd_and_tt_round<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
         *slot = (x0 + 2.0 * x1 + 0.5 * x2 + x3).sin() + (x0 - x1 + 0.3 * x2 + 1.2 * x3).cos();
     }
     let smooth_f: Vec<F> = smooth_host.iter().map(|&v| F::from_f64(v)).collect();
-    let x_smooth = DenseTensor::<R, F>::from_slice(client, &smooth_shape, &smooth_f).unwrap();
+    let x_smooth = DenseTensor::<F>::from_slice(client, &smooth_shape, &smooth_f).unwrap();
     let smooth_tol = if F::is_f64() { 1e-8 } else { 1e-3 };
     let tt_smooth = tt_svd(client, &x_smooth, &TtConfig::with_rel_tol(smooth_tol)).unwrap();
     let rec_smooth = tt_smooth.reconstruct(client).unwrap();
@@ -892,12 +888,12 @@ fn check_tt_svd_and_tt_round<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
 // ---------------------------------------------------------------------------
 // Test 6: Edge cases (1D/2D tensors, zero tensor) and input validation
 // ---------------------------------------------------------------------------
-fn check_tensor_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_tensor_edge_cases_and_validation<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
 
     // 1D tensor.
     let v1: Vec<F> = (1..=8).map(|i| F::from_f64(i as f64)).collect();
-    let t1 = DenseTensor::<R, F>::from_slice(client, &[8], &v1).unwrap();
+    let t1 = DenseTensor::<F>::from_slice(client, &[8], &v1).unwrap();
     let h1 = hosvd(client, &t1, &[1]).unwrap();
     let r1 = h1.reconstruct(client).unwrap();
     assert!(t1.relative_error(client, &r1).unwrap() < tol);
@@ -912,7 +908,7 @@ fn check_tensor_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Com
     // 2D tensor (matrix case).
     let mut rng = Lcg::new(0x9999_0001);
     let m2: Vec<F> = (0..6 * 5).map(|_| F::from_f64(rng.next_f64())).collect();
-    let t2 = DenseTensor::<R, F>::from_slice(client, &[6, 5], &m2).unwrap();
+    let t2 = DenseTensor::<F>::from_slice(client, &[6, 5], &m2).unwrap();
     let h2 = hosvd(client, &t2, &[5, 5]).unwrap();
     assert!(
         t2.relative_error(client, &h2.reconstruct(client).unwrap())
@@ -927,7 +923,7 @@ fn check_tensor_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Com
     );
 
     // Zero tensor across all decompositions.
-    let z = DenseTensor::<R, F>::zeros(client, &[5, 4, 3]).unwrap();
+    let z = DenseTensor::<F>::zeros(client, &[5, 4, 3]).unwrap();
     let zh = hosvd(client, &z, &[2, 2, 2]).unwrap();
     assert!(
         zh.reconstruct(client)
@@ -960,10 +956,10 @@ fn check_tensor_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Com
 
     // Validation errors.
     assert!(matches!(
-        DenseTensor::<R, F>::zeros(client, &[]),
+        DenseTensor::<F>::zeros(client, &[]),
         Err(LibreSparseError::InvalidConfig(_))
     ));
-    let empty = DenseTensor::<R, F>::zeros(client, &[3, 0, 4]).unwrap();
+    let empty = DenseTensor::<F>::zeros(client, &[3, 0, 4]).unwrap();
     assert!(empty.is_empty());
     assert!(matches!(
         hosvd(client, &empty, &[1, 1, 1]),
@@ -973,7 +969,7 @@ fn check_tensor_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Com
         z.unfold(client, 3),
         Err(LibreSparseError::InvalidConfig(_))
     ));
-    let bad_mat = DenseMatrix::<R, F>::zeros(client, 2, 7);
+    let bad_mat = DenseMatrix::<F>::zeros(client, 2, 7);
     assert!(matches!(
         z.ttm(client, 0, &bad_mat, Transpose::NoTrans),
         Err(LibreSparseError::DimensionMismatch { .. })

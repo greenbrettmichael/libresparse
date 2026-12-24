@@ -107,12 +107,12 @@ fn make_rbf_host(n: usize, sigma: f64, shift: f64) -> Vec<f64> {
 }
 
 /// 2D 5-point SPD Laplacian + diagonal shift `shift * I` in CSR format.
-fn make_laplacian_csr<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
+fn make_laplacian_csr<F: TestFloat>(
+    client: &Client,
     nx: usize,
     ny: usize,
     shift: f64,
-) -> (CsrMatrix<R, F>, Vec<f64>) {
+) -> (CsrMatrix<F>, Vec<f64>) {
     let n = nx * ny;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::new();
@@ -169,24 +169,19 @@ fn vec_rel_err(exact: &[f64], est: &[f64]) -> f64 {
 }
 
 /// Custom matrix-free operator: `y = D * x + U * (Lambda * (U^T * x))` (diagonal + low-rank).
-struct MatrixFreeDiagPlusLowRank<R: Runtime, F: Float> {
+struct MatrixFreeDiagPlusLowRank<F: Float> {
     n: usize,
     diag: Vec<f64>,
-    u_dev: DenseMatrix<R, F>,
+    u_dev: DenseMatrix<F>,
     lams: Vec<f64>,
 }
 
-impl<R: Runtime, F: TestFloat> LinearOperator<R, F> for MatrixFreeDiagPlusLowRank<R, F> {
+impl<F: TestFloat> LinearOperator<F> for MatrixFreeDiagPlusLowRank<F> {
     fn nrows(&self) -> usize {
         self.n
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> CoreResult<()> {
         let x_host: Vec<f64> = x
             .to_vec(client)?
             .into_iter()
@@ -224,9 +219,7 @@ impl<R: Runtime, F: TestFloat> LinearOperator<R, F> for MatrixFreeDiagPlusLowRan
 // Test 1: Hutch++ exact low-rank (sym & nonsym) and variance reduction
 // ============================================================================
 
-fn check_hutchpp_exact_low_rank_and_variance_reduction<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-) {
+fn check_hutchpp_exact_low_rank_and_variance_reduction<F: TestFloat>(client: &Client) {
     let n = 96;
     let r = 10;
     let lams: Vec<f64> = (0..r).map(|i| 10.0 * (0.7_f64).powi(i as i32)).collect();
@@ -300,9 +293,7 @@ fn check_hutchpp_exact_low_rank_and_variance_reduction<R: Runtime, F: TestFloat>
 // Test 2: Hutch++ implicit matrix-function traces (SLQ & expmv)
 // ============================================================================
 
-fn check_hutchpp_matrix_function_slq_and_expmv<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-) {
+fn check_hutchpp_matrix_function_slq_and_expmv<F: TestFloat>(client: &Client) {
     // 1. Dense SPD matrix with known eigenvalues (constructed spectrally so exact tr(f(A)) is known).
     // Keep all eigenvalues > 1.2 so ln(lambda) does not suffer severe positive/negative cancellation.
     let n = 64;
@@ -345,7 +336,7 @@ fn check_hutchpp_matrix_function_slq_and_expmv<R: Runtime, F: TestFloat>(
     );
 
     // 2. Sparse CSR 2D SPD Laplacian: logdet via Hutch++ SLQ vs exact syevd eigenvalues.
-    let (lap_csr, _) = make_laplacian_csr::<R, F>(client, 8, 8, 1.0);
+    let (lap_csr, _) = make_laplacian_csr::<F>(client, 8, 8, 1.0);
     let lap_dense = libresparse::csr_to_dense(client, &lap_csr).unwrap();
     let eig = syevd(
         client,
@@ -430,9 +421,7 @@ fn check_hutchpp_matrix_function_slq_and_expmv<R: Runtime, F: TestFloat>(
 // Test 3: XTrace exact low-rank, exact c*I zero-variance, decaying & nonsym
 // ============================================================================
 
-fn check_xtrace_exact_low_rank_identity_and_nonsym<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-) {
+fn check_xtrace_exact_low_rank_identity_and_nonsym<F: TestFloat>(client: &Client) {
     let exact_tol = if F::is_f64() { 1e-10 } else { 1e-4 };
 
     // 1. Exact low-rank symmetric matrix (r = 10 < s = 16) -> exact trace & ~0 SE.
@@ -550,9 +539,7 @@ fn check_xtrace_exact_low_rank_identity_and_nonsym<R: Runtime, F: TestFloat>(
 // Test 4: XTrace+XDiag (symmetric, non-symmetric, CSR, and matrix-free)
 // ============================================================================
 
-fn check_xtrace_diag_sym_nonsym_and_matrix_free<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-) {
+fn check_xtrace_diag_sym_nonsym_and_matrix_free<F: TestFloat>(client: &Client) {
     let exact_tol = if F::is_f64() { 1e-10 } else { 1e-4 };
 
     // 1. Exact low-rank symmetric matrix -> exact trace AND exact diag!
@@ -746,7 +733,7 @@ fn check_xtrace_diag_sym_nonsym_and_matrix_free<R: Runtime, F: TestFloat>(
 // Test 5: Edge cases & config validation
 // ============================================================================
 
-fn check_trace_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_trace_edge_cases_and_validation<F: TestFloat>(client: &Client) {
     let exact_tol = if F::is_f64() { 1e-11 } else { 1e-5 };
 
     // 1. Exact fallback when sketch_dim >= n or num_samples >= n.
@@ -780,7 +767,7 @@ fn check_trace_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Comp
     assert!(vec_rel_err(&exact_diag, &xd_diag) < exact_tol);
 
     // 2. Zero matrix -> exact zero trace, zero diag, sketch_rank == 0.
-    let z_dev = DenseMatrix::<R, F>::zeros(client, 24, 24);
+    let z_dev = DenseMatrix::<F>::zeros(client, 24, 24);
     let z_hpp = hutchpp_trace(client, &z_dev, &HutchppConfig::new(6, 6)).unwrap();
     assert_eq!(z_hpp.trace, 0.0);
     let z_xd = xtrace_diag(client, &z_dev, &XTraceConfig::for_diag(8)).unwrap();
@@ -788,7 +775,7 @@ fn check_trace_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Comp
     assert_eq!(z_xd.sketch_rank, 0);
 
     // 3. Validation errors.
-    let empty = DenseMatrix::<R, F>::zeros(client, 0, 0);
+    let empty = DenseMatrix::<F>::zeros(client, 0, 0);
     assert!(matches!(
         hutchpp_trace(client, &empty, &HutchppConfig::new(4, 4)),
         Err(LibreSparseError::EmptyInput(_))
@@ -823,7 +810,7 @@ fn check_trace_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Comp
     ));
 
     // Non-square RectangularOperator rejected by xtrace_diag_nonsym.
-    let rect = DenseMatrix::<R, F>::zeros(client, 16, 12);
+    let rect = DenseMatrix::<F>::zeros(client, 16, 12);
     assert!(matches!(
         xtrace_diag_nonsym(client, &rect, &XTraceConfig::for_diag(4)),
         Err(LibreSparseError::DimensionMismatch { .. })

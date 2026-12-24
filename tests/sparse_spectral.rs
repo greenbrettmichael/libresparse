@@ -80,12 +80,12 @@ fn det_val(seed: u64) -> f64 {
 ///
 /// Exact eigenvalues are `4 - 2*cos(p*pi/(nx+1)) - 2*cos(q*pi/(ny+1)) - shift` for
 /// `p = 1..=nx`, `q = 1..=ny`.
-fn build_poisson_2d_shifted<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
+fn build_poisson_2d_shifted<F: TestFloat>(
+    client: &Client,
     nx: usize,
     ny: usize,
     shift: f64,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let n = nx * ny;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::with_capacity(5 * n);
@@ -136,11 +136,7 @@ fn exact_poisson_2d_eigs(nx: usize, ny: usize, shift: f64) -> Vec<f64> {
 }
 
 /// Build an SPD FEM-like mass matrix `B` on an `nx x ny` grid (diagonal 4.0, 4-neighbors +0.25).
-fn build_mass_2d<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    nx: usize,
-    ny: usize,
-) -> CsrMatrix<R, F> {
+fn build_mass_2d<F: TestFloat>(client: &Client, nx: usize, ny: usize) -> CsrMatrix<F> {
     let n = nx * ny;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::with_capacity(5 * n);
@@ -180,13 +176,13 @@ fn build_mass_2d<R: Runtime, F: TestFloat>(
 /// `A = L_2d + adv_x * D_x + adv_y * D_y` where `D_x, D_y` are skew-symmetric central differences
 /// (`+0.5` right/up, `-0.5` left/down). When `|adv_x| > 2` or `|adv_y| > 2`, eigenvalues become
 /// genuinely complex conjugate pairs!
-fn build_convection_diffusion_2d<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
+fn build_convection_diffusion_2d<F: TestFloat>(
+    client: &Client,
     nx: usize,
     ny: usize,
     adv_x: f64,
     adv_y: f64,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let n = nx * ny;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::with_capacity(5 * n);
@@ -258,10 +254,7 @@ fn exact_convection_diffusion_2d_eigs(
 }
 
 /// Convert a small CSR matrix to a GPU DenseMatrix (for dense `sygvd`/`gesvd` ground-truth checks).
-fn csr_to_dense<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> DenseMatrix<R, F> {
+fn csr_to_dense<F: TestFloat>(client: &Client, a: &CsrMatrix<F>) -> DenseMatrix<F> {
     let (rp, ci, vals) = a.to_host(client).unwrap();
     let m = a.nrows();
     let n = a.ncols();
@@ -276,16 +269,16 @@ fn csr_to_dense<R: Runtime, F: TestFloat>(
 }
 
 /// Check `||X^T * (B * X) - I_k||_F` on GPU.
-fn check_orthonormality<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    x: &DenseMatrix<R, F>,
-    b: Option<&CsrMatrix<R, F>>,
+fn check_orthonormality<F: TestFloat>(
+    client: &Client,
+    x: &DenseMatrix<F>,
+    b: Option<&CsrMatrix<F>>,
     tol: f64,
     label: &str,
 ) {
     let k = x.ncols();
     let bx = if let Some(b_mat) = b {
-        let mut out = DenseMatrix::<R, F>::zeros(client, x.nrows(), k);
+        let mut out = DenseMatrix::<F>::zeros(client, x.nrows(), k);
         csr_spmm(
             client,
             Transpose::NoTrans,
@@ -300,7 +293,7 @@ fn check_orthonormality<R: Runtime, F: TestFloat>(
     } else {
         x.clone_device(client)
     };
-    let mut g = DenseMatrix::<R, F>::zeros(client, k, k);
+    let mut g = DenseMatrix::<F>::zeros(client, k, k);
     gemm(
         client,
         Transpose::Trans,
@@ -332,9 +325,9 @@ fn check_orthonormality<R: Runtime, F: TestFloat>(
 // 1. LOBPCG Tests
 // ============================================================================
 
-fn check_lobpcg_standard_and_preconditioners<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_lobpcg_standard_and_preconditioners<F: TestFloat>(client: &Client) {
     let (nx, ny) = (18, 16);
-    let a = build_poisson_2d_shifted::<R, F>(client, nx, ny, 0.0);
+    let a = build_poisson_2d_shifted::<F>(client, nx, ny, 0.0);
     let exact = exact_poisson_2d_eigs(nx, ny, 0.0);
     let k = 6usize;
     let tol = if F::is_f64() { 1.0e-8 } else { 1.0e-3 };
@@ -426,7 +419,7 @@ fn check_lobpcg_standard_and_preconditioners<R: Runtime, F: TestFloat>(client: &
     }
 
     // 1e. Deflation constraints: deflate the first 3 eigenvectors -> should recover exact[3..6]!
-    let mut c3 = DenseMatrix::<R, F>::zeros(client, n, 3);
+    let mut c3 = DenseMatrix::<F>::zeros(client, n, 3);
     c3.as_view_mut()
         .copy_from(client, res_amg.eigenvectors.submatrix(0, 0, n, 3).unwrap())
         .unwrap();
@@ -456,7 +449,7 @@ fn check_lobpcg_standard_and_preconditioners<R: Runtime, F: TestFloat>(client: &
         );
     }
     // Verify orthogonality of deflated eigenvectors to constraints C3: ||C3^T X||_F ~ 0.
-    let mut ct_x = DenseMatrix::<R, F>::zeros(client, 3, 3);
+    let mut ct_x = DenseMatrix::<F>::zeros(client, 3, 3);
     gemm(
         client,
         Transpose::Trans,
@@ -483,10 +476,10 @@ fn check_lobpcg_standard_and_preconditioners<R: Runtime, F: TestFloat>(client: &
     );
 }
 
-fn check_lobpcg_generalized<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_lobpcg_generalized<F: TestFloat>(client: &Client) {
     let (nx, ny) = (8, 8);
-    let a = build_poisson_2d_shifted::<R, F>(client, nx, ny, 0.0);
-    let b = build_mass_2d::<R, F>(client, nx, ny);
+    let a = build_poisson_2d_shifted::<F>(client, nx, ny, 0.0);
+    let b = build_mass_2d::<F>(client, nx, ny);
 
     // Ground truth via dense sygvd!
     let a_dense = csr_to_dense(client, &a);
@@ -555,18 +548,16 @@ struct MatrixFreeDiagTridiag {
     n: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for MatrixFreeDiagTridiag
-{
+impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for MatrixFreeDiagTridiag {
     fn nrows(&self) -> usize {
         self.n
     }
 
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> libresparse::Result<()> {
         // Simple host-roundtrip reference operator for small matrix-free unit test.
         let xh = x.to_vec(client)?;
@@ -587,13 +578,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
     }
 }
 
-fn check_lanczos_all_targets<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_lanczos_all_targets<F: TestFloat>(client: &Client) {
     // Indefinite shifted 2D Laplacian on coprime (nx+1=14, ny+1=17) grid so all 208 eigenvalues
     // are strictly distinct (single-vector Krylov methods with exact CGS2 reorthogonalization
     // span at most one vector per degenerate eigenspace; repeated eigenvalues are tested in LOBPCG).
     let (nx, ny) = (13, 16);
     let shift = 3.25;
-    let a = build_poisson_2d_shifted::<R, F>(client, nx, ny, shift);
+    let a = build_poisson_2d_shifted::<F>(client, nx, ny, shift);
     let exact = exact_poisson_2d_eigs(nx, ny, shift);
     let n = nx * ny;
     let k = 6usize;
@@ -649,7 +640,7 @@ fn check_lanczos_all_targets<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
 
     // Matrix-free custom LinearOperator test + full-space ncv == n check.
     let mf = MatrixFreeDiagTridiag { n: 24 };
-    let res_mf: SparseEigenResult<R, F> = lanczos_eig(
+    let res_mf: SparseEigenResult<F> = lanczos_eig(
         client,
         &mf,
         &LanczosConfig {
@@ -711,14 +702,14 @@ fn check_lanczos_all_targets<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
 // 3. Krylov–Schur / Implicitly Restarted Arnoldi Tests
 // ============================================================================
 
-fn check_arnoldi_nonsym_real_and_complex<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_arnoldi_nonsym_real_and_complex<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1.0e-8 } else { 2.0e-3 };
     let eig_tol = if F::is_f64() { 1.0e-6 } else { 1.0e-2 };
 
     // 3a. Moderately non-symmetric convection-diffusion (adv_x = 1.2, adv_y = 0.8 -> real spectrum)
     //     and strongly advective convection-diffusion (adv_x = 3.5, adv_y = 0.6 -> complex conjugate pairs!).
     let (nx, ny) = (12, 12);
-    let a_complex = build_convection_diffusion_2d::<R, F>(client, nx, ny, 3.5, 0.6);
+    let a_complex = build_convection_diffusion_2d::<F>(client, nx, ny, 3.5, 0.6);
     let exact_complex = exact_convection_diffusion_2d_eigs(nx, ny, 3.5, 0.6);
 
     let targets = [
@@ -820,7 +811,7 @@ fn check_arnoldi_nonsym_real_and_complex<R: Runtime, F: TestFloat>(client: &Comp
     }
 
     // 3b. SmallestMagnitude on a moderately non-symmetric SPD-shifted convection-diffusion.
-    let a_sm = build_convection_diffusion_2d::<R, F>(client, 10, 10, 1.0, 0.5);
+    let a_sm = build_convection_diffusion_2d::<F>(client, 10, 10, 1.0, 0.5);
     let mut exact_sm = exact_convection_diffusion_2d_eigs(10, 10, 1.0, 0.5);
     exact_sm.sort_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
     let res_sm = arnoldi_eig(
@@ -856,7 +847,7 @@ fn check_arnoldi_nonsym_real_and_complex<R: Runtime, F: TestFloat>(client: &Comp
 // 4. Shift-and-Invert Spectral Transformation Tests
 // ============================================================================
 
-fn check_shift_invert_sym_and_nonsym<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_shift_invert_sym_and_nonsym<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1.0e-8 } else { 2.0e-3 };
     let eig_tol = if F::is_f64() { 1.0e-6 } else { 5.0e-3 };
     let ortho_tol = if F::is_f64() { 1.0e-9 } else { 2.0e-4 };
@@ -864,7 +855,7 @@ fn check_shift_invert_sym_and_nonsym<R: Runtime, F: TestFloat>(client: &ComputeC
     // 4a. Symmetric interior eigenvalues of 2D Poisson (15 x 16 = 240, coprime 16 & 17 -> distinct)
     // around interior shift sigma = 2.13!
     let (nx, ny) = (15, 16);
-    let a = build_poisson_2d_shifted::<R, F>(client, nx, ny, 0.0);
+    let a = build_poisson_2d_shifted::<F>(client, nx, ny, 0.0);
     let exact = exact_poisson_2d_eigs(nx, ny, 0.0);
     let sigma = 2.13;
     let exact_n_neg = exact.iter().filter(|&&v| v < sigma).count();
@@ -912,8 +903,8 @@ fn check_shift_invert_sym_and_nonsym<R: Runtime, F: TestFloat>(client: &ComputeC
 
     // 4b. Generalized symmetric interior eigenvalues A x = lambda B x around interior sigma!
     let (gnx, gny) = (8, 8);
-    let ga = build_poisson_2d_shifted::<R, F>(client, gnx, gny, 0.0);
-    let gb = build_mass_2d::<R, F>(client, gnx, gny);
+    let ga = build_poisson_2d_shifted::<F>(client, gnx, gny, 0.0);
+    let gb = build_mass_2d::<F>(client, gnx, gny);
     let ga_d = csr_to_dense(client, &ga);
     let gb_d = csr_to_dense(client, &gb);
     let ref_gen = sygvd(
@@ -973,7 +964,7 @@ fn check_shift_invert_sym_and_nonsym<R: Runtime, F: TestFloat>(client: &ComputeC
 
     // 4c. Non-symmetric interior eigenvalues via SparseLu + Krylov-Schur (with complex pairs!).
     let (cnx, cny) = (12, 12);
-    let a_ns = build_convection_diffusion_2d::<R, F>(client, cnx, cny, 3.0, 0.5);
+    let a_ns = build_convection_diffusion_2d::<F>(client, cnx, cny, 3.0, 0.5);
     let mut exact_ns = exact_convection_diffusion_2d_eigs(cnx, cny, 3.0, 0.5);
     let ns_sigma = 3.65;
     exact_ns.sort_by(|a, b| {
@@ -1029,9 +1020,7 @@ struct MatrixFreeRect {
     data_col_major: Vec<f64>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
-    for MatrixFreeRect
-{
+impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for MatrixFreeRect {
     fn nrows(&self) -> usize {
         self.m
     }
@@ -1040,9 +1029,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
     }
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> libresparse::Result<()> {
         let xh = x.to_vec(client)?;
         let mut yh = vec![0.0f64; self.m];
@@ -1061,9 +1050,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
     }
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> libresparse::Result<()> {
         let xh = x.to_vec(client)?;
         let mut yh = vec![0.0f64; self.n];
@@ -1085,12 +1074,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
 }
 
 /// Build a dense `m x n` matrix with exponentially decaying singular spectrum `sigma_i = 0.55^i`.
-fn build_decaying_dense<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
+fn build_decaying_dense<F: TestFloat>(
+    client: &Client,
     m: usize,
     n: usize,
     seed: u64,
-) -> (DenseMatrix<R, F>, Vec<f64>) {
+) -> (DenseMatrix<F>, Vec<f64>) {
     let r_eff = m.min(n).min(24);
     let mut a = vec![0.0f64; m * n];
     for t in 0..r_eff {
@@ -1117,11 +1106,7 @@ fn build_decaying_dense<R: Runtime, F: TestFloat>(
 }
 
 /// Build a sparse rectangular `m x n` CSR matrix (tridiagonal + sparse low-rank cross-couplings).
-fn build_rect_sparse<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    m: usize,
-    n: usize,
-) -> CsrMatrix<R, F> {
+fn build_rect_sparse<F: TestFloat>(client: &Client, m: usize, n: usize) -> CsrMatrix<F> {
     let mut row_ptr = Vec::with_capacity(m + 1);
     let mut col_ind = Vec::new();
     let mut values = Vec::new();
@@ -1151,14 +1136,14 @@ fn build_rect_sparse<R: Runtime, F: TestFloat>(
     CsrMatrix::from_host(client, m, n, &row_ptr, &col_ind, &values).unwrap()
 }
 
-fn check_row_orthonormality<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    vt: &DenseMatrix<R, F>,
+fn check_row_orthonormality<F: TestFloat>(
+    client: &Client,
+    vt: &DenseMatrix<F>,
     tol: f64,
     label: &str,
 ) {
     let k = vt.nrows();
-    let mut g = DenseMatrix::<R, F>::zeros(client, k, k);
+    let mut g = DenseMatrix::<F>::zeros(client, k, k);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1186,7 +1171,7 @@ fn check_row_orthonormality<R: Runtime, F: TestFloat>(
     );
 }
 
-fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_rsvd_dense_and_sparse<F: TestFloat>(client: &Client) {
     let sv_tol = if F::is_f64() { 1.0e-7 } else { 2.0e-3 };
     let ortho_tol = if F::is_f64() { 1.0e-10 } else { 2.0e-4 };
 
@@ -1195,7 +1180,7 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
         (96usize, 64usize, "rsvd_dense tall"),
         (64, 96, "rsvd_dense wide"),
     ] {
-        let (a_mat, _) = build_decaying_dense::<R, F>(client, m, n, 0xabcd_ef01);
+        let (a_mat, _) = build_decaying_dense::<F>(client, m, n, 0xabcd_ef01);
         let exact = gesvd(client, SvdJob::ValuesOnly, &a_mat).unwrap();
         let exact_s: Vec<f64> = exact
             .singular_values
@@ -1285,7 +1270,7 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
         (120usize, 72usize, "rsvd_csr tall"),
         (72, 120, "rsvd_csr wide"),
     ] {
-        let a_csr = build_rect_sparse::<R, F>(client, m, n);
+        let a_csr = build_rect_sparse::<F>(client, m, n);
         let a_dense = csr_to_dense(client, &a_csr);
         let exact = gesvd(client, SvdJob::ValuesOnly, &a_dense).unwrap();
         let exact_s: Vec<f64> = exact
@@ -1331,7 +1316,7 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
         let col_u: Vec<F> = uh[0..m].to_vec();
         let v0 = DeviceVec::from_slice(client, &col_v);
         let u0 = DeviceVec::from_slice(client, &col_u);
-        let mut av0 = DeviceVec::<R, F>::zeros(client, m);
+        let mut av0 = DeviceVec::<F>::zeros(client, m);
         csr_spmv(
             client,
             F::from_f64_lossy(1.0),
@@ -1366,7 +1351,7 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
     }
 
     // 5c. Matrix-free RectangularOperator via `rsvd_operator`.
-    let (a_small, a_host) = build_decaying_dense::<R, F>(client, 48, 32, 0x7777);
+    let (a_small, a_host) = build_decaying_dense::<F>(client, 48, 32, 0x7777);
     let exact_mf = gesvd(client, SvdJob::ValuesOnly, &a_small).unwrap();
     let exact_mf_s: Vec<f64> = exact_mf
         .singular_values
@@ -1380,7 +1365,7 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
         n: 32,
         data_col_major: a_host,
     };
-    let res_mf: TruncatedSvdResult<R, F> = rsvd_operator(
+    let res_mf: TruncatedSvdResult<F> = rsvd_operator(
         client,
         &op_mf,
         &RsvdConfig {
@@ -1418,42 +1403,42 @@ macro_rules! sparse_spectral_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn lobpcg_standard_and_preconditioners() {
                 let client = <$runtime>::client(&$device);
-                check_lobpcg_standard_and_preconditioners::<$runtime, $float>(&client);
+                check_lobpcg_standard_and_preconditioners::<$float>(&client);
             }
 
             #[test]
             fn lobpcg_generalized() {
                 let client = <$runtime>::client(&$device);
-                check_lobpcg_generalized::<$runtime, $float>(&client);
+                check_lobpcg_generalized::<$float>(&client);
             }
 
             #[test]
             fn lanczos_all_targets() {
                 let client = <$runtime>::client(&$device);
-                check_lanczos_all_targets::<$runtime, $float>(&client);
+                check_lanczos_all_targets::<$float>(&client);
             }
 
             #[test]
             fn arnoldi_nonsym_real_and_complex() {
                 let client = <$runtime>::client(&$device);
-                check_arnoldi_nonsym_real_and_complex::<$runtime, $float>(&client);
+                check_arnoldi_nonsym_real_and_complex::<$float>(&client);
             }
 
             #[test]
             fn shift_invert_sym_and_nonsym() {
                 let client = <$runtime>::client(&$device);
-                check_shift_invert_sym_and_nonsym::<$runtime, $float>(&client);
+                check_shift_invert_sym_and_nonsym::<$float>(&client);
             }
 
             #[test]
             fn rsvd_dense_and_sparse() {
                 let client = <$runtime>::client(&$device);
-                check_rsvd_dense_and_sparse::<$runtime, $float>(&client);
+                check_rsvd_dense_and_sparse::<$float>(&client);
             }
         }
     };

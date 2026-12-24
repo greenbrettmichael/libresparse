@@ -337,12 +337,14 @@ impl CudaBufferView {
 
 #[cfg(feature = "cuda")]
 fn export_cuda_handle_unsynced(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    client: &Client,
     handle: &cubecl::server::Handle,
     logical_bytes: u64,
 ) -> Result<CudaBufferView> {
     let managed = client
-        .get_resource(handle.clone())
+        .get_resource::<<cubecl::cuda::CudaRuntime as cubecl::__private::Runtime>::Server>(
+            handle.clone(),
+        )
         .map_err(|e| LibreSparseError::DeviceError(format!("get_resource failed: {e:?}")))?;
     let ptr = managed.resource().ptr;
     let alloc_bytes = managed.resource().size;
@@ -356,7 +358,7 @@ fn export_cuda_handle_unsynced(
 
 #[cfg(feature = "cuda")]
 fn export_cuda_handle(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    client: &Client,
     handle: &cubecl::server::Handle,
     logical_bytes: u64,
 ) -> Result<CudaBufferView> {
@@ -371,7 +373,7 @@ fn export_cuda_handle(
 /// visible to external CUDA consumers.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `v`.
+/// - `client`: CUDA [`Client`] owning `v`.
 /// - `v`: Device vector to expose without copying.
 ///
 /// # Returns
@@ -382,8 +384,8 @@ fn export_cuda_handle(
 /// resource fails.
 #[cfg(feature = "cuda")]
 pub fn vec_as_cuda_view<T: CubePrimitive + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    v: &DeviceVec<cubecl::cuda::CudaRuntime, T>,
+    client: &Client,
+    v: &DeviceVec<T>,
 ) -> Result<CudaBufferView> {
     export_cuda_handle(client, v.handle(), (v.len() * size_of::<T>()) as u64)
 }
@@ -391,8 +393,8 @@ pub fn vec_as_cuda_view<T: CubePrimitive + CubeElement>(
 /// Crate-internal unsynced export for callers that have already synchronized `client`.
 #[cfg(feature = "cuda")]
 pub(crate) fn vec_as_cuda_view_unsynced<T: CubePrimitive + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    v: &DeviceVec<cubecl::cuda::CudaRuntime, T>,
+    client: &Client,
+    v: &DeviceVec<T>,
 ) -> Result<CudaBufferView> {
     export_cuda_handle_unsynced(client, v.handle(), (v.len() * size_of::<T>()) as u64)
 }
@@ -406,7 +408,7 @@ pub(crate) fn vec_as_cuda_view_unsynced<T: CubePrimitive + CubeElement>(
 /// matrices).
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `m`.
+/// - `client`: CUDA [`Client`] owning `m`.
 /// - `m`: Column-major [`DenseMatrix`] to expose without copying.
 ///
 /// # Returns
@@ -417,8 +419,8 @@ pub(crate) fn vec_as_cuda_view_unsynced<T: CubePrimitive + CubeElement>(
 /// resource fails.
 #[cfg(feature = "cuda")]
 pub fn dense_as_cuda_view<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    m: &DenseMatrix<cubecl::cuda::CudaRuntime, F>,
+    client: &Client,
+    m: &DenseMatrix<F>,
 ) -> Result<CudaBufferView> {
     export_cuda_handle(
         client,
@@ -434,7 +436,7 @@ pub fn dense_as_cuda_view<F: Float + CubeElement>(
 /// entries directly from external CUDA code while preserving the CSR sparsity pattern.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `a`.
+/// - `client`: CUDA [`Client`] owning `a`.
 /// - `a`: Sparse [`CsrMatrix`] whose `values` buffer is exported.
 ///
 /// # Returns
@@ -445,8 +447,8 @@ pub fn dense_as_cuda_view<F: Float + CubeElement>(
 /// resource fails.
 #[cfg(feature = "cuda")]
 pub fn csr_values_as_cuda_view<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    a: &CsrMatrix<cubecl::cuda::CudaRuntime, F>,
+    client: &Client,
+    a: &CsrMatrix<F>,
 ) -> Result<CudaBufferView> {
     export_cuda_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
@@ -457,7 +459,7 @@ pub fn csr_values_as_cuda_view<F: Float + CubeElement>(
 /// Synchronizes `client` before returning.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `a`.
+/// - `client`: CUDA [`Client`] owning `a`.
 /// - `a`: 64-bit sparse [`CsrMatrix64`] whose `values` buffer is exported.
 ///
 /// # Returns
@@ -468,8 +470,8 @@ pub fn csr_values_as_cuda_view<F: Float + CubeElement>(
 /// resource fails.
 #[cfg(feature = "cuda")]
 pub fn csr64_values_as_cuda_view<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    a: &CsrMatrix64<cubecl::cuda::CudaRuntime, F>,
+    client: &Client,
+    a: &CsrMatrix64<F>,
 ) -> Result<CudaBufferView> {
     export_cuda_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
@@ -478,7 +480,7 @@ pub fn csr64_values_as_cuda_view<F: Float + CubeElement>(
 /// pinned [`CudaBufferView`]s.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `v`.
+/// - `client`: CUDA [`Client`] owning `v`.
 /// - `v`: Complex device vector whose real and imaginary arrays are exported.
 ///
 /// # Returns
@@ -490,8 +492,8 @@ pub fn csr64_values_as_cuda_view<F: Float + CubeElement>(
 /// buffer fails.
 #[cfg(feature = "cuda")]
 pub fn complex_vec_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    v: &ComplexDeviceVec<cubecl::cuda::CudaRuntime, F>,
+    client: &Client,
+    v: &ComplexDeviceVec<F>,
 ) -> Result<(CudaBufferView, CudaBufferView)> {
     Ok((
         vec_as_cuda_view(client, v.re())?,
@@ -503,7 +505,7 @@ pub fn complex_vec_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
 /// of zero-copy pinned [`CudaBufferView`]s.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `m`.
+/// - `client`: CUDA [`Client`] owning `m`.
 /// - `m`: Complex dense matrix whose real and imaginary arrays are exported.
 ///
 /// # Returns
@@ -515,8 +517,8 @@ pub fn complex_vec_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
 /// buffer fails.
 #[cfg(feature = "cuda")]
 pub fn complex_dense_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    m: &ComplexDenseMatrix<cubecl::cuda::CudaRuntime, F>,
+    client: &Client,
+    m: &ComplexDenseMatrix<F>,
 ) -> Result<(CudaBufferView, CudaBufferView)> {
     Ok((
         dense_as_cuda_view(client, m.re())?,
@@ -690,7 +692,7 @@ pub fn cuda_ctx_synchronize() -> Result<()> {
 /// [`DeviceVec`] via GPU-to-GPU `cuMemcpyDtoD_v2` with **zero host round-trips**.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] on the same GPU device as `src_dev_ptr`.
+/// - `client`: CUDA [`Client`] on the same GPU device as `src_dev_ptr`.
 /// - `src_dev_ptr`: Source `CUdeviceptr` pointing to `len` contiguous elements of `T`.
 /// - `len`: Number of elements of type `T` to copy.
 ///
@@ -708,11 +710,11 @@ pub fn cuda_ctx_synchronize() -> Result<()> {
 /// - External producers writing to `src_dev_ptr` must have finished before this call.
 #[cfg(feature = "cuda")]
 pub unsafe fn vec_from_cuda_ptr<T: Numeric + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    client: &Client,
     src_dev_ptr: u64,
     len: usize,
-) -> Result<DeviceVec<cubecl::cuda::CudaRuntime, T>> {
-    let mut dst = DeviceVec::<cubecl::cuda::CudaRuntime, T>::zeros(client, len);
+) -> Result<DeviceVec<T>> {
+    let mut dst = DeviceVec::<T>::zeros(client, len);
     unsafe { vec_copy_from_cuda_ptr(client, src_dev_ptr, &mut dst)? };
     Ok(dst)
 }
@@ -721,7 +723,7 @@ pub unsafe fn vec_from_cuda_ptr<T: Numeric + CubeElement>(
 /// via `cuMemcpyDtoD_v2` with **zero host round-trips**.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `dst`.
+/// - `client`: CUDA [`Client`] owning `dst`.
 /// - `src_dev_ptr`: Source `CUdeviceptr` holding `dst.len()` elements of type `T`.
 /// - `dst`: Destination [`DeviceVec`] overwritten in-place.
 ///
@@ -738,9 +740,9 @@ pub unsafe fn vec_from_cuda_ptr<T: Numeric + CubeElement>(
 /// - `src_dev_ptr` must not alias `dst`'s backing buffer.
 #[cfg(feature = "cuda")]
 pub unsafe fn vec_copy_from_cuda_ptr<T: CubePrimitive + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    client: &Client,
     src_dev_ptr: u64,
-    dst: &mut DeviceVec<cubecl::cuda::CudaRuntime, T>,
+    dst: &mut DeviceVec<T>,
 ) -> Result<()> {
     let bytes = dst.len() * size_of::<T>();
     if bytes == 0 {
@@ -754,7 +756,7 @@ pub unsafe fn vec_copy_from_cuda_ptr<T: CubePrimitive + CubeElement>(
 /// `cuMemcpyDtoD_v2` with **zero host round-trips**.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `src`.
+/// - `client`: CUDA [`Client`] owning `src`.
 /// - `src`: Source [`DeviceVec`] residing in device memory.
 /// - `dst_dev_ptr`: Destination `CUdeviceptr` with room for `src.len()` elements of type `T`.
 ///
@@ -771,8 +773,8 @@ pub unsafe fn vec_copy_from_cuda_ptr<T: CubePrimitive + CubeElement>(
 /// - `dst_dev_ptr` must not alias `src`'s backing buffer.
 #[cfg(feature = "cuda")]
 pub unsafe fn vec_copy_to_cuda_ptr<T: CubePrimitive + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    src: &DeviceVec<cubecl::cuda::CudaRuntime, T>,
+    client: &Client,
+    src: &DeviceVec<T>,
     dst_dev_ptr: u64,
 ) -> Result<()> {
     let bytes = src.len() * size_of::<T>();
@@ -788,7 +790,7 @@ pub unsafe fn vec_copy_to_cuda_ptr<T: CubePrimitive + CubeElement>(
 /// round-trips**.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] on the same GPU device as `src_dev_ptr`.
+/// - `client`: CUDA [`Client`] on the same GPU device as `src_dev_ptr`.
 /// - `nrows`: Number of matrix rows.
 /// - `ncols`: Number of matrix columns.
 /// - `src_dev_ptr`: Source `CUdeviceptr` storing `nrows * ncols` elements in tightly packed
@@ -806,12 +808,12 @@ pub unsafe fn vec_copy_to_cuda_ptr<T: CubePrimitive + CubeElement>(
 ///   the same CUDA device as `client`, storing valid `F` values in column-major order.
 #[cfg(feature = "cuda")]
 pub unsafe fn dense_from_cuda_ptr<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    client: &Client,
     nrows: usize,
     ncols: usize,
     src_dev_ptr: u64,
-) -> Result<DenseMatrix<cubecl::cuda::CudaRuntime, F>> {
-    let mut dst = DenseMatrix::<cubecl::cuda::CudaRuntime, F>::zeros(client, nrows, ncols);
+) -> Result<DenseMatrix<F>> {
+    let mut dst = DenseMatrix::<F>::zeros(client, nrows, ncols);
     unsafe { dense_copy_from_cuda_ptr(client, src_dev_ptr, &mut dst)? };
     Ok(dst)
 }
@@ -820,7 +822,7 @@ pub unsafe fn dense_from_cuda_ptr<F: Float + CubeElement>(
 /// into an existing [`DenseMatrix`] (`ld == nrows`) via `cuMemcpyDtoD_v2`.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `dst`.
+/// - `client`: CUDA [`Client`] owning `dst`.
 /// - `src_dev_ptr`: Source `CUdeviceptr` storing `dst.nrows() * dst.ncols()` column-major
 ///   elements of type `F`.
 /// - `dst`: Destination tightly packed [`DenseMatrix`] overwritten in-place.
@@ -838,9 +840,9 @@ pub unsafe fn dense_from_cuda_ptr<F: Float + CubeElement>(
 /// - `dst` should be tightly packed (`dst.ld() == dst.nrows()`).
 #[cfg(feature = "cuda")]
 pub unsafe fn dense_copy_from_cuda_ptr<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    client: &Client,
     src_dev_ptr: u64,
-    dst: &mut DenseMatrix<cubecl::cuda::CudaRuntime, F>,
+    dst: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let bytes = dst.nrows() * dst.ncols() * size_of::<F>();
     if bytes == 0 {
@@ -854,7 +856,7 @@ pub unsafe fn dense_copy_from_cuda_ptr<F: Float + CubeElement>(
 /// (`ld == nrows`) into a caller-owned `CUdeviceptr` via `cuMemcpyDtoD_v2`.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `src`.
+/// - `client`: CUDA [`Client`] owning `src`.
 /// - `src`: Source tightly packed column-major [`DenseMatrix`].
 /// - `dst_dev_ptr`: Destination `CUdeviceptr` with room for `src.nrows() * src.ncols()`
 ///   elements of type `F`.
@@ -872,8 +874,8 @@ pub unsafe fn dense_copy_from_cuda_ptr<F: Float + CubeElement>(
 /// - `src` should be tightly packed (`src.ld() == src.nrows()`).
 #[cfg(feature = "cuda")]
 pub unsafe fn dense_copy_to_cuda_ptr<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    src: &DenseMatrix<cubecl::cuda::CudaRuntime, F>,
+    client: &Client,
+    src: &DenseMatrix<F>,
     dst_dev_ptr: u64,
 ) -> Result<()> {
     let bytes = src.nrows() * src.ncols() * size_of::<F>();
@@ -892,7 +894,7 @@ pub unsafe fn dense_copy_to_cuda_ptr<F: Float + CubeElement>(
 /// `factorize` without repeating symbolic analysis.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `a`.
+/// - `client`: CUDA [`Client`] owning `a`.
 /// - `a`: Target [`CsrMatrix`] whose `values` array is overwritten in-place.
 /// - `src_values_dev_ptr`: Source `CUdeviceptr` holding `a.nnz()` elements of type `F`.
 ///
@@ -908,8 +910,8 @@ pub unsafe fn dense_copy_to_cuda_ptr<F: Float + CubeElement>(
 ///   the same CUDA device as `client` and must not alias `a`'s values buffer.
 #[cfg(feature = "cuda")]
 pub unsafe fn csr_update_values_from_cuda_ptr<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    a: &mut CsrMatrix<cubecl::cuda::CudaRuntime, F>,
+    client: &Client,
+    a: &mut CsrMatrix<F>,
     src_values_dev_ptr: u64,
 ) -> Result<()> {
     let bytes = a.nnz() * size_of::<F>();
@@ -924,7 +926,7 @@ pub unsafe fn csr_update_values_from_cuda_ptr<F: Float + CubeElement>(
 /// `CUdeviceptr` on the GPU with **zero host round-trips**, preserving `pattern_id`.
 ///
 /// # Parameters
-/// - `client`: CUDA [`ComputeClient`] owning `a`.
+/// - `client`: CUDA [`Client`] owning `a`.
 /// - `a`: Target 64-bit [`CsrMatrix64`] whose `values` array is overwritten in-place.
 /// - `src_values_dev_ptr`: Source `CUdeviceptr` holding `a.nnz()` elements of type `F`.
 ///
@@ -940,8 +942,8 @@ pub unsafe fn csr_update_values_from_cuda_ptr<F: Float + CubeElement>(
 ///   the same CUDA device as `client` and must not alias `a`'s values buffer.
 #[cfg(feature = "cuda")]
 pub unsafe fn csr64_update_values_from_cuda_ptr<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    a: &mut CsrMatrix64<cubecl::cuda::CudaRuntime, F>,
+    client: &Client,
+    a: &mut CsrMatrix64<F>,
     src_values_dev_ptr: u64,
 ) -> Result<()> {
     let bytes = a.nnz() * size_of::<F>();
@@ -1069,13 +1071,18 @@ impl WgpuBufferView {
 
 #[cfg(feature = "wgpu")]
 fn export_wgpu_handle(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
+    client: &Client,
     handle: &cubecl::server::Handle,
     logical_bytes: u64,
 ) -> Result<WgpuBufferView> {
     sync_device(client)?;
     let managed = client
-        .get_resource(handle.clone())
+        .get_resource::<cubecl::wgpu::WgpuServer<cubecl::wgpu::AutoCompiler>>(handle.clone())
+        .or_else(|_| {
+            client.get_resource::<cubecl::wgpu::WgpuServer<cubecl::wgpu::WgslCompiler>>(
+                handle.clone(),
+            )
+        })
         .map_err(|e| LibreSparseError::DeviceError(format!("get_resource failed: {e:?}")))?;
     let buffer = managed.resource().buffer.clone();
     let offset = managed.resource().offset;
@@ -1094,7 +1101,7 @@ fn export_wgpu_handle(
 /// slice so external `wgpu` pipelines can bind it directly with zero copies.
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] owning `v`.
+/// - `client`: WGPU [`Client`] owning `v`.
 /// - `v`: Device-resident [`DeviceVec`] of length `v.len()` and element type `T`.
 ///
 /// # Returns
@@ -1105,8 +1112,8 @@ fn export_wgpu_handle(
 /// extraction fails.
 #[cfg(feature = "wgpu")]
 pub fn vec_as_wgpu_view<T: CubePrimitive + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
-    v: &DeviceVec<cubecl::wgpu::WgpuRuntime, T>,
+    client: &Client,
+    v: &DeviceVec<T>,
 ) -> Result<WgpuBufferView> {
     export_wgpu_handle(client, v.handle(), (v.len() * size_of::<T>()) as u64)
 }
@@ -1117,7 +1124,7 @@ pub fn vec_as_wgpu_view<T: CubePrimitive + CubeElement>(
 /// slice covering `m.nrows() * m.ncols() * size_of::<F>()` bytes.
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] owning `m`.
+/// - `client`: WGPU [`Client`] owning `m`.
 /// - `m`: Device-resident column-major [`DenseMatrix`].
 ///
 /// # Returns
@@ -1128,8 +1135,8 @@ pub fn vec_as_wgpu_view<T: CubePrimitive + CubeElement>(
 /// extraction fails.
 #[cfg(feature = "wgpu")]
 pub fn dense_as_wgpu_view<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
-    m: &DenseMatrix<cubecl::wgpu::WgpuRuntime, F>,
+    client: &Client,
+    m: &DenseMatrix<F>,
 ) -> Result<WgpuBufferView> {
     export_wgpu_handle(
         client,
@@ -1146,7 +1153,7 @@ pub fn dense_as_wgpu_view<F: Float + CubeElement>(
 /// in-place while preserving sparsity structure.
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] owning `a`.
+/// - `client`: WGPU [`Client`] owning `a`.
 /// - `a`: Device-resident 32-bit [`CsrMatrix`].
 ///
 /// # Returns
@@ -1157,8 +1164,8 @@ pub fn dense_as_wgpu_view<F: Float + CubeElement>(
 /// extraction fails.
 #[cfg(feature = "wgpu")]
 pub fn csr_values_as_wgpu_view<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
-    a: &CsrMatrix<cubecl::wgpu::WgpuRuntime, F>,
+    client: &Client,
+    a: &CsrMatrix<F>,
 ) -> Result<WgpuBufferView> {
     export_wgpu_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
@@ -1170,7 +1177,7 @@ pub fn csr_values_as_wgpu_view<F: Float + CubeElement>(
 /// elements of type `F`).
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] owning `a`.
+/// - `client`: WGPU [`Client`] owning `a`.
 /// - `a`: Device-resident 64-bit [`CsrMatrix64`].
 ///
 /// # Returns
@@ -1181,8 +1188,8 @@ pub fn csr_values_as_wgpu_view<F: Float + CubeElement>(
 /// extraction fails.
 #[cfg(feature = "wgpu")]
 pub fn csr64_values_as_wgpu_view<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
-    a: &CsrMatrix64<cubecl::wgpu::WgpuRuntime, F>,
+    client: &Client,
+    a: &CsrMatrix64<F>,
 ) -> Result<WgpuBufferView> {
     export_wgpu_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
@@ -1236,7 +1243,7 @@ fn wgpu_copy_d2d(
 /// are satisfied without touching host memory.
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] sharing `device`/`queue`.
+/// - `client`: WGPU [`Client`] sharing `device`/`queue`.
 /// - `device`: Shared `wgpu::Device` used to create command encoders (and scratch buffer if
 ///   needed).
 /// - `queue`: Shared `wgpu::Queue` used to submit the GPU copy command.
@@ -1253,14 +1260,14 @@ fn wgpu_copy_d2d(
 /// destination allocation fails.
 #[cfg(feature = "wgpu")]
 pub fn vec_from_wgpu_buffer<T: Numeric + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
+    client: &Client,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     src: &wgpu::Buffer,
     src_offset: u64,
     len: usize,
-) -> Result<DeviceVec<cubecl::wgpu::WgpuRuntime, T>> {
-    let dst = DeviceVec::<cubecl::wgpu::WgpuRuntime, T>::zeros(client, len);
+) -> Result<DeviceVec<T>> {
+    let dst = DeviceVec::<T>::zeros(client, len);
     let bytes = (len * size_of::<T>()) as u64;
     if bytes == 0 {
         return Ok(dst);
@@ -1286,7 +1293,7 @@ pub fn vec_from_wgpu_buffer<T: Numeric + CubeElement>(
 /// through a GPU-only scratch buffer if `src` and `dst` share the same underlying `wgpu::Buffer`.
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] owning `src`.
+/// - `client`: WGPU [`Client`] owning `src`.
 /// - `device`: Shared `wgpu::Device`.
 /// - `queue`: Shared `wgpu::Queue`.
 /// - `src`: Source device-resident [`DeviceVec`].
@@ -1301,10 +1308,10 @@ pub fn vec_from_wgpu_buffer<T: Numeric + CubeElement>(
 /// Returns [`LibreSparseError::DeviceError`] if CubeCL synchronization or pinning `src` fails.
 #[cfg(feature = "wgpu")]
 pub fn vec_copy_to_wgpu_buffer<T: CubePrimitive + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
+    client: &Client,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    src: &DeviceVec<cubecl::wgpu::WgpuRuntime, T>,
+    src: &DeviceVec<T>,
     dst: &wgpu::Buffer,
     dst_offset: u64,
 ) -> Result<()> {
@@ -1330,7 +1337,7 @@ pub fn vec_copy_to_wgpu_buffer<T: CubePrimitive + CubeElement>(
 /// packed column-major [`DenseMatrix`] with **zero host round-trips**.
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] sharing `device`/`queue`.
+/// - `client`: WGPU [`Client`] sharing `device`/`queue`.
 /// - `device`: Shared `wgpu::Device`.
 /// - `queue`: Shared `wgpu::Queue`.
 /// - `nrows`: Number of matrix rows.
@@ -1347,15 +1354,15 @@ pub fn vec_copy_to_wgpu_buffer<T: CubePrimitive + CubeElement>(
 /// allocated matrix fails.
 #[cfg(feature = "wgpu")]
 pub fn dense_from_wgpu_buffer<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
+    client: &Client,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     nrows: usize,
     ncols: usize,
     src: &wgpu::Buffer,
     src_offset: u64,
-) -> Result<DenseMatrix<cubecl::wgpu::WgpuRuntime, F>> {
-    let dst = DenseMatrix::<cubecl::wgpu::WgpuRuntime, F>::zeros(client, nrows, ncols);
+) -> Result<DenseMatrix<F>> {
+    let dst = DenseMatrix::<F>::zeros(client, nrows, ncols);
     let bytes = (nrows * ncols * size_of::<F>()) as u64;
     if bytes == 0 {
         return Ok(dst);
@@ -1378,7 +1385,7 @@ pub fn dense_from_wgpu_buffer<F: Float + CubeElement>(
 /// into an external `wgpu::Buffer` with **zero host round-trips**.
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] owning `src`.
+/// - `client`: WGPU [`Client`] owning `src`.
 /// - `device`: Shared `wgpu::Device`.
 /// - `queue`: Shared `wgpu::Queue`.
 /// - `src`: Source tightly packed column-major [`DenseMatrix`].
@@ -1393,10 +1400,10 @@ pub fn dense_from_wgpu_buffer<F: Float + CubeElement>(
 /// Returns [`LibreSparseError::DeviceError`] if CubeCL synchronization or pinning `src` fails.
 #[cfg(feature = "wgpu")]
 pub fn dense_copy_to_wgpu_buffer<F: Float + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
+    client: &Client,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    src: &DenseMatrix<cubecl::wgpu::WgpuRuntime, F>,
+    src: &DenseMatrix<F>,
     dst: &wgpu::Buffer,
     dst_offset: u64,
 ) -> Result<()> {
@@ -1476,7 +1483,7 @@ pub unsafe fn adopt_vk_buffer_as_wgpu(
 /// [`vec_from_wgpu_buffer`] to copy `len` elements of type `T` on the GPU.
 ///
 /// # Parameters
-/// - `client`: WGPU [`ComputeClient`] sharing `device`/`queue`.
+/// - `client`: WGPU [`Client`] sharing `device`/`queue`.
 /// - `device`: Shared Vulkan-backed `wgpu::Device`.
 /// - `queue`: Shared `wgpu::Queue`.
 /// - `vk_buffer_raw`: Raw `u64` handle of a valid `ash::vk::Buffer` created with
@@ -1499,13 +1506,13 @@ pub unsafe fn adopt_vk_buffer_as_wgpu(
 ///   caller retains `VkDeviceMemory` ownership.
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub unsafe fn vec_from_vk_buffer<T: Numeric + CubeElement>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
+    client: &Client,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     vk_buffer_raw: u64,
     offset: u64,
     len: usize,
-) -> Result<DeviceVec<cubecl::wgpu::WgpuRuntime, T>> {
+) -> Result<DeviceVec<T>> {
     let bytes = (len * size_of::<T>()) as u64;
     let wrapped = unsafe {
         adopt_vk_buffer_as_wgpu(

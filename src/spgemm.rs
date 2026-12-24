@@ -34,11 +34,11 @@ const MAX_SMEM_TABLE_F32: usize = 1024; // 1024*(4+4) + 512*(4+4) = 12 KB < 16 K
 
 #[cube(launch_unchecked)]
 fn geam_count_rows_kernel(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    row_counts: &mut Array<u32>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    row_counts: &mut [u32],
     nrows_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -77,7 +77,7 @@ fn geam_count_rows_kernel(
 }
 
 #[cube(launch_unchecked)]
-fn u32_to_i32_kernel(src: &Array<u32>, dst: &mut Array<i32>, len_u32: u32) {
+fn u32_to_i32_kernel(src: &[u32], dst: &mut [i32], len_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
@@ -91,13 +91,13 @@ fn u32_to_i32_kernel(src: &Array<u32>, dst: &mut Array<i32>, len_u32: u32) {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn geam_symbolic_map_kernel(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    c_row_ptr: &Array<i32>,
-    c_col_ind: &mut Array<i32>,
-    ab_map: &mut Array<i32>, // interleaved [a_idx, b_idx] per C entry (-1 if absent)
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    c_row_ptr: &[i32],
+    c_col_ind: &mut [i32],
+    ab_map: &mut [i32], // interleaved [a_idx, b_idx] per C entry (-1 if absent)
     nrows_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -155,14 +155,16 @@ fn geam_symbolic_map_kernel(
 /// Numeric GEAM gather (4 buffers): `c_values[k] = alpha * a[a_idx] + beta * b[b_idx]`.
 #[cube(launch_unchecked)]
 fn geam_apply_map_kernel<F: Float + CubeElement>(
-    a_values: &Array<F>,
-    b_values: &Array<F>,
-    ab_map: &Array<i32>,
-    c_values: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a_values: &[F],
+    b_values: &[F],
+    ab_map: &[i32],
+    c_values: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nnz_c_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let mut k = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nnz_c = nnz_c_u32 as usize;
@@ -186,18 +188,20 @@ fn geam_apply_map_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn geam_direct_values_kernel<F: Float + CubeElement>(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    a_values: &Array<F>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    b_values: &Array<F>,
-    c_row_ptr: &Array<i32>,
-    c_values: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    a_values: &[F],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    b_values: &[F],
+    c_row_ptr: &[i32],
+    c_values: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
@@ -244,12 +248,12 @@ fn geam_direct_values_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn geam_direct_cols_kernel(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    c_row_ptr: &Array<i32>,
-    c_col_ind: &mut Array<i32>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    c_row_ptr: &[i32],
+    c_col_ind: &mut [i32],
     nrows_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -315,7 +319,7 @@ fn geam_direct_cols_kernel(
 /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
 ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub struct CsrGeamPlan<R: Runtime> {
+pub struct CsrGeamPlan {
     nrows: usize,
     ncols: usize,
     nnz_a: usize,
@@ -324,10 +328,10 @@ pub struct CsrGeamPlan<R: Runtime> {
     c_row_ptr: Handle,
     c_col_ind: Handle,
     ab_map: Handle,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-fn read_u32_at<R: Runtime>(client: &ComputeClient<R>, buf: &Handle, index: usize) -> Result<u32> {
+fn read_u32_at(client: &Client, buf: &Handle, index: usize) -> Result<u32> {
     let bytes = client
         .read_one(buf.clone())
         .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -338,7 +342,7 @@ fn read_u32_at<R: Runtime>(client: &ComputeClient<R>, buf: &Handle, index: usize
         .ok_or_else(|| LibreSparseError::DeviceError("short u32 readback".to_string()))
 }
 
-impl<R: Runtime> CsrGeamPlan<R> {
+impl CsrGeamPlan {
     /// Analyze the sorted union sparsity pattern of `a` and `b` on the GPU and build a reusable
     /// GEAM plan.
     ///
@@ -368,9 +372,9 @@ impl<R: Runtime> CsrGeamPlan<R> {
     /// # References
     /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn analyze<F: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &CsrMatrix<F>,
     ) -> Result<Self> {
         if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -405,7 +409,7 @@ impl<R: Runtime> CsrGeamPlan<R> {
         let row_counts = client.empty((m + 1) * size_of::<u32>());
         let (cc_m, cd_m) = launch_config_1d(m);
         unsafe {
-            geam_count_rows_kernel::launch_unchecked::<R>(
+            geam_count_rows_kernel::launch_unchecked(
                 client,
                 cc_m.clone(),
                 cd_m,
@@ -413,7 +417,7 @@ impl<R: Runtime> CsrGeamPlan<R> {
                 a.col_ind_arg(),
                 b.row_ptr_arg(),
                 b.col_ind_arg(),
-                ArrayArg::from_raw_parts(row_counts.clone(), m + 1),
+                BufferArg::from_raw_parts(row_counts.clone(), m + 1),
                 m as u32,
             );
         }
@@ -425,12 +429,12 @@ impl<R: Runtime> CsrGeamPlan<R> {
         let c_row_ptr = client.empty((m + 1) * size_of::<i32>());
         let (cc_m1, cd_m1) = launch_config_1d(m + 1);
         unsafe {
-            u32_to_i32_kernel::launch_unchecked::<R>(
+            u32_to_i32_kernel::launch_unchecked(
                 client,
                 cc_m1,
                 cd_m1,
-                ArrayArg::from_raw_parts(scanned, m + 1),
-                ArrayArg::from_raw_parts(c_row_ptr.clone(), m + 1),
+                BufferArg::from_raw_parts(scanned, m + 1),
+                BufferArg::from_raw_parts(c_row_ptr.clone(), m + 1),
                 (m + 1) as u32,
             );
         }
@@ -439,7 +443,7 @@ impl<R: Runtime> CsrGeamPlan<R> {
         let ab_map = client.empty((nnz_c.max(1) * 2) * size_of::<i32>());
         if nnz_c > 0 {
             unsafe {
-                geam_symbolic_map_kernel::launch_unchecked::<R>(
+                geam_symbolic_map_kernel::launch_unchecked(
                     client,
                     cc_m,
                     cd_m,
@@ -447,9 +451,9 @@ impl<R: Runtime> CsrGeamPlan<R> {
                     a.col_ind_arg(),
                     b.row_ptr_arg(),
                     b.col_ind_arg(),
-                    ArrayArg::from_raw_parts(c_row_ptr.clone(), m + 1),
-                    ArrayArg::from_raw_parts(c_col_ind.clone(), nnz_c),
-                    ArrayArg::from_raw_parts(ab_map.clone(), nnz_c * 2),
+                    BufferArg::from_raw_parts(c_row_ptr.clone(), m + 1),
+                    BufferArg::from_raw_parts(c_col_ind.clone(), nnz_c),
+                    BufferArg::from_raw_parts(ab_map.clone(), nnz_c * 2),
                     m as u32,
                 );
             }
@@ -500,12 +504,12 @@ impl<R: Runtime> CsrGeamPlan<R> {
     /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn compute<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         alpha: F,
-        a: &CsrMatrix<R, F>,
+        a: &CsrMatrix<F>,
         beta: F,
-        b: &CsrMatrix<R, F>,
-    ) -> Result<CsrMatrix<R, F>> {
+        b: &CsrMatrix<F>,
+    ) -> Result<CsrMatrix<F>> {
         if a.nrows() != self.nrows
             || a.ncols() != self.ncols
             || b.nrows() != self.nrows
@@ -523,16 +527,16 @@ impl<R: Runtime> CsrGeamPlan<R> {
         if self.nnz_c > 0 {
             let (cc, cd) = launch_config_1d(self.nnz_c);
             unsafe {
-                geam_apply_map_kernel::launch_unchecked::<F, R>(
+                geam_apply_map_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     a.values_arg(),
                     b.values_arg(),
-                    ArrayArg::from_raw_parts(self.ab_map.clone(), self.nnz_c * 2),
-                    ArrayArg::from_raw_parts(c_values.clone(), self.nnz_c),
-                    alpha,
-                    beta,
+                    BufferArg::from_raw_parts(self.ab_map.clone(), self.nnz_c * 2),
+                    BufferArg::from_raw_parts(c_values.clone(), self.nnz_c),
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
                     self.nnz_c as u32,
                 );
             }
@@ -573,12 +577,12 @@ impl<R: Runtime> CsrGeamPlan<R> {
     /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn update_values<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         alpha: F,
-        a: &CsrMatrix<R, F>,
+        a: &CsrMatrix<F>,
         beta: F,
-        b: &CsrMatrix<R, F>,
-        c: &mut CsrMatrix<R, F>,
+        b: &CsrMatrix<F>,
+        c: &mut CsrMatrix<F>,
     ) -> Result<()> {
         if c.nnz() != self.nnz_c || a.nnz() != self.nnz_a || b.nnz() != self.nnz_b {
             return Err(LibreSparseError::DimensionMismatch {
@@ -590,16 +594,16 @@ impl<R: Runtime> CsrGeamPlan<R> {
         if self.nnz_c > 0 {
             let (cc, cd) = launch_config_1d(self.nnz_c);
             unsafe {
-                geam_apply_map_kernel::launch_unchecked::<F, R>(
+                geam_apply_map_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     a.values_arg(),
                     b.values_arg(),
-                    ArrayArg::from_raw_parts(self.ab_map.clone(), self.nnz_c * 2),
+                    BufferArg::from_raw_parts(self.ab_map.clone(), self.nnz_c * 2),
                     c.values_arg(),
-                    alpha,
-                    beta,
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
                     self.nnz_c as u32,
                 );
             }
@@ -643,13 +647,13 @@ impl<R: Runtime> CsrGeamPlan<R> {
 /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
 ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn csr_geam<F: Float + CubeElement>(
+    client: &Client,
     alpha: F,
-    a: &CsrMatrix<R, F>,
+    a: &CsrMatrix<F>,
     beta: F,
-    b: &CsrMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+    b: &CsrMatrix<F>,
+) -> Result<CsrMatrix<F>> {
     if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_geam",
@@ -679,7 +683,7 @@ pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
     let row_counts = client.empty((m + 1) * size_of::<u32>());
     let (cc_m, cd_m) = launch_config_1d(m);
     unsafe {
-        geam_count_rows_kernel::launch_unchecked::<R>(
+        geam_count_rows_kernel::launch_unchecked(
             client,
             cc_m.clone(),
             cd_m,
@@ -687,7 +691,7 @@ pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
             a.col_ind_arg(),
             b.row_ptr_arg(),
             b.col_ind_arg(),
-            ArrayArg::from_raw_parts(row_counts.clone(), m + 1),
+            BufferArg::from_raw_parts(row_counts.clone(), m + 1),
             m as u32,
         );
     }
@@ -699,12 +703,12 @@ pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
     let c_row_ptr = client.empty((m + 1) * size_of::<i32>());
     let (cc_m1, cd_m1) = launch_config_1d(m + 1);
     unsafe {
-        u32_to_i32_kernel::launch_unchecked::<R>(
+        u32_to_i32_kernel::launch_unchecked(
             client,
             cc_m1,
             cd_m1,
-            ArrayArg::from_raw_parts(scanned, m + 1),
-            ArrayArg::from_raw_parts(c_row_ptr.clone(), m + 1),
+            BufferArg::from_raw_parts(scanned, m + 1),
+            BufferArg::from_raw_parts(c_row_ptr.clone(), m + 1),
             (m + 1) as u32,
         );
     }
@@ -713,7 +717,7 @@ pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
     let c_values = client.empty(nnz_c.max(1) * size_of::<F>());
     if nnz_c > 0 {
         unsafe {
-            geam_direct_cols_kernel::launch_unchecked::<R>(
+            geam_direct_cols_kernel::launch_unchecked(
                 client,
                 cc_m.clone(),
                 cd_m,
@@ -721,11 +725,11 @@ pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
                 a.col_ind_arg(),
                 b.row_ptr_arg(),
                 b.col_ind_arg(),
-                ArrayArg::from_raw_parts(c_row_ptr.clone(), m + 1),
-                ArrayArg::from_raw_parts(c_col_ind.clone(), nnz_c),
+                BufferArg::from_raw_parts(c_row_ptr.clone(), m + 1),
+                BufferArg::from_raw_parts(c_col_ind.clone(), nnz_c),
                 m as u32,
             );
-            geam_direct_values_kernel::launch_unchecked::<F, R>(
+            geam_direct_values_kernel::launch_unchecked::<F>(
                 client,
                 cc_m,
                 cd_m,
@@ -735,10 +739,10 @@ pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
                 b.row_ptr_arg(),
                 b.col_ind_arg(),
                 b.values_arg(),
-                ArrayArg::from_raw_parts(c_row_ptr.clone(), m + 1),
-                ArrayArg::from_raw_parts(c_values.clone(), nnz_c),
-                alpha,
-                beta,
+                BufferArg::from_raw_parts(c_row_ptr.clone(), m + 1),
+                BufferArg::from_raw_parts(c_values.clone(), nnz_c),
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
             );
         }
@@ -762,11 +766,11 @@ fn hash_col(col: u32, mask: usize) -> usize {
 /// Pass 0: compute exact per-row FLOP upper bound `row_flops[i] = sum_{k in A[i,:]} nnz(B[k,:])`.
 #[cube(launch_unchecked)]
 fn spgemm_row_flops_kernel(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    b_row_ptr: &Array<i32>,
-    row_flops: &mut Array<u32>,
-    max_flops_out: &mut Array<Atomic<u32>>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    b_row_ptr: &[i32],
+    row_flops: &mut [u32],
+    max_flops_out: &mut [Atomic<u32>],
     nrows_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -801,12 +805,12 @@ fn spgemm_row_flops_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn spgemm_symbolic_count_smem_kernel(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    row_nnz: &mut Array<u32>,
-    overflow_flag: &mut Array<Atomic<u32>>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    row_nnz: &mut [u32],
+    overflow_flag: &mut [Atomic<u32>],
     nrows_u32: u32,
     grid_x_u32: u32,
     #[comptime] table_cap: usize,
@@ -823,7 +827,7 @@ fn spgemm_symbolic_count_smem_kernel(
     let tcap = table_cap;
     let mask = tcap - 1;
     let base = lane * tcap;
-    let mut s_keys = SharedMemory::<u32>::new(rows_per_cta * table_cap);
+    let mut s_keys = Shared::<[u32]>::new_slice(rows_per_cta * table_cap);
 
     let mut slot = 0usize;
     while slot < tcap {
@@ -886,12 +890,12 @@ fn spgemm_symbolic_count_smem_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn spgemm_symbolic_cols_smem_kernel(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    c_row_ptr: &Array<i32>,
-    c_col_ind: &mut Array<i32>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    c_row_ptr: &[i32],
+    c_col_ind: &mut [i32],
     nrows_u32: u32,
     grid_x_u32: u32,
     #[comptime] table_cap: usize,
@@ -915,7 +919,7 @@ fn spgemm_symbolic_cols_smem_kernel(
     let tcap = table_cap;
     let mask = tcap - 1;
     let base = lane * tcap;
-    let mut s_keys = SharedMemory::<u32>::new(rows_per_cta * table_cap);
+    let mut s_keys = Shared::<[u32]>::new_slice(rows_per_cta * table_cap);
 
     let mut slot = 0usize;
     while slot < tcap {
@@ -1000,14 +1004,14 @@ fn spgemm_symbolic_cols_smem_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn spgemm_numeric_values_smem_kernel<F: Float>(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    a_values: &Array<F>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    b_values: &Array<F>,
-    c_row_ptr: &Array<i32>,
-    c_values: &mut Array<F>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    a_values: &[F],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    b_values: &[F],
+    c_row_ptr: &[i32],
+    c_values: &mut [F],
     nrows_u32: u32,
     grid_x_u32: u32,
     #[comptime] table_cap: usize,
@@ -1032,8 +1036,8 @@ fn spgemm_numeric_values_smem_kernel<F: Float>(
     let mask = tcap - 1;
     let base = lane * tcap;
 
-    let mut s_keys = SharedMemory::<u32>::new(rows_per_cta * table_cap);
-    let mut s_vals = SharedMemory::<F>::new(rows_per_cta * table_cap);
+    let mut s_keys = Shared::<[u32]>::new_slice(rows_per_cta * table_cap);
+    let mut s_vals = Shared::<[F]>::new_slice(rows_per_cta * table_cap);
 
     let mut slot = 0usize;
     while slot < tcap {
@@ -1126,13 +1130,13 @@ fn spgemm_numeric_values_smem_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn spgemm_symbolic_count_global_kernel(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    large_rows: &Array<u32>,
-    g_keys: &mut Array<u32>,
-    row_nnz: &mut Array<u32>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    large_rows: &[u32],
+    g_keys: &mut [u32],
+    row_nnz: &mut [u32],
     num_large_u32: u32,
     table_cap_u32: u32,
 ) {
@@ -1188,14 +1192,14 @@ fn spgemm_symbolic_count_global_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn spgemm_numeric_global_accum_kernel<F: Float>(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    a_values: &Array<F>,
-    b_row_ptr: &Array<i32>,
-    b_col_ind: &Array<i32>,
-    b_values: &Array<F>,
-    g_keys: &mut Array<u32>,
-    g_vals: &mut Array<F>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    a_values: &[F],
+    b_row_ptr: &[i32],
+    b_col_ind: &[i32],
+    b_values: &[F],
+    g_keys: &mut [u32],
+    g_vals: &mut [F],
     row_u32: u32,
     table_cap_u32: u32,
     base_u32: u32,
@@ -1250,8 +1254,8 @@ fn spgemm_numeric_global_accum_kernel<F: Float>(
 
 #[cube]
 fn sift_down_col_val<F: Float>(
-    cols: &mut Array<i32>,
-    vals: &mut Array<F>,
+    cols: &mut [i32],
+    vals: &mut [F],
     start: usize,
     root_in: usize,
     len: usize,
@@ -1290,11 +1294,11 @@ fn sift_down_col_val<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn spgemm_global_compact_sort_kernel<F: Float>(
-    g_keys: &Array<u32>,
-    g_vals: &Array<F>,
-    c_row_ptr: &Array<i32>,
-    c_col_ind: &mut Array<i32>,
-    c_values: &mut Array<F>,
+    g_keys: &[u32],
+    g_vals: &[F],
+    c_row_ptr: &[i32],
+    c_col_ind: &mut [i32],
+    c_values: &mut [F],
     row_u32: u32,
     table_cap_u32: u32,
     base_u32: u32,
@@ -1379,14 +1383,14 @@ fn numeric_rows_per_cta<F: Float>(table_cap: usize) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_symbolic_count_smem<R: Runtime>(
-    client: &ComputeClient<R>,
-    a_rp: ArrayArg<R>,
-    a_ci: ArrayArg<R>,
-    b_rp: ArrayArg<R>,
-    b_ci: ArrayArg<R>,
-    row_nnz: ArrayArg<R>,
-    overflow_flag: ArrayArg<R>,
+fn launch_symbolic_count_smem(
+    client: &Client,
+    a_rp: BufferArg,
+    a_ci: BufferArg,
+    b_rp: BufferArg,
+    b_ci: BufferArg,
+    row_nnz: BufferArg,
+    overflow_flag: BufferArg,
     m: usize,
     table_cap: usize,
 ) {
@@ -1395,7 +1399,7 @@ fn launch_symbolic_count_smem<R: Runtime>(
     let (cc, gx) = grid_2d_for_blocks(num_ctas);
     let cd = CubeDim::new_1d(rows_per_cta as u32);
     unsafe {
-        spgemm_symbolic_count_smem_kernel::launch_unchecked::<R>(
+        spgemm_symbolic_count_smem_kernel::launch_unchecked(
             client,
             cc,
             cd,
@@ -1414,14 +1418,14 @@ fn launch_symbolic_count_smem<R: Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_symbolic_cols_smem<R: Runtime>(
-    client: &ComputeClient<R>,
-    a_rp: ArrayArg<R>,
-    a_ci: ArrayArg<R>,
-    b_rp: ArrayArg<R>,
-    b_ci: ArrayArg<R>,
-    c_rp: ArrayArg<R>,
-    c_ci: ArrayArg<R>,
+fn launch_symbolic_cols_smem(
+    client: &Client,
+    a_rp: BufferArg,
+    a_ci: BufferArg,
+    b_rp: BufferArg,
+    b_ci: BufferArg,
+    c_rp: BufferArg,
+    c_ci: BufferArg,
     m: usize,
     table_cap: usize,
 ) {
@@ -1430,7 +1434,7 @@ fn launch_symbolic_cols_smem<R: Runtime>(
     let (cc, gx) = grid_2d_for_blocks(num_ctas);
     let cd = CubeDim::new_1d(rows_per_cta as u32);
     unsafe {
-        spgemm_symbolic_cols_smem_kernel::launch_unchecked::<R>(
+        spgemm_symbolic_cols_smem_kernel::launch_unchecked(
             client,
             cc,
             cd,
@@ -1449,16 +1453,16 @@ fn launch_symbolic_cols_smem<R: Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_numeric_values_smem<R: Runtime, F: Float>(
-    client: &ComputeClient<R>,
-    a_rp: ArrayArg<R>,
-    a_ci: ArrayArg<R>,
-    a_val: ArrayArg<R>,
-    b_rp: ArrayArg<R>,
-    b_ci: ArrayArg<R>,
-    b_val: ArrayArg<R>,
-    c_rp: ArrayArg<R>,
-    c_val: ArrayArg<R>,
+fn launch_numeric_values_smem<F: Float>(
+    client: &Client,
+    a_rp: BufferArg,
+    a_ci: BufferArg,
+    a_val: BufferArg,
+    b_rp: BufferArg,
+    b_ci: BufferArg,
+    b_val: BufferArg,
+    c_rp: BufferArg,
+    c_val: BufferArg,
     m: usize,
     table_cap: usize,
 ) {
@@ -1467,7 +1471,7 @@ fn launch_numeric_values_smem<R: Runtime, F: Float>(
     let (cc, gx) = grid_2d_for_blocks(num_ctas);
     let cd = CubeDim::new_1d(rows_per_cta as u32);
     unsafe {
-        spgemm_numeric_values_smem_kernel::launch_unchecked::<F, R>(
+        spgemm_numeric_values_smem_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1507,7 +1511,7 @@ fn launch_numeric_values_smem<R: Runtime, F: Float>(
 ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 /// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
 ///   ACM Trans. Math. Softw. 41(4), Article 25.
-pub struct CsrSpgemmPlan<R: Runtime> {
+pub struct CsrSpgemmPlan {
     nrows: usize,
     ncols: usize,
     inner_dim: usize,
@@ -1517,10 +1521,10 @@ pub struct CsrSpgemmPlan<R: Runtime> {
     c_col_ind: Handle,
     /// Rows with `row_nnz > MAX_SMEM_ROW_NNZ` paired with their global hash table capacity.
     large_rows: Vec<(usize, usize)>,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> CsrSpgemmPlan<R> {
+impl CsrSpgemmPlan {
     /// Analyze the symbolic sparsity structure of `C = A B` on the GPU and build a reusable
     /// SpGEMM plan.
     ///
@@ -1559,9 +1563,9 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
     /// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
     ///   ACM Trans. Math. Softw. 41(4), Article 25.
     pub fn analyze<F: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &CsrMatrix<F>,
     ) -> Result<Self> {
         if a.ncols() != b.nrows() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1594,15 +1598,15 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
         let max_flops_buf = client.create_from_slice(u32::as_bytes(&[0u32]));
         let (cc_m, cd_m) = launch_config_1d(m);
         unsafe {
-            spgemm_row_flops_kernel::launch_unchecked::<R>(
+            spgemm_row_flops_kernel::launch_unchecked(
                 client,
                 cc_m,
                 cd_m,
                 a.row_ptr_arg(),
                 a.col_ind_arg(),
                 b.row_ptr_arg(),
-                ArrayArg::from_raw_parts(row_flops.clone(), m),
-                ArrayArg::from_raw_parts(max_flops_buf.clone(), 1),
+                BufferArg::from_raw_parts(row_flops.clone(), m),
+                BufferArg::from_raw_parts(max_flops_buf.clone(), 1),
                 m as u32,
             );
         }
@@ -1618,8 +1622,8 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
             a.col_ind_arg(),
             b.row_ptr_arg(),
             b.col_ind_arg(),
-            unsafe { ArrayArg::from_raw_parts(row_nnz.clone(), m + 1) },
-            unsafe { ArrayArg::from_raw_parts(overflow_buf.clone(), 1) },
+            unsafe { BufferArg::from_raw_parts(row_nnz.clone(), m + 1) },
+            unsafe { BufferArg::from_raw_parts(overflow_buf.clone(), 1) },
             m,
             smem_table_cap,
         );
@@ -1655,7 +1659,7 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
                 let g_keys = client.empty(large_ids.len() * max_large_cap * size_of::<u32>());
                 let (cc_lg, cd_lg) = launch_config_1d(large_ids.len());
                 unsafe {
-                    spgemm_symbolic_count_global_kernel::launch_unchecked::<R>(
+                    spgemm_symbolic_count_global_kernel::launch_unchecked(
                         client,
                         cc_lg,
                         cd_lg,
@@ -1663,9 +1667,9 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
                         a.col_ind_arg(),
                         b.row_ptr_arg(),
                         b.col_ind_arg(),
-                        ArrayArg::from_raw_parts(large_buf, large_ids.len()),
-                        ArrayArg::from_raw_parts(g_keys, large_ids.len() * max_large_cap),
-                        ArrayArg::from_raw_parts(row_nnz.clone(), m + 1),
+                        BufferArg::from_raw_parts(large_buf, large_ids.len()),
+                        BufferArg::from_raw_parts(g_keys, large_ids.len() * max_large_cap),
+                        BufferArg::from_raw_parts(row_nnz.clone(), m + 1),
                         large_ids.len() as u32,
                         max_large_cap as u32,
                     );
@@ -1681,12 +1685,12 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
         let c_row_ptr = client.empty((m + 1) * size_of::<i32>());
         let (cc_m1, cd_m1) = launch_config_1d(m + 1);
         unsafe {
-            u32_to_i32_kernel::launch_unchecked::<R>(
+            u32_to_i32_kernel::launch_unchecked(
                 client,
                 cc_m1,
                 cd_m1,
-                ArrayArg::from_raw_parts(scanned, m + 1),
-                ArrayArg::from_raw_parts(c_row_ptr.clone(), m + 1),
+                BufferArg::from_raw_parts(scanned, m + 1),
+                BufferArg::from_raw_parts(c_row_ptr.clone(), m + 1),
                 (m + 1) as u32,
             );
         }
@@ -1700,8 +1704,8 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
                 a.col_ind_arg(),
                 b.row_ptr_arg(),
                 b.col_ind_arg(),
-                unsafe { ArrayArg::from_raw_parts(c_row_ptr.clone(), m + 1) },
-                unsafe { ArrayArg::from_raw_parts(c_col_ind.clone(), nnz_c) },
+                unsafe { BufferArg::from_raw_parts(c_row_ptr.clone(), m + 1) },
+                unsafe { BufferArg::from_raw_parts(c_col_ind.clone(), nnz_c) },
                 m,
                 smem_table_cap,
             );
@@ -1766,10 +1770,10 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
     ///   ACM Trans. Math. Softw. 41(4), Article 25.
     pub fn compute<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &CsrMatrix<R, F>,
-    ) -> Result<CsrMatrix<R, F>> {
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &CsrMatrix<F>,
+    ) -> Result<CsrMatrix<F>> {
         if a.nrows() != self.nrows || a.ncols() != self.inner_dim || b.ncols() != self.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrSpgemmPlan::compute",
@@ -1826,10 +1830,10 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
     ///   ACM Trans. Math. Softw. 41(4), Article 25.
     pub fn update_values<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &CsrMatrix<R, F>,
-        c: &mut CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &CsrMatrix<F>,
+        c: &mut CsrMatrix<F>,
     ) -> Result<()> {
         if a.nrows() != self.nrows
             || a.ncols() != self.inner_dim
@@ -1847,7 +1851,7 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
             return Ok(());
         }
 
-        launch_numeric_values_smem::<R, F>(
+        launch_numeric_values_smem::<F>(
             client,
             a.row_ptr_arg(),
             a.col_ind_arg(),
@@ -1872,7 +1876,7 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
             let g_vals = client.empty(max_cap * size_of::<F>());
             for &(row, cap) in &self.large_rows {
                 unsafe {
-                    spgemm_numeric_global_accum_kernel::launch_unchecked::<F, R>(
+                    spgemm_numeric_global_accum_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(1),
@@ -1882,18 +1886,18 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
                         b.row_ptr_arg(),
                         b.col_ind_arg(),
                         b.values_arg(),
-                        ArrayArg::from_raw_parts(g_keys.clone(), max_cap),
-                        ArrayArg::from_raw_parts(g_vals.clone(), max_cap),
+                        BufferArg::from_raw_parts(g_keys.clone(), max_cap),
+                        BufferArg::from_raw_parts(g_vals.clone(), max_cap),
                         row as u32,
                         cap as u32,
                         0u32,
                     );
-                    spgemm_global_compact_sort_kernel::launch_unchecked::<F, R>(
+                    spgemm_global_compact_sort_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(1),
-                        ArrayArg::from_raw_parts(g_keys.clone(), max_cap),
-                        ArrayArg::from_raw_parts(g_vals.clone(), max_cap),
+                        BufferArg::from_raw_parts(g_keys.clone(), max_cap),
+                        BufferArg::from_raw_parts(g_vals.clone(), max_cap),
                         c.row_ptr_arg(),
                         c.col_ind_arg(),
                         c.values_arg(),
@@ -1938,11 +1942,11 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
 ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 /// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
 ///   ACM Trans. Math. Softw. 41(4), Article 25.
-pub fn csr_spgemm<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: &CsrMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+pub fn csr_spgemm<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: &CsrMatrix<F>,
+) -> Result<CsrMatrix<F>> {
     let plan = CsrSpgemmPlan::analyze(client, a, b)?;
     plan.compute(client, a, b)
 }
@@ -1971,10 +1975,7 @@ pub fn csr_spgemm<R: Runtime, F: Float + CubeElement>(
 ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 /// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
 ///   ACM Trans. Math. Softw. 41(4), Article 25.
-pub fn csr_gram<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+pub fn csr_gram<F: Float + CubeElement>(client: &Client, a: &CsrMatrix<F>) -> Result<CsrMatrix<F>> {
     let t_plan = CsrTransposePlan::analyze(client, a)?;
     let at = t_plan.transpose(client, a)?;
     csr_spgemm(client, &at, a)

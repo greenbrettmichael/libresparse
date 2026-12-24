@@ -109,7 +109,7 @@ mod expm_sqrtm_polar_suite {
     // Pillar 1: Matrix Functions & Sparse Krylov Exponential Actions
     // ============================================================================
 
-    fn check_expm_and_zexpm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_expm_and_zexpm<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-4 };
 
         // 1. Real expm: 2x2 rotation exp(theta * [0, -1; 1, 0]) = [cos t, -sin t; sin t, cos t]
@@ -120,7 +120,7 @@ mod expm_sqrtm_polar_suite {
             F::from_f64(-theta),
             F::from_f64(0.0),
         ];
-        let a_rot = DenseMatrix::<R, F>::from_col_major(client, 2, 2, &rot_col).unwrap();
+        let a_rot = DenseMatrix::<F>::from_col_major(client, 2, 2, &rot_col).unwrap();
         let e_rot = expm(client, &a_rot)
             .unwrap()
             .to_col_major_vec(client)
@@ -149,11 +149,11 @@ mod expm_sqrtm_polar_suite {
                 neg_a_data[j * n + i] = F::from_f64(-v);
             }
         }
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_data).unwrap();
-        let neg_a = DenseMatrix::<R, F>::from_col_major(client, n, n, &neg_a_data).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_data).unwrap();
+        let neg_a = DenseMatrix::<F>::from_col_major(client, n, n, &neg_a_data).unwrap();
         let ea = expm(client, &a).unwrap();
         let ema = expm(client, &neg_a).unwrap();
-        let mut prod = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut prod = DenseMatrix::<F>::zeros(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -202,10 +202,9 @@ mod expm_sqrtm_polar_suite {
             }
         }
         let skew_h =
-            ComplexDenseMatrix::<R, F>::from_real_imag_col_major(client, m, m, &h_re, &h_im)
-                .unwrap();
+            ComplexDenseMatrix::<F>::from_real_imag_col_major(client, m, m, &h_re, &h_im).unwrap();
         let u = zexpm(client, &skew_h).unwrap();
-        let mut uh_u = ComplexDenseMatrix::<R, F>::zeros(client, m, m);
+        let mut uh_u = ComplexDenseMatrix::<F>::zeros(client, m, m);
         zgemm(
             client,
             libresparse::ComplexOp::ConjTrans,
@@ -232,7 +231,7 @@ mod expm_sqrtm_polar_suite {
         assert!(max_err < z_tol, "zexpm unitarity error = {max_err}");
     }
 
-    fn check_sqrtm_and_polar<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_sqrtm_and_polar<F: TestFloat>(client: &Client) {
         let n = 20;
         let mut seed = 0xCAFE_BABEu64;
         let mut a_host = vec![0.0_f64; n * n];
@@ -246,7 +245,7 @@ mod expm_sqrtm_polar_suite {
             }
         }
         let a_f: Vec<F> = a_host.iter().map(|&v| F::from_f64(v)).collect();
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_f).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_f).unwrap();
 
         // 1. Real sqrtm (non-symmetric, eigenvalues in right half-plane)
         let scfg = SqrtmConfig {
@@ -264,7 +263,7 @@ mod expm_sqrtm_polar_suite {
         );
 
         // Check S * Z = I
-        let mut sz = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut sz = DenseMatrix::<F>::zeros(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -313,7 +312,7 @@ mod expm_sqrtm_polar_suite {
             }
         }
         let ca =
-            ComplexDenseMatrix::<R, F>::from_real_imag_col_major(client, m, m, &cre, &cim).unwrap();
+            ComplexDenseMatrix::<F>::from_real_imag_col_major(client, m, m, &cre, &cim).unwrap();
         let zsres = zsqrtm(client, &ca, &scfg).unwrap();
         assert!(zsres.converged, "zsqrtm did not converge");
         assert!(
@@ -338,7 +337,7 @@ mod expm_sqrtm_polar_suite {
                 p_data[j * pm + i] = F::from_f64(v * col_scale);
             }
         }
-        let pa = DenseMatrix::<R, F>::from_col_major(client, pm, pn, &p_data).unwrap();
+        let pa = DenseMatrix::<F>::from_col_major(client, pm, pn, &p_data).unwrap();
         let pcfg = PolarConfig {
             max_iters: 12,
             tol: if F::is_f64() { 1e-12 } else { 1e-5 },
@@ -367,13 +366,13 @@ mod expm_sqrtm_polar_suite {
         }
     }
 
-    fn check_expmv_and_zexpmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_expmv_and_zexpmv<F: TestFloat>(client: &Client) {
         // 1. Symmetric 2D Laplacian 6x6 (n = 36): compare expmv & expmv_symmetric vs dense expm!
         let (n, rp64, ci64, vals) = laplacian_2d_i64::<F>(6, 6);
         let rp32: Vec<i32> = rp64.iter().map(|&x| x as i32).collect();
         let ci32: Vec<i32> = ci64.iter().map(|&x| x as i32).collect();
-        let csr32 = CsrMatrix::<R, F>::from_host(client, n, n, &rp32, &ci32, &vals).unwrap();
-        let csr64 = CsrMatrix64::<R, F>::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
+        let csr32 = CsrMatrix::<F>::from_host(client, n, n, &rp32, &ci32, &vals).unwrap();
+        let csr64 = CsrMatrix64::<F>::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
 
         let t = -0.35_f64;
         let mut dense_ta = vec![F::from_f64(0.0); n * n];
@@ -383,16 +382,16 @@ mod expm_sqrtm_polar_suite {
                 dense_ta[c * n + r] = F::from_f64(t * vals[p].to_f64_val());
             }
         }
-        let d_ta = DenseMatrix::<R, F>::from_col_major(client, n, n, &dense_ta).unwrap();
+        let d_ta = DenseMatrix::<F>::from_col_major(client, n, n, &dense_ta).unwrap();
         let exp_ta = expm(client, &d_ta).unwrap();
 
         let v_host: Vec<F> = (0..n)
             .map(|i| F::from_f64(((i as f64) * 0.37).sin()))
             .collect();
-        let v = DeviceVec::<R, F>::from_slice(client, &v_host);
+        let v = DeviceVec::<F>::from_slice(client, &v_host);
 
         // Reference w_ref = exp(t A) * v
-        let mut w_ref_vec = DeviceVec::<R, F>::zeros(client, n);
+        let mut w_ref_vec = DeviceVec::<F>::zeros(client, n);
         libresparse::gemv(
             client,
             Transpose::NoTrans,
@@ -454,17 +453,16 @@ mod expm_sqrtm_polar_suite {
         // 2. Complex zexpmv: Schrödinger time evolution w = exp(-i * dt * H) * psi
         // H = real symmetric Laplacian (Hermitian) => ||w||_2 must equal ||psi||_2!
         let im_zeros = vec![F::from_f64(0.0); vals.len()];
-        let h_csr = ComplexCsrMatrix::<R, F>::from_csr_real_imag(
-            client, n, n, &rp32, &ci32, &vals, &im_zeros,
-        )
-        .unwrap();
+        let h_csr =
+            ComplexCsrMatrix::<F>::from_csr_real_imag(client, n, n, &rp32, &ci32, &vals, &im_zeros)
+                .unwrap();
         let psi_re: Vec<F> = (0..n)
             .map(|i| F::from_f64(((i as f64) * 0.23).cos()))
             .collect();
         let psi_im: Vec<F> = (0..n)
             .map(|i| F::from_f64(((i as f64) * 0.41).sin()))
             .collect();
-        let psi = ComplexDeviceVec::<R, F>::from_real_imag(client, &psi_re, &psi_im).unwrap();
+        let psi = ComplexDeviceVec::<F>::from_real_imag(client, &psi_re, &psi_im).unwrap();
         let psi_norm: f64 = psi_re
             .iter()
             .zip(psi_im.iter())
@@ -488,14 +486,14 @@ mod expm_sqrtm_polar_suite {
         );
     }
 
-    pub fn check_expm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_expm_and_zexpm::<R, F>(client);
+    pub fn check_expm<F: TestFloat>(client: &Client) {
+        check_expm_and_zexpm::<F>(client);
     }
-    pub fn check_sqrtm_polar<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_sqrtm_and_polar::<R, F>(client);
+    pub fn check_sqrtm_polar<F: TestFloat>(client: &Client) {
+        check_sqrtm_and_polar::<F>(client);
     }
-    pub fn check_expmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_expmv_and_zexpmv::<R, F>(client);
+    pub fn check_expmv<F: TestFloat>(client: &Client) {
+        check_expmv_and_zexpmv::<F>(client);
     }
 }
 
@@ -548,20 +546,17 @@ mod logm_powm_frechet_suite {
         2.0 * bits - 1.0
     }
 
-    fn dense_from_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn dense_from_f64<F: TestFloat>(
+        client: &Client,
         nrows: usize,
         ncols: usize,
         col_major: &[f64],
-    ) -> DenseMatrix<R, F> {
+    ) -> DenseMatrix<F> {
         let data: Vec<F> = col_major.iter().map(|&v| F::from_f64(v)).collect();
         DenseMatrix::from_col_major(client, nrows, ncols, &data).unwrap()
     }
 
-    fn dense_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        m: &DenseMatrix<R, F>,
-    ) -> Vec<f64> {
+    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
         m.to_col_major_vec(client)
             .unwrap()
             .into_iter()
@@ -618,12 +613,12 @@ mod logm_powm_frechet_suite {
 
     /// Build a 2D negative Dirichlet Laplacian `-L + beta * convection` of size `gx * gy` in CSR.
     /// When `convection == 0.0`, `-A` is strictly SPD (all eigenvalues of `A` in `(-8, 0)`).
-    fn neg_laplacian_2d_csr<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn neg_laplacian_2d_csr<F: TestFloat>(
+        client: &Client,
         gx: usize,
         gy: usize,
         convection: f64,
-    ) -> (CsrMatrix<R, F>, Vec<f64>) {
+    ) -> (CsrMatrix<F>, Vec<f64>) {
         let n = gx * gy;
         let mut rp = Vec::with_capacity(n + 1);
         let mut ci = Vec::with_capacity(5 * n);
@@ -662,7 +657,7 @@ mod logm_powm_frechet_suite {
     // Pillar 3 Tests: logm, zlogm, powm, zpowm, expm_frechet
     // ============================================================================
 
-    fn check_pillar3_matfun_ext<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar3_matfun_ext<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
         let mut rng = 0x1403_0003u64;
 
@@ -680,7 +675,7 @@ mod logm_powm_frechet_suite {
                 a_h[i + (i + 1) * n] += 0.7;
                 a_h[(i + 1) + i * n] -= 0.7;
             }
-            let a = dense_from_f64::<R, F>(client, n, n, &a_h);
+            let a = dense_from_f64::<F>(client, n, n, &a_h);
             let lr = logm(client, &a, &LogmConfig::default()).unwrap();
             let rec = expm(client, &lr.log).unwrap();
             let rec_h = dense_to_f64(client, &rec);
@@ -692,8 +687,8 @@ mod logm_powm_frechet_suite {
 
             // p = 1/3 => (A^{1/3})^3 == A
             let p_third = powm(client, &a, 1.0 / 3.0, &pcfg).unwrap();
-            let mut sq = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut cube = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut sq = DenseMatrix::<F>::zeros(client, n, n);
+            let mut cube = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -724,7 +719,7 @@ mod logm_powm_frechet_suite {
             let p_27 = powm(client, &a, 2.7, &pcfg).unwrap();
             let p_m07 = powm(client, &a, -0.7, &pcfg).unwrap();
             let p_2 = powm(client, &a, 2.0, &pcfg).unwrap();
-            let mut prod = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut prod = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -815,8 +810,8 @@ mod logm_powm_frechet_suite {
 
             // zpowm(1/3)^3 == A
             let zp = zpowm(client, &a_dev, 1.0 / 3.0, &PowmConfig::default()).unwrap();
-            let mut zsq = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            let mut zcube = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let mut zsq = ComplexDenseMatrix::<F>::zeros(client, n, n);
+            let mut zcube = ComplexDenseMatrix::<F>::zeros(client, n, n);
             zgemm(
                 client,
                 libresparse::ComplexOp::NoTrans,
@@ -862,8 +857,8 @@ mod logm_powm_frechet_suite {
                     e_h[i + j * n] = 0.5 * lcg_next(&mut rng);
                 }
             }
-            let a = dense_from_f64::<R, F>(client, n, n, &a_h);
-            let e = dense_from_f64::<R, F>(client, n, n, &e_h);
+            let a = dense_from_f64::<F>(client, n, n, &a_h);
+            let e = dense_from_f64::<F>(client, n, n, &e_h);
             let res = expm_frechet(client, &a, &e).unwrap();
 
             // Build 2n x 2n block-triangular M = [A, E; 0, A]
@@ -876,7 +871,7 @@ mod logm_powm_frechet_suite {
                     m_h[(r + n) + (c + n) * n2] = a_h[r + c * n];
                 }
             }
-            let m_dev = dense_from_f64::<R, F>(client, n2, n2, &m_h);
+            let m_dev = dense_from_f64::<F>(client, n2, n2, &m_h);
             let exp_m = expm(client, &m_dev).unwrap();
             let exp_m_h = dense_to_f64(client, &exp_m);
 
@@ -904,8 +899,8 @@ mod logm_powm_frechet_suite {
         }
     }
 
-    pub fn check_logm_powm_frechet<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar3_matfun_ext::<R, F>(client);
+    pub fn check_logm_powm_frechet<F: TestFloat>(client: &Client) {
+        check_pillar3_matfun_ext::<F>(client);
     }
 }
 
@@ -914,30 +909,30 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn expm_and_zexpm() {
                 let client = $get_client;
-                expm_sqrtm_polar_suite::check_expm::<$runtime, $float>(&client);
+                expm_sqrtm_polar_suite::check_expm::<$float>(&client);
             }
 
             #[test]
             fn sqrtm_and_polar() {
                 let client = $get_client;
-                expm_sqrtm_polar_suite::check_sqrtm_polar::<$runtime, $float>(&client);
+                expm_sqrtm_polar_suite::check_sqrtm_polar::<$float>(&client);
             }
 
             #[test]
             fn expmv_and_zexpmv() {
                 let client = $get_client;
-                expm_sqrtm_polar_suite::check_expmv::<$runtime, $float>(&client);
+                expm_sqrtm_polar_suite::check_expmv::<$float>(&client);
             }
 
             #[test]
             fn logm_powm_and_expm_frechet() {
                 let client = $get_client;
-                logm_powm_frechet_suite::check_logm_powm_frechet::<$runtime, $float>(&client);
+                logm_powm_frechet_suite::check_logm_powm_frechet::<$float>(&client);
             }
         }
     };
@@ -947,7 +942,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -955,7 +950,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

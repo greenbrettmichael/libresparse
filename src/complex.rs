@@ -518,12 +518,12 @@ pub enum ComplexSymmetry {
 /// Used across all complex BLAS L1–L2 routines, sparse matrix-vector products, dense direct
 /// solves, and complex Krylov solvers (`zpcg_solve`, `zcocg_solve`, `zcsym_solve`, `zgmres_solve`,
 /// `zbicgstab_solve`, `zminres_solve`).
-pub struct ComplexDeviceVec<R: Runtime, F: Float> {
-    pub(crate) re: DeviceVec<R, F>,
-    pub(crate) im: DeviceVec<R, F>,
+pub struct ComplexDeviceVec<F: Float> {
+    pub(crate) re: DeviceVec<F>,
+    pub(crate) im: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<F> {
     /// Upload an interleaved host slice `&[Complex<F>]` into split-buffer SoA GPU storage.
     ///
     /// De-interleaves `data` on the host into contiguous `re` and `im` vectors and transfers both
@@ -535,7 +535,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Returns
     /// A newly allocated [`ComplexDeviceVec`] of length `data.len()`.
-    pub fn from_slice(client: &ComputeClient<R>, data: &[Complex<F>]) -> Self {
+    pub fn from_slice(client: &Client, data: &[Complex<F>]) -> Self {
         let mut re_host = Vec::with_capacity(data.len());
         let mut im_host = Vec::with_capacity(data.len());
         for &z in data {
@@ -563,7 +563,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `re.len() != im.len()`.
-    pub fn from_real_imag(client: &ComputeClient<R>, re: &[F], im: &[F]) -> Result<Self> {
+    pub fn from_real_imag(client: &Client, re: &[F], im: &[F]) -> Result<Self> {
         if re.len() != im.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexDeviceVec::from_real_imag",
@@ -589,7 +589,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `re.len() != im.len()`.
-    pub fn from_parts(re: DeviceVec<R, F>, im: DeviceVec<R, F>) -> Result<Self> {
+    pub fn from_parts(re: DeviceVec<F>, im: DeviceVec<F>) -> Result<Self> {
         if re.len() != im.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexDeviceVec::from_parts",
@@ -608,7 +608,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Returns
     /// A zero-filled [`ComplexDeviceVec`] of length `len`.
-    pub fn zeros(client: &ComputeClient<R>, len: usize) -> Self {
+    pub fn zeros(client: &Client, len: usize) -> Self {
         Self {
             re: DeviceVec::zeros(client, len),
             im: DeviceVec::zeros(client, len),
@@ -626,7 +626,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Returns
     /// An uninitialized [`ComplexDeviceVec`] of length `len`.
-    pub fn uninit(client: &ComputeClient<R>, len: usize) -> Self {
+    pub fn uninit(client: &Client, len: usize) -> Self {
         Self {
             re: DeviceVec::uninit(client, len),
             im: DeviceVec::uninit(client, len),
@@ -656,7 +656,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     /// # Returns
     /// `&DeviceVec<R, F>` containing `Re(x)`.
     #[inline]
-    pub fn re(&self) -> &DeviceVec<R, F> {
+    pub fn re(&self) -> &DeviceVec<F> {
         &self.re
     }
 
@@ -665,7 +665,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     /// # Returns
     /// `&DeviceVec<R, F>` containing `Im(x)`.
     #[inline]
-    pub fn im(&self) -> &DeviceVec<R, F> {
+    pub fn im(&self) -> &DeviceVec<F> {
         &self.im
     }
 
@@ -674,7 +674,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     /// # Returns
     /// `&mut DeviceVec<R, F>` containing `Re(x)`.
     #[inline]
-    pub fn re_mut(&mut self) -> &mut DeviceVec<R, F> {
+    pub fn re_mut(&mut self) -> &mut DeviceVec<F> {
         &mut self.re
     }
 
@@ -683,7 +683,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     /// # Returns
     /// `&mut DeviceVec<R, F>` containing `Im(x)`.
     #[inline]
-    pub fn im_mut(&mut self) -> &mut DeviceVec<R, F> {
+    pub fn im_mut(&mut self) -> &mut DeviceVec<F> {
         &mut self.im
     }
 
@@ -692,7 +692,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     /// # Returns
     /// Tuple `(&mut DeviceVec<R, F>, &mut DeviceVec<R, F>)` referencing `(Re(x), Im(x))`.
     #[inline]
-    pub fn parts_mut(&mut self) -> (&mut DeviceVec<R, F>, &mut DeviceVec<R, F>) {
+    pub fn parts_mut(&mut self) -> (&mut DeviceVec<F>, &mut DeviceVec<F>) {
         (&mut self.re, &mut self.im)
     }
 
@@ -709,7 +709,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading either device buffer fails.
-    pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<Complex<F>>> {
+    pub fn to_vec(&self, client: &Client) -> Result<Vec<Complex<F>>> {
         let re = self.re.to_vec(client)?;
         let im = self.im.to_vec(client)?;
         Ok(re
@@ -729,7 +729,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading either device buffer fails.
-    pub fn to_real_imag(&self, client: &ComputeClient<R>) -> Result<(Vec<F>, Vec<F>)> {
+    pub fn to_real_imag(&self, client: &Client) -> Result<(Vec<F>, Vec<F>)> {
         Ok((self.re.to_vec(client)?, self.im.to_vec(client)?))
     }
 
@@ -744,7 +744,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `src.len() != self.len()`.
-    pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) -> Result<()> {
+    pub fn copy_from(&mut self, client: &Client, src: &Self) -> Result<()> {
         self.re.copy_from(client, &src.re)?;
         self.im.copy_from(client, &src.im)
     }
@@ -759,7 +759,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Errors
     /// - Propagates any error from [`Self::copy_from`].
-    pub fn clone_device(&self, client: &ComputeClient<R>) -> Result<Self> {
+    pub fn clone_device(&self, client: &Client) -> Result<Self> {
         let mut out = Self::uninit(client, self.len());
         out.copy_from(client, self)?;
         Ok(out)
@@ -769,7 +769,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     ///
     /// # Parameters
     /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
-    pub fn fill_zero(&mut self, client: &ComputeClient<R>) {
+    pub fn fill_zero(&mut self, client: &Client) {
         self.re.fill_zero(client);
         self.im.fill_zero(client);
     }
@@ -797,12 +797,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
 /// Gauss complex multiplication). Used in dense boundary-element (BEM) electromagnetics, dense
 /// frontal matrices in multifrontal sparse solvers, quantum Hamiltonian diagonalization, and
 /// multi-RHS Krylov / direct solves.
-pub struct ComplexDenseMatrix<R: Runtime, F: Float> {
-    pub(crate) re: DenseMatrix<R, F>,
-    pub(crate) im: DenseMatrix<R, F>,
+pub struct ComplexDenseMatrix<F: Float> {
+    pub(crate) re: DenseMatrix<F>,
+    pub(crate) im: DenseMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<F> {
     /// Upload a column-major interleaved host slice `&[Complex<F>]` into split-SoA GPU buffers.
     ///
     /// Entry `(r, c)` is read from `data[r + c * nrows]`.
@@ -819,7 +819,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != nrows * ncols`.
     pub fn from_col_major(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         data: &[Complex<F>],
@@ -861,7 +861,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != nrows * ncols`.
     pub fn from_row_major(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         data: &[Complex<F>],
@@ -906,7 +906,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// - [`LibreSparseError::DimensionMismatch`] if either `re.len()` or `im.len()` differs from
     ///   `nrows * ncols`.
     pub fn from_real_imag_col_major(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         re: &[F],
@@ -932,7 +932,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// # Errors
     /// - [`LibreSparseError::InvalidMatrix`] if `re` and `im` differ in `nrows()`, `ncols()`, or
     ///   `ld()`.
-    pub fn from_parts(re: DenseMatrix<R, F>, im: DenseMatrix<R, F>) -> Result<Self> {
+    pub fn from_parts(re: DenseMatrix<F>, im: DenseMatrix<F>) -> Result<Self> {
         if re.nrows() != im.nrows() || re.ncols() != im.ncols() || re.ld() != im.ld() {
             return Err(LibreSparseError::InvalidMatrix(format!(
                 "ComplexDenseMatrix::from_parts shape/ld mismatch: re=({}x{}, ld={}) vs im=({}x{}, ld={})",
@@ -956,7 +956,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///
     /// # Returns
     /// A zero-filled column-major [`ComplexDenseMatrix`].
-    pub fn zeros(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
+    pub fn zeros(client: &Client, nrows: usize, ncols: usize) -> Self {
         Self {
             re: DenseMatrix::zeros(client, nrows, ncols),
             im: DenseMatrix::zeros(client, nrows, ncols),
@@ -972,7 +972,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///
     /// # Returns
     /// A column-major `n × n` identity [`ComplexDenseMatrix`].
-    pub fn identity(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn identity(client: &Client, n: usize) -> Self {
         Self {
             re: DenseMatrix::identity(client, n),
             im: DenseMatrix::zeros(client, n, n),
@@ -991,7 +991,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///
     /// # Returns
     /// An uninitialized column-major [`ComplexDenseMatrix`].
-    pub fn uninit(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
+    pub fn uninit(client: &Client, nrows: usize, ncols: usize) -> Self {
         Self {
             re: DenseMatrix::uninit(client, nrows, ncols),
             im: DenseMatrix::uninit(client, nrows, ncols),
@@ -1030,7 +1030,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// # Returns
     /// `&DenseMatrix<R, F>` containing `Re(A)`.
     #[inline]
-    pub fn re(&self) -> &DenseMatrix<R, F> {
+    pub fn re(&self) -> &DenseMatrix<F> {
         &self.re
     }
 
@@ -1039,7 +1039,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// # Returns
     /// `&DenseMatrix<R, F>` containing `Im(A)`.
     #[inline]
-    pub fn im(&self) -> &DenseMatrix<R, F> {
+    pub fn im(&self) -> &DenseMatrix<F> {
         &self.im
     }
 
@@ -1048,7 +1048,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// # Returns
     /// `&mut DenseMatrix<R, F>` containing `Re(A)`.
     #[inline]
-    pub fn re_mut(&mut self) -> &mut DenseMatrix<R, F> {
+    pub fn re_mut(&mut self) -> &mut DenseMatrix<F> {
         &mut self.re
     }
 
@@ -1057,7 +1057,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// # Returns
     /// `&mut DenseMatrix<R, F>` containing `Im(A)`.
     #[inline]
-    pub fn im_mut(&mut self) -> &mut DenseMatrix<R, F> {
+    pub fn im_mut(&mut self) -> &mut DenseMatrix<F> {
         &mut self.im
     }
 
@@ -1066,7 +1066,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     /// # Returns
     /// Tuple `(&mut DenseMatrix<R, F>, &mut DenseMatrix<R, F>)` referencing `(Re(A), Im(A))`.
     #[inline]
-    pub fn parts_mut(&mut self) -> (&mut DenseMatrix<R, F>, &mut DenseMatrix<R, F>) {
+    pub fn parts_mut(&mut self) -> (&mut DenseMatrix<F>, &mut DenseMatrix<F>) {
         (&mut self.re, &mut self.im)
     }
 
@@ -1082,7 +1082,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading either device buffer fails.
-    pub fn to_col_major(&self, client: &ComputeClient<R>) -> Result<Vec<Complex<F>>> {
+    pub fn to_col_major(&self, client: &Client) -> Result<Vec<Complex<F>>> {
         let re = self.re.to_col_major_vec(client)?;
         let im = self.im.to_col_major_vec(client)?;
         Ok(re
@@ -1104,7 +1104,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading either device buffer fails.
-    pub fn to_row_major(&self, client: &ComputeClient<R>) -> Result<Vec<Complex<F>>> {
+    pub fn to_row_major(&self, client: &Client) -> Result<Vec<Complex<F>>> {
         let col = self.to_col_major(client)?;
         let m = self.nrows();
         let n = self.ncols();
@@ -1128,7 +1128,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `src` and `self` have different dimensions.
-    pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) -> Result<()> {
+    pub fn copy_from(&mut self, client: &Client, src: &Self) -> Result<()> {
         self.re.copy_from(client, &src.re)?;
         self.im.copy_from(client, &src.im)
     }
@@ -1143,7 +1143,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///
     /// # Errors
     /// - Propagates any error from [`Self::copy_from`].
-    pub fn clone_device(&self, client: &ComputeClient<R>) -> Result<Self> {
+    pub fn clone_device(&self, client: &Client) -> Result<Self> {
         let mut out = Self::uninit(client, self.nrows(), self.ncols());
         out.copy_from(client, self)?;
         Ok(out)
@@ -1164,9 +1164,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///   `dst.len() != self.nrows()`.
     pub fn copy_col_to_vec(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         col: usize,
-        dst: &mut ComplexDeviceVec<R, F>,
+        dst: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         self.re.copy_col_to_vec(client, col, &mut dst.re)?;
         self.im.copy_col_to_vec(client, col, &mut dst.im)
@@ -1187,9 +1187,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     ///   `src.len() != self.nrows()`.
     pub fn copy_vec_to_col(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         col: usize,
-        src: &ComplexDeviceVec<R, F>,
+        src: &ComplexDeviceVec<F>,
     ) -> Result<()> {
         self.re.copy_vec_to_col(client, col, &src.re)?;
         self.im.copy_vec_to_col(client, col, &src.im)
@@ -1221,7 +1221,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
 ///
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 3. SIAM.
-pub struct ComplexCsrMatrix<R: Runtime, F: Float> {
+pub struct ComplexCsrMatrix<F: Float> {
     nrows: usize,
     ncols: usize,
     nnz: usize,
@@ -1230,10 +1230,10 @@ pub struct ComplexCsrMatrix<R: Runtime, F: Float> {
     col_ind: Handle,
     val_re: Handle,
     val_im: Handle,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<F> {
     /// Construct a device-resident [`ComplexCsrMatrix`] from validated 0-based CSR index arrays
     /// and an interleaved `&[Complex<F>]` value slice.
     ///
@@ -1256,7 +1256,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     /// - [`LibreSparseError::InvalidCsr`] if CSR pattern validation fails or
     ///   `values.len() != col_ind.len()`.
     pub fn from_csr(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i32],
@@ -1289,7 +1289,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     /// - [`LibreSparseError::InvalidCsr`] if the CSR structure or value length is invalid.
     #[inline]
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i32],
@@ -1321,7 +1321,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     /// - [`LibreSparseError::InvalidCsr`] if `row_ptr`/`col_ind` fail rectangular CSR validation
     ///   or if `val_re.len() != nnz` or `val_im.len() != nnz`.
     pub fn from_csr_real_imag(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i32],
@@ -1395,7 +1395,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     /// - [`LibreSparseError::InvalidCsr`] if any triplet satisfies `rows[i] >= nrows` or
     ///   `cols[i] >= ncols`.
     pub fn from_triplets(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         rows: &[usize],
@@ -1528,23 +1528,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     }
 
     #[inline]
-    pub(crate) fn row_ptr_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.row_ptr.clone(), self.nrows + 1) }
+    pub(crate) fn row_ptr_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.row_ptr.clone(), self.nrows + 1) }
     }
 
     #[inline]
-    pub(crate) fn col_ind_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.col_ind.clone(), self.nnz.max(1)) }
+    pub(crate) fn col_ind_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.col_ind.clone(), self.nnz.max(1)) }
     }
 
     #[inline]
-    pub(crate) fn val_re_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.val_re.clone(), self.nnz.max(1)) }
+    pub(crate) fn val_re_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.val_re.clone(), self.nnz.max(1)) }
     }
 
     #[inline]
-    pub(crate) fn val_im_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.val_im.clone(), self.nnz.max(1)) }
+    pub(crate) fn val_im_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.val_im.clone(), self.nnz.max(1)) }
     }
 
     /// Download the 0-based CSR index structure `(row_ptr, col_ind)` to host memory without
@@ -1559,7 +1559,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading `row_ptr` or `col_ind` from the GPU fails.
-    pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>)> {
+    pub fn pattern_to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -1590,7 +1590,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     #[allow(clippy::type_complexity)]
     pub fn to_host_real_imag(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
     ) -> Result<(Vec<i32>, Vec<i32>, Vec<F>, Vec<F>)> {
         let (row_ptr, col_ind) = self.pattern_to_host(client)?;
         if self.nnz == 0 {
@@ -1620,10 +1620,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading any device buffer fails.
     #[allow(clippy::type_complexity)]
-    pub fn to_host(
-        &self,
-        client: &ComputeClient<R>,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
         let (rp, ci, re, im) = self.to_host_real_imag(client)?;
         let vals = re
             .into_iter()
@@ -1646,7 +1643,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if downloading the CSR buffers fails.
-    pub fn to_dense(&self, client: &ComputeClient<R>) -> Result<ComplexDenseMatrix<R, F>> {
+    pub fn to_dense(&self, client: &Client) -> Result<ComplexDenseMatrix<F>> {
         let (rp, ci, vals) = self.to_host(client)?;
         let mut dense = vec![Complex::zero(); self.nrows * self.ncols];
         for r in 0..self.nrows {
@@ -1675,11 +1672,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz()`.
-    pub fn update_values(
-        &mut self,
-        client: &ComputeClient<R>,
-        values: &[Complex<F>],
-    ) -> Result<()> {
+    pub fn update_values(&mut self, client: &Client, values: &[Complex<F>]) -> Result<()> {
         if values.len() != self.nnz {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexCsrMatrix::update_values",
@@ -1719,7 +1712,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if downloading `self` from the device fails.
     /// - [`LibreSparseError::InvalidCsr`] if the transposed pattern fails validation.
-    pub fn transpose(&self, client: &ComputeClient<R>, conj: bool) -> Result<Self> {
+    pub fn transpose(&self, client: &Client, conj: bool) -> Result<Self> {
         let (rp, ci, re, im) = self.to_host_real_imag(client)?;
         let m = self.nrows;
         let n = self.ncols;
@@ -1752,7 +1745,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     }
 }
 
-impl<R: Runtime> CsrTriangularAnalysis<R> {
+impl CsrTriangularAnalysis {
     /// Build a reusable level-set (wavefront) dependency schedule for GPU sparse triangular
     /// solves ([`zcsr_sptrsv`]) on a square [`ComplexCsrMatrix`].
     ///
@@ -1781,8 +1774,8 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
     /// - Naumov, M. (2011). *Parallel Solution of Sparse Triangular Linear Systems in the
     ///   Preconditioned Iterative Methods on the GPU*. NVIDIA Technical Report NVR-2011-001.
     pub fn analyze_complex_csr<F: Float + CubeElement + num_traits::Float>(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         uplo: Uplo,
     ) -> Result<Self> {
         if a.nrows() != a.ncols() {
@@ -1814,7 +1807,7 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
 ///
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
-pub trait ComplexLinearOperator<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub trait ComplexLinearOperator<F: Float + CubeElement + num_traits::Float> {
     /// Dimension `n` of the square `n × n` complex operator.
     ///
     /// # Returns
@@ -1836,9 +1829,9 @@ pub trait ComplexLinearOperator<R: Runtime, F: Float + CubeElement + num_traits:
     ///   `y.len() != self.nrows()`.
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        x: &ComplexDeviceVec<R, F>,
-        y: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        x: &ComplexDeviceVec<F>,
+        y: &mut ComplexDeviceVec<F>,
     ) -> Result<()>;
 
     /// Apply the linear operator to a block of `k` column vectors: overwrite `y` with `A X`.
@@ -1860,9 +1853,9 @@ pub trait ComplexLinearOperator<R: Runtime, F: Float + CubeElement + num_traits:
     ///   `y.nrows() != self.nrows()`, or `y.ncols() != x.ncols()`.
     fn apply_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &ComplexDenseMatrix<R, F>,
-        y: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        x: &ComplexDenseMatrix<F>,
+        y: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         let n = self.nrows();
         if x.nrows() != n {
@@ -1908,7 +1901,7 @@ pub trait ComplexLinearOperator<R: Runtime, F: Float + CubeElement + num_traits:
 ///
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 9–10. SIAM.
-pub trait ComplexPreconditioner<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub trait ComplexPreconditioner<F: Float + CubeElement + num_traits::Float> {
     /// Apply the preconditioner to a single residual vector: overwrite `z` with `M⁻¹ r`.
     ///
     /// # Parameters
@@ -1924,9 +1917,9 @@ pub trait ComplexPreconditioner<R: Runtime, F: Float + CubeElement + num_traits:
     ///   dimension.
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        r: &ComplexDeviceVec<R, F>,
-        z: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        r: &ComplexDeviceVec<F>,
+        z: &mut ComplexDeviceVec<F>,
     ) -> Result<()>;
 
     /// Apply the preconditioner to a block of `k` column vectors: overwrite `z` with `M⁻¹ R`.
@@ -1947,9 +1940,9 @@ pub trait ComplexPreconditioner<R: Runtime, F: Float + CubeElement + num_traits:
     ///   `r.nrows()` mismatches the preconditioner dimension.
     fn apply_mat(
         &self,
-        client: &ComputeClient<R>,
-        r: &ComplexDenseMatrix<R, F>,
-        z: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        r: &ComplexDenseMatrix<F>,
+        z: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         if z.nrows() != r.nrows() || z.ncols() != r.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1972,34 +1965,32 @@ pub trait ComplexPreconditioner<R: Runtime, F: Float + CubeElement + num_traits:
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLinearOperator<R, F>
-    for ComplexCsrMatrix<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> ComplexLinearOperator<F> for ComplexCsrMatrix<F> {
     fn nrows(&self) -> usize {
         self.nrows
     }
 
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        x: &ComplexDeviceVec<R, F>,
-        y: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        x: &ComplexDeviceVec<F>,
+        y: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         zcsr_spmv(client, Complex::one(), self, x, Complex::zero(), y)
     }
 
     fn apply_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &ComplexDenseMatrix<R, F>,
-        y: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        x: &ComplexDenseMatrix<F>,
+        y: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         zcsr_spmm(client, Complex::one(), self, x, Complex::zero(), y)
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLinearOperator<R, F>
-    for ComplexDenseMatrix<R, F>
+impl<F: Float + CubeElement + num_traits::Float> ComplexLinearOperator<F>
+    for ComplexDenseMatrix<F>
 {
     fn nrows(&self) -> usize {
         self.nrows()
@@ -2007,9 +1998,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLinearOperat
 
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        x: &ComplexDeviceVec<R, F>,
-        y: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        x: &ComplexDeviceVec<F>,
+        y: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         zgemv(
             client,
@@ -2024,9 +2015,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLinearOperat
 
     fn apply_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &ComplexDenseMatrix<R, F>,
-        y: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        x: &ComplexDenseMatrix<F>,
+        y: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         zgemm(
             client,
@@ -2047,13 +2038,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLinearOperat
 
 #[cube(launch_unchecked)]
 fn zscal_kernel<F: Float + CubeElement>(
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
+    x_re: &mut [F],
+    x_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
     n_u32: u32,
     #[comptime] zero_overwrite: bool,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
     let idx = ABSOLUTE_POS;
     if idx < n_u32 as usize {
         if comptime!(zero_overwrite) {
@@ -2069,7 +2062,7 @@ fn zscal_kernel<F: Float + CubeElement>(
 }
 
 #[cube(launch_unchecked)]
-fn zconj_kernel<F: Float>(x_im: &mut Array<F>, n_u32: u32) {
+fn zconj_kernel<F: Float>(x_im: &mut [F], n_u32: u32) {
     let idx = ABSOLUTE_POS;
     if idx < n_u32 as usize {
         x_im[idx] = -x_im[idx];
@@ -2079,14 +2072,16 @@ fn zconj_kernel<F: Float>(x_im: &mut Array<F>, n_u32: u32) {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zaxpy_kernel<F: Float + CubeElement>(
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
+    x_re: &[F],
+    x_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
     n_u32: u32,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
     let idx = ABSOLUTE_POS;
     if idx < n_u32 as usize {
         let xr = x_re[idx];
@@ -2099,17 +2094,21 @@ fn zaxpy_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zaxpby_kernel<F: Float + CubeElement>(
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
-    beta_re: F,
-    beta_im: F,
+    x_re: &[F],
+    x_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
+    beta_re: InputScalar,
+    beta_im: InputScalar,
     n_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
+    let beta_re = beta_re.get::<F>();
+    let beta_im = beta_im.get::<F>();
     let idx = ABSOLUTE_POS;
     if idx < n_u32 as usize {
         let xr = x_re[idx];
@@ -2131,12 +2130,12 @@ fn zaxpby_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zdot_stage1_kernel<F: Float>(
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    y_re: &Array<F>,
-    y_im: &Array<F>,
-    out_re: &mut Array<F>,
-    out_im: &mut Array<F>,
+    x_re: &[F],
+    x_im: &[F],
+    y_re: &[F],
+    y_im: &[F],
+    out_re: &mut [F],
+    out_im: &mut [F],
     n_u32: u32,
     #[comptime] conj_x: bool,
     #[comptime] block_size: usize,
@@ -2178,9 +2177,9 @@ fn zdot_stage1_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn znrm2_stage1_kernel<F: Float>(
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    out: &mut Array<F>,
+    x_re: &[F],
+    x_im: &[F],
+    out: &mut [F],
     n_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -2207,16 +2206,18 @@ fn znrm2_stage1_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zscale_submatrix_kernel<F: Float + CubeElement>(
-    a_re: &mut Array<F>,
-    a_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
+    a_re: &mut [F],
+    a_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
     offset_u32: u32,
     nrows_u32: u32,
     ncols_u32: u32,
     ld_u32: u32,
     #[comptime] zero_overwrite: bool,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
     let tid = ABSOLUTE_POS;
     let nrows = nrows_u32 as usize;
     let total = nrows * ncols_u32 as usize;
@@ -2239,17 +2240,19 @@ fn zscale_submatrix_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcopy_scale_submatrix_kernel<F: Float + CubeElement>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
     src_offset_u32: u32,
     nrows_u32: u32,
     ncols_u32: u32,
     src_ld_u32: u32,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
     let tid = ABSOLUTE_POS;
     let nrows = nrows_u32 as usize;
     let total = nrows * ncols_u32 as usize;
@@ -2266,12 +2269,7 @@ fn zcopy_scale_submatrix_kernel<F: Float + CubeElement>(
 }
 
 #[cube(launch_unchecked)]
-fn zero_diag_submatrix_kernel<F: Float>(
-    a: &mut Array<F>,
-    offset_u32: u32,
-    n_u32: u32,
-    ld_u32: u32,
-) {
+fn zero_diag_submatrix_kernel<F: Float>(a: &mut [F], offset_u32: u32, n_u32: u32, ld_u32: u32) {
     let i = ABSOLUTE_POS;
     if i < n_u32 as usize {
         let idx = offset_u32 as usize + i + i * ld_u32 as usize;
@@ -2282,16 +2280,18 @@ fn zero_diag_submatrix_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zscale_tri_submatrix_kernel<F: Float + CubeElement>(
-    a_re: &mut Array<F>,
-    a_im: &mut Array<F>,
-    beta_re: F,
-    beta_im: F,
+    a_re: &mut [F],
+    a_im: &mut [F],
+    beta_re: InputScalar,
+    beta_im: InputScalar,
     offset_u32: u32,
     n_u32: u32,
     ld_u32: u32,
     #[comptime] is_lower: bool,
     #[comptime] zero_overwrite: bool,
 ) {
+    let beta_re = beta_re.get::<F>();
+    let beta_im = beta_im.get::<F>();
     let tid = ABSOLUTE_POS;
     let n = n_u32 as usize;
     let total = n * n;
@@ -2329,10 +2329,10 @@ fn zscale_tri_submatrix_kernel<F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn zscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zscal<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: Complex<F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    x: &mut ComplexDeviceVec<F>,
 ) {
     let n = x.len();
     if n == 0 || (alpha.re == F::one() && alpha.im == F::zero()) {
@@ -2341,14 +2341,14 @@ pub fn zscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let zero_overwrite = alpha.re == F::zero() && alpha.im == F::zero();
     let (cube_count, cube_dim) = launch_config_1d(n);
     unsafe {
-        zscal_kernel::launch_unchecked::<F, R>(
+        zscal_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
             x.re.as_arg(),
             x.im.as_arg(),
-            alpha.re,
-            alpha.im,
+            InputScalar::new(alpha.re, F::elem_type_native()),
+            InputScalar::new(alpha.im, F::elem_type_native()),
             n as u32,
             zero_overwrite,
         );
@@ -2369,10 +2369,10 @@ pub fn zscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn zdscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zdscal<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    x: &mut ComplexDeviceVec<R, F>,
+    x: &mut ComplexDeviceVec<F>,
 ) {
     zscal(client, Complex::from_real(alpha), x);
 }
@@ -2386,9 +2386,9 @@ pub fn zdscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # Parameters
 /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
 /// - `x`: Complex device vector conjugated in place (`x_i ← Re(x_i) - i·Im(x_i)`).
-pub fn zconj<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &mut ComplexDeviceVec<R, F>,
+pub fn zconj<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &mut ComplexDeviceVec<F>,
 ) {
     let n = x.len();
     if n == 0 {
@@ -2396,13 +2396,7 @@ pub fn zconj<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (cube_count, cube_dim) = launch_config_1d(n);
     unsafe {
-        zconj_kernel::launch_unchecked::<F, R>(
-            client,
-            cube_count,
-            cube_dim,
-            x.im.as_arg(),
-            n as u32,
-        );
+        zconj_kernel::launch_unchecked::<F>(client, cube_count, cube_dim, x.im.as_arg(), n as u32);
     }
 }
 
@@ -2427,11 +2421,11 @@ pub fn zconj<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn zaxpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zaxpy<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: Complex<F>,
-    x: &ComplexDeviceVec<R, F>,
-    y: &mut ComplexDeviceVec<R, F>,
+    x: &ComplexDeviceVec<F>,
+    y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2446,7 +2440,7 @@ pub fn zaxpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (cube_count, cube_dim) = launch_config_1d(n);
     unsafe {
-        zaxpy_kernel::launch_unchecked::<F, R>(
+        zaxpy_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -2454,8 +2448,8 @@ pub fn zaxpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             x.im.as_arg(),
             y.re.as_arg(),
             y.im.as_arg(),
-            alpha.re,
-            alpha.im,
+            InputScalar::new(alpha.re, F::elem_type_native()),
+            InputScalar::new(alpha.im, F::elem_type_native()),
             n as u32,
         );
     }
@@ -2484,12 +2478,12 @@ pub fn zaxpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Blackford, L. S., et al. (2002). *An Updated Set of Basic Linear Algebra Subprograms (BLAS)*.
 ///   ACM Trans. Math. Softw. 28(2), 135–151.
-pub fn zaxpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zaxpby<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: Complex<F>,
-    x: &ComplexDeviceVec<R, F>,
+    x: &ComplexDeviceVec<F>,
     beta: Complex<F>,
-    y: &mut ComplexDeviceVec<R, F>,
+    y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2505,7 +2499,7 @@ pub fn zaxpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let beta_is_zero = beta.re == F::zero() && beta.im == F::zero();
     let (cube_count, cube_dim) = launch_config_1d(n);
     unsafe {
-        zaxpby_kernel::launch_unchecked::<F, R>(
+        zaxpby_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -2513,10 +2507,10 @@ pub fn zaxpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             x.im.as_arg(),
             y.re.as_arg(),
             y.im.as_arg(),
-            alpha.re,
-            alpha.im,
-            beta.re,
-            beta.im,
+            InputScalar::new(alpha.re, F::elem_type_native()),
+            InputScalar::new(alpha.im, F::elem_type_native()),
+            InputScalar::new(beta.re, F::elem_type_native()),
+            InputScalar::new(beta.im, F::elem_type_native()),
             n as u32,
             beta_is_zero,
         );
@@ -2531,22 +2525,22 @@ pub fn zaxpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// iterative Krylov solvers (`zpcg_solve`, `zcocg_solve`, `zcsym_solve`, `zgmres_solve`,
 /// `zbicgstab_solve`, `zminres_solve`) avoid per-iteration GPU allocations and complete each
 /// complex dot-product host readback in a single device-to-host synchronization.
-pub struct ComplexDotScratch<R: Runtime, F: Float> {
-    pub(crate) dot_scratch: DotScratch<R, F>,
-    pub(crate) out_re: DeviceScalar<R, F>,
-    pub(crate) out_im: DeviceScalar<R, F>,
+pub struct ComplexDotScratch<F: Float> {
+    pub(crate) dot_scratch: DotScratch<F>,
+    pub(crate) out_re: DeviceScalar<F>,
+    pub(crate) out_im: DeviceScalar<F>,
     pub(crate) out_pair: Handle,
 }
 
 #[cube(launch_unchecked)]
-fn zpack_scalar_pair_kernel<F: Float>(re_in: &Array<F>, im_in: &Array<F>, out_pair: &mut Array<F>) {
+fn zpack_scalar_pair_kernel<F: Float>(re_in: &[F], im_in: &[F], out_pair: &mut [F]) {
     if ABSOLUTE_POS == 0 {
         out_pair[0] = re_in[0];
         out_pair[1] = im_in[0];
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDotScratch<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexDotScratch<F> {
     /// Allocate reusable GPU reduction scratch buffers sized for complex vectors up to length
     /// `max_n`.
     ///
@@ -2557,7 +2551,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDotScratch<R
     ///
     /// # Returns
     /// A newly allocated [`ComplexDotScratch`] ready for repeated complex reductions.
-    pub fn new(client: &ComputeClient<R>, max_n: usize) -> Self {
+    pub fn new(client: &Client, max_n: usize) -> Self {
         let dot_scratch = DotScratch::new(client, max_n);
         let out_re = DeviceScalar::uninit(client);
         let out_im = DeviceScalar::uninit(client);
@@ -2573,14 +2567,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDotScratch<R
 
 /// Zero-sync device-resident complex dot product into caller-provided `out_re` and `out_im` scalars.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn zdot_into_with_scratch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
-    y: &ComplexDeviceVec<R, F>,
+pub(crate) fn zdot_into_with_scratch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
+    y: &ComplexDeviceVec<F>,
     conj_x: bool,
-    out_re: &mut DeviceScalar<R, F>,
-    out_im: &mut DeviceScalar<R, F>,
-    scratch: &mut DotScratch<R, F>,
+    out_re: &mut DeviceScalar<F>,
+    out_im: &mut DeviceScalar<F>,
+    scratch: &mut DotScratch<F>,
 ) -> Result<()> {
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2599,7 +2593,7 @@ pub(crate) fn zdot_into_with_scratch<R: Runtime, F: Float + CubeElement + num_tr
     let (use_plane, num_warps) = plane_reduce_params(client);
     if blocks == 1 {
         unsafe {
-            zdot_stage1_kernel::launch_unchecked::<F, R>(
+            zdot_stage1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -2619,7 +2613,7 @@ pub(crate) fn zdot_into_with_scratch<R: Runtime, F: Float + CubeElement + num_tr
     } else {
         scratch.ensure_capacity(client, blocks as usize);
         unsafe {
-            zdot_stage1_kernel::launch_unchecked::<F, R>(
+            zdot_stage1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks, 1, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -2642,11 +2636,11 @@ pub(crate) fn zdot_into_with_scratch<R: Runtime, F: Float + CubeElement + num_tr
 }
 
 /// Zero-sync device-resident squared Euclidean norm `‖x‖₂²` into `out_sq`.
-pub(crate) fn znrm2_sq_into_with_scratch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
-    out_sq: &mut DeviceScalar<R, F>,
-    scratch: &mut DotScratch<R, F>,
+pub(crate) fn znrm2_sq_into_with_scratch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
+    out_sq: &mut DeviceScalar<F>,
+    scratch: &mut DotScratch<F>,
 ) {
     let n = x.len();
     if n == 0 {
@@ -2657,7 +2651,7 @@ pub(crate) fn znrm2_sq_into_with_scratch<R: Runtime, F: Float + CubeElement + nu
     let (use_plane, num_warps) = plane_reduce_params(client);
     if blocks == 1 {
         unsafe {
-            znrm2_stage1_kernel::launch_unchecked::<F, R>(
+            znrm2_stage1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -2673,7 +2667,7 @@ pub(crate) fn znrm2_sq_into_with_scratch<R: Runtime, F: Float + CubeElement + nu
     } else {
         scratch.ensure_capacity(client, blocks as usize);
         unsafe {
-            znrm2_stage1_kernel::launch_unchecked::<F, R>(
+            znrm2_stage1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks, 1, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -2691,12 +2685,12 @@ pub(crate) fn znrm2_sq_into_with_scratch<R: Runtime, F: Float + CubeElement + nu
 }
 
 /// Single-sync, zero-allocation complex dot product using reusable [`ComplexDotScratch`].
-pub(crate) fn zdot_with_scratch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
-    y: &ComplexDeviceVec<R, F>,
+pub(crate) fn zdot_with_scratch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
+    y: &ComplexDeviceVec<F>,
     conj_x: bool,
-    scratch: &mut ComplexDotScratch<R, F>,
+    scratch: &mut ComplexDotScratch<F>,
 ) -> Result<Complex<F>> {
     zdot_into_with_scratch(
         client,
@@ -2708,13 +2702,13 @@ pub(crate) fn zdot_with_scratch<R: Runtime, F: Float + CubeElement + num_traits:
         &mut scratch.dot_scratch,
     )?;
     unsafe {
-        zpack_scalar_pair_kernel::launch_unchecked::<F, R>(
+        zpack_scalar_pair_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
             scratch.out_re.as_array_arg(),
             scratch.out_im.as_array_arg(),
-            ArrayArg::from_raw_parts(scratch.out_pair.clone(), 2),
+            BufferArg::from_raw_parts(scratch.out_pair.clone(), 2),
         );
     }
     let bytes = client
@@ -2725,10 +2719,10 @@ pub(crate) fn zdot_with_scratch<R: Runtime, F: Float + CubeElement + num_traits:
 }
 
 /// Zero-allocation complex 2-norm using reusable [`ComplexDotScratch`].
-pub(crate) fn znrm2_with_scratch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
-    scratch: &mut ComplexDotScratch<R, F>,
+pub(crate) fn znrm2_with_scratch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
+    scratch: &mut ComplexDotScratch<F>,
 ) -> Result<F> {
     if x.is_empty() {
         return Ok(F::zero());
@@ -2742,10 +2736,10 @@ pub(crate) fn znrm2_with_scratch<R: Runtime, F: Float + CubeElement + num_traits
     })
 }
 
-fn zdot_impl<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
-    y: &ComplexDeviceVec<R, F>,
+fn zdot_impl<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
+    y: &ComplexDeviceVec<F>,
     conj_x: bool,
     context: &'static str,
 ) -> Result<Complex<F>> {
@@ -2759,7 +2753,7 @@ fn zdot_impl<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if x.is_empty() {
         return Ok(Complex::zero());
     }
-    let mut scratch = ComplexDotScratch::<R, F>::new(client, x.len());
+    let mut scratch = ComplexDotScratch::<F>::new(client, x.len());
     zdot_with_scratch(client, x, y, conj_x, &mut scratch)
 }
 
@@ -2791,10 +2785,10 @@ fn zdot_impl<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §1.1. Johns Hopkins
 ///   University Press.
-pub fn zdotc<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
-    y: &ComplexDeviceVec<R, F>,
+pub fn zdotc<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
+    y: &ComplexDeviceVec<F>,
 ) -> Result<Complex<F>> {
     zdot_impl(client, x, y, true, "zdotc")
 }
@@ -2827,10 +2821,10 @@ pub fn zdotc<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 /// - van der Vorst, H. A., & Melissen, J. B. M. (1990). *A Petrov-Galerkin Type Method for
 ///   Solving `Ax = b`, Where `A` Is Symmetric Complex*. IEEE Trans. Magn. 26(2), 706–708.
-pub fn zdotu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
-    y: &ComplexDeviceVec<R, F>,
+pub fn zdotu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
+    y: &ComplexDeviceVec<F>,
 ) -> Result<Complex<F>> {
     zdot_impl(client, x, y, false, "zdotu")
 }
@@ -2854,14 +2848,14 @@ pub fn zdotu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn znrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
+pub fn znrm2<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
 ) -> Result<F> {
     if x.is_empty() {
         return Ok(F::zero());
     }
-    let mut scratch = ComplexDotScratch::<R, F>::new(client, x.len());
+    let mut scratch = ComplexDotScratch::<F>::new(client, x.len());
     znrm2_with_scratch(client, x, &mut scratch)
 }
 
@@ -2886,9 +2880,9 @@ pub fn znrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn ziamax<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDeviceVec<R, F>,
+pub fn ziamax<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDeviceVec<F>,
 ) -> Result<usize> {
     if x.is_empty() {
         return Err(LibreSparseError::EmptyInput("ziamax"));
@@ -2911,8 +2905,8 @@ pub fn ziamax<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn zscale_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn zscale_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     a_re: RawBuf<'_>,
     a_im: RawBuf<'_>,
     offset: usize,
@@ -2933,14 +2927,14 @@ pub(crate) fn zscale_submatrix<R: Runtime, F: Float + CubeElement + num_traits::
     let zero_overwrite = alpha.re == F::zero() && alpha.im == F::zero();
     let (cube_count, cube_dim) = launch_config_1d(total);
     unsafe {
-        zscale_submatrix_kernel::launch_unchecked::<F, R>(
+        zscale_submatrix_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
             a_re.as_arg(),
             a_im.as_arg(),
-            alpha.re,
-            alpha.im,
+            InputScalar::new(alpha.re, F::elem_type_native()),
+            InputScalar::new(alpha.im, F::elem_type_native()),
             offset as u32,
             nrows as u32,
             ncols as u32,
@@ -2958,16 +2952,16 @@ pub(crate) fn zscale_submatrix<R: Runtime, F: Float + CubeElement + num_traits::
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zgemv_notrans_kernel<F: Float + CubeElement>(
-    a_re: &Array<F>,
-    a_im: &Array<F>,
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
-    beta_re: F,
-    beta_im: F,
+    a_re: &[F],
+    a_im: &[F],
+    x_re: &[F],
+    x_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
+    beta_re: InputScalar,
+    beta_im: InputScalar,
     m_u32: u32,
     n_u32: u32,
     a_off_u32: u32,
@@ -2976,6 +2970,10 @@ fn zgemv_notrans_kernel<F: Float + CubeElement>(
     y_off_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
+    let beta_re = beta_re.get::<F>();
+    let beta_im = beta_im.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let a_off = a_off_u32 as usize;
@@ -3002,8 +3000,8 @@ fn zgemv_notrans_kernel<F: Float + CubeElement>(
         }
     }
 
-    let mut s_re = SharedMemory::<F>::new(256usize);
-    let mut s_im = SharedMemory::<F>::new(256usize);
+    let mut s_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_im = Shared::<[F]>::new_slice(256usize);
     s_re[ty * 32usize + tx] = sum_r;
     s_im[ty * 32usize + tx] = sum_i;
     sync_cube();
@@ -3037,16 +3035,16 @@ fn zgemv_notrans_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zgemv_trans_kernel<F: Float + CubeElement>(
-    a_re: &Array<F>,
-    a_im: &Array<F>,
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
-    beta_re: F,
-    beta_im: F,
+    a_re: &[F],
+    a_im: &[F],
+    x_re: &[F],
+    x_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
+    beta_re: InputScalar,
+    beta_im: InputScalar,
     m_u32: u32,
     n_u32: u32,
     a_off_u32: u32,
@@ -3056,6 +3054,10 @@ fn zgemv_trans_kernel<F: Float + CubeElement>(
     #[comptime] is_conj: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
+    let beta_re = beta_re.get::<F>();
+    let beta_im = beta_im.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let a_off = a_off_u32 as usize;
@@ -3086,8 +3088,8 @@ fn zgemv_trans_kernel<F: Float + CubeElement>(
         }
     }
 
-    let mut s_re = SharedMemory::<F>::new(256usize);
-    let mut s_im = SharedMemory::<F>::new(256usize);
+    let mut s_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_im = Shared::<[F]>::new_slice(256usize);
     let s_base = ty * 32usize;
     s_re[s_base + tx] = sum_r;
     s_im[s_base + tx] = sum_i;
@@ -3121,8 +3123,8 @@ fn zgemv_trans_kernel<F: Float + CubeElement>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn zgemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn zgemv_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     m: usize,
     n: usize,
@@ -3157,7 +3159,7 @@ pub(crate) fn zgemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
         ComplexOp::NoTrans => {
             let blocks = m.div_ceil(32) as u32;
             unsafe {
-                zgemv_notrans_kernel::launch_unchecked::<F, R>(
+                zgemv_notrans_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(blocks, 1, 1),
                     CubeDim::new_2d(32, 8),
@@ -3167,10 +3169,10 @@ pub(crate) fn zgemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                     x_im.as_arg(),
                     y_re.as_arg(),
                     y_im.as_arg(),
-                    alpha.re,
-                    alpha.im,
-                    beta.re,
-                    beta.im,
+                    InputScalar::new(alpha.re, F::elem_type_native()),
+                    InputScalar::new(alpha.im, F::elem_type_native()),
+                    InputScalar::new(beta.re, F::elem_type_native()),
+                    InputScalar::new(beta.im, F::elem_type_native()),
                     m as u32,
                     n as u32,
                     a_offset as u32,
@@ -3184,7 +3186,7 @@ pub(crate) fn zgemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
         ComplexOp::Trans | ComplexOp::ConjTrans => {
             let blocks = n.div_ceil(8) as u32;
             unsafe {
-                zgemv_trans_kernel::launch_unchecked::<F, R>(
+                zgemv_trans_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(blocks, 1, 1),
                     CubeDim::new_2d(32, 8),
@@ -3194,10 +3196,10 @@ pub(crate) fn zgemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                     x_im.as_arg(),
                     y_re.as_arg(),
                     y_im.as_arg(),
-                    alpha.re,
-                    alpha.im,
-                    beta.re,
-                    beta.im,
+                    InputScalar::new(alpha.re, F::elem_type_native()),
+                    InputScalar::new(alpha.im, F::elem_type_native()),
+                    InputScalar::new(beta.re, F::elem_type_native()),
+                    InputScalar::new(beta.im, F::elem_type_native()),
                     m as u32,
                     n as u32,
                     a_offset as u32,
@@ -3248,14 +3250,14 @@ pub(crate) fn zgemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 /// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
 ///   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
 #[allow(clippy::too_many_arguments)]
-pub fn zgemv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zgemv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexDenseMatrix<R, F>,
-    x: &ComplexDeviceVec<R, F>,
+    a: &ComplexDenseMatrix<F>,
+    x: &ComplexDeviceVec<F>,
     beta: Complex<F>,
-    y: &mut ComplexDeviceVec<R, F>,
+    y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     let (in_len, out_len) = match op {
         ComplexOp::NoTrans => (a.ncols(), a.nrows()),
@@ -3308,15 +3310,16 @@ pub fn zgemv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zgemm3m_sum_submatrix_kernel<F: Float + CubeElement>(
-    a_re: &Array<F>,
-    a_im: &Array<F>,
-    dst: &mut Array<F>,
-    sign: F,
+    a_re: &[F],
+    a_im: &[F],
+    dst: &mut [F],
+    sign: InputScalar,
     off_u32: u32,
     nrows_u32: u32,
     ncols_u32: u32,
     ld_u32: u32,
 ) {
+    let sign = sign.get::<F>();
     let nrows = nrows_u32 as usize;
     let ncols = ncols_u32 as usize;
     let total = nrows * ncols;
@@ -3335,15 +3338,16 @@ fn zgemm3m_sum_submatrix_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zgemm3m_epilogue_beta0_kernel<F: Float + CubeElement>(
-    c_re: &mut Array<F>,
-    c_im: &mut Array<F>,
-    t2: &Array<F>,
-    s_sign: F,
+    c_re: &mut [F],
+    c_im: &mut [F],
+    t2: &[F],
+    s_sign: InputScalar,
     c_off_u32: u32,
     m_u32: u32,
     n_u32: u32,
     ldc_u32: u32,
 ) {
+    let s_sign = s_sign.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let total = m * n;
@@ -3366,17 +3370,19 @@ fn zgemm3m_epilogue_beta0_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zgemm3m_epilogue_beta_kernel<F: Float + CubeElement>(
-    c_re: &mut Array<F>,
-    c_im: &mut Array<F>,
-    t1: &Array<F>,
-    t2: &Array<F>,
-    beta_r: F,
-    s_sign: F,
+    c_re: &mut [F],
+    c_im: &mut [F],
+    t1: &[F],
+    t2: &[F],
+    beta_r: InputScalar,
+    s_sign: InputScalar,
     c_off_u32: u32,
     m_u32: u32,
     n_u32: u32,
     ldc_u32: u32,
 ) {
+    let beta_r = beta_r.get::<F>();
+    let s_sign = s_sign.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let total = m * n;
@@ -3394,8 +3400,8 @@ fn zgemm3m_epilogue_beta_kernel<F: Float + CubeElement>(
 
 /// Complex submatrix GEMM: `C ← α op_A(A) op_B(B) + β C`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn zgemm_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op_a: ComplexOp,
     op_b: ComplexOp,
     m: usize,
@@ -3460,18 +3466,18 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 Transpose::NoTrans => (k, n),
                 Transpose::Trans => (n, k),
             };
-            let ta_mat = DenseMatrix::<R, F>::uninit(client, a_rows, a_cols);
-            let tb_mat = DenseMatrix::<R, F>::uninit(client, b_rows, b_cols);
+            let ta_mat = DenseMatrix::<F>::uninit(client, a_rows, a_cols);
+            let tb_mat = DenseMatrix::<F>::uninit(client, b_rows, b_cols);
             let (cc_a, cd_a) = launch_config_1d(a_rows * a_cols);
             unsafe {
-                zgemm3m_sum_submatrix_kernel::launch_unchecked::<F, R>(
+                zgemm3m_sum_submatrix_kernel::launch_unchecked::<F>(
                     client,
                     cc_a,
                     cd_a,
                     a_re.as_arg(),
                     a_im.as_arg(),
                     ta_mat.raw_buf().as_arg(),
-                    sa,
+                    InputScalar::new(sa, F::elem_type_native()),
                     a_offset as u32,
                     a_rows as u32,
                     a_cols as u32,
@@ -3480,14 +3486,14 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
             }
             let (cc_b, cd_b) = launch_config_1d(b_rows * b_cols);
             unsafe {
-                zgemm3m_sum_submatrix_kernel::launch_unchecked::<F, R>(
+                zgemm3m_sum_submatrix_kernel::launch_unchecked::<F>(
                     client,
                     cc_b,
                     cd_b,
                     b_re.as_arg(),
                     b_im.as_arg(),
                     tb_mat.raw_buf().as_arg(),
-                    sb,
+                    InputScalar::new(sb, F::elem_type_native()),
                     b_offset as u32,
                     b_rows as u32,
                     b_cols as u32,
@@ -3496,7 +3502,7 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
             }
             let s_sign = sa * sb;
             if beta_r == zero {
-                let t2 = DenseMatrix::<R, F>::uninit(client, m, n);
+                let t2 = DenseMatrix::<F>::uninit(client, m, n);
                 gemm_submatrix(
                     client, ta, tb, m, n, k, ar, a_re, a_offset, lda, b_re, b_offset, ldb, zero,
                     c_re, c_offset, ldc,
@@ -3541,14 +3547,14 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 );
                 let (cc_c, cd_c) = launch_config_1d(m * n);
                 unsafe {
-                    zgemm3m_epilogue_beta0_kernel::launch_unchecked::<F, R>(
+                    zgemm3m_epilogue_beta0_kernel::launch_unchecked::<F>(
                         client,
                         cc_c,
                         cd_c,
                         c_re.as_arg(),
                         c_im.as_arg(),
                         t2.raw_buf().as_arg(),
-                        s_sign,
+                        InputScalar::new(s_sign, F::elem_type_native()),
                         c_offset as u32,
                         m as u32,
                         n as u32,
@@ -3556,8 +3562,8 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                     );
                 }
             } else {
-                let t1 = DenseMatrix::<R, F>::uninit(client, m, n);
-                let t2 = DenseMatrix::<R, F>::uninit(client, m, n);
+                let t1 = DenseMatrix::<F>::uninit(client, m, n);
+                let t2 = DenseMatrix::<F>::uninit(client, m, n);
                 gemm_submatrix(
                     client,
                     ta,
@@ -3617,7 +3623,7 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 );
                 let (cc_c, cd_c) = launch_config_1d(m * n);
                 unsafe {
-                    zgemm3m_epilogue_beta_kernel::launch_unchecked::<F, R>(
+                    zgemm3m_epilogue_beta_kernel::launch_unchecked::<F>(
                         client,
                         cc_c,
                         cd_c,
@@ -3625,8 +3631,8 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                         c_im.as_arg(),
                         t1.raw_buf().as_arg(),
                         t2.raw_buf().as_arg(),
-                        beta_r,
-                        s_sign,
+                        InputScalar::new(beta_r, F::elem_type_native()),
+                        InputScalar::new(s_sign, F::elem_type_native()),
                         c_offset as u32,
                         m as u32,
                         n as u32,
@@ -3717,11 +3723,11 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     if a_rows * a_cols <= b_rows * b_cols {
         // Scale A by alpha (or conj(alpha) if op_a is ConjTrans so op_a(A_scaled) = alpha * op_a(A)).
         let eff_alpha = if op_a.is_conj() { alpha.conj() } else { alpha };
-        let sa_re = DenseMatrix::<R, F>::uninit(client, a_rows, a_cols);
-        let sa_im = DenseMatrix::<R, F>::uninit(client, a_rows, a_cols);
+        let sa_re = DenseMatrix::<F>::uninit(client, a_rows, a_cols);
+        let sa_im = DenseMatrix::<F>::uninit(client, a_rows, a_cols);
         let (cc, cd) = launch_config_1d(a_rows * a_cols);
         unsafe {
-            zcopy_scale_submatrix_kernel::launch_unchecked::<F, R>(
+            zcopy_scale_submatrix_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -3729,8 +3735,8 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 a_im.as_arg(),
                 sa_re.raw_buf().as_arg(),
                 sa_im.raw_buf().as_arg(),
-                eff_alpha.re,
-                eff_alpha.im,
+                InputScalar::new(eff_alpha.re, F::elem_type_native()),
+                InputScalar::new(eff_alpha.im, F::elem_type_native()),
                 a_offset as u32,
                 a_rows as u32,
                 a_cols as u32,
@@ -3761,11 +3767,11 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
         );
     } else {
         let eff_alpha = if op_b.is_conj() { alpha.conj() } else { alpha };
-        let sb_re = DenseMatrix::<R, F>::uninit(client, b_rows, b_cols);
-        let sb_im = DenseMatrix::<R, F>::uninit(client, b_rows, b_cols);
+        let sb_re = DenseMatrix::<F>::uninit(client, b_rows, b_cols);
+        let sb_im = DenseMatrix::<F>::uninit(client, b_rows, b_cols);
         let (cc, cd) = launch_config_1d(b_rows * b_cols);
         unsafe {
-            zcopy_scale_submatrix_kernel::launch_unchecked::<F, R>(
+            zcopy_scale_submatrix_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -3773,8 +3779,8 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 b_im.as_arg(),
                 sb_re.raw_buf().as_arg(),
                 sb_im.raw_buf().as_arg(),
-                eff_alpha.re,
-                eff_alpha.im,
+                InputScalar::new(eff_alpha.re, F::elem_type_native()),
+                InputScalar::new(eff_alpha.im, F::elem_type_native()),
                 b_offset as u32,
                 b_rows as u32,
                 b_cols as u32,
@@ -3848,15 +3854,15 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 /// - Van Zee, F. G., & Smith, T. M. (2017). *Implementing High-Performance Complex Matrix
 ///   Multiplication via the 3m and 4m Methods*. ACM Trans. Math. Softw. 44(1), Article 7.
 #[allow(clippy::too_many_arguments)]
-pub fn zgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zgemm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op_a: ComplexOp,
     op_b: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexDenseMatrix<R, F>,
-    b: &ComplexDenseMatrix<R, F>,
+    a: &ComplexDenseMatrix<F>,
+    b: &ComplexDenseMatrix<F>,
     beta: Complex<F>,
-    c: &mut ComplexDenseMatrix<R, F>,
+    c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     let (m, ka) = match op_a {
         ComplexOp::NoTrans => (a.nrows(), a.ncols()),
@@ -3914,8 +3920,8 @@ pub fn zgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// Updates ONLY the triangle selected by `uplo`, zeroing the imaginary part of the diagonal of `C`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn zherk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn zherk_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     op: ComplexOp,
     n: usize,
@@ -3942,14 +3948,14 @@ pub(crate) fn zherk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
         if zero_ov || beta != one {
             let (cc, cd) = launch_config_1d(n * n);
             unsafe {
-                zscale_tri_submatrix_kernel::launch_unchecked::<F, R>(
+                zscale_tri_submatrix_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     c_re.as_arg(),
                     c_im.as_arg(),
-                    beta,
-                    zero,
+                    InputScalar::new(beta, F::elem_type_native()),
+                    InputScalar::new(zero, F::elem_type_native()),
                     c_offset as u32,
                     n as u32,
                     ldc as u32,
@@ -3960,7 +3966,7 @@ pub(crate) fn zherk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
         }
         let (cc_d, cd_d) = launch_config_1d(n);
         unsafe {
-            zero_diag_submatrix_kernel::launch_unchecked::<F, R>(
+            zero_diag_submatrix_kernel::launch_unchecked::<F>(
                 client,
                 cc_d,
                 cd_d,
@@ -4015,7 +4021,7 @@ pub(crate) fn zherk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     // Enforce strictly real Hermitian diagonal.
     let (cc_d, cd_d) = launch_config_1d(n);
     unsafe {
-        zero_diag_submatrix_kernel::launch_unchecked::<F, R>(
+        zero_diag_submatrix_kernel::launch_unchecked::<F>(
             client,
             cc_d,
             cd_d,
@@ -4068,14 +4074,14 @@ pub(crate) fn zherk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 ///   Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.). SIAM.
 #[allow(clippy::too_many_arguments)]
-pub fn zherk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zherk<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     op: ComplexOp,
     alpha: F,
-    a: &ComplexDenseMatrix<R, F>,
+    a: &ComplexDenseMatrix<F>,
     beta: F,
-    c: &mut ComplexDenseMatrix<R, F>,
+    c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     if op == ComplexOp::Trans {
         return Err(LibreSparseError::InvalidConfig(
@@ -4127,8 +4133,8 @@ pub fn zherk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - `NoTrans`: `C ← α A Aᵀ + β C`
 /// - `Trans`: `C ← α Aᵀ A + β C`
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn zsyrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn zsyrk_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     op: ComplexOp,
     n: usize,
@@ -4155,14 +4161,14 @@ pub(crate) fn zsyrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
         if zero_ov || beta.re != one || beta.im != zero {
             let (cc, cd) = launch_config_1d(n * n);
             unsafe {
-                zscale_tri_submatrix_kernel::launch_unchecked::<F, R>(
+                zscale_tri_submatrix_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     c_re.as_arg(),
                     c_im.as_arg(),
-                    beta.re,
-                    beta.im,
+                    InputScalar::new(beta.re, F::elem_type_native()),
+                    InputScalar::new(beta.im, F::elem_type_native()),
                     c_offset as u32,
                     n as u32,
                     ldc as u32,
@@ -4180,14 +4186,14 @@ pub(crate) fn zsyrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     } else {
         let (cc, cd) = launch_config_1d(n * n);
         unsafe {
-            zscale_tri_submatrix_kernel::launch_unchecked::<F, R>(
+            zscale_tri_submatrix_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 c_re.as_arg(),
                 c_im.as_arg(),
-                beta.re,
-                beta.im,
+                InputScalar::new(beta.re, F::elem_type_native()),
+                InputScalar::new(beta.im, F::elem_type_native()),
                 c_offset as u32,
                 n as u32,
                 ldc as u32,
@@ -4222,11 +4228,11 @@ pub(crate) fn zsyrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
             Transpose::NoTrans => (n, k),
             Transpose::Trans => (k, n),
         };
-        let sa_re = DenseMatrix::<R, F>::uninit(client, a_rows, a_cols);
-        let sa_im = DenseMatrix::<R, F>::uninit(client, a_rows, a_cols);
+        let sa_re = DenseMatrix::<F>::uninit(client, a_rows, a_cols);
+        let sa_im = DenseMatrix::<F>::uninit(client, a_rows, a_cols);
         let (cc, cd) = launch_config_1d(a_rows * a_cols);
         unsafe {
-            zcopy_scale_submatrix_kernel::launch_unchecked::<F, R>(
+            zcopy_scale_submatrix_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -4234,8 +4240,8 @@ pub(crate) fn zsyrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 a_im.as_arg(),
                 sa_re.raw_buf().as_arg(),
                 sa_im.raw_buf().as_arg(),
-                alpha.re,
-                alpha.im,
+                InputScalar::new(alpha.re, F::elem_type_native()),
+                InputScalar::new(alpha.im, F::elem_type_native()),
                 a_offset as u32,
                 a_rows as u32,
                 a_cols as u32,
@@ -4358,14 +4364,14 @@ pub(crate) fn zsyrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 ///   Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.). SIAM.
 #[allow(clippy::too_many_arguments)]
-pub fn zsyrk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zsyrk<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexDenseMatrix<R, F>,
+    a: &ComplexDenseMatrix<F>,
     beta: Complex<F>,
-    c: &mut ComplexDenseMatrix<R, F>,
+    c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     if op == ComplexOp::ConjTrans {
         return Err(LibreSparseError::InvalidConfig(
@@ -4458,10 +4464,10 @@ const ZTRSM_SMEM_STRIDE: usize = 33;
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ztrsm_left_diag_tile32_kernel<F: Float>(
-    a_re: &Array<F>,
-    a_im: &Array<F>,
-    b_re: &mut Array<F>,
-    b_im: &mut Array<F>,
+    a_re: &[F],
+    a_im: &[F],
+    b_re: &mut [F],
+    b_im: &mut [F],
     a_off_u32: u32,
     lda_u32: u32,
     b_off_u32: u32,
@@ -4484,10 +4490,10 @@ fn ztrsm_left_diag_tile32_kernel<F: Float>(
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 32usize + tx;
 
-    let mut sa_re = SharedMemory::<F>::new(ZTRSM_TILE_MAX * ZTRSM_SMEM_STRIDE);
-    let mut sa_im = SharedMemory::<F>::new(ZTRSM_TILE_MAX * ZTRSM_SMEM_STRIDE);
-    let mut s_row_re = SharedMemory::<F>::new(16usize);
-    let mut s_row_im = SharedMemory::<F>::new(16usize);
+    let mut sa_re = Shared::<[F]>::new_slice(ZTRSM_TILE_MAX * ZTRSM_SMEM_STRIDE);
+    let mut sa_im = Shared::<[F]>::new_slice(ZTRSM_TILE_MAX * ZTRSM_SMEM_STRIDE);
+    let mut s_row_re = Shared::<[F]>::new_slice(16usize);
+    let mut s_row_im = Shared::<[F]>::new_slice(16usize);
 
     // Load op(A) (mb x mb) into SMEM and pre-invert diagonal entries once.
     let mut idx = tid;
@@ -4638,10 +4644,10 @@ fn ztrsm_left_diag_tile32_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ztrsm_right_diag_tile32_kernel<F: Float>(
-    a_re: &Array<F>,
-    a_im: &Array<F>,
-    b_re: &mut Array<F>,
-    b_im: &mut Array<F>,
+    a_re: &[F],
+    a_im: &[F],
+    b_re: &mut [F],
+    b_im: &mut [F],
     a_off_u32: u32,
     lda_u32: u32,
     b_off_u32: u32,
@@ -4664,10 +4670,10 @@ fn ztrsm_right_diag_tile32_kernel<F: Float>(
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 32usize + tx;
 
-    let mut sa_re = SharedMemory::<F>::new(ZTRSM_TILE_MAX * ZTRSM_SMEM_STRIDE);
-    let mut sa_im = SharedMemory::<F>::new(ZTRSM_TILE_MAX * ZTRSM_SMEM_STRIDE);
-    let mut s_col_re = SharedMemory::<F>::new(32usize);
-    let mut s_col_im = SharedMemory::<F>::new(32usize);
+    let mut sa_re = Shared::<[F]>::new_slice(ZTRSM_TILE_MAX * ZTRSM_SMEM_STRIDE);
+    let mut sa_im = Shared::<[F]>::new_slice(ZTRSM_TILE_MAX * ZTRSM_SMEM_STRIDE);
+    let mut s_col_re = Shared::<[F]>::new_slice(32usize);
+    let mut s_col_im = Shared::<[F]>::new_slice(32usize);
 
     // Load op(A) (nb x nb) into SMEM and pre-invert diagonal entries once.
     let mut idx = tid;
@@ -4872,8 +4878,8 @@ fn ztrsm_split(dim: usize) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     side: Side,
     op: ComplexOp,
     op_is_lower: bool,
@@ -4903,7 +4909,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             if m <= ZTRSM_TILE_MAX {
                 let blocks = n.div_ceil(16) as u32;
                 unsafe {
-                    ztrsm_left_diag_tile32_kernel::launch_unchecked::<F, R>(
+                    ztrsm_left_diag_tile32_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_2d(32, 8),
@@ -4928,7 +4934,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let m1 = ztrsm_split(m);
             let m2 = m - m1;
             if op_is_lower {
-                ztrsm_recursive::<R, F>(
+                ztrsm_recursive::<F>(
                     client,
                     side,
                     op,
@@ -4974,7 +4980,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     b_offset + m1,
                     ldb,
                 );
-                ztrsm_recursive::<R, F>(
+                ztrsm_recursive::<F>(
                     client,
                     side,
                     op,
@@ -4994,7 +5000,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     ldb,
                 );
             } else {
-                ztrsm_recursive::<R, F>(
+                ztrsm_recursive::<F>(
                     client,
                     side,
                     op,
@@ -5040,7 +5046,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     b_offset,
                     ldb,
                 );
-                ztrsm_recursive::<R, F>(
+                ztrsm_recursive::<F>(
                     client,
                     side,
                     op,
@@ -5065,7 +5071,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             if n <= ZTRSM_TILE_MAX {
                 let blocks = m.div_ceil(32) as u32;
                 unsafe {
-                    ztrsm_right_diag_tile32_kernel::launch_unchecked::<F, R>(
+                    ztrsm_right_diag_tile32_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks, 1, 1),
                         CubeDim::new_2d(32, 8),
@@ -5091,7 +5097,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let n2 = n - n1;
             if !op_is_lower {
                 // op(A) is Upper: solve left n1 cols, update right n2 cols, solve right n2 cols.
-                ztrsm_recursive::<R, F>(
+                ztrsm_recursive::<F>(
                     client,
                     side,
                     op,
@@ -5137,7 +5143,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     b_offset + n1 * ldb,
                     ldb,
                 );
-                ztrsm_recursive::<R, F>(
+                ztrsm_recursive::<F>(
                     client,
                     side,
                     op,
@@ -5158,7 +5164,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 );
             } else {
                 // op(A) is Lower: solve right n2 cols, update left n1 cols, solve left n1 cols.
-                ztrsm_recursive::<R, F>(
+                ztrsm_recursive::<F>(
                     client,
                     side,
                     op,
@@ -5204,7 +5210,7 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     b_offset,
                     ldb,
                 );
-                ztrsm_recursive::<R, F>(
+                ztrsm_recursive::<F>(
                     client,
                     side,
                     op,
@@ -5232,8 +5238,8 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - `Side::Left`: `op(A) X = α B`
 /// - `Side::Right`: `X op(A) = α B`
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ztrsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn ztrsm_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     side: Side,
     uplo: Uplo,
     op: ComplexOp,
@@ -5271,7 +5277,7 @@ pub(crate) fn ztrsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     let is_conj = op.is_conj();
     let is_unit = diag == Diag::Unit;
 
-    ztrsm_recursive::<R, F>(
+    ztrsm_recursive::<F>(
         client,
         side,
         op,
@@ -5332,15 +5338,15 @@ pub(crate) fn ztrsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.1. Johns Hopkins
 ///   University Press.
 #[allow(clippy::too_many_arguments)]
-pub fn ztrsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn ztrsm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     side: Side,
     uplo: Uplo,
     op: ComplexOp,
     diag: Diag,
     alpha: Complex<F>,
-    a: &ComplexDenseMatrix<R, F>,
-    b: &mut ComplexDenseMatrix<R, F>,
+    a: &ComplexDenseMatrix<F>,
+    b: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -5410,13 +5416,13 @@ pub fn ztrsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
 ///   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
 #[allow(clippy::too_many_arguments)]
-pub fn ztrsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn ztrsv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     op: ComplexOp,
     diag: Diag,
-    a: &ComplexDenseMatrix<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    a: &ComplexDenseMatrix<F>,
+    x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -5462,21 +5468,25 @@ pub fn ztrsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcsr_spmv_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
-    beta_re: F,
-    beta_im: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    val_re: &[F],
+    val_im: &[F],
+    x_re: &[F],
+    x_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
+    beta_re: InputScalar,
+    beta_im: InputScalar,
     nrows_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
+    let beta_re = beta_re.get::<F>();
+    let beta_im = beta_im.get::<F>();
     let row = ABSOLUTE_POS;
     if row < nrows_u32 as usize {
         let start = row_ptr[row] as usize;
@@ -5531,13 +5541,13 @@ fn zcsr_spmv_kernel<F: Float + CubeElement>(
 ///
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 3. SIAM.
-pub fn zcsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsr_spmv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: Complex<F>,
-    a: &ComplexCsrMatrix<R, F>,
-    x: &ComplexDeviceVec<R, F>,
+    a: &ComplexCsrMatrix<F>,
+    x: &ComplexDeviceVec<F>,
     beta: Complex<F>,
-    y: &mut ComplexDeviceVec<R, F>,
+    y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     if x.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -5559,7 +5569,7 @@ pub fn zcsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let beta_is_zero = beta.re == F::zero() && beta.im == F::zero();
     let (cc, cd) = launch_config_1d(a.nrows());
     unsafe {
-        zcsr_spmv_kernel::launch_unchecked::<F, R>(
+        zcsr_spmv_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -5571,10 +5581,10 @@ pub fn zcsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             x.im.as_arg(),
             y.re.as_arg(),
             y.im.as_arg(),
-            alpha.re,
-            alpha.im,
-            beta.re,
-            beta.im,
+            InputScalar::new(alpha.re, F::elem_type_native()),
+            InputScalar::new(alpha.im, F::elem_type_native()),
+            InputScalar::new(beta.re, F::elem_type_native()),
+            InputScalar::new(beta.im, F::elem_type_native()),
             a.nrows() as u32,
             beta_is_zero,
         );
@@ -5611,14 +5621,14 @@ pub fn zcsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 3. SIAM.
 #[allow(clippy::too_many_arguments)]
-pub fn zcsr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsr_spmv_op<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexCsrMatrix<R, F>,
-    x: &ComplexDeviceVec<R, F>,
+    a: &ComplexCsrMatrix<F>,
+    x: &ComplexDeviceVec<F>,
     beta: Complex<F>,
-    y: &mut ComplexDeviceVec<R, F>,
+    y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     match op {
         ComplexOp::NoTrans => zcsr_spmv(client, alpha, a, x, beta, y),
@@ -5636,24 +5646,28 @@ pub fn zcsr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcsr_spmm_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    c_re: &mut Array<F>,
-    c_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
-    beta_re: F,
-    beta_im: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    val_re: &[F],
+    val_im: &[F],
+    b_re: &[F],
+    b_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
+    beta_re: InputScalar,
+    beta_im: InputScalar,
     m_u32: u32,
     n_u32: u32,
     ldb_u32: u32,
     ldc_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
+    let beta_re = beta_re.get::<F>();
+    let beta_im = beta_im.get::<F>();
     let tid = ABSOLUTE_POS;
     let m = m_u32 as usize;
     let total = m * n_u32 as usize;
@@ -5720,13 +5734,13 @@ fn zcsr_spmm_kernel<F: Float + CubeElement>(
 ///
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 3. SIAM.
-pub fn zcsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsr_spmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: Complex<F>,
-    a: &ComplexCsrMatrix<R, F>,
-    b: &ComplexDenseMatrix<R, F>,
+    a: &ComplexCsrMatrix<F>,
+    b: &ComplexDenseMatrix<F>,
     beta: Complex<F>,
-    c: &mut ComplexDenseMatrix<R, F>,
+    c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     if b.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -5749,7 +5763,7 @@ pub fn zcsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let beta_is_zero = beta.re == F::zero() && beta.im == F::zero();
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        zcsr_spmm_kernel::launch_unchecked::<F, R>(
+        zcsr_spmm_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -5761,10 +5775,10 @@ pub fn zcsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             b.im.raw_buf().as_arg(),
             c.re.raw_buf().as_arg(),
             c.im.raw_buf().as_arg(),
-            alpha.re,
-            alpha.im,
-            beta.re,
-            beta.im,
+            InputScalar::new(alpha.re, F::elem_type_native()),
+            InputScalar::new(alpha.im, F::elem_type_native()),
+            InputScalar::new(beta.re, F::elem_type_native()),
+            InputScalar::new(beta.im, F::elem_type_native()),
             a.nrows() as u32,
             b.ncols() as u32,
             b.ld() as u32,
@@ -5780,14 +5794,14 @@ pub fn zcsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn solve_complex_sptrsv_row<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    val_re: &[F],
+    val_im: &[F],
+    b_re: &[F],
+    b_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     row: usize,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
@@ -5839,16 +5853,16 @@ fn solve_complex_sptrsv_row<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcsr_sptrsv_fused_levels_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    val_re: &[F],
+    val_im: &[F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    b_re: &[F],
+    b_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
     #[comptime] is_lower: bool,
@@ -5880,15 +5894,15 @@ fn zcsr_sptrsv_fused_levels_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcsr_sptrsv_level_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    level_rows: &Array<i32>,
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    val_re: &[F],
+    val_im: &[F],
+    level_rows: &[i32],
+    b_re: &[F],
+    b_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     level_start_u32: u32,
     level_count_u32: u32,
     #[comptime] is_lower: bool,
@@ -5945,26 +5959,26 @@ fn zcsr_sptrsv_level_kernel<F: Float>(
 /// - Naumov, M. (2011). *Parallel Solution of Sparse Triangular Linear Systems in the
 ///   Preconditioned Iterative Methods on the GPU*. NVIDIA Technical Report NVR-2011-001.
 #[allow(clippy::too_many_arguments)]
-pub fn zcsr_sptrsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    analysis: &CsrTriangularAnalysis<R>,
+pub fn zcsr_sptrsv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    analysis: &CsrTriangularAnalysis,
     diag: Diag,
-    a: &ComplexCsrMatrix<R, F>,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    a: &ComplexCsrMatrix<F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     zcsr_sptrsv_conj(client, analysis, diag, false, a, b, x)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn zcsr_sptrsv_conj<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    analysis: &CsrTriangularAnalysis<R>,
+pub(crate) fn zcsr_sptrsv_conj<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    analysis: &CsrTriangularAnalysis,
     diag: Diag,
     conj: bool,
-    a: &ComplexCsrMatrix<R, F>,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    a: &ComplexCsrMatrix<F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     let n = analysis.n;
     if a.nrows() != n || a.ncols() != n {
@@ -5994,7 +6008,7 @@ pub(crate) fn zcsr_sptrsv_conj<R: Runtime, F: Float + CubeElement + num_traits::
                 lvl_end,
                 threads,
             } => unsafe {
-                zcsr_sptrsv_fused_levels_kernel::launch_unchecked::<F, R>(
+                zcsr_sptrsv_fused_levels_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(threads),
@@ -6002,8 +6016,8 @@ pub(crate) fn zcsr_sptrsv_conj<R: Runtime, F: Float + CubeElement + num_traits::
                     a.col_ind_arg(),
                     a.val_re_arg(),
                     a.val_im_arg(),
-                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
-                    ArrayArg::from_raw_parts(
+                    BufferArg::from_raw_parts(analysis.level_rows.clone(), n),
+                    BufferArg::from_raw_parts(
                         analysis.level_offsets_dev.clone(),
                         analysis.num_levels + 1,
                     ),
@@ -6021,7 +6035,7 @@ pub(crate) fn zcsr_sptrsv_conj<R: Runtime, F: Float + CubeElement + num_traits::
             WavefrontGroup::Wide { start, count } => {
                 let (cc, cd) = launch_config_1d(count);
                 unsafe {
-                    zcsr_sptrsv_level_kernel::launch_unchecked::<F, R>(
+                    zcsr_sptrsv_level_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -6029,7 +6043,7 @@ pub(crate) fn zcsr_sptrsv_conj<R: Runtime, F: Float + CubeElement + num_traits::
                         a.col_ind_arg(),
                         a.val_re_arg(),
                         a.val_im_arg(),
-                        ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
+                        BufferArg::from_raw_parts(analysis.level_rows.clone(), n),
                         b.re.as_arg(),
                         b.im.as_arg(),
                         x.re.as_arg(),
@@ -6075,24 +6089,24 @@ enum ComplexPackedWaveGroup {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zsptrsv_packed_fused_ring_kernel<F: Float>(
-    row_ptr: &Array<u32>,
-    col_pos: &Array<u32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    inv_diag_re: &Array<F>,
-    inv_diag_im: &Array<F>,
-    level_offsets: &Array<u32>,
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    row_ptr: &[u32],
+    col_pos: &[u32],
+    val_re: &[F],
+    val_im: &[F],
+    inv_diag_re: &[F],
+    inv_diag_im: &[F],
+    level_offsets: &[u32],
+    b_re: &[F],
+    b_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
     #[comptime] is_unit: bool,
     #[comptime] ring_cap: usize,
 ) {
-    let mut ring_re = SharedMemory::<F>::new(ring_cap);
-    let mut ring_im = SharedMemory::<F>::new(ring_cap);
+    let mut ring_re = Shared::<[F]>::new_slice(ring_cap);
+    let mut ring_im = Shared::<[F]>::new_slice(ring_cap);
     let mask = comptime!(ring_cap - 1usize);
     let tid0 = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
@@ -6144,17 +6158,17 @@ fn zsptrsv_packed_fused_ring_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zsptrsv_packed_fused_global_kernel<F: Float>(
-    row_ptr: &Array<u32>,
-    col_pos: &Array<u32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    inv_diag_re: &Array<F>,
-    inv_diag_im: &Array<F>,
-    level_offsets: &Array<u32>,
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    row_ptr: &[u32],
+    col_pos: &[u32],
+    val_re: &[F],
+    val_im: &[F],
+    inv_diag_re: &[F],
+    inv_diag_im: &[F],
+    level_offsets: &[u32],
+    b_re: &[F],
+    b_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
     #[comptime] is_unit: bool,
@@ -6207,16 +6221,16 @@ fn zsptrsv_packed_fused_global_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zsptrsv_packed_level_kernel<F: Float>(
-    row_ptr: &Array<u32>,
-    col_pos: &Array<u32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    inv_diag_re: &Array<F>,
-    inv_diag_im: &Array<F>,
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    row_ptr: &[u32],
+    col_pos: &[u32],
+    val_re: &[F],
+    val_im: &[F],
+    inv_diag_re: &[F],
+    inv_diag_im: &[F],
+    b_re: &[F],
+    b_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     level_start_u32: u32,
     level_count_u32: u32,
     #[comptime] is_unit: bool,
@@ -6258,11 +6272,11 @@ fn zsptrsv_packed_level_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn gather_complex_perm_kernel<F: Float>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    perm: &Array<u32>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
+    src_re: &[F],
+    src_im: &[F],
+    perm: &[u32],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
     n_u32: u32,
 ) {
     let i = ABSOLUTE_POS;
@@ -6273,8 +6287,8 @@ fn gather_complex_perm_kernel<F: Float>(
     }
 }
 
-fn gather_complex_perm<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn gather_complex_perm<F: Float + CubeElement>(
+    client: &Client,
     src_re: &Handle,
     src_im: &Handle,
     perm: &Handle,
@@ -6287,15 +6301,15 @@ fn gather_complex_perm<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        gather_complex_perm_kernel::launch_unchecked::<F, R>(
+        gather_complex_perm_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
-            ArrayArg::from_raw_parts(src_re.clone(), n),
-            ArrayArg::from_raw_parts(src_im.clone(), n),
-            ArrayArg::from_raw_parts(perm.clone(), n),
-            ArrayArg::from_raw_parts(dst_re.clone(), n),
-            ArrayArg::from_raw_parts(dst_im.clone(), n),
+            BufferArg::from_raw_parts(src_re.clone(), n),
+            BufferArg::from_raw_parts(src_im.clone(), n),
+            BufferArg::from_raw_parts(perm.clone(), n),
+            BufferArg::from_raw_parts(dst_re.clone(), n),
+            BufferArg::from_raw_parts(dst_im.clone(), n),
             n as u32,
         );
     }
@@ -6304,7 +6318,7 @@ fn gather_complex_perm<R: Runtime, F: Float + CubeElement>(
 /// Level-packed coalesced complex triangular factor with precomputed reciprocal diagonals and
 /// circular SMEM ring-buffer wavefront execution (zero `sync_storage()` global fences when the
 /// dependency window fits in SMEM).
-pub(crate) struct ComplexLevelPackedTriangular<R: Runtime, F: Float> {
+pub(crate) struct ComplexLevelPackedTriangular<F: Float> {
     n: usize,
     nnz_off: usize,
     num_levels: usize,
@@ -6325,15 +6339,15 @@ pub(crate) struct ComplexLevelPackedTriangular<R: Runtime, F: Float> {
     x_perm_re: Handle,
     x_perm_im: Handle,
     groups: Vec<ComplexPackedWaveGroup>,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedTriangular<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexLevelPackedTriangular<F> {
     /// Build a level-packed complex triangular factor from host CSR `(row_ptr, col_ind, values)`.
     /// Only entries in the requested triangle (`Uplo::Lower` or `Uplo::Upper`) are retained;
     /// diagonal entries are inverted once on host (`inv_diag_re`, `inv_diag_im`).
     pub(crate) fn from_host_csr(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -6585,11 +6599,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
 
     /// Build composed permutation `l_to_u[u_pos] = l.inv_perm[u.perm[u_pos]]` so `L^{-1}` output
     /// in L-level order maps directly into `U^{-1}` input in U-level order in 1 single gather.
-    pub(crate) fn build_composed_perm(
-        client: &ComputeClient<R>,
-        l_packed: &Self,
-        u_packed: &Self,
-    ) -> Handle {
+    pub(crate) fn build_composed_perm(client: &Client, l_packed: &Self, u_packed: &Self) -> Handle {
         let n = l_packed.n;
         if n == 0 {
             return client.empty(core::mem::size_of::<u32>());
@@ -6607,7 +6617,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
         self.n
     }
 
-    fn run_wavefronts(&self, client: &ComputeClient<R>) {
+    fn run_wavefronts(&self, client: &Client) {
         let nnz_len = self.nnz_off.max(1);
         for &group in &self.groups {
             match group {
@@ -6617,24 +6627,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
                     threads,
                     ring_cap,
                 } => unsafe {
-                    zsptrsv_packed_fused_ring_kernel::launch_unchecked::<F, R>(
+                    zsptrsv_packed_fused_ring_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(self.row_ptr.clone(), self.n + 1),
-                        ArrayArg::from_raw_parts(self.col_pos.clone(), nnz_len),
-                        ArrayArg::from_raw_parts(self.val_re.clone(), nnz_len),
-                        ArrayArg::from_raw_parts(self.val_im.clone(), nnz_len),
-                        ArrayArg::from_raw_parts(self.inv_diag_re.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.inv_diag_im.clone(), self.n),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.row_ptr.clone(), self.n + 1),
+                        BufferArg::from_raw_parts(self.col_pos.clone(), nnz_len),
+                        BufferArg::from_raw_parts(self.val_re.clone(), nnz_len),
+                        BufferArg::from_raw_parts(self.val_im.clone(), nnz_len),
+                        BufferArg::from_raw_parts(self.inv_diag_re.clone(), self.n),
+                        BufferArg::from_raw_parts(self.inv_diag_im.clone(), self.n),
+                        BufferArg::from_raw_parts(
                             self.level_offsets_dev.clone(),
                             self.num_levels + 1,
                         ),
-                        ArrayArg::from_raw_parts(self.b_perm_re.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.b_perm_im.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.x_perm_re.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.x_perm_im.clone(), self.n),
+                        BufferArg::from_raw_parts(self.b_perm_re.clone(), self.n),
+                        BufferArg::from_raw_parts(self.b_perm_im.clone(), self.n),
+                        BufferArg::from_raw_parts(self.x_perm_re.clone(), self.n),
+                        BufferArg::from_raw_parts(self.x_perm_im.clone(), self.n),
                         lvl_start as u32,
                         lvl_end as u32,
                         self.is_unit,
@@ -6646,24 +6656,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
                     lvl_end,
                     threads,
                 } => unsafe {
-                    zsptrsv_packed_fused_global_kernel::launch_unchecked::<F, R>(
+                    zsptrsv_packed_fused_global_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(self.row_ptr.clone(), self.n + 1),
-                        ArrayArg::from_raw_parts(self.col_pos.clone(), nnz_len),
-                        ArrayArg::from_raw_parts(self.val_re.clone(), nnz_len),
-                        ArrayArg::from_raw_parts(self.val_im.clone(), nnz_len),
-                        ArrayArg::from_raw_parts(self.inv_diag_re.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.inv_diag_im.clone(), self.n),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.row_ptr.clone(), self.n + 1),
+                        BufferArg::from_raw_parts(self.col_pos.clone(), nnz_len),
+                        BufferArg::from_raw_parts(self.val_re.clone(), nnz_len),
+                        BufferArg::from_raw_parts(self.val_im.clone(), nnz_len),
+                        BufferArg::from_raw_parts(self.inv_diag_re.clone(), self.n),
+                        BufferArg::from_raw_parts(self.inv_diag_im.clone(), self.n),
+                        BufferArg::from_raw_parts(
                             self.level_offsets_dev.clone(),
                             self.num_levels + 1,
                         ),
-                        ArrayArg::from_raw_parts(self.b_perm_re.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.b_perm_im.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.x_perm_re.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.x_perm_im.clone(), self.n),
+                        BufferArg::from_raw_parts(self.b_perm_re.clone(), self.n),
+                        BufferArg::from_raw_parts(self.b_perm_im.clone(), self.n),
+                        BufferArg::from_raw_parts(self.x_perm_re.clone(), self.n),
+                        BufferArg::from_raw_parts(self.x_perm_im.clone(), self.n),
                         lvl_start as u32,
                         lvl_end as u32,
                         self.is_unit,
@@ -6672,20 +6682,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
                 ComplexPackedWaveGroup::Wide { start, count } => {
                     let (cc, cd) = launch_config_1d(count);
                     unsafe {
-                        zsptrsv_packed_level_kernel::launch_unchecked::<F, R>(
+                        zsptrsv_packed_level_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
-                            ArrayArg::from_raw_parts(self.row_ptr.clone(), self.n + 1),
-                            ArrayArg::from_raw_parts(self.col_pos.clone(), nnz_len),
-                            ArrayArg::from_raw_parts(self.val_re.clone(), nnz_len),
-                            ArrayArg::from_raw_parts(self.val_im.clone(), nnz_len),
-                            ArrayArg::from_raw_parts(self.inv_diag_re.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.inv_diag_im.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.b_perm_re.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.b_perm_im.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.x_perm_re.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.x_perm_im.clone(), self.n),
+                            BufferArg::from_raw_parts(self.row_ptr.clone(), self.n + 1),
+                            BufferArg::from_raw_parts(self.col_pos.clone(), nnz_len),
+                            BufferArg::from_raw_parts(self.val_re.clone(), nnz_len),
+                            BufferArg::from_raw_parts(self.val_im.clone(), nnz_len),
+                            BufferArg::from_raw_parts(self.inv_diag_re.clone(), self.n),
+                            BufferArg::from_raw_parts(self.inv_diag_im.clone(), self.n),
+                            BufferArg::from_raw_parts(self.b_perm_re.clone(), self.n),
+                            BufferArg::from_raw_parts(self.b_perm_im.clone(), self.n),
+                            BufferArg::from_raw_parts(self.x_perm_re.clone(), self.n),
+                            BufferArg::from_raw_parts(self.x_perm_im.clone(), self.n),
                             start as u32,
                             count as u32,
                             self.is_unit,
@@ -6700,14 +6710,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
     #[allow(dead_code)]
     pub(crate) fn solve(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) {
         if self.n == 0 {
             return;
         }
-        gather_complex_perm::<R, F>(
+        gather_complex_perm::<F>(
             client,
             b.re.handle(),
             b.im.handle(),
@@ -6717,7 +6727,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
             self.n,
         );
         self.run_wavefronts(client);
-        gather_complex_perm::<R, F>(
+        gather_complex_perm::<F>(
             client,
             &self.x_perm_re,
             &self.x_perm_im,
@@ -6734,15 +6744,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
         l_packed: &Self,
         u_packed: &Self,
         l_to_u: &Handle,
-        client: &ComputeClient<R>,
-        r: &ComplexDeviceVec<R, F>,
-        z: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        r: &ComplexDeviceVec<F>,
+        z: &mut ComplexDeviceVec<F>,
     ) {
         let n = l_packed.n;
         if n == 0 {
             return;
         }
-        gather_complex_perm::<R, F>(
+        gather_complex_perm::<F>(
             client,
             r.re.handle(),
             r.im.handle(),
@@ -6752,7 +6762,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
             n,
         );
         l_packed.run_wavefronts(client);
-        gather_complex_perm::<R, F>(
+        gather_complex_perm::<F>(
             client,
             &l_packed.x_perm_re,
             &l_packed.x_perm_im,
@@ -6762,7 +6772,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexLevelPackedT
             n,
         );
         u_packed.run_wavefronts(client);
-        gather_complex_perm::<R, F>(
+        gather_complex_perm::<F>(
             client,
             &u_packed.x_perm_re,
             &u_packed.x_perm_im,

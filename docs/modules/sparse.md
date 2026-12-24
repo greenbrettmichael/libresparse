@@ -43,11 +43,11 @@ All Krylov solvers accept any [`LinearOperator`] (or [`RectangularOperator`]) an
 ```rust
 use libresparse::prelude::*;
 
-fn sparse_lu_example<R: Backend>(
-    ctx: &GpuContext<R>,
-    a: &CsrMatrix<R, f64>,
-    b: &DeviceVec<R, f64>,
-) -> libresparse::Result<DeviceVec<R, f64>> {
+fn sparse_lu_example(
+    ctx: &GpuContext,
+    a: &CsrMatrix<f64>,
+    b: &DeviceVec<f64>,
+) -> libresparse::Result<DeviceVec<f64>> {
     let mut lu = SparseLu::analyze_csr(ctx, a, Ordering::Colamd)?;
     lu.factorize(ctx, a, &SparseLuConfig::default())?;
     let mut x = ctx.zeros::<f64>(a.nrows());

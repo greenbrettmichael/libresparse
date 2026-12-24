@@ -154,15 +154,12 @@ fn rel_err(a: &[f64], b: &[f64]) -> f64 {
 
 #[cfg(feature = "cuda")]
 fn main() -> libresparse::Result<()> {
-    use cubecl::Runtime;
-    use libresparse::{CudaDevice, CudaRuntime};
-
     assert!(MpiComm::is_available(), "libmpi.so not found");
     let comm = MpiComm::init_world()?;
     let rank = comm.rank();
     let size = comm.size();
     let n_gpus = libresparse::cuda_device_count().unwrap_or(1).max(1);
-    let client = CudaRuntime::client(&CudaDevice::new(rank % n_gpus));
+    let client = libresparse::GpuContext::cuda(rank % n_gpus).into_client();
 
     // 1. Distributed SpMV, SpMM & PCG over real MPI
     let (n, rp, ci, vals) = grid_2d_spd(20, 20, 0.25);

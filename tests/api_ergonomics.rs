@@ -41,7 +41,7 @@ fn spd_4x4_pattern_b() -> (Vec<i32>, Vec<i32>, Vec<f32>) {
     (rp, ci, vals)
 }
 
-fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
+fn run_ergonomics_suite(ctx: &GpuContext) {
     // -------------------------------------------------------------------------
     // 1. Happy-path GpuContext workflow (zero `cubecl` imports)
     // -------------------------------------------------------------------------
@@ -69,7 +69,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     let mut x = ctx.zeros::<f32>(4);
 
     // SparseCholesky via analyze_csr -> factorize -> solve
-    let mut chol = SparseCholesky::<R, f32>::analyze_csr(ctx, &a, Ordering::Amd).unwrap();
+    let mut chol = SparseCholesky::<f32>::analyze_csr(ctx, &a, Ordering::Amd).unwrap();
     assert_eq!(chol.dim(), 4);
     assert!(!chol.is_factorized());
 
@@ -130,7 +130,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     // -------------------------------------------------------------------------
     // 2. SparseLdlt parity lifecycle (analyze_csr, dim, NotFactorized, solve_mat)
     // -------------------------------------------------------------------------
-    let mut ldlt = SparseLdlt::<R, f32>::analyze_csr(ctx, &a, Ordering::Amd).unwrap();
+    let mut ldlt = SparseLdlt::<f32>::analyze_csr(ctx, &a, Ordering::Amd).unwrap();
     assert_eq!(ldlt.dim(), 4);
     assert!(!ldlt.is_factorized());
     assert!(matches!(
@@ -188,7 +188,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
         ..Default::default()
     };
     let mut ldlt_sing =
-        SparseLdlt::<R, f32>::analyze_csr_with_config(ctx, &sing_a, Ordering::Natural, cfg_no_reg)
+        SparseLdlt::<f32>::analyze_csr_with_config(ctx, &sing_a, Ordering::Natural, cfg_no_reg)
             .unwrap();
     let sing_inertia = ldlt_sing.factorize(ctx, &sing_a).unwrap();
     assert_eq!(sing_inertia.zero, 1);
@@ -343,9 +343,9 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     // 6. Object safety: &dyn LinearOperator and &dyn Preconditioner
     // -------------------------------------------------------------------------
     let jac = JacobiPreconditioner::from_csr(ctx, &a).unwrap();
-    let dyn_op: &dyn LinearOperator<R, f32> = &a;
-    let dyn_pre: &dyn Preconditioner<R, f32> = &jac;
-    let mut x_dyn = DeviceVec::<R, f32>::zeros(ctx, 4);
+    let dyn_op: &dyn LinearOperator<f32> = &a;
+    let dyn_pre: &dyn Preconditioner<f32> = &jac;
+    let mut x_dyn = DeviceVec::<f32>::zeros(ctx, 4);
     let cfg = IterativeConfig {
         max_iters: 50,
         rtol: 1e-6,
@@ -361,7 +361,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 
     // Ensure `CsrMatrix` still validates `from_host` negative/oob indices cleanly.
     assert!(matches!(
-        CsrMatrix::<R, f32>::from_host(ctx, 2, 2, &[0, 1, 2], &[0, 5], &[1.0, 1.0]),
+        CsrMatrix::<f32>::from_host(ctx, 2, 2, &[0, 1, 2], &[0, 5], &[1.0, 1.0]),
         Err(LibreSparseError::InvalidCsr(_))
     ));
 
@@ -370,7 +370,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     //    GmresSolver, MinresSolver)
     // -------------------------------------------------------------------------
     let b2 = ctx.vec_from_slice(&[6.0f32, 4.0, 4.0, 6.0]); // A * [2, 2, 2, 2]
-    let mut pcg_ws = PcgSolver::<R, f32>::new(ctx, 4);
+    let mut pcg_ws = PcgSolver::<f32>::new(ctx, 4);
     assert_eq!(pcg_ws.dim(), 4);
     let mut x1 = ctx.zeros::<f32>(4);
     let mut x2 = ctx.zeros::<f32>(4);
@@ -418,7 +418,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
         )
         .unwrap();
     let j_pair = CsrTransposePair::new(ctx, j_csr).unwrap();
-    let mut cgnr_ws = CgnrSolver::<R, f32>::new(ctx, 4, 3);
+    let mut cgnr_ws = CgnrSolver::<f32>::new(ctx, 4, 3);
     assert_eq!((cgnr_ws.nrows(), cgnr_ws.ncols()), (4, 3));
     let rhs1 = ctx.vec_from_slice(&[2.0f32, 2.0, 2.0, 3.0]); // J * [1, 1, 1]
     let rhs2 = ctx.vec_from_slice(&[4.0f32, 2.0, 6.0, 6.0]); // J * [2, 1, 3]
@@ -472,7 +472,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     let ns_b1 = ctx.vec_from_slice(&[2.0f32, 1.5, 1.5, 3.5]); // A * [1, 1, 1, 1]
     let ns_b2 = ctx.vec_from_slice(&[4.0f32, 3.0, 3.0, 7.0]); // A * [2, 2, 2, 2]
 
-    let mut bicg_ws = BiCgStabSolver::<R, f32>::new(ctx, 4);
+    let mut bicg_ws = BiCgStabSolver::<f32>::new(ctx, 4);
     assert_eq!(bicg_ws.dim(), 4);
     let mut xb = ctx.zeros::<f32>(4);
     assert!(
@@ -496,7 +496,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     assert_vec_close_f32(&xb.to_vec(ctx).unwrap(), &[2.0, 2.0, 2.0, 2.0], 1e-4);
 
     // GmresSolver starting with max_restart=2 then dynamically growing to restart=4.
-    let mut gmres_ws = GmresSolver::<R, f32>::new(ctx, 4, 2);
+    let mut gmres_ws = GmresSolver::<f32>::new(ctx, 4, 2);
     assert_eq!((gmres_ws.dim(), gmres_ws.max_restart()), (4, 2));
     let gmres_cfg_2 = GmresConfig {
         max_iters: 40,
@@ -557,7 +557,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
         .unwrap();
     let ind_b1 = ctx.vec_from_slice(&[4.0f32, -1.0, 6.0, -3.0]); // A * [1, 1, 1, 1]
     let ind_b2 = ctx.vec_from_slice(&[8.0f32, -2.0, 12.0, -6.0]); // A * [2, 2, 2, 2]
-    let mut minres_ws = MinresSolver::<R, f32>::new(ctx, 4);
+    let mut minres_ws = MinresSolver::<f32>::new(ctx, 4);
     assert_eq!(minres_ws.dim(), 4);
     let mut xm = ctx.zeros::<f32>(4);
     assert!(
@@ -699,11 +699,11 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     );
 
     // Unified object-safe DirectSolver across SparseCholesky, SparseLdlt, DenseCholesky, DenseLu.
-    fn solve_dyn<R: Backend>(
-        ctx: &GpuContext<R>,
-        solver: &mut dyn DirectSolver<R, f32>,
-        b: &DeviceVec<R, f32>,
-        b_mat: &DenseMatrix<R, f32>,
+    fn solve_dyn(
+        ctx: &GpuContext,
+        solver: &mut dyn DirectSolver<f32>,
+        b: &DeviceVec<f32>,
+        b_mat: &DenseMatrix<f32>,
     ) {
         assert!(solver.is_factorized());
         assert_eq!(solver.dim(), 4);
@@ -737,7 +737,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     chol.factorize(ctx, &a).unwrap();
     ldlt.factorize(ctx, &a).unwrap();
 
-    let mut dchol_l = DenseCholesky::<R, f32>::new(Uplo::Lower);
+    let mut dchol_l = DenseCholesky::<f32>::new(Uplo::Lower);
     assert!(!dchol_l.is_factorized());
     assert!(matches!(
         dchol_l.solve(ctx, &b, &mut x),
@@ -746,7 +746,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     dchol_l.factorize(ctx, &dense_spd).unwrap();
     let mut dchol_u = DenseCholesky::factorize_new(ctx, Uplo::Upper, &dense_spd).unwrap();
 
-    let mut dlu = DenseLu::<R, f32>::new();
+    let mut dlu = DenseLu::<f32>::new();
     assert!(!dlu.is_factorized());
     assert!(matches!(
         dlu.solve(ctx, &b, &mut x),
@@ -852,7 +852,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 3 2 -1.0
 3 3 4.0
 ";
-    let mm_csr = CsrMatrix::<R, f32>::from_matrix_market_str(ctx, mm_sym).unwrap();
+    let mm_csr = CsrMatrix::<f32>::from_matrix_market_str(ctx, mm_sym).unwrap();
     assert!(mm_csr.is_sorted());
     assert_eq!((mm_csr.nrows(), mm_csr.ncols(), mm_csr.nnz()), (3, 3, 7));
     let mut mm_chol = SparseCholesky::analyze_csr(ctx, &mm_csr, Ordering::Amd).unwrap();
@@ -868,7 +868,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 2 1 5
 3 2 -2
 ";
-    let mm_skew_dense = DenseMatrix::<R, f32>::from_matrix_market_str(ctx, mm_skew).unwrap();
+    let mm_skew_dense = DenseMatrix::<f32>::from_matrix_market_str(ctx, mm_skew).unwrap();
     assert_vec_close_f32(
         &mm_skew_dense.to_col_major_vec(ctx).unwrap(),
         &[0.0, 5.0, 0.0, -5.0, 0.0, -2.0, 0.0, 2.0, 0.0],
@@ -881,7 +881,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 1 1
 2 1
 ";
-    let mm_pat_dense = DenseMatrix::<R, f32>::from_matrix_market_str(ctx, mm_pattern).unwrap();
+    let mm_pat_dense = DenseMatrix::<f32>::from_matrix_market_str(ctx, mm_pattern).unwrap();
     assert_vec_close_f32(
         &mm_pat_dense.to_col_major_vec(ctx).unwrap(),
         &[1.0, 1.0, 1.0, 0.0],
@@ -895,7 +895,7 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 1.5
 3.0
 ";
-    let mm_arr_dense = DenseMatrix::<R, f32>::from_matrix_market_str(ctx, mm_arr_sym).unwrap();
+    let mm_arr_dense = DenseMatrix::<f32>::from_matrix_market_str(ctx, mm_arr_sym).unwrap();
     assert_vec_close_f32(
         &mm_arr_dense.to_col_major_vec(ctx).unwrap(),
         &[4.0, 1.5, 1.5, 3.0],
@@ -905,19 +905,19 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     // File loader round-trip using temp file.
     let tmp_path = std::env::temp_dir().join("libresparse_test_mm.mtx");
     std::fs::write(&tmp_path, mm_sym).unwrap();
-    let mm_file_csr = CsrMatrix::<R, f32>::from_matrix_market_file(ctx, &tmp_path).unwrap();
+    let mm_file_csr = CsrMatrix::<f32>::from_matrix_market_file(ctx, &tmp_path).unwrap();
     let _ = std::fs::remove_file(&tmp_path);
     assert_eq!(mm_file_csr.nnz(), 7);
 
     // Malformed Matrix Market input returns InvalidConfig.
     assert!(matches!(
-        CsrMatrix::<R, f32>::from_matrix_market_str(ctx, "not a matrix market header\n"),
+        CsrMatrix::<f32>::from_matrix_market_str(ctx, "not a matrix market header\n"),
         Err(LibreSparseError::InvalidConfig(_))
     ));
 }
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-fn run_refinement_report_check<R: Backend>(ctx: &GpuContext<R>) {
+fn run_refinement_report_check(ctx: &GpuContext) {
     use libresparse::{RefinementConfig, mixed_precision_dense_cholesky_solve};
 
     let a_f64 = ctx

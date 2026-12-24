@@ -35,7 +35,7 @@ Use <a href="/libresparse/api/libresparse/struct.GpuContext.html" target="_self"
 ```rust
 use libresparse::prelude::*;
 
-fn solve_spd<R: Backend>(ctx: &GpuContext<R>) -> libresparse::Result<Vec<f64>> {
+fn solve_spd(ctx: &GpuContext) -> libresparse::Result<Vec<f64>> {
     let a = ctx.csr_from_host(
         2,
         2,
@@ -69,11 +69,11 @@ fn main() -> libresparse::Result<()> {
 ```rust
 use libresparse::prelude::*;
 
-fn solve_pde<R: Backend>(
-    ctx: &GpuContext<R>,
-    a: &CsrMatrix<R, f64>,
-    b: &DeviceVec<R, f64>,
-) -> libresparse::Result<DeviceVec<R, f64>> {
+fn solve_pde(
+    ctx: &GpuContext,
+    a: &CsrMatrix<f64>,
+    b: &DeviceVec<f64>,
+) -> libresparse::Result<DeviceVec<f64>> {
     let amg = AmgPreconditioner::build(ctx, a, &AmgConfig::default())?;
     let mut x = ctx.zeros::<f64>(a.nrows());
     let cfg = IterativeConfig::default().with_rtol(1e-8).with_max_iters(200);
@@ -88,7 +88,7 @@ fn solve_pde<R: Backend>(
 ```rust
 use libresparse::prelude::*;
 
-fn solve_dense<R: Backend>(ctx: &GpuContext<R>) -> libresparse::Result<()> {
+fn solve_dense(ctx: &GpuContext) -> libresparse::Result<()> {
     // Column-major 2x2 SPD matrix
     let a = ctx.dense_from_col_major(2, 2, &[4.0_f64, 1.0, 1.0, 3.0])?;
     let b = ctx.vec_from_slice(&[1.0_f64, 2.0]);

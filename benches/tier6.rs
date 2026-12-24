@@ -15,6 +15,8 @@
     allow(dead_code)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -53,7 +55,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -212,7 +214,7 @@ fn build_rect_grid_ls<F: BenchFloat>(
     (m, n, rp, ci, vals)
 }
 
-fn bench_sygvd<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_sygvd<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== 1. Generalized Symmetric Eigensolver sygvd ({backend}, {}) ===",
         F::NAME
@@ -271,7 +273,7 @@ fn bench_sygvd<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &s
     }
 }
 
-fn bench_batched_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_batched_lu<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== 2. Strided-Batched Dense LU ({backend}, {}) ===",
         F::NAME
@@ -340,7 +342,7 @@ fn bench_batched_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backen
     }
 }
 
-fn bench_batched_qr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_batched_qr<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== 3. Strided-Batched Dense QR ({backend}, {}) ===",
         F::NAME
@@ -409,7 +411,7 @@ fn bench_batched_qr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backen
     }
 }
 
-fn bench_sparse_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_sparse_lu<F: BenchFloat>(client: &Client, backend: &str) {
     struct LuWorkload<F> {
         label: &'static str,
         n: usize,
@@ -481,7 +483,7 @@ fn bench_sparse_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         let mut x_mat = DenseMatrix::zeros(client, n, 4);
 
         let t_sym0 = Instant::now();
-        let mut solver = SparseLu::<R, F>::analyze(client, n, &rp, &ci, ord).unwrap();
+        let mut solver = SparseLu::<F>::analyze(client, n, &rp, &ci, ord).unwrap();
         sync_device(client);
         let ms_sym = t_sym0.elapsed().as_secs_f64() * 1e3;
 
@@ -522,7 +524,7 @@ fn bench_sparse_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
     }
 }
 
-fn bench_sparse_qr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_sparse_qr<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== 5. Sparse Direct Multifrontal QR ({backend}, {}) ===",
         F::NAME
@@ -558,7 +560,7 @@ fn bench_sparse_qr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         let mut x_mat = DenseMatrix::zeros(client, n, 4);
 
         let t_sym0 = Instant::now();
-        let mut qr = SparseQr::<R, F>::analyze(client, m, n, &rp, &ci, ord).unwrap();
+        let mut qr = SparseQr::<F>::analyze(client, m, n, &rp, &ci, ord).unwrap();
         sync_device(client);
         let ms_sym = t_sym0.elapsed().as_secs_f64() * 1e3;
 
@@ -599,12 +601,12 @@ fn bench_sparse_qr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
     }
 }
 
-fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    bench_sygvd::<R, F>(client, backend);
-    bench_batched_lu::<R, F>(client, backend);
-    bench_batched_qr::<R, F>(client, backend);
-    bench_sparse_lu::<R, F>(client, backend);
-    bench_sparse_qr::<R, F>(client, backend);
+fn run_suite<F: BenchFloat>(client: &Client, backend: &str) {
+    bench_sygvd::<F>(client, backend);
+    bench_batched_lu::<F>(client, backend);
+    bench_batched_qr::<F>(client, backend);
+    bench_sparse_lu::<F>(client, backend);
+    bench_sparse_qr::<F>(client, backend);
 }
 
 fn main() {
@@ -612,23 +614,23 @@ fn main() {
     {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
         let client = CudaRuntime::client(&CudaDevice::default());
-        run_suite::<CudaRuntime, f64>(&client, "CUDA");
-        run_suite::<CudaRuntime, f32>(&client, "CUDA");
+        run_suite::<f64>(&client, "CUDA");
+        run_suite::<f32>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        run_suite::<WgpuRuntime, f64>(&client, "WGPU-SPIRV");
-        run_suite::<WgpuRuntime, f32>(&client, "WGPU-SPIRV");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_suite::<f64>(&client, "WGPU-SPIRV");
+        run_suite::<f32>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        run_suite::<WgpuRuntime, f32>(&client, "WGPU-WGSL");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_suite::<f32>(&client, "WGPU-WGSL");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]

@@ -7,6 +7,8 @@
 
 use core::hint::black_box;
 use core::mem::size_of;
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -52,7 +54,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -297,7 +299,7 @@ fn bench_cpu_baseline() {
 // ============================================================================
 
 #[cfg(any(feature = "cuda", feature = "wgpu"))]
-fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) {
+fn bench_gpu<F: BenchFloat>(label: &str, client: &Client) {
     println!("\n=== {label} ({}) ===", F::NAME);
     println!(
         "{:<24} {:>10} {:>12} {:>12}",
@@ -314,10 +316,10 @@ fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) 
         let y_host: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(((i % 89) as f64) * 0.01))
             .collect();
-        let x = DeviceVec::<R, F>::from_slice(client, &x_host);
-        let mut y = DeviceVec::<R, F>::from_slice(client, &y_host);
-        let mut out_s = DeviceScalar::<R, F>::zero(client);
-        let mut scratch = DotScratch::<R, F>::new(client, n);
+        let x = DeviceVec::<F>::from_slice(client, &x_host);
+        let mut y = DeviceVec::<F>::from_slice(client, &y_host);
+        let mut out_s = DeviceScalar::<F>::zero(client);
+        let mut scratch = DotScratch::<F>::new(client, n);
         let alpha = F::from_f64_lossy(0.5);
 
         let iters = if n >= 10_000_000 {
@@ -405,12 +407,12 @@ fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) 
         let n = nx * ny;
         let (rp, ci, vals) = build_2d_poisson::<F>(nx, ny);
         let nnz = vals.len();
-        let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let a = CsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let x_host: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(((i as f64) * 0.13).sin()))
             .collect();
-        let x = DeviceVec::<R, F>::from_slice(client, &x_host);
-        let mut y = DeviceVec::<R, F>::zeros(client, n);
+        let x = DeviceVec::<F>::from_slice(client, &x_host);
+        let mut y = DeviceVec::<F>::zeros(client, n);
         let one = F::from_f64_lossy(1.0);
         let zero = F::from_f64_lossy(0.0);
 
@@ -458,12 +460,12 @@ fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) 
     for &(nx, ny) in &[(50usize, 50usize), (100, 100), (250, 250), (500, 500)] {
         let n = nx * ny;
         let (rp, ci, vals) = build_2d_poisson::<F>(nx, ny);
-        let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let a = CsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let precond = JacobiPreconditioner::from_csr(client, &a).unwrap();
         let b_host: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(((i as f64) * 0.11).cos() + 0.5))
             .collect();
-        let b = DeviceVec::<R, F>::from_slice(client, &b_host);
+        let b = DeviceVec::<F>::from_slice(client, &b_host);
         let cfg = IterativeConfig {
             max_iters: 3_000,
             rtol,
@@ -472,7 +474,7 @@ fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) 
         };
 
         // Warmup solve
-        let mut x_warm = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_warm = DeviceVec::<F>::zeros(client, n);
         let rep_warm = pcg_solve(client, &a, &precond, &b, &mut x_warm, &cfg).unwrap();
         assert!(
             rep_warm.converged,
@@ -484,7 +486,7 @@ fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) 
         let mut samples = Vec::with_capacity(runs);
         let mut iters_done = 0;
         for _ in 0..runs {
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
             sync_device(client);
             let t0 = Instant::now();
             let rep = pcg_solve(client, &a, &precond, &b, &mut x, &cfg).unwrap();
@@ -511,22 +513,22 @@ fn main() {
     {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
         let client = CudaRuntime::client(&CudaDevice::default());
-        bench_gpu::<CudaRuntime, f32>("CUDA", &client);
-        bench_gpu::<CudaRuntime, f64>("CUDA", &client);
+        bench_gpu::<f32>("CUDA", &client);
+        bench_gpu::<f64>("CUDA", &client);
     }
 
     #[cfg(feature = "wgpu")]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
         #[cfg(feature = "wgpu-spirv")]
         {
-            bench_gpu::<WgpuRuntime, f32>("WGPU-SPIRV", &client);
-            bench_gpu::<WgpuRuntime, f64>("WGPU-SPIRV", &client);
+            bench_gpu::<f32>("WGPU-SPIRV", &client);
+            bench_gpu::<f64>("WGPU-SPIRV", &client);
         }
         #[cfg(not(feature = "wgpu-spirv"))]
         {
-            bench_gpu::<WgpuRuntime, f32>("WGPU", &client);
+            bench_gpu::<f32>("WGPU", &client);
         }
     }
 }

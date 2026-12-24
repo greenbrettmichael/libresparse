@@ -70,7 +70,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -86,10 +86,7 @@ fn det_val(seed: u64) -> f64 {
     2.0 * u - 1.0
 }
 
-fn build_poisson_2d<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-) -> CsrMatrix<R, F> {
+fn build_poisson_2d<F: BenchFloat>(client: &Client, g: usize) -> CsrMatrix<F> {
     let n = g * g;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(5 * n);
@@ -122,10 +119,7 @@ fn build_poisson_2d<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_poisson_3d<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-) -> CsrMatrix<R, F> {
+fn build_poisson_3d<F: BenchFloat>(client: &Client, g: usize) -> CsrMatrix<F> {
     let n = g * g * g;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(7 * n);
@@ -169,11 +163,7 @@ fn build_poisson_3d<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_block_2d_spd<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-    b: usize,
-) -> BsrMatrix<R, F> {
+fn build_block_2d_spd<F: BenchFloat>(client: &Client, g: usize, b: usize) -> BsrMatrix<F> {
     let mb = g * g;
     let b2 = b * b;
     let mut k_off = vec![F::from_f64_lossy(0.0); b2];
@@ -224,11 +214,7 @@ fn build_block_2d_spd<R: Runtime, F: BenchFloat>(
     BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap()
 }
 
-fn build_block_2d_lower<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-    b: usize,
-) -> BsrMatrix<R, F> {
+fn build_block_2d_lower<F: BenchFloat>(client: &Client, g: usize, b: usize) -> BsrMatrix<F> {
     let mb = g * g;
     let b2 = b * b;
     let mut k_off = vec![F::from_f64_lossy(0.0); b2];
@@ -273,12 +259,12 @@ fn build_block_2d_lower<R: Runtime, F: BenchFloat>(
     BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap()
 }
 
-fn build_block_2d_nonsym<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_block_2d_nonsym<F: BenchFloat>(
+    client: &Client,
     g: usize,
     b: usize,
     conv: f64,
-) -> BsrMatrix<R, F> {
+) -> BsrMatrix<F> {
     let mb = g * g;
     let b2 = b * b;
     let make_blk = |w: f64, is_diag: bool| -> Vec<F> {
@@ -336,7 +322,7 @@ fn build_block_2d_nonsym<R: Runtime, F: BenchFloat>(
     BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap()
 }
 
-fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_bsr_suite<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n--- [1] BSR Algebra & Preconditioners ({backend} {}) ---",
         F::NAME
@@ -345,7 +331,7 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
 
     for &b_sz in &[3usize, 4usize] {
         // 1a. BSR SpMM on 256x256 block grid (mb=65,536, nnzb=326,656)
-        let a256 = build_block_2d_spd::<R, F>(client, 256, b_sz);
+        let a256 = build_block_2d_spd::<F>(client, 256, b_sz);
         let n256 = a256.nrows();
         let nnz256 = a256.nnzb() * b_sz * b_sz;
 
@@ -354,7 +340,7 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
                 .map(|i| F::from_f64_lossy(det_val(10 + i as u64)))
                 .collect();
             let b_mat = DenseMatrix::from_col_major(client, n256, nrhs, &b_host).unwrap();
-            let mut c_mat = DenseMatrix::<R, F>::zeros(client, n256, nrhs);
+            let mut c_mat = DenseMatrix::<F>::zeros(client, n256, nrhs);
 
             for _ in 0..3 {
                 bsr_spmm(
@@ -395,13 +381,13 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         drop(a256);
 
         // 1b. BSR SpTRSV (Lower NonUnit) on 256x256 block grid
-        let l256 = build_block_2d_lower::<R, F>(client, 256, b_sz);
+        let l256 = build_block_2d_lower::<F>(client, 256, b_sz);
         let analysis = BsrTriangularAnalysis::analyze_bsr(client, &l256, Uplo::Lower).unwrap();
         let rhs_host: Vec<F> = (0..n256)
             .map(|i| F::from_f64_lossy(det_val(50 + i as u64)))
             .collect();
         let rhs = DeviceVec::from_slice(client, &rhs_host);
-        let mut x = DeviceVec::<R, F>::zeros(client, n256);
+        let mut x = DeviceVec::<F>::zeros(client, n256);
         for _ in 0..3 {
             bsr_sptrsv(client, &analysis, Diag::NonUnit, &l256, &rhs, &mut x).unwrap();
         }
@@ -422,7 +408,7 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         drop(l256);
 
         // 1c. BSR-IC(0) refactorize + PCG on 128x128 block grid
-        let a128 = build_block_2d_spd::<R, F>(client, 128, b_sz);
+        let a128 = build_block_2d_spd::<F>(client, 128, b_sz);
         let n128 = a128.nrows();
         let x_true = DeviceVec::from_slice(
             client,
@@ -430,7 +416,7 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
                 .map(|i| F::from_f64_lossy(det_val(100 + i as u64)))
                 .collect::<Vec<_>>(),
         );
-        let mut b128 = DeviceVec::<R, F>::zeros(client, n128);
+        let mut b128 = DeviceVec::<F>::zeros(client, n128);
         bsr_spmv(client, F::new(1.0), &a128, &x_true, F::new(0.0), &mut b128).unwrap();
 
         let mut bsr_ic0 = BsrIc0Preconditioner::from_bsr(client, &a128).unwrap();
@@ -450,8 +436,8 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
             atol: 0.0,
             check_interval: 5,
         };
-        let mut pcg = PcgSolver::<R, F>::new(client, n128);
-        let mut x_sol = DeviceVec::<R, F>::zeros(client, n128);
+        let mut pcg = PcgSolver::<F>::new(client, n128);
+        let mut x_sol = DeviceVec::<F>::zeros(client, n128);
         // Warmup
         let _ = pcg
             .solve(client, &a128, &bsr_ic0, &b128, &mut x_sol, &pcg_cfg)
@@ -460,7 +446,7 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         let mut solve_times = Vec::with_capacity(5);
         let mut iters = 0;
         for _ in 0..5 {
-            x_sol = DeviceVec::<R, F>::zeros(client, n128);
+            x_sol = DeviceVec::<F>::zeros(client, n128);
             sync_device(client);
             let t0 = Instant::now();
             let rep = pcg
@@ -478,8 +464,8 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         drop(bsr_ic0);
 
         // 1d. BSR-ILU(0) refactorize + GMRES(30) on 128x128 non-symmetric grid
-        let a_ns = build_block_2d_nonsym::<R, F>(client, 128, b_sz, 0.35);
-        let mut b_ns = DeviceVec::<R, F>::zeros(client, n128);
+        let a_ns = build_block_2d_nonsym::<F>(client, 128, b_sz, 0.35);
+        let mut b_ns = DeviceVec::<F>::zeros(client, n128);
         bsr_spmv(client, F::new(1.0), &a_ns, &x_true, F::new(0.0), &mut b_ns).unwrap();
         let mut bsr_ilu0 = BsrIlu0Preconditioner::from_bsr(client, &a_ns).unwrap();
         sync_device(client);
@@ -499,8 +485,8 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
             atol: 0.0,
             reorthogonalize: true,
         };
-        let mut gmres = GmresSolver::<R, F>::new(client, n128, 30);
-        let mut xg = DeviceVec::<R, F>::zeros(client, n128);
+        let mut gmres = GmresSolver::<F>::new(client, n128, 30);
+        let mut xg = DeviceVec::<F>::zeros(client, n128);
         let _ = gmres
             .solve(client, &a_ns, &bsr_ilu0, &b_ns, &mut xg, &gmres_cfg)
             .unwrap();
@@ -508,7 +494,7 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         let mut g_times = Vec::with_capacity(5);
         let mut g_iters = 0;
         for _ in 0..5 {
-            xg = DeviceVec::<R, F>::zeros(client, n128);
+            xg = DeviceVec::<F>::zeros(client, n128);
             sync_device(client);
             let t0 = Instant::now();
             let rep = gmres
@@ -550,12 +536,12 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
     }
 }
 
-fn bench_smoothers_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_smoothers_suite<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n--- [2] GPU-Native Smoothers on 512x512 2D Poisson ({backend} {}) ---",
         F::NAME
     );
-    let a = build_poisson_2d::<R, F>(client, 512);
+    let a = build_poisson_2d::<F>(client, 512);
     let n = a.nrows();
     let b = DeviceVec::from_slice(
         client,
@@ -563,7 +549,7 @@ fn bench_smoothers_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, b
             .map(|i| F::from_f64_lossy(det_val(200 + i as u64)))
             .collect::<Vec<_>>(),
     );
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
 
     // Warm up JIT for graph coloring
     let _ = gpu_graph_coloring(client, &a).unwrap();
@@ -602,15 +588,9 @@ fn bench_smoothers_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, b
     .unwrap();
 
     for (name, p) in [
-        ("L1Jacobi (1 sweep)      ", &l1 as &dyn Preconditioner<R, F>),
-        (
-            "Chebyshev (deg 3)       ",
-            &cheb as &dyn Preconditioner<R, F>,
-        ),
-        (
-            "MulticolorGs (sym sweep)",
-            &mcgs as &dyn Preconditioner<R, F>,
-        ),
+        ("L1Jacobi (1 sweep)      ", &l1 as &dyn Preconditioner<F>),
+        ("Chebyshev (deg 3)       ", &cheb as &dyn Preconditioner<F>),
+        ("MulticolorGs (sym sweep)", &mcgs as &dyn Preconditioner<F>),
     ] {
         for _ in 0..3 {
             p.apply(client, &b, &mut x).unwrap();
@@ -628,7 +608,7 @@ fn bench_smoothers_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, b
     }
 }
 
-fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_amg_suite<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n--- [3] Algebraic Multigrid (AMG) Preconditioned PCG ({backend} {}) ---",
         F::NAME
@@ -643,7 +623,7 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
 
     // Warm up CubeCL JIT for SA-AMG and Classical PMIS setup kernels on a tiny 32x32 grid.
     {
-        let a_warm = build_poisson_2d::<R, F>(client, 32);
+        let a_warm = build_poisson_2d::<F>(client, 32);
         let mut sa_w = AmgPreconditioner::from_csr(client, &a_warm).unwrap();
         sa_w.refactorize(client, &a_warm).unwrap();
         let _cl_w =
@@ -663,7 +643,7 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
 
     // 3a. 2D Poisson mesh-independence scaling: 256^2, 512^2, 768^2
     for &g in &[256usize, 512, 768] {
-        let a = build_poisson_2d::<R, F>(client, g);
+        let a = build_poisson_2d::<F>(client, g);
         let n = a.nrows();
         let x_true = DeviceVec::from_slice(
             client,
@@ -671,7 +651,7 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
                 .map(|i| F::from_f64_lossy(det_val(300 + i as u64)))
                 .collect::<Vec<_>>(),
         );
-        let mut b = DeviceVec::<R, F>::zeros(client, n);
+        let mut b = DeviceVec::<F>::zeros(client, n);
         csr_spmv(client, F::new(1.0), &a, &x_true, F::new(0.0), &mut b).unwrap();
         sync_device(client);
 
@@ -686,8 +666,8 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         sync_device(client);
         let ref_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        let mut pcg = PcgSolver::<R, F>::new(client, n);
-        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        let mut pcg = PcgSolver::<F>::new(client, n);
+        let mut x = DeviceVec::<F>::zeros(client, n);
         // Warmup
         let _ = pcg.solve(client, &a, &sa, &b, &mut x, &pcg_cfg).unwrap();
         sync_device(client);
@@ -695,7 +675,7 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         let mut times = Vec::with_capacity(5);
         let mut iters = 0;
         for _ in 0..5 {
-            x = DeviceVec::<R, F>::zeros(client, n);
+            x = DeviceVec::<F>::zeros(client, n);
             sync_device(client);
             let t0 = Instant::now();
             let rep = pcg.solve(client, &a, &sa, &b, &mut x, &pcg_cfg).unwrap();
@@ -720,13 +700,13 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
             sync_device(client);
             let cl_setup_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-            let mut xc = DeviceVec::<R, F>::zeros(client, n);
+            let mut xc = DeviceVec::<F>::zeros(client, n);
             let _ = pcg.solve(client, &a, &cl, &b, &mut xc, &pcg_cfg).unwrap();
             sync_device(client);
             let mut cl_times = Vec::with_capacity(5);
             let mut cl_iters = 0;
             for _ in 0..5 {
-                xc = DeviceVec::<R, F>::zeros(client, n);
+                xc = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let rep = pcg.solve(client, &a, &cl, &b, &mut xc, &pcg_cfg).unwrap();
@@ -746,7 +726,7 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
 
     // 3b. 3D Poisson: 48^3 (110,592) and 64^3 (262,144)
     for &g in &[48usize, 64] {
-        let a = build_poisson_3d::<R, F>(client, g);
+        let a = build_poisson_3d::<F>(client, g);
         let n = a.nrows();
         let x_true = DeviceVec::from_slice(
             client,
@@ -754,7 +734,7 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
                 .map(|i| F::from_f64_lossy(det_val(400 + i as u64)))
                 .collect::<Vec<_>>(),
         );
-        let mut b = DeviceVec::<R, F>::zeros(client, n);
+        let mut b = DeviceVec::<F>::zeros(client, n);
         csr_spmv(client, F::new(1.0), &a, &x_true, F::new(0.0), &mut b).unwrap();
         sync_device(client);
 
@@ -777,15 +757,15 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
             sync_device(client);
             let setup_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-            let mut pcg = PcgSolver::<R, F>::new(client, n);
-            let mut x = DeviceVec::<R, F>::zeros(client, n);
+            let mut pcg = PcgSolver::<F>::new(client, n);
+            let mut x = DeviceVec::<F>::zeros(client, n);
             let _ = pcg.solve(client, &a, &amg, &b, &mut x, &pcg_cfg).unwrap();
             sync_device(client);
 
             let mut times = Vec::with_capacity(5);
             let mut iters = 0;
             for _ in 0..5 {
-                x = DeviceVec::<R, F>::zeros(client, n);
+                x = DeviceVec::<F>::zeros(client, n);
                 sync_device(client);
                 let t0 = Instant::now();
                 let rep = pcg.solve(client, &a, &amg, &b, &mut x, &pcg_cfg).unwrap();
@@ -804,33 +784,33 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
     }
 }
 
-fn run_all<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    bench_bsr_suite::<R, F>(client, backend);
-    bench_smoothers_suite::<R, F>(client, backend);
-    bench_amg_suite::<R, F>(client, backend);
+fn run_all<F: BenchFloat>(client: &Client, backend: &str) {
+    bench_bsr_suite::<F>(client, backend);
+    bench_smoothers_suite::<F>(client, backend);
+    bench_amg_suite::<F>(client, backend);
 }
 
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let client = cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
-        run_all::<cubecl::cuda::CudaRuntime, f64>(&client, "cuda");
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        run_all::<f64>(&client, "cuda");
         client.memory_cleanup();
-        run_all::<cubecl::cuda::CudaRuntime, f32>(&client, "cuda");
+        run_all::<f32>(&client, "cuda");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
-        run_all::<cubecl::wgpu::WgpuRuntime, f64>(&client, "wgpu-spirv");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_all::<f64>(&client, "wgpu-spirv");
         client.memory_cleanup();
-        run_all::<cubecl::wgpu::WgpuRuntime, f32>(&client, "wgpu-spirv");
+        run_all::<f32>(&client, "wgpu-spirv");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
-        run_all::<cubecl::wgpu::WgpuRuntime, f32>(&client, "wgpu");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_all::<f32>(&client, "wgpu");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

@@ -71,7 +71,7 @@ use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn dense_set_eye_kernel<F: Float + CubeElement>(a: &mut Array<F>, n_u32: u32) {
+fn dense_set_eye_kernel<F: Float + CubeElement>(a: &mut [F], n_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -86,11 +86,12 @@ fn dense_set_eye_kernel<F: Float + CubeElement>(a: &mut Array<F>, n_u32: u32) {
 
 #[cube(launch_unchecked)]
 fn dense_scale_copy_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    alpha: F,
+    src: &[F],
+    dst: &mut [F],
+    alpha: InputScalar,
     total_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;
@@ -102,12 +103,14 @@ fn dense_scale_copy_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn dense_axpby_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     total_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;
@@ -122,16 +125,20 @@ fn dense_axpby_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn dense_pade_comb4_kernel<F: Float + CubeElement>(
-    m1: &Array<F>,
-    m2: &Array<F>,
-    m3: &Array<F>,
-    out: &mut Array<F>,
-    c0: F,
-    c1: F,
-    c2: F,
-    c3: F,
+    m1: &[F],
+    m2: &[F],
+    m3: &[F],
+    out: &mut [F],
+    c0: InputScalar,
+    c1: InputScalar,
+    c2: InputScalar,
+    c3: InputScalar,
     n_u32: u32,
 ) {
+    let c0 = c0.get::<F>();
+    let c1 = c1.get::<F>();
+    let c2 = c2.get::<F>();
+    let c3 = c3.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -151,10 +158,10 @@ fn dense_pade_comb4_kernel<F: Float + CubeElement>(
 /// Fused pair formation for Padé solve: `lhs = V - U`, `rhs = V + U`.
 #[cube(launch_unchecked)]
 fn dense_pade_vu_pair_kernel<F: Float + CubeElement>(
-    v: &Array<F>,
-    u: &Array<F>,
-    lhs: &mut Array<F>,
-    rhs: &mut Array<F>,
+    v: &[F],
+    u: &[F],
+    lhs: &mut [F],
+    rhs: &mut [F],
     total_u32: u32,
 ) {
     let mut idx = ABSOLUTE_POS;
@@ -172,8 +179,8 @@ fn dense_pade_vu_pair_kernel<F: Float + CubeElement>(
 /// Column 1-norms (`col_sums[j] = sum_i |A[i, j]|`) for computing `||A||_1` on GPU.
 #[cube(launch_unchecked)]
 fn dense_col_abs_sum_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    col_sums: &mut Array<F>,
+    a: &[F],
+    col_sums: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
 ) {
@@ -197,8 +204,8 @@ fn dense_col_abs_sum_kernel<F: Float + CubeElement>(
 /// Row 1-norms (`row_sums[i] = sum_j |A[i, j]|`) for computing `||A||_inf` on GPU.
 #[cube(launch_unchecked)]
 fn dense_row_abs_sum_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    row_sums: &mut Array<F>,
+    a: &[F],
+    row_sums: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
 ) {
@@ -220,11 +227,7 @@ fn dense_row_abs_sum_kernel<F: Float + CubeElement>(
 
 /// Extract diagonal entries `diag[i] = A[i, i]` of a square column-major matrix.
 #[cube(launch_unchecked)]
-fn dense_extract_diag_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    diag: &mut Array<F>,
-    n_u32: u32,
-) {
+fn dense_extract_diag_kernel<F: Float + CubeElement>(a: &[F], diag: &mut [F], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -237,8 +240,8 @@ fn dense_extract_diag_kernel<F: Float + CubeElement>(
 /// Dense column-major transpose `dst[col, row] = src[row, col]`.
 #[cube(launch_unchecked)]
 fn dense_transpose_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
 ) {
@@ -257,7 +260,7 @@ fn dense_transpose_kernel<F: Float + CubeElement>(
 
 /// Symmetrize `dst = 0.5 * (src + src^T)` for square `n x n`.
 #[cube(launch_unchecked)]
-fn dense_symmetrize_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, n_u32: u32) {
+fn dense_symmetrize_kernel<F: Float + CubeElement>(src: &[F], dst: &mut [F], n_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -274,12 +277,13 @@ fn dense_symmetrize_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Arr
 /// Build stacked `(m + n) x n` QDWH matrix `B = [sqrt_c * X; I_n]`.
 #[cube(launch_unchecked)]
 fn qdwh_stack_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    b: &mut Array<F>,
-    sqrt_c: F,
+    x: &[F],
+    b: &mut [F],
+    sqrt_c: InputScalar,
     m_u32: u32,
     n_u32: u32,
 ) {
+    let sqrt_c = sqrt_c.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m = m_u32 as usize;
@@ -301,7 +305,7 @@ fn qdwh_stack_kernel<F: Float + CubeElement>(
 
 /// Set `(m + n) x n` matrix `Q = [I_n; 0]` prior to `ormqr` for QDWH thin-Q extraction.
 #[cube(launch_unchecked)]
-fn qdwh_init_q_kernel<F: Float + CubeElement>(q: &mut Array<F>, mn_u32: u32, n_u32: u32) {
+fn qdwh_init_q_kernel<F: Float + CubeElement>(q: &mut [F], mn_u32: u32, n_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let mn = mn_u32 as usize;
@@ -318,9 +322,9 @@ fn qdwh_init_q_kernel<F: Float + CubeElement>(q: &mut Array<F>, mn_u32: u32, n_u
 /// Split stacked `(m + n) x n` orthogonal factor `Q` into `Q1 (m x n)` and `Q2 (n x n)`.
 #[cube(launch_unchecked)]
 fn qdwh_split_q_kernel<F: Float + CubeElement>(
-    q: &Array<F>,
-    q1: &mut Array<F>,
-    q2: &mut Array<F>,
+    q: &[F],
+    q1: &mut [F],
+    q2: &mut [F],
     m_u32: u32,
     n_u32: u32,
 ) {
@@ -345,8 +349,8 @@ fn qdwh_split_q_kernel<F: Float + CubeElement>(
 /// Write vector `v` of length `n` into column `col` of an `n x k` column-major dense matrix.
 #[cube(launch_unchecked)]
 fn dense_write_col_kernel<F: Float + CubeElement>(
-    v: &Array<F>,
-    mat: &mut Array<F>,
+    v: &[F],
+    mat: &mut [F],
     n_u32: u32,
     col_u32: u32,
 ) {
@@ -362,12 +366,7 @@ fn dense_write_col_kernel<F: Float + CubeElement>(
 
 /// Read column `col` of an `n x k` column-major dense matrix into vector `v`.
 #[cube(launch_unchecked)]
-fn dense_read_col_kernel<F: Float + CubeElement>(
-    mat: &Array<F>,
-    v: &mut Array<F>,
-    n_u32: u32,
-    col_u32: u32,
-) {
+fn dense_read_col_kernel<F: Float + CubeElement>(mat: &[F], v: &mut [F], n_u32: u32, col_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -382,9 +381,9 @@ fn dense_read_col_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn dense_diff_nrm2_sq_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    partial: &mut Array<F>,
+    a: &[F],
+    b: &[F],
+    partial: &mut [F],
     total_u32: u32,
     #[comptime] is_diff: bool,
     #[comptime] use_plane: bool,
@@ -413,9 +412,9 @@ fn dense_diff_nrm2_sq_kernel<F: Float + CubeElement>(
 /// Complex column 1-norms (`col_sums[j] = sum_i |A[i, j]|`) for `zexpm`.
 #[cube(launch_unchecked)]
 fn z_dense_col_abs_sum_kernel<F: Float + CubeElement>(
-    a_re: &Array<F>,
-    a_im: &Array<F>,
-    col_sums: &mut Array<F>,
+    a_re: &[F],
+    a_im: &[F],
+    col_sums: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
 ) {
@@ -443,17 +442,21 @@ fn z_dense_col_abs_sum_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn z_dense_pade_comb4_real_kernel<F: Float + CubeElement>(
-    m1: &Array<F>,
-    m2: &Array<F>,
-    m3: &Array<F>,
-    out: &mut Array<F>,
-    c0: F,
-    c1: F,
-    c2: F,
-    c3: F,
+    m1: &[F],
+    m2: &[F],
+    m3: &[F],
+    out: &mut [F],
+    c0: InputScalar,
+    c1: InputScalar,
+    c2: InputScalar,
+    c3: InputScalar,
     n_u32: u32,
     #[comptime] add_diag: bool,
 ) {
+    let c0 = c0.get::<F>();
+    let c1 = c1.get::<F>();
+    let c2 = c2.get::<F>();
+    let c3 = c3.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -476,53 +479,50 @@ fn z_dense_pade_comb4_real_kernel<F: Float + CubeElement>(
 // Internal GPU Dense Helpers
 // ============================================================================
 
-fn dense_eye<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    n: usize,
-) -> DenseMatrix<R, F> {
-    let m = DenseMatrix::<R, F>::zeros(client, n, n);
+fn dense_eye<F: Float + CubeElement>(client: &Client, n: usize) -> DenseMatrix<F> {
+    let m = DenseMatrix::<F>::zeros(client, n, n);
     if n == 0 {
         return m;
     }
     let total = n * n;
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_set_eye_kernel::launch_unchecked::<F, R>(client, cc, cd, m.as_array_arg(), n as u32);
+        dense_set_eye_kernel::launch_unchecked::<F>(client, cc, cd, m.as_array_arg(), n as u32);
     }
     m
 }
 
-fn dense_scale_copy<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
+fn dense_scale_copy<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
     alpha: F,
-) -> DenseMatrix<R, F> {
-    let dst = DenseMatrix::<R, F>::zeros(client, src.nrows(), src.ncols());
+) -> DenseMatrix<F> {
+    let dst = DenseMatrix::<F>::zeros(client, src.nrows(), src.ncols());
     let total = src.nrows() * src.ncols();
     if total == 0 {
         return dst;
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_scale_copy_kernel::launch_unchecked::<F, R>(
+        dense_scale_copy_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             src.as_array_arg(),
             dst.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             total as u32,
         );
     }
     dst
 }
 
-fn dense_axpby<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn dense_axpby<F: Float + CubeElement>(
+    client: &Client,
     alpha: F,
-    x: &DenseMatrix<R, F>,
+    x: &DenseMatrix<F>,
     beta: F,
-    y: &mut DenseMatrix<R, F>,
+    y: &mut DenseMatrix<F>,
 ) {
     let total = x.nrows() * x.ncols();
     if total == 0 {
@@ -530,31 +530,31 @@ fn dense_axpby<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_axpby_kernel::launch_unchecked::<F, R>(
+        dense_axpby_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             total as u32,
         );
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dense_pade_comb4<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn dense_pade_comb4<F: Float + CubeElement>(
+    client: &Client,
     n: usize,
     c0: F,
     c1: F,
-    m1: &DenseMatrix<R, F>,
+    m1: &DenseMatrix<F>,
     c2: F,
-    m2: &DenseMatrix<R, F>,
+    m2: &DenseMatrix<F>,
     c3: F,
-    m3: &DenseMatrix<R, F>,
-    out: &mut DenseMatrix<R, F>,
+    m3: &DenseMatrix<F>,
+    out: &mut DenseMatrix<F>,
 ) {
     let total = n * n;
     if total == 0 {
@@ -562,7 +562,7 @@ fn dense_pade_comb4<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_pade_comb4_kernel::launch_unchecked::<F, R>(
+        dense_pade_comb4_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -570,26 +570,26 @@ fn dense_pade_comb4<R: Runtime, F: Float + CubeElement>(
             m2.as_array_arg(),
             m3.as_array_arg(),
             out.as_array_arg(),
-            c0,
-            c1,
-            c2,
-            c3,
+            InputScalar::new(c0, F::elem_type_native()),
+            InputScalar::new(c1, F::elem_type_native()),
+            InputScalar::new(c2, F::elem_type_native()),
+            InputScalar::new(c3, F::elem_type_native()),
             n as u32,
         );
     }
 }
 
-fn dense_one_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn dense_one_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
 ) -> Result<f64> {
     if a.nrows() == 0 || a.ncols() == 0 {
         return Ok(0.0);
     }
-    let col_sums = DeviceVec::<R, F>::zeros(client, a.ncols());
+    let col_sums = DeviceVec::<F>::zeros(client, a.ncols());
     let (cc, cd) = launch_config_1d(a.ncols());
     unsafe {
-        dense_col_abs_sum_kernel::launch_unchecked::<F, R>(
+        dense_col_abs_sum_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -606,17 +606,17 @@ fn dense_one_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         .fold(0.0_f64, f64::max))
 }
 
-fn dense_inf_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn dense_inf_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
 ) -> Result<f64> {
     if a.nrows() == 0 || a.ncols() == 0 {
         return Ok(0.0);
     }
-    let row_sums = DeviceVec::<R, F>::zeros(client, a.nrows());
+    let row_sums = DeviceVec::<F>::zeros(client, a.nrows());
     let (cc, cd) = launch_config_1d(a.nrows());
     unsafe {
-        dense_row_abs_sum_kernel::launch_unchecked::<F, R>(
+        dense_row_abs_sum_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -633,19 +633,19 @@ fn dense_inf_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         .fold(0.0_f64, f64::max))
 }
 
-fn dense_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn dense_fro_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
 ) -> Result<f64> {
     let total = a.nrows() * a.ncols();
     if total == 0 {
         return Ok(0.0);
     }
     let blocks = total.div_ceil(WORKGROUP_SIZE as usize).min(256);
-    let partial = DeviceVec::<R, F>::zeros(client, blocks);
+    let partial = DeviceVec::<F>::zeros(client, blocks);
     let (use_plane, num_warps) = plane_reduce_params(client);
     unsafe {
-        dense_diff_nrm2_sq_kernel::launch_unchecked::<F, R>(
+        dense_diff_nrm2_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -666,20 +666,20 @@ fn dense_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(sum.sqrt())
 }
 
-fn dense_diff_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+fn dense_diff_fro_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
 ) -> Result<f64> {
     let total = a.nrows() * a.ncols();
     if total == 0 {
         return Ok(0.0);
     }
     let blocks = total.div_ceil(WORKGROUP_SIZE as usize).min(256);
-    let partial = DeviceVec::<R, F>::zeros(client, blocks);
+    let partial = DeviceVec::<F>::zeros(client, blocks);
     let (use_plane, num_warps) = plane_reduce_params(client);
     unsafe {
-        dense_diff_nrm2_sq_kernel::launch_unchecked::<F, R>(
+        dense_diff_nrm2_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -700,18 +700,15 @@ fn dense_diff_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(sum.sqrt())
 }
 
-fn dense_transpose<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-) -> DenseMatrix<R, F> {
-    let out = DenseMatrix::<R, F>::zeros(client, a.ncols(), a.nrows());
+fn dense_transpose<F: Float + CubeElement>(client: &Client, a: &DenseMatrix<F>) -> DenseMatrix<F> {
+    let out = DenseMatrix::<F>::zeros(client, a.ncols(), a.nrows());
     let total = a.nrows() * a.ncols();
     if total == 0 {
         return out;
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_transpose_kernel::launch_unchecked::<F, R>(
+        dense_transpose_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -724,18 +721,18 @@ fn dense_transpose<R: Runtime, F: Float + CubeElement>(
     out
 }
 
-fn z_dense_eye<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn z_dense_eye<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
-) -> ComplexDenseMatrix<R, F> {
-    let m = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+) -> ComplexDenseMatrix<F> {
+    let m = ComplexDenseMatrix::<F>::zeros(client, n, n);
     if n == 0 {
         return m;
     }
     let total = n * n;
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_set_eye_kernel::launch_unchecked::<F, R>(
+        dense_set_eye_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -746,51 +743,51 @@ fn z_dense_eye<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     m
 }
 
-fn z_dense_scale_real_copy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    src: &ComplexDenseMatrix<R, F>,
+fn z_dense_scale_real_copy<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    src: &ComplexDenseMatrix<F>,
     alpha: F,
-) -> ComplexDenseMatrix<R, F> {
-    let dst = ComplexDenseMatrix::<R, F>::zeros(client, src.nrows(), src.ncols());
+) -> ComplexDenseMatrix<F> {
+    let dst = ComplexDenseMatrix::<F>::zeros(client, src.nrows(), src.ncols());
     let total = src.nrows() * src.ncols();
     if total == 0 {
         return dst;
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_scale_copy_kernel::launch_unchecked::<F, R>(
+        dense_scale_copy_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
             src.re().as_array_arg(),
             dst.re().as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             total as u32,
         );
-        dense_scale_copy_kernel::launch_unchecked::<F, R>(
+        dense_scale_copy_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             src.im().as_array_arg(),
             dst.im().as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             total as u32,
         );
     }
     dst
 }
 
-fn z_dense_one_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
+fn z_dense_one_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
 ) -> Result<f64> {
     if a.nrows() == 0 || a.ncols() == 0 {
         return Ok(0.0);
     }
-    let col_sums = DeviceVec::<R, F>::zeros(client, a.ncols());
+    let col_sums = DeviceVec::<F>::zeros(client, a.ncols());
     let (cc, cd) = launch_config_1d(a.ncols());
     unsafe {
-        z_dense_col_abs_sum_kernel::launch_unchecked::<F, R>(
+        z_dense_col_abs_sum_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -809,17 +806,17 @@ fn z_dense_one_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn z_dense_pade_comb4<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn z_dense_pade_comb4<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     c0: F,
     c1: F,
-    m1: &ComplexDenseMatrix<R, F>,
+    m1: &ComplexDenseMatrix<F>,
     c2: F,
-    m2: &ComplexDenseMatrix<R, F>,
+    m2: &ComplexDenseMatrix<F>,
     c3: F,
-    m3: &ComplexDenseMatrix<R, F>,
-    out: &mut ComplexDenseMatrix<R, F>,
+    m3: &ComplexDenseMatrix<F>,
+    out: &mut ComplexDenseMatrix<F>,
 ) {
     let total = n * n;
     if total == 0 {
@@ -827,7 +824,7 @@ fn z_dense_pade_comb4<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        z_dense_pade_comb4_real_kernel::launch_unchecked::<F, R>(
+        z_dense_pade_comb4_real_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -835,14 +832,14 @@ fn z_dense_pade_comb4<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             m2.re().as_array_arg(),
             m3.re().as_array_arg(),
             out.re().as_array_arg(),
-            c0,
-            c1,
-            c2,
-            c3,
+            InputScalar::new(c0, F::elem_type_native()),
+            InputScalar::new(c1, F::elem_type_native()),
+            InputScalar::new(c2, F::elem_type_native()),
+            InputScalar::new(c3, F::elem_type_native()),
             n as u32,
             true,
         );
-        z_dense_pade_comb4_real_kernel::launch_unchecked::<F, R>(
+        z_dense_pade_comb4_real_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -850,22 +847,22 @@ fn z_dense_pade_comb4<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             m2.im().as_array_arg(),
             m3.im().as_array_arg(),
             out.im().as_array_arg(),
-            F::new(0.0),
-            c1,
-            c2,
-            c3,
+            InputScalar::new(F::new(0.0), F::elem_type_native()),
+            InputScalar::new(c1, F::elem_type_native()),
+            InputScalar::new(c2, F::elem_type_native()),
+            InputScalar::new(c3, F::elem_type_native()),
             n as u32,
             false,
         );
     }
 }
 
-fn z_dense_axpby_real<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn z_dense_axpby_real<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    x: &ComplexDenseMatrix<R, F>,
+    x: &ComplexDenseMatrix<F>,
     beta: F,
-    y: &mut ComplexDenseMatrix<R, F>,
+    y: &mut ComplexDenseMatrix<F>,
 ) {
     let total = x.nrows() * x.ncols();
     if total == 0 {
@@ -873,43 +870,43 @@ fn z_dense_axpby_real<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_axpby_kernel::launch_unchecked::<F, R>(
+        dense_axpby_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
             x.re().as_array_arg(),
             y.re().as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             total as u32,
         );
-        dense_axpby_kernel::launch_unchecked::<F, R>(
+        dense_axpby_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             x.im().as_array_arg(),
             y.im().as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             total as u32,
         );
     }
 }
 
-fn z_dense_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
+fn z_dense_fro_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
 ) -> Result<f64> {
     let total = a.nrows() * a.ncols();
     if total == 0 {
         return Ok(0.0);
     }
     let blocks = total.div_ceil(WORKGROUP_SIZE as usize).min(256);
-    let partial_re = DeviceVec::<R, F>::zeros(client, blocks);
-    let partial_im = DeviceVec::<R, F>::zeros(client, blocks);
+    let partial_re = DeviceVec::<F>::zeros(client, blocks);
+    let partial_im = DeviceVec::<F>::zeros(client, blocks);
     let (use_plane, num_warps) = plane_reduce_params(client);
     unsafe {
-        dense_diff_nrm2_sq_kernel::launch_unchecked::<F, R>(
+        dense_diff_nrm2_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -921,7 +918,7 @@ fn z_dense_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             use_plane,
             num_warps,
         );
-        dense_diff_nrm2_sq_kernel::launch_unchecked::<F, R>(
+        dense_diff_nrm2_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -947,21 +944,21 @@ fn z_dense_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok((s1 + s2).sqrt())
 }
 
-fn z_dense_diff_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
-    b: &ComplexDenseMatrix<R, F>,
+fn z_dense_diff_fro_norm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
+    b: &ComplexDenseMatrix<F>,
 ) -> Result<f64> {
     let total = a.nrows() * a.ncols();
     if total == 0 {
         return Ok(0.0);
     }
     let blocks = total.div_ceil(WORKGROUP_SIZE as usize).min(256);
-    let partial_re = DeviceVec::<R, F>::zeros(client, blocks);
-    let partial_im = DeviceVec::<R, F>::zeros(client, blocks);
+    let partial_re = DeviceVec::<F>::zeros(client, blocks);
+    let partial_im = DeviceVec::<F>::zeros(client, blocks);
     let (use_plane, num_warps) = plane_reduce_params(client);
     unsafe {
-        dense_diff_nrm2_sq_kernel::launch_unchecked::<F, R>(
+        dense_diff_nrm2_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -973,7 +970,7 @@ fn z_dense_diff_fro_norm<R: Runtime, F: Float + CubeElement + num_traits::Float>
             use_plane,
             num_warps,
         );
-        dense_diff_nrm2_sq_kernel::launch_unchecked::<F, R>(
+        dense_diff_nrm2_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1141,10 +1138,10 @@ fn f_from<F: Float + CubeElement + num_traits::Float>(v: f64) -> F {
 ///   Revisited*, SIAM J. Matrix Anal. Appl. 26(4), 1179–1193.
 /// - N. J. Higham (2009), *The Scaling and Squaring Method for the Matrix Exponential
 ///   Revisited*, SIAM Review 51(4), 747–764.
-pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn expm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+) -> Result<DenseMatrix<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1175,7 +1172,7 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let one = F::new(1.0);
     let zero = F::new(0.0);
 
-    let mut b2 = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut b2 = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1187,9 +1184,9 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         &mut b2,
     )?;
 
-    let mut u = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut v = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut w = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut u = DenseMatrix::<F>::zeros(client, n, n);
+    let mut v = DenseMatrix::<F>::zeros(client, n, n);
+    let mut w = DenseMatrix::<F>::zeros(client, n, n);
 
     match deg {
         PadeDegree::D3 => {
@@ -1229,7 +1226,7 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D5 => {
-            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -1276,8 +1273,8 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D7 => {
-            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = DenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -1334,9 +1331,9 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D9 => {
-            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b8 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = DenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<F>::zeros(client, n, n);
+            let mut b8 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -1405,8 +1402,8 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             dense_axpby(client, f_from(PADE9[8]), &b8, one, &mut v);
         }
         PadeDegree::D13 => {
-            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = DenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -1429,7 +1426,7 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             )?;
 
             // U = B * (B6 * (c13*B6 + c11*B4 + c9*B2) + c7*B6 + c5*B4 + c3*B2 + c1*I)
-            let mut hi = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut hi = DenseMatrix::<F>::zeros(client, n, n);
             dense_pade_comb4(
                 client,
                 n,
@@ -1514,12 +1511,12 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Solve (V - U) R = V + U
-    let mut lhs = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut r = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut lhs = DenseMatrix::<F>::zeros(client, n, n);
+    let mut r = DenseMatrix::<F>::zeros(client, n, n);
     let total = n * n;
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_pade_vu_pair_kernel::launch_unchecked::<F, R>(
+        dense_pade_vu_pair_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1535,7 +1532,7 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Repeated squaring: R <- R^(2^s)
     if s > 0 {
-        let mut tmp = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut tmp = DenseMatrix::<F>::zeros(client, n, n);
         for _ in 0..s {
             gemm(
                 client,
@@ -1584,10 +1581,10 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Revisited*, SIAM J. Matrix Anal. Appl. 26(4), 1179–1193.
 /// - N. J. Higham (2009), *The Scaling and Squaring Method for the Matrix Exponential
 ///   Revisited*, SIAM Review 51(4), 747–764.
-pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
-) -> Result<ComplexDenseMatrix<R, F>> {
+pub fn zexpm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
+) -> Result<ComplexDenseMatrix<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1620,7 +1617,7 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let zero = F::new(0.0);
     let one = F::new(1.0);
 
-    let mut b2 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut b2 = ComplexDenseMatrix::<F>::zeros(client, n, n);
     zgemm(
         client,
         ComplexOp::NoTrans,
@@ -1632,9 +1629,9 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         &mut b2,
     )?;
 
-    let mut u = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-    let mut v = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-    let mut w = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut u = ComplexDenseMatrix::<F>::zeros(client, n, n);
+    let mut v = ComplexDenseMatrix::<F>::zeros(client, n, n);
+    let mut w = ComplexDenseMatrix::<F>::zeros(client, n, n);
 
     match deg {
         PadeDegree::D3 => {
@@ -1674,7 +1671,7 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D5 => {
-            let mut b4 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = ComplexDenseMatrix::<F>::zeros(client, n, n);
             zgemm(
                 client,
                 ComplexOp::NoTrans,
@@ -1721,8 +1718,8 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D7 => {
-            let mut b4 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = ComplexDenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = ComplexDenseMatrix::<F>::zeros(client, n, n);
             zgemm(
                 client,
                 ComplexOp::NoTrans,
@@ -1779,9 +1776,9 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D9 => {
-            let mut b4 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b8 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = ComplexDenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = ComplexDenseMatrix::<F>::zeros(client, n, n);
+            let mut b8 = ComplexDenseMatrix::<F>::zeros(client, n, n);
             zgemm(
                 client,
                 ComplexOp::NoTrans,
@@ -1850,8 +1847,8 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             z_dense_axpby_real(client, f_from(PADE9[8]), &b8, one, &mut v);
         }
         PadeDegree::D13 => {
-            let mut b4 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = ComplexDenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = ComplexDenseMatrix::<F>::zeros(client, n, n);
             zgemm(
                 client,
                 ComplexOp::NoTrans,
@@ -1873,7 +1870,7 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &mut b6,
             )?;
 
-            let mut hi = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let mut hi = ComplexDenseMatrix::<F>::zeros(client, n, n);
             z_dense_pade_comb4(
                 client,
                 n,
@@ -1956,12 +1953,12 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    let mut lhs = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-    let mut r = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut lhs = ComplexDenseMatrix::<F>::zeros(client, n, n);
+    let mut r = ComplexDenseMatrix::<F>::zeros(client, n, n);
     let total = n * n;
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_pade_vu_pair_kernel::launch_unchecked::<F, R>(
+        dense_pade_vu_pair_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -1971,7 +1968,7 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             r.re().as_array_arg(),
             total as u32,
         );
-        dense_pade_vu_pair_kernel::launch_unchecked::<F, R>(
+        dense_pade_vu_pair_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1986,7 +1983,7 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zgetrs(client, ComplexOp::NoTrans, &lhs, &ipiv, &mut r)?;
 
     if s > 0 {
-        let mut tmp = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+        let mut tmp = ComplexDenseMatrix::<F>::zeros(client, n, n);
         for _ in 0..s {
             zgemm(
                 client,
@@ -2041,11 +2038,11 @@ impl Default for SqrtmConfig {
 
 /// Output of [`sqrtm`]: real principal square root `A^(1/2)` and inverse square root
 /// `A^(−1/2)`.
-pub struct SqrtmResult<R: Runtime, F: Float + CubeElement> {
+pub struct SqrtmResult<F: Float + CubeElement> {
     /// Principal square root `S = A^(1/2)` satisfying `S² ≈ A`.
-    pub sqrt: DenseMatrix<R, F>,
+    pub sqrt: DenseMatrix<F>,
     /// Principal inverse square root `Z = A^(−1/2)` satisfying `S Z ≈ I`.
-    pub inv_sqrt: DenseMatrix<R, F>,
+    pub inv_sqrt: DenseMatrix<F>,
     /// Number of Denman–Beavers iterations executed.
     pub iterations: usize,
     /// Relative residual `‖S² − A‖_F / max(‖A‖_F, 1)`.
@@ -2056,11 +2053,11 @@ pub struct SqrtmResult<R: Runtime, F: Float + CubeElement> {
 
 /// Output of [`zsqrtm`]: complex principal square root `A^(1/2)` and inverse square root
 /// `A^(−1/2)`.
-pub struct ComplexSqrtmResult<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub struct ComplexSqrtmResult<F: Float + CubeElement + num_traits::Float> {
     /// Complex principal square root `S = A^(1/2)` satisfying `S² ≈ A`.
-    pub sqrt: ComplexDenseMatrix<R, F>,
+    pub sqrt: ComplexDenseMatrix<F>,
     /// Complex principal inverse square root `Z = A^(−1/2)` satisfying `S Z ≈ I`.
-    pub inv_sqrt: ComplexDenseMatrix<R, F>,
+    pub inv_sqrt: ComplexDenseMatrix<F>,
     /// Number of Denman–Beavers iterations executed.
     pub iterations: usize,
     /// Relative residual `‖S² − A‖_F / max(‖A‖_F, 1)`.
@@ -2069,15 +2066,15 @@ pub struct ComplexSqrtmResult<R: Runtime, F: Float + CubeElement + num_traits::F
     pub converged: bool,
 }
 
-fn log_abs_det_from_lu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    lu: &DenseMatrix<R, F>,
+fn log_abs_det_from_lu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    lu: &DenseMatrix<F>,
 ) -> Result<Option<f64>> {
     let n = lu.nrows();
-    let diag = DeviceVec::<R, F>::zeros(client, n);
+    let diag = DeviceVec::<F>::zeros(client, n);
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        dense_extract_diag_kernel::launch_unchecked::<F, R>(
+        dense_extract_diag_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -2098,16 +2095,16 @@ fn log_abs_det_from_lu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(Some(sum))
 }
 
-fn z_log_abs_det_from_lu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    lu: &ComplexDenseMatrix<R, F>,
+fn z_log_abs_det_from_lu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    lu: &ComplexDenseMatrix<F>,
 ) -> Result<Option<f64>> {
     let n = lu.nrows();
-    let dre = DeviceVec::<R, F>::zeros(client, n);
-    let dim = DeviceVec::<R, F>::zeros(client, n);
+    let dre = DeviceVec::<F>::zeros(client, n);
+    let dim = DeviceVec::<F>::zeros(client, n);
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        dense_extract_diag_kernel::launch_unchecked::<F, R>(
+        dense_extract_diag_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -2115,7 +2112,7 @@ fn z_log_abs_det_from_lu<R: Runtime, F: Float + CubeElement + num_traits::Float>
             dre.as_array_arg(),
             n as u32,
         );
-        dense_extract_diag_kernel::launch_unchecked::<F, R>(
+        dense_extract_diag_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -2177,11 +2174,11 @@ fn z_log_abs_det_from_lu<R: Runtime, F: Float + CubeElement + num_traits::Float>
 /// - E. D. Denman and A. N. Beavers Jr. (1976), *The Matrix Sign Function and Computations
 ///   in Systems*, Applied Mathematics and Computation 2(1), 63–94.
 /// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 6, SIAM.
-pub fn sqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn sqrtm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     config: &SqrtmConfig,
-) -> Result<SqrtmResult<R, F>> {
+) -> Result<SqrtmResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2210,8 +2207,8 @@ pub fn sqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
 
     let mut y = a.clone_device(client);
-    let mut z = dense_eye::<R, F>(client, n);
-    let eye = dense_eye::<R, F>(client, n);
+    let mut z = dense_eye::<F>(client, n);
+    let eye = dense_eye::<F>(client, n);
 
     let mut converged = false;
     let mut iters = 0usize;
@@ -2264,7 +2261,7 @@ pub fn sqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    let mut s2 = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut s2 = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -2320,11 +2317,11 @@ pub fn sqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - E. D. Denman and A. N. Beavers Jr. (1976), *The Matrix Sign Function and Computations
 ///   in Systems*, Applied Mathematics and Computation 2(1), 63–94.
 /// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 6, SIAM.
-pub fn zsqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
+pub fn zsqrtm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
     config: &SqrtmConfig,
-) -> Result<ComplexSqrtmResult<R, F>> {
+) -> Result<ComplexSqrtmResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2353,8 +2350,8 @@ pub fn zsqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
 
     let mut y = a.clone_device(client)?;
-    let mut z = z_dense_eye::<R, F>(client, n);
-    let eye = z_dense_eye::<R, F>(client, n);
+    let mut z = z_dense_eye::<F>(client, n);
+    let eye = z_dense_eye::<F>(client, n);
 
     let mut converged = false;
     let mut iters = 0usize;
@@ -2405,7 +2402,7 @@ pub fn zsqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    let mut s2 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut s2 = ComplexDenseMatrix::<F>::zeros(client, n, n);
     zgemm(
         client,
         ComplexOp::NoTrans,
@@ -2467,12 +2464,12 @@ impl Default for PolarConfig {
 
 /// Output of [`polar`]: polar decomposition `A = U H` with `Uᵀ U = I_n` and symmetric
 /// positive semidefinite `H = Hᵀ ⪰ 0`.
-pub struct PolarResult<R: Runtime, F: Float + CubeElement> {
+pub struct PolarResult<F: Float + CubeElement> {
     /// Orthonormal polar factor `U ∈ ℝ^(m × n)` satisfying `Uᵀ U ≈ I_n`.
-    pub u: DenseMatrix<R, F>,
+    pub u: DenseMatrix<F>,
     /// Symmetric positive semidefinite Hermitian factor `H ∈ ℝ^(n × n)` computed as
     /// `(1/2) (Uᵀ A + (Uᵀ A)ᵀ)`.
-    pub h: DenseMatrix<R, F>,
+    pub h: DenseMatrix<F>,
     /// Number of QDWH iterations executed.
     pub iterations: usize,
     /// Normalized orthogonality error `‖Uᵀ U − I_n‖_F / √n`.
@@ -2519,11 +2516,11 @@ pub struct PolarResult<R: Runtime, F: Float + CubeElement> {
 /// - Y. Nakatsukasa, Z. Bai, and F. Gygi (2010), *Optimizing Halley's Iteration for
 ///   Computing the Matrix Polar Decomposition*, SIAM J. Sci. Comput. 32(5), 2700–2720.
 /// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 8, SIAM.
-pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn polar<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     config: &PolarConfig,
-) -> Result<PolarResult<R, F>> {
+) -> Result<PolarResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if m < n {
@@ -2560,10 +2557,10 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let fro = dense_fro_norm(client, a)?;
     if fro == 0.0 {
-        let u = DenseMatrix::<R, F>::zeros(client, m, n);
+        let u = DenseMatrix::<F>::zeros(client, m, n);
         let (cc, cd) = launch_config_1d(m * n);
         unsafe {
-            qdwh_init_q_kernel::launch_unchecked::<F, R>(
+            qdwh_init_q_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -2620,24 +2617,24 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         if ck > 100.0 {
             // QR branch: B = [sqrt(ck) * X; I_n] = Q R, Q = [Q1; Q2]
             let mn = m + n;
-            let mut b = DenseMatrix::<R, F>::zeros(client, mn, n);
+            let mut b = DenseMatrix::<F>::zeros(client, mn, n);
             let (cc, cd) = launch_config_1d(mn * n);
             unsafe {
-                qdwh_stack_kernel::launch_unchecked::<F, R>(
+                qdwh_stack_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
                     x.as_array_arg(),
                     b.as_array_arg(),
-                    f_from::<F>(ck.sqrt()),
+                    InputScalar::new(f_from::<F>(ck.sqrt()), F::elem_type_native()),
                     m as u32,
                     n as u32,
                 );
             }
             let tau = geqrf(client, &mut b)?;
-            let mut q = DenseMatrix::<R, F>::zeros(client, mn, n);
+            let mut q = DenseMatrix::<F>::zeros(client, mn, n);
             unsafe {
-                qdwh_init_q_kernel::launch_unchecked::<F, R>(
+                qdwh_init_q_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -2648,10 +2645,10 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             ormqr(client, Transpose::NoTrans, &b, &tau, &mut q)?;
 
-            let q1 = DenseMatrix::<R, F>::zeros(client, m, n);
-            let q2 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let q1 = DenseMatrix::<F>::zeros(client, m, n);
+            let q2 = DenseMatrix::<F>::zeros(client, n, n);
             unsafe {
-                qdwh_split_q_kernel::launch_unchecked::<F, R>(
+                qdwh_split_q_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -2675,7 +2672,7 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             )?;
         } else {
             // Cholesky branch: Z = I + ck * X^T X = W W^T, Y = X Z^{-1} = (Z^{-1} X^T)^T
-            let mut z = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut z = DenseMatrix::<F>::zeros(client, n, n);
             syrk(
                 client,
                 Uplo::Lower,
@@ -2706,7 +2703,7 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // H = 0.5 * (U^T A + (U^T A)^T)
-    let mut uta = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut uta = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::Trans,
@@ -2717,10 +2714,10 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         zero,
         &mut uta,
     )?;
-    let h = DenseMatrix::<R, F>::zeros(client, n, n);
+    let h = DenseMatrix::<F>::zeros(client, n, n);
     let (cc_n, cd_n) = launch_config_1d(n * n);
     unsafe {
-        dense_symmetrize_kernel::launch_unchecked::<F, R>(
+        dense_symmetrize_kernel::launch_unchecked::<F>(
             client,
             cc_n,
             cd_n,
@@ -2731,7 +2728,7 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Diagnostics: ||U^T U - I||_F / sqrt(n) and ||U H - A||_F / max(||A||_F, 1)
-    let mut utu = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut utu = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::Trans,
@@ -2742,10 +2739,10 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         zero,
         &mut utu,
     )?;
-    let eye = dense_eye::<R, F>(client, n);
+    let eye = dense_eye::<F>(client, n);
     let ortho_err = dense_diff_fro_norm(client, &utu, &eye)? / (n as f64).sqrt();
 
-    let mut uh = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut uh = DenseMatrix::<F>::zeros(client, m, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -3096,9 +3093,9 @@ impl Default for ExpmvConfig {
 }
 
 /// Output of [`expmv`] and [`expmv_symmetric`]: matrix exponential action `w = exp(t A) v`.
-pub struct ExpmvResult<R: Runtime, F: Float + CubeElement> {
+pub struct ExpmvResult<F: Float + CubeElement> {
     /// Resulting GPU device vector `w ≈ exp(t A) v`.
-    pub w: DeviceVec<R, F>,
+    pub w: DeviceVec<F>,
     /// Number of accepted adaptive Krylov substeps taken from `0` to `|t|`.
     pub substeps: usize,
     /// Total number of matrix–vector operator evaluations (`A x`).
@@ -3110,9 +3107,9 @@ pub struct ExpmvResult<R: Runtime, F: Float + CubeElement> {
 }
 
 /// Output of [`zexpmv`]: complex matrix exponential action `w = exp(t A) v`.
-pub struct ComplexExpmvResult<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub struct ComplexExpmvResult<F: Float + CubeElement + num_traits::Float> {
     /// Resulting complex GPU device vector `w ≈ exp(t A) v`.
-    pub w: ComplexDeviceVec<R, F>,
+    pub w: ComplexDeviceVec<F>,
     /// Number of accepted adaptive Krylov substeps taken from `0` to `|t|`.
     pub substeps: usize,
     /// Total number of complex operator evaluations (`A x`).
@@ -3123,10 +3120,10 @@ pub struct ComplexExpmvResult<R: Runtime, F: Float + CubeElement + num_traits::F
     pub converged: bool,
 }
 
-fn write_basis_col<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    v: &DeviceVec<R, F>,
-    basis: &mut DenseMatrix<R, F>,
+fn write_basis_col<F: Float + CubeElement>(
+    client: &Client,
+    v: &DeviceVec<F>,
+    basis: &mut DenseMatrix<F>,
     col: usize,
 ) {
     let n = v.len();
@@ -3135,7 +3132,7 @@ fn write_basis_col<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        dense_write_col_kernel::launch_unchecked::<F, R>(
+        dense_write_col_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -3147,11 +3144,11 @@ fn write_basis_col<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn read_basis_col<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    basis: &DenseMatrix<R, F>,
+fn read_basis_col<F: Float + CubeElement>(
+    client: &Client,
+    basis: &DenseMatrix<F>,
     col: usize,
-    v: &mut DeviceVec<R, F>,
+    v: &mut DeviceVec<F>,
 ) {
     let n = v.len();
     if n == 0 {
@@ -3159,7 +3156,7 @@ fn read_basis_col<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        dense_read_col_kernel::launch_unchecked::<F, R>(
+        dense_read_col_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -3171,10 +3168,10 @@ fn read_basis_col<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn z_write_basis_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    v: &ComplexDeviceVec<R, F>,
-    basis: &mut ComplexDenseMatrix<R, F>,
+fn z_write_basis_col<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    v: &ComplexDeviceVec<F>,
+    basis: &mut ComplexDenseMatrix<F>,
     col: usize,
 ) {
     let n = v.len();
@@ -3183,7 +3180,7 @@ fn z_write_basis_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        dense_write_col_kernel::launch_unchecked::<F, R>(
+        dense_write_col_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -3192,7 +3189,7 @@ fn z_write_basis_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             n as u32,
             col as u32,
         );
-        dense_write_col_kernel::launch_unchecked::<F, R>(
+        dense_write_col_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -3204,11 +3201,11 @@ fn z_write_basis_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-fn z_read_basis_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    basis: &ComplexDenseMatrix<R, F>,
+fn z_read_basis_col<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    basis: &ComplexDenseMatrix<F>,
     col: usize,
-    v: &mut ComplexDeviceVec<R, F>,
+    v: &mut ComplexDeviceVec<F>,
 ) {
     let n = v.len();
     if n == 0 {
@@ -3216,7 +3213,7 @@ fn z_read_basis_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        dense_read_col_kernel::launch_unchecked::<F, R>(
+        dense_read_col_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -3225,7 +3222,7 @@ fn z_read_basis_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             n as u32,
             col as u32,
         );
-        dense_read_col_kernel::launch_unchecked::<F, R>(
+        dense_read_col_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -3237,18 +3234,17 @@ fn z_read_basis_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-fn expmv_core<R, F, Op>(
-    client: &ComputeClient<R>,
+fn expmv_core<F, Op>(
+    client: &Client,
     op: &Op,
     t: f64,
-    v: &DeviceVec<R, F>,
+    v: &DeviceVec<F>,
     config: &ExpmvConfig,
     symmetric: bool,
-) -> Result<ExpmvResult<R, F>>
+) -> Result<ExpmvResult<F>>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     let n = op.nrows();
     if v.len() != n {
@@ -3298,10 +3294,10 @@ where
         });
     }
 
-    let mut basis = DenseMatrix::<R, F>::zeros(client, n, m + 1);
-    let mut p = DeviceVec::<R, F>::zeros(client, n);
-    let mut q_cur = DeviceVec::<R, F>::zeros(client, n);
-    let mut q_j = DeviceVec::<R, F>::zeros(client, n);
+    let mut basis = DenseMatrix::<F>::zeros(client, n, m + 1);
+    let mut p = DeviceVec::<F>::zeros(client, n);
+    let mut q_cur = DeviceVec::<F>::zeros(client, n);
+    let mut q_j = DeviceVec::<F>::zeros(client, n);
 
     let mut t_cur = 0.0_f64;
     let mut tau = if config.norm_hint > 0.0 {
@@ -3447,7 +3443,7 @@ where
                 for (i, &val) in coeffs.iter().enumerate() {
                     c_full[i] = f_from::<F>(val);
                 }
-                let c_dev = DeviceVec::<R, F>::from_slice(client, &c_full);
+                let c_dev = DeviceVec::<F>::from_slice(client, &c_full);
                 gemv(
                     client,
                     Transpose::NoTrans,
@@ -3539,17 +3535,16 @@ where
 ///   ACM Trans. Math. Softw. 24(1), 130–156.
 /// - Y. Saad (1992), *Analysis of Some Krylov Subspace Approximations to the Matrix
 ///   Exponential Operator*, SIAM J. Numer. Anal. 29(1), 209–228.
-pub fn expmv<R, F, Op>(
-    client: &ComputeClient<R>,
+pub fn expmv<F, Op>(
+    client: &Client,
     op: &Op,
     t: f64,
-    v: &DeviceVec<R, F>,
+    v: &DeviceVec<F>,
     config: &ExpmvConfig,
-) -> Result<ExpmvResult<R, F>>
+) -> Result<ExpmvResult<F>>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     expmv_core(client, op, t, v, config, false)
 }
@@ -3589,17 +3584,16 @@ where
 ///   ACM Trans. Math. Softw. 24(1), 130–156.
 /// - E. Gallopoulos and Y. Saad (1992), *Efficient Solution of Parabolic Equations by
 ///   Krylov Approximation Methods*, SIAM J. Sci. Stat. Comput. 13(5), 1236–1264.
-pub fn expmv_symmetric<R, F, Op>(
-    client: &ComputeClient<R>,
+pub fn expmv_symmetric<F, Op>(
+    client: &Client,
     op: &Op,
     t: f64,
-    v: &DeviceVec<R, F>,
+    v: &DeviceVec<F>,
     config: &ExpmvConfig,
-) -> Result<ExpmvResult<R, F>>
+) -> Result<ExpmvResult<F>>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     expmv_core(client, op, t, v, config, true)
 }
@@ -3641,17 +3635,16 @@ where
 ///   ACM Trans. Math. Softw. 24(1), 130–156.
 /// - Y. Saad (1992), *Analysis of Some Krylov Subspace Approximations to the Matrix
 ///   Exponential Operator*, SIAM J. Numer. Anal. 29(1), 209–228.
-pub fn zexpmv<R, F, Op>(
-    client: &ComputeClient<R>,
+pub fn zexpmv<F, Op>(
+    client: &Client,
     op: &Op,
     t: Complex<f64>,
-    v: &ComplexDeviceVec<R, F>,
+    v: &ComplexDeviceVec<F>,
     config: &ExpmvConfig,
-) -> Result<ComplexExpmvResult<R, F>>
+) -> Result<ComplexExpmvResult<F>>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
 {
     let n = op.nrows();
     if v.len() != n {
@@ -3701,10 +3694,10 @@ where
         });
     }
 
-    let mut basis = ComplexDenseMatrix::<R, F>::zeros(client, n, m + 1);
-    let mut p = ComplexDeviceVec::<R, F>::zeros(client, n);
-    let mut q_cur = ComplexDeviceVec::<R, F>::zeros(client, n);
-    let mut q_j = ComplexDeviceVec::<R, F>::zeros(client, n);
+    let mut basis = ComplexDenseMatrix::<F>::zeros(client, n, m + 1);
+    let mut p = ComplexDeviceVec::<F>::zeros(client, n);
+    let mut q_cur = ComplexDeviceVec::<F>::zeros(client, n);
+    let mut q_j = ComplexDeviceVec::<F>::zeros(client, n);
 
     let mut t_cur = 0.0_f64;
     let mut tau = if config.norm_hint > 0.0 {
@@ -3836,7 +3829,7 @@ where
                 for (i, &val) in coeffs.iter().enumerate() {
                     c_full[i] = Complex::new(f_from::<F>(val.re), f_from::<F>(val.im));
                 }
-                let c_dev = ComplexDeviceVec::<R, F>::from_slice(client, &c_full);
+                let c_dev = ComplexDeviceVec::<F>::from_slice(client, &c_full);
                 zgemv(
                     client,
                     ComplexOp::NoTrans,
@@ -3922,10 +3915,10 @@ impl Default for LogmConfig {
 }
 
 /// Output of [`logm`]: real principal matrix logarithm `L = log(A)`.
-pub struct LogmResult<R: Runtime, F: Float> {
+pub struct LogmResult<F: Float> {
     /// Principal matrix logarithm `L = log(A)` satisfying `exp(L) ≈ A`, with eigenvalues
     /// having imaginary parts in `(−π, π)`.
-    pub log: DenseMatrix<R, F>,
+    pub log: DenseMatrix<F>,
     /// Number of square-root argument reduction steps `s` performed.
     pub sqrt_steps: usize,
     /// Diagonal Padé degree `[m/m]` (number of Gauss–Legendre quadrature nodes) evaluated
@@ -3934,10 +3927,10 @@ pub struct LogmResult<R: Runtime, F: Float> {
 }
 
 /// Output of [`zlogm`]: complex principal matrix logarithm `L = log(A)`.
-pub struct ComplexLogmResult<R: Runtime, F: Float> {
+pub struct ComplexLogmResult<F: Float> {
     /// Complex principal matrix logarithm `L = log(A)` satisfying `exp(L) ≈ A`, with
     /// eigenvalues having imaginary parts in `(−π, π)`.
-    pub log: ComplexDenseMatrix<R, F>,
+    pub log: ComplexDenseMatrix<F>,
     /// Number of square-root argument reduction steps `s` performed.
     pub sqrt_steps: usize,
     /// Diagonal Padé degree `[m/m]` (number of Gauss–Legendre quadrature nodes) evaluated
@@ -3986,12 +3979,14 @@ const GL_NODES_8: [(f64, f64); 8] = [
 /// Compute `out = c0 * I + c1 * x` for square `n x n` real column-major matrix.
 #[cube(launch_unchecked)]
 fn dense_shift_scale_eye_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    out: &mut Array<F>,
-    c0: F,
-    c1: F,
+    x: &[F],
+    out: &mut [F],
+    c0: InputScalar,
+    c1: InputScalar,
     n_u32: u32,
 ) {
+    let c0 = c0.get::<F>();
+    let c1 = c1.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -4008,12 +4003,12 @@ fn dense_shift_scale_eye_kernel<F: Float + CubeElement>(
     }
 }
 
-fn dense_shift_scale_eye<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DenseMatrix<R, F>,
+fn dense_shift_scale_eye<F: Float + CubeElement>(
+    client: &Client,
+    x: &DenseMatrix<F>,
     c0: F,
     c1: F,
-    out: &mut DenseMatrix<R, F>,
+    out: &mut DenseMatrix<F>,
 ) {
     let n = x.nrows();
     if n == 0 {
@@ -4021,25 +4016,25 @@ fn dense_shift_scale_eye<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        dense_shift_scale_eye_kernel::launch_unchecked::<F, R>(
+        dense_shift_scale_eye_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             x.as_array_arg(),
             out.as_array_arg(),
-            c0,
-            c1,
+            InputScalar::new(c0, F::elem_type_native()),
+            InputScalar::new(c1, F::elem_type_native()),
             n as u32,
         );
     }
 }
 
-fn z_dense_shift_scale_eye<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &ComplexDenseMatrix<R, F>,
+fn z_dense_shift_scale_eye<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &ComplexDenseMatrix<F>,
     c0: F,
     c1: F,
-    out: &mut ComplexDenseMatrix<R, F>,
+    out: &mut ComplexDenseMatrix<F>,
 ) {
     let n = x.nrows();
     if n == 0 {
@@ -4047,23 +4042,23 @@ fn z_dense_shift_scale_eye<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        dense_shift_scale_eye_kernel::launch_unchecked::<F, R>(
+        dense_shift_scale_eye_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
             x.re().as_array_arg(),
             out.re().as_array_arg(),
-            c0,
-            c1,
+            InputScalar::new(c0, F::elem_type_native()),
+            InputScalar::new(c1, F::elem_type_native()),
             n as u32,
         );
-        dense_scale_copy_kernel::launch_unchecked::<F, R>(
+        dense_scale_copy_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             x.im().as_array_arg(),
             out.im().as_array_arg(),
-            c1,
+            InputScalar::new(c1, F::elem_type_native()),
             (n * n) as u32,
         );
     }
@@ -4109,11 +4104,11 @@ fn z_dense_shift_scale_eye<R: Runtime, F: Float + CubeElement + num_traits::Floa
 /// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 11, SIAM.
 /// - A. H. Al-Mohy and N. J. Higham (2012), *Improved Inverse Scaling and Squaring
 ///   Algorithms for the Matrix Logarithm*, SIAM J. Sci. Comput. 34(4), C153–C169.
-pub fn logm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn logm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     config: &LogmConfig,
-) -> Result<LogmResult<R, F>> {
+) -> Result<LogmResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4146,7 +4141,7 @@ pub fn logm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
 
     let mut cur = a.clone_device(client);
-    let mut x = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut x = DenseMatrix::<F>::zeros(client, n, n);
     let mut s = 0usize;
 
     loop {
@@ -4175,8 +4170,8 @@ pub fn logm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &GL_NODES_5
             };
 
-            let mut acc = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut lhs = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut acc = DenseMatrix::<F>::zeros(client, n, n);
+            let mut lhs = DenseMatrix::<F>::zeros(client, n, n);
             let one = F::new(1.0);
             for &(tj, wj) in nodes {
                 // Solve (I + t_j * X) Y_j = X on GPU
@@ -4241,11 +4236,11 @@ pub fn logm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 11, SIAM.
 /// - A. H. Al-Mohy and N. J. Higham (2012), *Improved Inverse Scaling and Squaring
 ///   Algorithms for the Matrix Logarithm*, SIAM J. Sci. Comput. 34(4), C153–C169.
-pub fn zlogm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
+pub fn zlogm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
     config: &LogmConfig,
-) -> Result<ComplexLogmResult<R, F>> {
+) -> Result<ComplexLogmResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4278,7 +4273,7 @@ pub fn zlogm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
 
     let mut cur = a.clone_device(client)?;
-    let mut x = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut x = ComplexDenseMatrix::<F>::zeros(client, n, n);
     let mut s = 0usize;
 
     loop {
@@ -4306,8 +4301,8 @@ pub fn zlogm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &GL_NODES_5
             };
 
-            let mut acc = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            let mut lhs = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+            let mut acc = ComplexDenseMatrix::<F>::zeros(client, n, n);
+            let mut lhs = ComplexDenseMatrix::<F>::zeros(client, n, n);
             let one = F::new(1.0);
             for &(tj, wj) in nodes {
                 z_dense_shift_scale_eye(client, &x, one, f_from::<F>(tj), &mut lhs);
@@ -4357,28 +4352,28 @@ pub struct PowmConfig {
 }
 
 /// Output of [`powm`]: real matrix power `A^p`.
-pub struct PowmResult<R: Runtime, F: Float> {
+pub struct PowmResult<F: Float> {
     /// Computed matrix power `A^p` on GPU.
-    pub power: DenseMatrix<R, F>,
+    pub power: DenseMatrix<F>,
     /// Number of inner matrix square roots performed (`0` for integer powers, `1` for
     /// `p = ±0.5`, or the `sqrt_steps` from [`logm`] for general fractional exponents).
     pub sqrt_steps: usize,
 }
 
 /// Output of [`zpowm`]: complex matrix power `A^p`.
-pub struct ComplexPowmResult<R: Runtime, F: Float> {
+pub struct ComplexPowmResult<F: Float> {
     /// Computed complex matrix power `A^p` on GPU.
-    pub power: ComplexDenseMatrix<R, F>,
+    pub power: ComplexDenseMatrix<F>,
     /// Number of inner complex matrix square roots performed (`0` for integer powers, `1`
     /// for `p = ±0.5`, or the `sqrt_steps` from [`zlogm`] for general fractional exponents).
     pub sqrt_steps: usize,
 }
 
-fn dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn dense_int_pow<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     k: i64,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let n = a.nrows();
     if k == 0 {
         return Ok(dense_eye(client, n));
@@ -4386,7 +4381,7 @@ fn dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let mut base = if k < 0 {
         let mut a_lu = a.clone_device(client);
         let piv = getrf(client, &mut a_lu)?;
-        let mut inv = dense_eye::<R, F>(client, n);
+        let mut inv = dense_eye::<F>(client, n);
         getrs(client, Transpose::NoTrans, &a_lu, &piv, &mut inv)?;
         inv
     } else {
@@ -4399,8 +4394,8 @@ fn dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let one = F::new(1.0);
     let zero = F::new(0.0);
-    let mut res = dense_eye::<R, F>(client, n);
-    let mut tmp = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut res = dense_eye::<F>(client, n);
+    let mut tmp = DenseMatrix::<F>::zeros(client, n, n);
     let mut has_res = false;
 
     while exp > 0 {
@@ -4440,11 +4435,11 @@ fn dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(res)
 }
 
-fn z_dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
+fn z_dense_int_pow<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
     k: i64,
-) -> Result<ComplexDenseMatrix<R, F>> {
+) -> Result<ComplexDenseMatrix<F>> {
     let n = a.nrows();
     if k == 0 {
         return Ok(z_dense_eye(client, n));
@@ -4452,7 +4447,7 @@ fn z_dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let mut base = if k < 0 {
         let mut a_lu = a.clone_device(client)?;
         let piv = zgetrf(client, &mut a_lu)?;
-        let mut inv = z_dense_eye::<R, F>(client, n);
+        let mut inv = z_dense_eye::<F>(client, n);
         zgetrs(client, ComplexOp::NoTrans, &a_lu, &piv, &mut inv)?;
         inv
     } else {
@@ -4463,8 +4458,8 @@ fn z_dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return Ok(base);
     }
 
-    let mut res = z_dense_eye::<R, F>(client, n);
-    let mut tmp = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut res = z_dense_eye::<F>(client, n);
+    let mut tmp = ComplexDenseMatrix::<F>::zeros(client, n, n);
     let mut has_res = false;
 
     while exp > 0 {
@@ -4542,12 +4537,12 @@ fn z_dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - N. J. Higham and L. Lin (2011), *A Schur–Padé Algorithm for Fractional Powers of a
 ///   Matrix*, SIAM J. Matrix Anal. Appl. 32(3), 1056–1078.
 /// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 7, SIAM.
-pub fn powm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn powm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     p: f64,
     config: &PowmConfig,
-) -> Result<PowmResult<R, F>> {
+) -> Result<PowmResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4606,7 +4601,7 @@ pub fn powm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
     let int_pow = dense_int_pow(client, a, k)?;
-    let mut out = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut out = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -4658,12 +4653,12 @@ pub fn powm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - N. J. Higham and L. Lin (2011), *A Schur–Padé Algorithm for Fractional Powers of a
 ///   Matrix*, SIAM J. Matrix Anal. Appl. 32(3), 1056–1078.
 /// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 7, SIAM.
-pub fn zpowm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
+pub fn zpowm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
     p: f64,
     config: &PowmConfig,
-) -> Result<ComplexPowmResult<R, F>> {
+) -> Result<ComplexPowmResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4722,7 +4717,7 @@ pub fn zpowm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
     let int_pow = z_dense_int_pow(client, a, k)?;
-    let mut out = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+    let mut out = ComplexDenseMatrix::<F>::zeros(client, n, n);
     zgemm(
         client,
         ComplexOp::NoTrans,
@@ -4745,11 +4740,11 @@ pub fn zpowm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 /// Output of [`expm_frechet`]: matrix exponential `exp(A)` and its directional Fréchet
 /// derivative `L_exp(A, E)`.
-pub struct ExpmFrechetResult<R: Runtime, F: Float> {
+pub struct ExpmFrechetResult<F: Float> {
     /// Matrix exponential `exp(A)` on GPU.
-    pub expm: DenseMatrix<R, F>,
+    pub expm: DenseMatrix<F>,
     /// Fréchet derivative `L_exp(A, E) = (d/dt) exp(A + t E)|_{t=0}` on GPU.
-    pub frechet: DenseMatrix<R, F>,
+    pub frechet: DenseMatrix<F>,
     /// Number of scaling-and-squaring steps `s` performed.
     pub squarings: u32,
 }
@@ -4792,11 +4787,11 @@ pub struct ExpmFrechetResult<R: Runtime, F: Float> {
 ///   Appl. 30(4), 1639–1657.
 /// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 3 and
 ///   Chapter 10, SIAM.
-pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    e: &DenseMatrix<R, F>,
-) -> Result<ExpmFrechetResult<R, F>> {
+pub fn expm_frechet<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    e: &DenseMatrix<F>,
+) -> Result<ExpmFrechetResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4846,7 +4841,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let zero = F::new(0.0);
 
     // B2 = B^2, M2 = B*E + E*B
-    let mut b2 = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut b2 = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -4857,7 +4852,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         zero,
         &mut b2,
     )?;
-    let mut m2 = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut m2 = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -4879,12 +4874,12 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         &mut m2,
     )?;
 
-    let mut u = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut v = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut lu = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut lv = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut w = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut lw = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut u = DenseMatrix::<F>::zeros(client, n, n);
+    let mut v = DenseMatrix::<F>::zeros(client, n, n);
+    let mut lu = DenseMatrix::<F>::zeros(client, n, n);
+    let mut lv = DenseMatrix::<F>::zeros(client, n, n);
+    let mut w = DenseMatrix::<F>::zeros(client, n, n);
+    let mut lw = DenseMatrix::<F>::zeros(client, n, n);
 
     match deg {
         PadeDegree::D3 => {
@@ -4969,7 +4964,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D5 => {
-            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -4980,7 +4975,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 zero,
                 &mut b4,
             )?;
-            let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut m4 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5083,8 +5078,8 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D7 => {
-            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = DenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5105,7 +5100,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 zero,
                 &mut b6,
             )?;
-            let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut m4 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5126,7 +5121,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 one,
                 &mut m4,
             )?;
-            let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut m6 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5229,9 +5224,9 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             );
         }
         PadeDegree::D9 => {
-            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b8 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = DenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<F>::zeros(client, n, n);
+            let mut b8 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5263,7 +5258,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &mut b8,
             )?;
 
-            let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut m4 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5284,7 +5279,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 one,
                 &mut m4,
             )?;
-            let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut m6 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5305,7 +5300,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 one,
                 &mut m6,
             )?;
-            let mut m8 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut m8 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5412,8 +5407,8 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             dense_axpby(client, f_from(PADE9[8]), &m8, one, &mut lv);
         }
         PadeDegree::D13 => {
-            let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut b4 = DenseMatrix::<F>::zeros(client, n, n);
+            let mut b6 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5434,7 +5429,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 zero,
                 &mut b6,
             )?;
-            let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut m4 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5455,7 +5450,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 one,
                 &mut m4,
             )?;
-            let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut m6 = DenseMatrix::<F>::zeros(client, n, n);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -5477,8 +5472,8 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &mut m6,
             )?;
 
-            let mut hi = DenseMatrix::<R, F>::zeros(client, n, n);
-            let mut lhi = DenseMatrix::<R, F>::zeros(client, n, n);
+            let mut hi = DenseMatrix::<F>::zeros(client, n, n);
+            let mut lhi = DenseMatrix::<F>::zeros(client, n, n);
 
             // U and L_U
             dense_pade_comb4(
@@ -5678,14 +5673,14 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Single LU factorization of (V - U) solves BOTH:
     //   (V - U) R_0 = V + U
     //   (V - U) L_0 = (L_V + L_U) - (L_V - L_U) * R_0
-    let mut lhs = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut r = DenseMatrix::<R, F>::zeros(client, n, n);
-    let lv_minus_lu = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut l_mat = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut lhs = DenseMatrix::<F>::zeros(client, n, n);
+    let mut r = DenseMatrix::<F>::zeros(client, n, n);
+    let lv_minus_lu = DenseMatrix::<F>::zeros(client, n, n);
+    let mut l_mat = DenseMatrix::<F>::zeros(client, n, n);
     let total = n * n;
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_pade_vu_pair_kernel::launch_unchecked::<F, R>(
+        dense_pade_vu_pair_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -5695,7 +5690,7 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             r.as_array_arg(),
             total as u32,
         );
-        dense_pade_vu_pair_kernel::launch_unchecked::<F, R>(
+        dense_pade_vu_pair_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -5727,8 +5722,8 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     //   L_{k+1} = R_k * L_k + L_k * R_k
     //   R_{k+1} = R_k^2
     if s > 0 {
-        let mut r_next = DenseMatrix::<R, F>::zeros(client, n, n);
-        let mut l_next = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut r_next = DenseMatrix::<F>::zeros(client, n, n);
+        let mut l_next = DenseMatrix::<F>::zeros(client, n, n);
         for _ in 0..s {
             gemm(
                 client,

@@ -61,13 +61,13 @@ use crate::types::{CsrMatrix, DeviceScalar, DeviceVec, best_vector_size, launch_
 /// precomputed [`CsrTransposePlan`] allows [`Self::update_values`] and
 /// [`Self::update_values_device`] to refresh `Aᵀ` in a single coalesced GPU gather launch with
 /// zero re-sorting or allocations when the sparsity pattern is fixed across nonlinear steps.
-pub struct CsrTransposePair<R: Runtime, F: Float> {
-    a: CsrMatrix<R, F>,
-    a_t: CsrMatrix<R, F>,
-    plan: CsrTransposePlan<R>,
+pub struct CsrTransposePair<F: Float> {
+    a: CsrMatrix<F>,
+    a_t: CsrMatrix<F>,
+    plan: CsrTransposePlan,
 }
 
-impl<R: Runtime, F: Float + CubeElement> CsrTransposePair<R, F> {
+impl<F: Float + CubeElement> CsrTransposePair<F> {
     /// Analyze the sparsity pattern of `a` and materialize its explicit CSR transpose `Aᵀ` on the
     /// GPU.
     ///
@@ -82,7 +82,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrTransposePair<R, F> {
     /// Propagates any [`LibreSparseError`] returned by [`CsrTransposePlan::analyze`] or
     /// [`CsrTransposePlan::transpose`] (such as [`LibreSparseError::InvalidCsr`] or
     /// [`LibreSparseError::DeviceError`]).
-    pub fn new(client: &ComputeClient<R>, a: CsrMatrix<R, F>) -> Result<Self> {
+    pub fn new(client: &Client, a: CsrMatrix<F>) -> Result<Self> {
         let plan = CsrTransposePlan::analyze(client, &a)?;
         let a_t = plan.transpose(client, &a)?;
         Ok(Self { a, a_t, plan })
@@ -102,7 +102,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrTransposePair<R, F> {
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != A.nnz()`, or propagates
     /// device errors from [`CsrMatrix::update_values`] or [`CsrTransposePlan::update_values`].
-    pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
+    pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
         self.a.update_values(client, values)?;
         self.plan.update_values(client, &self.a, &mut self.a_t)
     }
@@ -121,11 +121,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrTransposePair<R, F> {
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != A.nnz()`, or propagates
     /// errors from [`CsrMatrix::update_values_device`] or [`CsrTransposePlan::update_values`].
-    pub fn update_values_device(
-        &mut self,
-        client: &ComputeClient<R>,
-        values: &DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn update_values_device(&mut self, client: &Client, values: &DeviceVec<F>) -> Result<()> {
         self.a.update_values_device(client, values)?;
         self.plan.update_values(client, &self.a, &mut self.a_t)
     }
@@ -135,7 +131,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrTransposePair<R, F> {
     /// # Returns
     /// Shared reference to the stored [`CsrMatrix`] `A`.
     #[inline]
-    pub fn matrix(&self) -> &CsrMatrix<R, F> {
+    pub fn matrix(&self) -> &CsrMatrix<F> {
         &self.a
     }
 
@@ -144,14 +140,12 @@ impl<R: Runtime, F: Float + CubeElement> CsrTransposePair<R, F> {
     /// # Returns
     /// Shared reference to the stored [`CsrMatrix`] `Aᵀ`.
     #[inline]
-    pub fn transpose_matrix(&self) -> &CsrMatrix<R, F> {
+    pub fn transpose_matrix(&self) -> &CsrMatrix<F> {
         &self.a_t
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
-    for CsrTransposePair<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for CsrTransposePair<F> {
     #[inline]
     fn nrows(&self) -> usize {
         self.a.nrows()
@@ -162,30 +156,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         self.a.ncols()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         csr_spmv(client, F::new(1.0), &self.a, x, F::new(0.0), y)
     }
 
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         csr_spmv(client, F::new(1.0), &self.a_t, x, F::new(0.0), y)
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -202,9 +186,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
 
     fn apply_transpose_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
+        client: &Client,
+        x: &DenseMatrix<F>,
+        y: &mut DenseMatrix<F>,
     ) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
@@ -293,7 +277,7 @@ impl GmresConfig {
 
 /// Zero-fill a device vector in-place (safe even if previous contents contain NaN).
 #[cube(launch_unchecked)]
-fn fill_zero_kernel<F: Float + CubeElement>(dst: &mut Array<F>, n: u32) {
+fn fill_zero_kernel<F: Float + CubeElement>(dst: &mut [F], n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -304,30 +288,29 @@ fn fill_zero_kernel<F: Float + CubeElement>(dst: &mut Array<F>, n: u32) {
     }
 }
 
-fn zero_vec_in_place<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    dst: &mut DeviceVec<R, F>,
-) {
+fn zero_vec_in_place<F: Float + CubeElement>(client: &Client, dst: &mut DeviceVec<F>) {
     let n = dst.len();
     if n == 0 {
         return;
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        fill_zero_kernel::launch_unchecked::<F, R>(client, cc, cd, dst.as_array_arg(), n as u32);
+        fill_zero_kernel::launch_unchecked::<F>(client, cc, cd, dst.as_array_arg(), n as u32);
     }
 }
 
 /// BiCGSTAB fused search-direction update: `p[i] = r[i] + beta * (p[i] - omega * v[i])`.
 #[cube(launch_unchecked)]
 fn bicgstab_update_p_kernel<F: Float + CubeElement, N: Size>(
-    r: &Array<Vector<F, N>>,
-    v: &Array<Vector<F, N>>,
-    p: &mut Array<Vector<F, N>>,
-    beta: F,
-    omega: F,
+    r: &[Vector<F, N>],
+    v: &[Vector<F, N>],
+    p: &mut [Vector<F, N>],
+    beta: InputScalar,
+    omega: InputScalar,
     n_vecs: u32,
 ) {
+    let beta = beta.get::<F>();
+    let omega = omega.get::<F>();
     let vb = Vector::<F, N>::new(beta);
     let vo = Vector::<F, N>::new(omega);
     let mut i = ABSOLUTE_POS;
@@ -342,12 +325,13 @@ fn bicgstab_update_p_kernel<F: Float + CubeElement, N: Size>(
 /// BiCGSTAB fused `s = r - alpha * v`.
 #[cube(launch_unchecked)]
 fn bicgstab_compute_s_kernel<F: Float + CubeElement, N: Size>(
-    r: &Array<Vector<F, N>>,
-    v: &Array<Vector<F, N>>,
-    s: &mut Array<Vector<F, N>>,
-    alpha: F,
+    r: &[Vector<F, N>],
+    v: &[Vector<F, N>],
+    s: &mut [Vector<F, N>],
+    alpha: InputScalar,
     n_vecs: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let va = Vector::<F, N>::new(alpha);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -363,16 +347,18 @@ fn bicgstab_compute_s_kernel<F: Float + CubeElement, N: Size>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn bicgstab_update_x_r_kernel<F: Float + CubeElement, N: Size>(
-    y: &Array<Vector<F, N>>,
-    z: &Array<Vector<F, N>>,
-    s: &Array<Vector<F, N>>,
-    t: &Array<Vector<F, N>>,
-    x: &mut Array<Vector<F, N>>,
-    r: &mut Array<Vector<F, N>>,
-    alpha: F,
-    omega: F,
+    y: &[Vector<F, N>],
+    z: &[Vector<F, N>],
+    s: &[Vector<F, N>],
+    t: &[Vector<F, N>],
+    x: &mut [Vector<F, N>],
+    r: &mut [Vector<F, N>],
+    alpha: InputScalar,
+    omega: InputScalar,
     n_vecs: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let omega = omega.get::<F>();
     let va = Vector::<F, N>::new(alpha);
     let vo = Vector::<F, N>::new(omega);
     let mut i = ABSOLUTE_POS;
@@ -388,12 +374,13 @@ fn bicgstab_update_x_r_kernel<F: Float + CubeElement, N: Size>(
 /// Copy scaled vector `scale * src` into column `col` of column-major `dst` (`ld = nrows`).
 #[cube(launch_unchecked)]
 fn write_scaled_dense_col_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    scale: F,
+    src: &[F],
+    dst: &mut [F],
+    scale: InputScalar,
     col_off_u32: u32,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let col_off = col_off_u32 as usize;
@@ -406,12 +393,7 @@ fn write_scaled_dense_col_kernel<F: Float + CubeElement>(
 
 /// Copy column `col` of column-major `src` into vector `dst`.
 #[cube(launch_unchecked)]
-fn read_dense_col_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    col_off_u32: u32,
-    n_u32: u32,
-) {
+fn read_dense_col_kernel<F: Float>(src: &[F], dst: &mut [F], col_off_u32: u32, n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let col_off = col_off_u32 as usize;
@@ -427,17 +409,21 @@ fn read_dense_col_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn minres_update_w_x_kernel<F: Float + CubeElement, N: Size>(
-    y: &Array<Vector<F, N>>,
-    w1: &Array<Vector<F, N>>,
-    w2: &Array<Vector<F, N>>,
-    w_out: &mut Array<Vector<F, N>>,
-    x: &mut Array<Vector<F, N>>,
-    oldeps: F,
-    delta: F,
-    inv_gamma: F,
-    phi: F,
+    y: &[Vector<F, N>],
+    w1: &[Vector<F, N>],
+    w2: &[Vector<F, N>],
+    w_out: &mut [Vector<F, N>],
+    x: &mut [Vector<F, N>],
+    oldeps: InputScalar,
+    delta: InputScalar,
+    inv_gamma: InputScalar,
+    phi: InputScalar,
     n_vecs: u32,
 ) {
+    let oldeps = oldeps.get::<F>();
+    let delta = delta.get::<F>();
+    let inv_gamma = inv_gamma.get::<F>();
+    let phi = phi.get::<F>();
     let ve = Vector::<F, N>::new(oldeps);
     let vd = Vector::<F, N>::new(delta);
     let vig = Vector::<F, N>::new(inv_gamma);
@@ -456,11 +442,12 @@ fn minres_update_w_x_kernel<F: Float + CubeElement, N: Size>(
 /// Compute `out = scale * src`.
 #[cube(launch_unchecked)]
 fn scale_copy_kernel<F: Float + CubeElement, N: Size>(
-    src: &Array<Vector<F, N>>,
-    dst: &mut Array<Vector<F, N>>,
-    scale: F,
+    src: &[Vector<F, N>],
+    dst: &mut [Vector<F, N>],
+    scale: InputScalar,
     n_vecs: u32,
 ) {
+    let scale = scale.get::<F>();
     let vs = Vector::<F, N>::new(scale);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -472,12 +459,12 @@ fn scale_copy_kernel<F: Float + CubeElement, N: Size>(
 }
 
 /// Helper: dot product returning `f64` using preallocated scratch (zero GPU allocations).
-fn dot_f64_scratch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    out: &mut DeviceScalar<R, F>,
-    scratch: &mut DotScratch<R, F>,
+fn dot_f64_scratch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    out: &mut DeviceScalar<F>,
+    scratch: &mut DotScratch<F>,
 ) -> Result<f64> {
     dot_into_with_scratch(client, a, b, out, scratch)?;
     let v = out.to_host(client)?;
@@ -498,27 +485,22 @@ fn f_to_f64<F: Float + num_traits::Float>(v: F) -> f64 {
 // 1. CGNR (Conjugate Gradient on Normal Equations: (J^T J + D^2) x = J^T b)
 // ============================================================================
 
-struct NormalEquationsOp<'a, R: Runtime, F: Float, O: RectangularOperator<R, F> + ?Sized> {
+struct NormalEquationsOp<'a, F: Float, O: RectangularOperator<F> + ?Sized> {
     op: &'a O,
-    diag_damping: Option<&'a DeviceVec<R, F>>,
+    diag_damping: Option<&'a DeviceVec<F>>,
     tmp_handle: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement, O: RectangularOperator<R, F> + ?Sized> LinearOperator<R, F>
-    for NormalEquationsOp<'_, R, F, O>
+impl<F: Float + CubeElement, O: RectangularOperator<F> + ?Sized> LinearOperator<F>
+    for NormalEquationsOp<'_, F, O>
 {
     #[inline]
     fn nrows(&self) -> usize {
         self.op.ncols()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
-        let mut tmp = DeviceVec::<R, F>::from_handle(self.tmp_handle.clone(), self.op.nrows());
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        let mut tmp = DeviceVec::<F>::from_handle(self.tmp_handle.clone(), self.op.nrows());
         self.op.apply(client, x, &mut tmp)?;
         self.op.apply_transpose(client, &tmp, y)?;
         if let Some(d) = self.diag_damping {
@@ -555,15 +537,15 @@ impl<R: Runtime, F: Float + CubeElement, O: RectangularOperator<R, F> + ?Sized> 
 /// - M. R. Hestenes and E. Stiefel (1952), *Methods of Conjugate Gradients for Solving Linear
 ///   Systems*, J. Res. Natl. Bur. Stand., 49(6):409–436.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 8.3.
-pub struct CgnrSolver<R: Runtime, F: Float> {
+pub struct CgnrSolver<F: Float> {
     nrows: usize,
     ncols: usize,
-    rhs: DeviceVec<R, F>,
-    tmp: DeviceVec<R, F>,
-    pcg: PcgSolver<R, F>,
+    rhs: DeviceVec<F>,
+    tmp: DeviceVec<F>,
+    pcg: PcgSolver<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> CgnrSolver<R, F> {
+impl<F: Float + CubeElement> CgnrSolver<F> {
     /// Allocate a reusable CGNR GPU workspace for `nrows × ncols` rectangular operators.
     ///
     /// # Parameters
@@ -573,13 +555,13 @@ impl<R: Runtime, F: Float + CubeElement> CgnrSolver<R, F> {
     ///
     /// # Returns
     /// A [`CgnrSolver`] pre-allocated for `(nrows, ncols)` systems.
-    pub fn new(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
+    pub fn new(client: &Client, nrows: usize, ncols: usize) -> Self {
         Self {
             nrows,
             ncols,
-            rhs: DeviceVec::<R, F>::uninit(client, ncols),
-            tmp: DeviceVec::<R, F>::uninit(client, nrows),
-            pcg: PcgSolver::<R, F>::new(client, ncols),
+            rhs: DeviceVec::<F>::uninit(client, ncols),
+            tmp: DeviceVec::<F>::uninit(client, nrows),
+            pcg: PcgSolver::<F>::new(client, ncols),
         }
     }
 
@@ -602,7 +584,7 @@ impl<R: Runtime, F: Float + CubeElement> CgnrSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CgnrSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> CgnrSolver<F> {
     /// Solve the normal equations `(Jᵀ J + diag(d)²) x = Jᵀ b` reusing this workspace with
     /// **zero GPU allocations**.
     ///
@@ -644,17 +626,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CgnrSolver<R, F> {
     #[allow(clippy::too_many_arguments)]
     pub fn solve<O, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &O,
-        diag_damping: Option<&DeviceVec<R, F>>,
+        diag_damping: Option<&DeviceVec<F>>,
         precond: &P,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        O: RectangularOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        O: RectangularOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
         let m = self.nrows;
@@ -752,20 +734,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CgnrSolver<R, F> {
 /// - Propagates [`LibreSparseError::NumericalBreakdown`], [`LibreSparseError::DeviceError`], and
 ///   operator/preconditioner errors from [`CgnrSolver::solve`].
 #[allow(clippy::too_many_arguments)]
-pub fn cgnr_solve<R, F, O, P>(
-    client: &ComputeClient<R>,
+pub fn cgnr_solve<F, O, P>(
+    client: &Client,
     op: &O,
-    diag_damping: Option<&DeviceVec<R, F>>,
+    diag_damping: Option<&DeviceVec<F>>,
     precond: &P,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    O: RectangularOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    O: RectangularOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
     config.validate()?;
     let m = op.nrows();
@@ -797,7 +778,7 @@ where
         });
     }
 
-    let mut solver = CgnrSolver::<R, F>::new(client, m, n);
+    let mut solver = CgnrSolver::<F>::new(client, m, n);
     solver.solve(client, op, diag_damping, precond, b, x, config)
 }
 
@@ -831,21 +812,21 @@ where
 /// - H. A. van der Vorst (1992), *Bi-CGSTAB: A Fast and Smoothly Converging Variant of Bi-CG
 ///   for the Solution of Nonsymmetric Linear Systems*, SIAM J. Sci. Stat. Comput., 13(2):631–644.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 7.4.2.
-pub struct BiCgStabSolver<R: Runtime, F: Float> {
+pub struct BiCgStabSolver<F: Float> {
     dim: usize,
-    scratch: DotScratch<R, F>,
-    scalar_tmp: DeviceScalar<R, F>,
-    r: DeviceVec<R, F>,
-    r_hat: DeviceVec<R, F>,
-    p: DeviceVec<R, F>,
-    v: DeviceVec<R, F>,
-    y: DeviceVec<R, F>,
-    s: DeviceVec<R, F>,
-    z: DeviceVec<R, F>,
-    t: DeviceVec<R, F>,
+    scratch: DotScratch<F>,
+    scalar_tmp: DeviceScalar<F>,
+    r: DeviceVec<F>,
+    r_hat: DeviceVec<F>,
+    p: DeviceVec<F>,
+    v: DeviceVec<F>,
+    y: DeviceVec<F>,
+    s: DeviceVec<F>,
+    z: DeviceVec<F>,
+    t: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> BiCgStabSolver<R, F> {
+impl<F: Float + CubeElement> BiCgStabSolver<F> {
     /// Allocate a reusable BiCGSTAB GPU workspace for `n × n` linear systems.
     ///
     /// # Parameters
@@ -854,19 +835,19 @@ impl<R: Runtime, F: Float + CubeElement> BiCgStabSolver<R, F> {
     ///
     /// # Returns
     /// An initialized [`BiCgStabSolver`] workspace for zero-allocation [`Self::solve`] calls.
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         Self {
             dim: n,
-            scratch: DotScratch::<R, F>::new(client, n),
-            scalar_tmp: DeviceScalar::<R, F>::zero(client),
-            r: DeviceVec::<R, F>::uninit(client, n),
-            r_hat: DeviceVec::<R, F>::uninit(client, n),
-            p: DeviceVec::<R, F>::uninit(client, n),
-            v: DeviceVec::<R, F>::uninit(client, n),
-            y: DeviceVec::<R, F>::uninit(client, n),
-            s: DeviceVec::<R, F>::uninit(client, n),
-            z: DeviceVec::<R, F>::uninit(client, n),
-            t: DeviceVec::<R, F>::uninit(client, n),
+            scratch: DotScratch::<F>::new(client, n),
+            scalar_tmp: DeviceScalar::<F>::zero(client),
+            r: DeviceVec::<F>::uninit(client, n),
+            r_hat: DeviceVec::<F>::uninit(client, n),
+            p: DeviceVec::<F>::uninit(client, n),
+            v: DeviceVec::<F>::uninit(client, n),
+            y: DeviceVec::<F>::uninit(client, n),
+            s: DeviceVec::<F>::uninit(client, n),
+            z: DeviceVec::<F>::uninit(client, n),
+            t: DeviceVec::<F>::uninit(client, n),
         }
     }
 
@@ -880,7 +861,7 @@ impl<R: Runtime, F: Float + CubeElement> BiCgStabSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> BiCgStabSolver<F> {
     /// Solve a general non-symmetric linear system `A x = b` using right-preconditioned BiCGSTAB,
     /// reusing this workspace with **zero GPU allocations**.
     ///
@@ -928,16 +909,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
     /// - [`LibreSparseError::DeviceError`] or errors propagated from `op.apply` / `precond.apply`.
     pub fn solve<A, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &A,
         precond: &P,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        A: LinearOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        A: LinearOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = self.dim;
@@ -1028,7 +1009,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
                 self.p.copy_from(client, &self.r)?;
             } else {
                 unsafe {
-                    bicgstab_update_p_kernel::launch_unchecked::<F, R>(
+                    bicgstab_update_p_kernel::launch_unchecked::<F>(
                         client,
                         cc.clone(),
                         cd,
@@ -1036,8 +1017,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
                         self.r.as_array_arg(),
                         self.v.as_array_arg(),
                         self.p.as_array_arg(),
-                        f_from_f64::<F>(beta),
-                        f_from_f64::<F>(omega),
+                        InputScalar::new(f_from_f64::<F>(beta), F::elem_type_native()),
+                        InputScalar::new(f_from_f64::<F>(omega), F::elem_type_native()),
                         n_vecs as u32,
                     );
                 }
@@ -1062,7 +1043,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
             alpha = rho / sigma;
 
             unsafe {
-                bicgstab_compute_s_kernel::launch_unchecked::<F, R>(
+                bicgstab_compute_s_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -1070,7 +1051,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
                     self.r.as_array_arg(),
                     self.v.as_array_arg(),
                     self.s.as_array_arg(),
-                    f_from_f64::<F>(alpha),
+                    InputScalar::new(f_from_f64::<F>(alpha), F::elem_type_native()),
                     n_vecs as u32,
                 );
             }
@@ -1125,7 +1106,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
             omega = ts / tt;
 
             unsafe {
-                bicgstab_update_x_r_kernel::launch_unchecked::<F, R>(
+                bicgstab_update_x_r_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -1136,8 +1117,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
                     self.t.as_array_arg(),
                     x.as_array_arg(),
                     self.r.as_array_arg(),
-                    f_from_f64::<F>(alpha),
-                    f_from_f64::<F>(omega),
+                    InputScalar::new(f_from_f64::<F>(alpha), F::elem_type_native()),
+                    InputScalar::new(f_from_f64::<F>(omega), F::elem_type_native()),
                     n_vecs as u32,
                 );
             }
@@ -1234,19 +1215,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
 /// - [`LibreSparseError::NumericalBreakdown`] if `ρ = ⟨r̂₀, r⟩`, `⟨r̂₀, v⟩`, `⟨t, t⟩`, or `ω`
 ///   vanishes or becomes non-finite.
 /// - [`LibreSparseError::DeviceError`] if a device reduction readback fails.
-pub fn bicgstab_solve<R, F, A, P>(
-    client: &ComputeClient<R>,
+pub fn bicgstab_solve<F, A, P>(
+    client: &Client,
     op: &A,
     precond: &P,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    A: LinearOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
     config.validate()?;
     let n = op.nrows();
@@ -1268,7 +1248,7 @@ where
         });
     }
 
-    let mut solver = BiCgStabSolver::<R, F>::new(client, n);
+    let mut solver = BiCgStabSolver::<F>::new(client, n);
     solver.solve(client, op, precond, b, x, config)
 }
 
@@ -1309,15 +1289,15 @@ where
 /// - L. Giraud, J. Langou, and M. Rozložník, *"The Loss of Orthogonality in the Gram-Schmidt
 ///   Orthogonalization Process"*, Computers & Mathematics with Applications, 50(7):1069–1075,
 ///   2005 (CGS2 / DGKS reorthogonalization).
-pub struct GmresSolver<R: Runtime, F: Float> {
+pub struct GmresSolver<F: Float> {
     dim: usize,
     max_restart: usize,
-    scratch: DotScratch<R, F>,
-    scalar_tmp: DeviceScalar<R, F>,
-    v_basis: DenseMatrix<R, F>,
-    r: DeviceVec<R, F>,
-    w: DeviceVec<R, F>,
-    z: DeviceVec<R, F>,
+    scratch: DotScratch<F>,
+    scalar_tmp: DeviceScalar<F>,
+    v_basis: DenseMatrix<F>,
+    r: DeviceVec<F>,
+    w: DeviceVec<F>,
+    z: DeviceVec<F>,
     h_handle: Handle,
     dh_handle: Handle,
     h_mat: Vec<f64>,
@@ -1328,7 +1308,7 @@ pub struct GmresSolver<R: Runtime, F: Float> {
     y_f: Vec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> GmresSolver<R, F> {
+impl<F: Float + CubeElement> GmresSolver<F> {
     /// Allocates a reusable GMRES workspace for `n × n` linear systems up to restart dimension
     /// `max_restart`.
     ///
@@ -1343,17 +1323,17 @@ impl<R: Runtime, F: Float + CubeElement> GmresSolver<R, F> {
     /// # Returns
     ///
     /// A new [`GmresSolver`] holding pre-allocated GPU and host buffers.
-    pub fn new(client: &ComputeClient<R>, n: usize, max_restart: usize) -> Self {
+    pub fn new(client: &Client, n: usize, max_restart: usize) -> Self {
         let cap = max_restart.max(1);
         Self {
             dim: n,
             max_restart: cap,
-            scratch: DotScratch::<R, F>::new(client, n),
-            scalar_tmp: DeviceScalar::<R, F>::zero(client),
-            v_basis: DenseMatrix::<R, F>::uninit(client, n, cap + 1),
-            r: DeviceVec::<R, F>::uninit(client, n),
-            w: DeviceVec::<R, F>::uninit(client, n),
-            z: DeviceVec::<R, F>::uninit(client, n),
+            scratch: DotScratch::<F>::new(client, n),
+            scalar_tmp: DeviceScalar::<F>::zero(client),
+            v_basis: DenseMatrix::<F>::uninit(client, n, cap + 1),
+            r: DeviceVec::<F>::uninit(client, n),
+            w: DeviceVec::<F>::uninit(client, n),
+            z: DeviceVec::<F>::uninit(client, n),
             h_handle: client.empty((cap + 1) * size_of::<F>()),
             dh_handle: client.empty((cap + 1) * size_of::<F>()),
             h_mat: vec![0.0f64; (cap + 1) * cap],
@@ -1377,12 +1357,12 @@ impl<R: Runtime, F: Float + CubeElement> GmresSolver<R, F> {
         self.max_restart
     }
 
-    fn ensure_restart_capacity(&mut self, client: &ComputeClient<R>, m: usize) {
+    fn ensure_restart_capacity(&mut self, client: &Client, m: usize) {
         if m <= self.max_restart {
             return;
         }
         self.max_restart = m;
-        self.v_basis = DenseMatrix::<R, F>::uninit(client, self.dim, m + 1);
+        self.v_basis = DenseMatrix::<F>::uninit(client, self.dim, m + 1);
         self.h_handle = client.empty((m + 1) * size_of::<F>());
         self.dh_handle = client.empty((m + 1) * size_of::<F>());
         self.h_mat.resize((m + 1) * m, 0.0);
@@ -1393,7 +1373,7 @@ impl<R: Runtime, F: Float + CubeElement> GmresSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> GmresSolver<F> {
     /// Solves a general non-symmetric linear system `A x = b` via restarted right-preconditioned
     /// **GMRES(m)**, reusing this Krylov basis workspace.
     ///
@@ -1447,16 +1427,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
     /// - [`LibreSparseError::DeviceError`] if a device readback fails.
     pub fn solve<A, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &A,
         precond: &P,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &GmresConfig,
     ) -> Result<SolveReport>
     where
-        A: LinearOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        A: LinearOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = self.dim;
@@ -1535,13 +1515,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
 
             // V[:, 0] = r / beta.
             unsafe {
-                write_scaled_dense_col_kernel::launch_unchecked::<F, R>(
+                write_scaled_dense_col_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
                     self.r.as_array_arg(),
                     self.v_basis.as_array_arg(),
-                    f_from_f64::<F>(1.0 / beta),
+                    InputScalar::new(f_from_f64::<F>(1.0 / beta), F::elem_type_native()),
                     0u32,
                     n as u32,
                 );
@@ -1563,7 +1543,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
 
                 // Read V[:, j] -> r, apply right preconditioner z = M^{-1} r, then w = A * z.
                 unsafe {
-                    read_dense_col_kernel::launch_unchecked::<F, R>(
+                    read_dense_col_kernel::launch_unchecked::<F>(
                         client,
                         cc_n.clone(),
                         cd_n,
@@ -1578,7 +1558,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
 
                 // BLAS-2 CGS / CGS2 orthogonalization against V[:, 0..=j].
                 let v_sub = self.v_basis.prefix_cols_view(j + 1);
-                let mut h_col = DeviceVec::<R, F>::from_handle(self.h_handle.clone(), j + 1);
+                let mut h_col = DeviceVec::<F>::from_handle(self.h_handle.clone(), j + 1);
                 gemv(
                     client,
                     Transpose::Trans,
@@ -1599,7 +1579,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
                 )?;
 
                 if config.reorthogonalize {
-                    let mut dh_col = DeviceVec::<R, F>::from_handle(self.dh_handle.clone(), j + 1);
+                    let mut dh_col = DeviceVec::<F>::from_handle(self.dh_handle.clone(), j + 1);
                     gemv(
                         client,
                         Transpose::Trans,
@@ -1637,13 +1617,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
 
                 if w_norm > 0.0 {
                     unsafe {
-                        write_scaled_dense_col_kernel::launch_unchecked::<F, R>(
+                        write_scaled_dense_col_kernel::launch_unchecked::<F>(
                             client,
                             cc_n.clone(),
                             cd_n,
                             self.w.as_array_arg(),
                             self.v_basis.as_array_arg(),
-                            f_from_f64::<F>(1.0 / w_norm),
+                            InputScalar::new(f_from_f64::<F>(1.0 / w_norm), F::elem_type_native()),
                             ((j + 1) * n) as u32,
                             n as u32,
                         );
@@ -1700,7 +1680,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
             self.y_f.clear();
             self.y_f
                 .extend(self.y_host[..k_done].iter().map(|&v| f_from_f64::<F>(v)));
-            let y_dev = DeviceVec::<R, F>::from_slice(client, &self.y_f);
+            let y_dev = DeviceVec::<F>::from_slice(client, &self.y_f);
             let v_sub = self.v_basis.prefix_cols_view(k_done);
             gemv(
                 client,
@@ -1814,19 +1794,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
 /// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
 /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or `x.len() != op.nrows()`.
 /// - [`LibreSparseError::DeviceError`] if a device readback fails.
-pub fn gmres_solve<R, F, A, P>(
-    client: &ComputeClient<R>,
+pub fn gmres_solve<F, A, P>(
+    client: &Client,
     op: &A,
     precond: &P,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &GmresConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    A: LinearOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
     config.validate()?;
     let n = op.nrows();
@@ -1849,7 +1828,7 @@ where
     }
 
     let m = config.restart.min(n).min(config.max_iters);
-    let mut solver = GmresSolver::<R, F>::new(client, n, m);
+    let mut solver = GmresSolver::<F>::new(client, n, m);
     solver.solve(client, op, precond, b, x, config)
 }
 
@@ -1889,21 +1868,21 @@ where
 ///   Equations"*, SIAM J. Numer. Anal., 12(4):617–629, 1975.
 /// - H. C. Elman, D. J. Silvester, and A. J. Wathen, *Finite Elements and Fast Iterative
 ///   Solvers* (2nd ed.), Oxford University Press, 2014, Section 4.1 (Preconditioned MINRES).
-pub struct MinresSolver<R: Runtime, F: Float> {
+pub struct MinresSolver<F: Float> {
     dim: usize,
-    scratch: DotScratch<R, F>,
-    scalar_tmp: DeviceScalar<R, F>,
-    r1: DeviceVec<R, F>,
-    r2: DeviceVec<R, F>,
-    y: DeviceVec<R, F>,
-    v: DeviceVec<R, F>,
-    w: DeviceVec<R, F>,
-    w1: DeviceVec<R, F>,
-    w2: DeviceVec<R, F>,
-    ax: DeviceVec<R, F>,
+    scratch: DotScratch<F>,
+    scalar_tmp: DeviceScalar<F>,
+    r1: DeviceVec<F>,
+    r2: DeviceVec<F>,
+    y: DeviceVec<F>,
+    v: DeviceVec<F>,
+    w: DeviceVec<F>,
+    w1: DeviceVec<F>,
+    w2: DeviceVec<F>,
+    ax: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> MinresSolver<R, F> {
+impl<F: Float + CubeElement> MinresSolver<F> {
     /// Allocates a reusable MINRES workspace for `n × n` symmetric linear systems.
     ///
     /// # Parameters
@@ -1914,19 +1893,19 @@ impl<R: Runtime, F: Float + CubeElement> MinresSolver<R, F> {
     /// # Returns
     ///
     /// A new [`MinresSolver`] ready for repeated zero-allocation calls to [`MinresSolver::solve`].
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         Self {
             dim: n,
-            scratch: DotScratch::<R, F>::new(client, n),
-            scalar_tmp: DeviceScalar::<R, F>::zero(client),
-            r1: DeviceVec::<R, F>::uninit(client, n),
-            r2: DeviceVec::<R, F>::uninit(client, n),
-            y: DeviceVec::<R, F>::uninit(client, n),
-            v: DeviceVec::<R, F>::uninit(client, n),
-            w: DeviceVec::<R, F>::uninit(client, n),
-            w1: DeviceVec::<R, F>::uninit(client, n),
-            w2: DeviceVec::<R, F>::uninit(client, n),
-            ax: DeviceVec::<R, F>::uninit(client, n),
+            scratch: DotScratch::<F>::new(client, n),
+            scalar_tmp: DeviceScalar::<F>::zero(client),
+            r1: DeviceVec::<F>::uninit(client, n),
+            r2: DeviceVec::<F>::uninit(client, n),
+            y: DeviceVec::<F>::uninit(client, n),
+            v: DeviceVec::<F>::uninit(client, n),
+            w: DeviceVec::<F>::uninit(client, n),
+            w1: DeviceVec::<F>::uninit(client, n),
+            w2: DeviceVec::<F>::uninit(client, n),
+            ax: DeviceVec::<F>::uninit(client, n),
         }
     }
 
@@ -1937,7 +1916,7 @@ impl<R: Runtime, F: Float + CubeElement> MinresSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> MinresSolver<F> {
     /// Solves a symmetric (possibly indefinite) linear system `A x = b` with an SPD preconditioner
     /// `M`, reusing this workspace with **zero GPU allocations**.
     ///
@@ -1989,16 +1968,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
     /// - [`LibreSparseError::DeviceError`] if a device reduction readback fails.
     pub fn solve<A, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &A,
         precond: &P,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        A: LinearOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        A: LinearOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = self.dim;
@@ -2095,14 +2074,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
         for iter in 1..=config.max_iters {
             // v = (1 / beta) * y
             unsafe {
-                scale_copy_kernel::launch_unchecked::<F, R>(
+                scale_copy_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
                     vec_size,
                     self.y.as_array_arg(),
                     self.v.as_array_arg(),
-                    f_from_f64::<F>(1.0 / beta),
+                    InputScalar::new(f_from_f64::<F>(1.0 / beta), F::elem_type_native()),
                     n_vecs as u32,
                 );
             }
@@ -2175,7 +2154,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
             core::mem::swap(&mut self.w1, &mut self.w2);
             core::mem::swap(&mut self.w2, &mut self.w);
             unsafe {
-                minres_update_w_x_kernel::launch_unchecked::<F, R>(
+                minres_update_w_x_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -2185,10 +2164,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
                     self.w2.as_array_arg(),
                     self.w.as_array_arg(),
                     x.as_array_arg(),
-                    f_from_f64::<F>(oldeps),
-                    f_from_f64::<F>(delta),
-                    f_from_f64::<F>(1.0 / gamma),
-                    f_from_f64::<F>(phi),
+                    InputScalar::new(f_from_f64::<F>(oldeps), F::elem_type_native()),
+                    InputScalar::new(f_from_f64::<F>(delta), F::elem_type_native()),
+                    InputScalar::new(f_from_f64::<F>(1.0 / gamma), F::elem_type_native()),
+                    InputScalar::new(f_from_f64::<F>(phi), F::elem_type_native()),
                     n_vecs as u32,
                 );
             }
@@ -2283,19 +2262,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
 /// - [`LibreSparseError::NumericalBreakdown`] if `⟨r, M⁻¹ r⟩ ≤ 0` (at initialization) or `< 0` /
 ///   non-finite during iteration (indicating `M` is not SPD), or if the Givens pivot `γ == 0`.
 /// - [`LibreSparseError::DeviceError`] if a device reduction readback fails.
-pub fn minres_solve<R, F, A, P>(
-    client: &ComputeClient<R>,
+pub fn minres_solve<F, A, P>(
+    client: &Client,
     op: &A,
     precond: &P,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    A: LinearOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
     config.validate()?;
     let n = op.nrows();
@@ -2317,6 +2295,6 @@ where
         });
     }
 
-    let mut solver = MinresSolver::<R, F>::new(client, n);
+    let mut solver = MinresSolver::<F>::new(client, n);
     solver.solve(client, op, precond, b, x, config)
 }

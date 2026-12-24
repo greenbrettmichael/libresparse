@@ -35,29 +35,29 @@ impl TestFloat for f64 {
 }
 
 #[cfg(feature = "wgpu")]
-pub fn shared_wgpu_client() -> ComputeClient<cubecl::wgpu::WgpuRuntime> {
+pub fn shared_wgpu_client() -> Client {
     use std::sync::OnceLock;
-    static CLIENT: OnceLock<ComputeClient<cubecl::wgpu::WgpuRuntime>> = OnceLock::new();
+    static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT
-        .get_or_init(|| cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default()))
+        .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
         .clone()
 }
 
 /// Generates `cuda_f64`, `cuda_f32`, `wgpu_spirv_f64`, and `wgpu_f32` test modules
 /// for a list of `(test_name => check_fn)` pairs where each `check_fn` has signature
-/// `fn<R: Runtime, F: TestFloat>(&ComputeClient<R>)`.
+/// `fn<F: TestFloat>(&Client)`.
 #[macro_export]
 macro_rules! backend_tests {
     ($($test_name:ident => $check_fn:ident),+ $(,)?) => {
         macro_rules! __emit_backend_mod {
-            ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
+            ($mod_name:ident, $get_client:expr, $float:ty) => {
                 mod $mod_name {
                     use super::*;
                     $(
                         #[test]
                         fn $test_name() {
                             let client = $get_client;
-                            $check_fn::<$runtime, $float>(&client);
+                            $check_fn::<$float>(&client);
                         }
                     )+
                 }
@@ -67,23 +67,20 @@ macro_rules! backend_tests {
         #[cfg(feature = "cuda")]
         __emit_backend_mod!(
             cuda_f64,
-            cubecl::cuda::CudaRuntime,
-            cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+            libresparse::GpuContext::cuda_default().into_client(),
             f64
         );
 
         #[cfg(feature = "cuda")]
         __emit_backend_mod!(
             cuda_f32,
-            cubecl::cuda::CudaRuntime,
-            cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+            libresparse::GpuContext::cuda_default().into_client(),
             f32
         );
 
         #[cfg(feature = "wgpu-spirv")]
         __emit_backend_mod!(
             wgpu_spirv_f64,
-            cubecl::wgpu::WgpuRuntime,
             $crate::common::shared_wgpu_client(),
             f64
         );
@@ -91,7 +88,6 @@ macro_rules! backend_tests {
         #[cfg(feature = "wgpu")]
         __emit_backend_mod!(
             wgpu_f32,
-            cubecl::wgpu::WgpuRuntime,
             $crate::common::shared_wgpu_client(),
             f32
         );

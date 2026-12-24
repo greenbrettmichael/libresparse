@@ -2527,17 +2527,17 @@ impl Communicator for MpiComm {
 /// [`crate::distributed::MultiGpuSparseLdlt`], [`crate::distributed::MultiGpuSparseLu`]) without
 /// MPI launcher setup.
 ///
-/// Owns `P ≥ 1` CubeCL `ComputeClient<R>` handles paired with a connected group of `P`
+/// Owns `P ≥ 1` CubeCL `Client` handles paired with a connected group of `P`
 /// [`InProcessComm`] endpoints. On CUDA builds, `MultiGpuContext::from_cuda_ordinals` and
 /// `MultiGpuContext::all_cuda_gpus` automatically negotiate direct NVLink / PCIe P2P memory access
 /// across all distinct GPU pairs.
-pub struct MultiGpuContext<R: Runtime> {
-    clients: Vec<ComputeClient<R>>,
+pub struct MultiGpuContext {
+    clients: Vec<Client>,
     comms: Vec<InProcessComm>,
 }
 
-impl<R: Runtime> MultiGpuContext<R> {
-    /// Build a multi-GPU context from an explicit list of CubeCL `ComputeClient<R>` handles.
+impl MultiGpuContext {
+    /// Build a multi-GPU context from an explicit list of CubeCL `Client` handles.
     ///
     /// Pairs the `P = clients.len()` clients with a host-staged [`InProcessComm`] group created
     /// via [`InProcessComm::new`]. On CUDA systems where NVLink/PCIe P2P is desired, prefer
@@ -2545,7 +2545,7 @@ impl<R: Runtime> MultiGpuContext<R> {
     ///
     /// # Parameters
     ///
-    /// - `clients`: Non-empty vector of `P ≥ 1` CubeCL [`ComputeClient`] handles (one per rank;
+    /// - `clients`: Non-empty vector of `P ≥ 1` CubeCL [`Client`] handles (one per rank;
     ///   multiple entries may point to the same physical GPU for simulated multi-rank testing).
     ///
     /// # Returns
@@ -2555,7 +2555,7 @@ impl<R: Runtime> MultiGpuContext<R> {
     /// # Errors
     ///
     /// - [`LibreSparseError::InvalidConfig`] if `clients` is empty.
-    pub fn from_clients(clients: Vec<ComputeClient<R>>) -> Result<Self> {
+    pub fn from_clients(clients: Vec<Client>) -> Result<Self> {
         if clients.is_empty() {
             return Err(LibreSparseError::InvalidConfig(
                 "MultiGpuContext::from_clients: at least one client is required".into(),
@@ -2575,14 +2575,14 @@ impl<R: Runtime> MultiGpuContext<R> {
         self.clients.len()
     }
 
-    /// Return the slice of underlying CubeCL [`ComputeClient`] handles indexed by rank
+    /// Return the slice of underlying CubeCL [`Client`] handles indexed by rank
     /// `0..self.num_devices()`.
     ///
     /// # Returns
     ///
     /// Slice of length `P` containing rank `r`'s GPU client at index `r`.
     #[inline]
-    pub fn clients(&self) -> &[ComputeClient<R>] {
+    pub fn clients(&self) -> &[Client] {
         &self.clients
     }
 
@@ -2632,7 +2632,7 @@ impl<R: Runtime> MultiGpuContext<R> {
     pub fn run_spmd<T, F>(&self, f: F) -> Result<Vec<T>>
     where
         T: Send,
-        F: Fn(usize, &ComputeClient<R>, &InProcessComm) -> Result<T> + Sync,
+        F: Fn(usize, &Client, &InProcessComm) -> Result<T> + Sync,
     {
         let p = self.clients.len();
         if p == 1 {
@@ -2661,7 +2661,7 @@ impl<R: Runtime> MultiGpuContext<R> {
 }
 
 #[cfg(feature = "cuda")]
-impl MultiGpuContext<cubecl::cuda::CudaRuntime> {
+impl MultiGpuContext {
     /// Create a multi-GPU CUDA context on the specified CUDA device ordinals with automatic
     /// NVLink / PCIe P2P enablement.
     ///
@@ -2689,6 +2689,7 @@ impl MultiGpuContext<cubecl::cuda::CudaRuntime> {
                 "MultiGpuContext::from_cuda_ordinals: ordinals must be non-empty".into(),
             ));
         }
+        use cubecl::__private::Runtime;
         let clients: Vec<_> = ordinals
             .iter()
             .map(|&ord| cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(ord)))
@@ -2724,7 +2725,7 @@ impl MultiGpuContext<cubecl::cuda::CudaRuntime> {
 }
 
 #[cfg(feature = "wgpu")]
-impl MultiGpuContext<cubecl::wgpu::WgpuRuntime> {
+impl MultiGpuContext {
     /// Create a multi-GPU WGPU/Vulkan/Metal context from an explicit list of
     /// [`cubecl::wgpu::WgpuDevice`] targets.
     ///
@@ -2749,9 +2750,10 @@ impl MultiGpuContext<cubecl::wgpu::WgpuRuntime> {
                 "MultiGpuContext::from_wgpu_devices: devices must be non-empty".into(),
             ));
         }
+        use cubecl::__private::Runtime as _;
         let clients: Vec<_> = devices
             .iter()
-            .map(cubecl::wgpu::WgpuRuntime::client)
+            .map(cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client)
             .collect();
         Self::from_clients(clients)
     }

@@ -5,10 +5,6 @@
 //! Supports GPU-accelerated higher-order SVD (ST-HOSVD), Tucker HOOI, Canonical Polyadic
 //! Alternating Least Squares (CP-ALS), and Tensor-Train (TT / MPS) compression and rounding.
 
-#[cfg(feature = "cuda")]
-use libresparse::CudaRuntime;
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 use libresparse::{
     CpConfig, CpDecomposition, CpInit, DenseTensor, Transpose, TtConfig, TtTensor, TuckerConfig,
     TuckerDecomposition, cp_als as core_cp_als, hosvd_with_config, mttkrp as core_mttkrp,
@@ -30,46 +26,46 @@ use crate::{
 
 pub(crate) enum TensorInner {
     #[cfg(feature = "cuda")]
-    CudaF32(DenseTensor<CudaRuntime, f32>),
+    CudaF32(DenseTensor<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(DenseTensor<CudaRuntime, f64>),
+    CudaF64(DenseTensor<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(DenseTensor<WgpuRuntime, f32>),
+    WgpuF32(DenseTensor<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(DenseTensor<WgpuRuntime, f64>),
+    WgpuF64(DenseTensor<f64>),
 }
 
 enum TuckerInner {
     #[cfg(feature = "cuda")]
-    CudaF32(TuckerDecomposition<CudaRuntime, f32>),
+    CudaF32(TuckerDecomposition<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(TuckerDecomposition<CudaRuntime, f64>),
+    CudaF64(TuckerDecomposition<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(TuckerDecomposition<WgpuRuntime, f32>),
+    WgpuF32(TuckerDecomposition<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(TuckerDecomposition<WgpuRuntime, f64>),
+    WgpuF64(TuckerDecomposition<f64>),
 }
 
 enum CpInner {
     #[cfg(feature = "cuda")]
-    CudaF32(CpDecomposition<CudaRuntime, f32>),
+    CudaF32(CpDecomposition<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(CpDecomposition<CudaRuntime, f64>),
+    CudaF64(CpDecomposition<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(CpDecomposition<WgpuRuntime, f32>),
+    WgpuF32(CpDecomposition<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(CpDecomposition<WgpuRuntime, f64>),
+    WgpuF64(CpDecomposition<f64>),
 }
 
 enum TtInner {
     #[cfg(feature = "cuda")]
-    CudaF32(TtTensor<CudaRuntime, f32>),
+    CudaF32(TtTensor<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(TtTensor<CudaRuntime, f64>),
+    CudaF64(TtTensor<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(TtTensor<WgpuRuntime, f32>),
+    WgpuF32(TtTensor<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(TtTensor<WgpuRuntime, f64>),
+    WgpuF64(TtTensor<f64>),
 }
 
 fn check_f64_supported(ctx: &PyContext) -> PyResult<()> {
@@ -226,7 +222,7 @@ impl PyDenseTensor {
             (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
                 TensorInner::WgpuF64(DenseTensor::zeros(client, &shape).map_err(map_err)?)
             }
-            #[cfg(not(feature = "wgpu-spirv"))]
+            #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
             (ClientHandle::Wgpu { .. }, Dtype::F64) => {
                 return Err(PyValueError::new_err("float64 requires cuda or wgpu-spirv"));
             }

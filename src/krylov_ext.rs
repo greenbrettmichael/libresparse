@@ -61,19 +61,19 @@ fn f_to_f64<F: num_traits::Float>(v: F) -> f64 {
     v.to_f64().unwrap_or(0.0)
 }
 
-fn dot_f64_scratch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-    y: &DeviceVec<R, F>,
-    out: &mut DeviceScalar<R, F>,
-    scratch: &mut DotScratch<R, F>,
+fn dot_f64_scratch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &DeviceVec<F>,
+    y: &DeviceVec<F>,
+    out: &mut DeviceScalar<F>,
+    scratch: &mut DotScratch<F>,
 ) -> Result<f64> {
     dot_into_with_scratch(client, x, y, out, scratch)?;
     Ok(f_to_f64(out.to_host(client)?))
 }
 
 #[cube(launch_unchecked)]
-fn fill_zero_kernel<F: Float + CubeElement>(dst: &mut Array<F>, n_u32: u32) {
+fn fill_zero_kernel<F: Float + CubeElement>(dst: &mut [F], n_u32: u32) {
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -84,28 +84,26 @@ fn fill_zero_kernel<F: Float + CubeElement>(dst: &mut Array<F>, n_u32: u32) {
     }
 }
 
-fn zero_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    dst: &mut DeviceVec<R, F>,
-) {
+fn zero_vec<F: Float + CubeElement>(client: &Client, dst: &mut DeviceVec<F>) {
     let n = dst.len();
     if n == 0 {
         return;
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        fill_zero_kernel::launch_unchecked::<F, R>(client, cc, cd, dst.as_array_arg(), n as u32);
+        fill_zero_kernel::launch_unchecked::<F>(client, cc, cd, dst.as_array_arg(), n as u32);
     }
 }
 
 /// Elementwise `dst[i] = alpha * src[i]`.
 #[cube(launch_unchecked)]
 fn scale_copy_1d_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    alpha: F,
+    src: &[F],
+    dst: &mut [F],
+    alpha: InputScalar,
     n_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -118,13 +116,15 @@ fn scale_copy_1d_kernel<F: Float + CubeElement>(
 /// Elementwise `y[i] = alpha * d[i] * x[i] + beta * y[i]` (diagonal damping operator `D * x`).
 #[cube(launch_unchecked)]
 fn diag_mul_axpby_kernel<F: Float + CubeElement>(
-    d: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    d: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -141,12 +141,13 @@ fn diag_mul_axpby_kernel<F: Float + CubeElement>(
 /// Copy `src` (`n`) scaled by `scale` into column `col_offset = col * n` of dense matrix `dst`.
 #[cube(launch_unchecked)]
 fn write_scaled_col_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    scale: F,
+    src: &[F],
+    dst: &mut [F],
+    scale: InputScalar,
     col_offset_u32: u32,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
     let n = n_u32 as usize;
     let off = col_offset_u32 as usize;
     let mut i = ABSOLUTE_POS;
@@ -160,8 +161,8 @@ fn write_scaled_col_kernel<F: Float + CubeElement>(
 /// Copy column `col_offset = col * n` of dense matrix `src` into `dst` (`n`).
 #[cube(launch_unchecked)]
 fn read_col_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     col_offset_u32: u32,
     n_u32: u32,
 ) {
@@ -175,11 +176,11 @@ fn read_col_kernel<F: Float + CubeElement>(
     }
 }
 
-fn scale_copy<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DeviceVec<R, F>,
+fn scale_copy<F: Float + CubeElement>(
+    client: &Client,
+    src: &DeviceVec<F>,
     alpha: F,
-    dst: &mut DeviceVec<R, F>,
+    dst: &mut DeviceVec<F>,
 ) {
     let n = src.len();
     if n == 0 {
@@ -187,25 +188,25 @@ fn scale_copy<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        scale_copy_1d_kernel::launch_unchecked::<F, R>(
+        scale_copy_1d_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             src.as_array_arg(),
             dst.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             n as u32,
         );
     }
 }
 
-fn diag_mul_axpby<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    d: &DeviceVec<R, F>,
-    x: &DeviceVec<R, F>,
+fn diag_mul_axpby<F: Float + CubeElement>(
+    client: &Client,
+    d: &DeviceVec<F>,
+    x: &DeviceVec<F>,
     alpha: F,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) {
     let n = y.len();
     if n == 0 {
@@ -213,15 +214,15 @@ fn diag_mul_axpby<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        diag_mul_axpby_kernel::launch_unchecked::<F, R>(
+        diag_mul_axpby_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             d.as_array_arg(),
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             n as u32,
         );
     }
@@ -238,8 +239,8 @@ fn fused_norm_blocks(n: usize) -> u32 {
 /// Pass-1 squared 2-norm into `partials[0..blocks]`.
 #[cube(launch_unchecked)]
 fn norm_sq_pass1_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    partials: &mut Array<F>,
+    x: &[F],
+    partials: &mut [F],
     n_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -264,15 +265,16 @@ fn norm_sq_pass1_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn xpby_norm_sq_pass1_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    y: &mut Array<F>,
-    partials: &mut Array<F>,
-    beta: F,
+    x: &[F],
+    y: &mut [F],
+    partials: &mut [F],
+    beta: InputScalar,
     n_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
+    let beta = beta.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -293,18 +295,20 @@ fn xpby_norm_sq_pass1_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn diag_axpby_norm_sq_pass1_kernel<F: Float + CubeElement>(
-    d: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    partials: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    d: &[F],
+    x: &[F],
+    y: &mut [F],
+    partials: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
     #[comptime] beta_is_zero: bool,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -329,9 +333,9 @@ fn diag_axpby_norm_sq_pass1_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn reduce_partials_sum2_kernel<F: Float + CubeElement>(
-    pa: &Array<F>,
-    pb: &Array<F>,
-    out: &mut Array<F>,
+    pa: &[F],
+    pb: &[F],
+    out: &mut [F],
     na_u32: u32,
     nb_u32: u32,
     #[comptime] block_size: usize,
@@ -358,10 +362,10 @@ fn reduce_partials_sum2_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn reduce_partials_tri_kernel<F: Float + CubeElement>(
-    pa: &Array<F>,
-    pb: &Array<F>,
-    pc: &Array<F>,
-    out: &mut Array<F>,
+    pa: &[F],
+    pb: &[F],
+    pc: &[F],
+    out: &mut [F],
     na_u32: u32,
     nb_u32: u32,
     nc_u32: u32,
@@ -410,12 +414,13 @@ fn reduce_partials_tri_kernel<F: Float + CubeElement>(
 /// Scale `u[0..m] *= s` and `u_d[0..n] *= s` in a single kernel launch.
 #[cube(launch_unchecked)]
 fn dual_scal_kernel<F: Float + CubeElement>(
-    u: &mut Array<F>,
-    u_d: &mut Array<F>,
-    s: F,
+    u: &mut [F],
+    u_d: &mut [F],
+    s: InputScalar,
     m_u32: u32,
     n_u32: u32,
 ) {
+    let s = s.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let lim = if m > n { m } else { n };
@@ -437,19 +442,20 @@ fn dual_scal_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn damped_u_update_norm_sq_pass1_kernel<F: Float + CubeElement>(
-    au: &Array<F>,
-    u: &mut Array<F>,
-    d: &Array<F>,
-    v_in: &Array<F>,
-    u_d: &mut Array<F>,
-    partials: &mut Array<F>,
-    neg_alpha: F,
+    au: &[F],
+    u: &mut [F],
+    d: &[F],
+    v_in: &[F],
+    u_d: &mut [F],
+    partials: &mut [F],
+    neg_alpha: InputScalar,
     m_u32: u32,
     n_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
+    let neg_alpha = neg_alpha.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let lim = if m > n { m } else { n };
@@ -478,13 +484,14 @@ fn damped_u_update_norm_sq_pass1_kernel<F: Float + CubeElement>(
 /// Fused damped gradient update: `g[i] = g[i] + d[i] * u_d[i] + beta_neg * v[i]`.
 #[cube(launch_unchecked)]
 fn damped_g_update_kernel<F: Float + CubeElement>(
-    g: &mut Array<F>,
-    d: &Array<F>,
-    u_d: &Array<F>,
-    v: &Array<F>,
-    beta_neg: F,
+    g: &mut [F],
+    d: &[F],
+    u_d: &[F],
+    v: &[F],
+    beta_neg: InputScalar,
     n_u32: u32,
 ) {
+    let beta_neg = beta_neg.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -500,18 +507,19 @@ fn damped_g_update_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn g_update_norm_sq_pass1_kernel<F: Float + CubeElement>(
-    g: &mut Array<F>,
-    d: &Array<F>,
-    u_d: &Array<F>,
-    v: &Array<F>,
-    partials: &mut Array<F>,
-    beta_neg: F,
+    g: &mut [F],
+    d: &[F],
+    u_d: &[F],
+    v: &[F],
+    partials: &mut [F],
+    beta_neg: InputScalar,
     n_u32: u32,
     #[comptime] has_damp: bool,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
+    let beta_neg = beta_neg.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -538,19 +546,22 @@ fn g_update_norm_sq_pass1_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn lsqr_update_v_x_w_kernel<F: Float + CubeElement>(
-    g: &Array<F>,
-    z: &Array<F>,
-    v: &mut Array<F>,
-    v_tilde: &mut Array<F>,
-    x: &mut Array<F>,
-    w: &mut Array<F>,
-    inv_a: F,
-    c_x: F,
-    c_w: F,
+    g: &[F],
+    z: &[F],
+    v: &mut [F],
+    v_tilde: &mut [F],
+    x: &mut [F],
+    w: &mut [F],
+    inv_a: InputScalar,
+    c_x: InputScalar,
+    c_w: InputScalar,
     n_u32: u32,
     #[comptime] update_v: bool,
     #[comptime] is_identity: bool,
 ) {
+    let inv_a = inv_a.get::<F>();
+    let c_x = c_x.get::<F>();
+    let c_w = c_w.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -583,21 +594,25 @@ fn lsqr_update_v_x_w_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn lsmr_update_v_hbar_x_h_kernel<F: Float + CubeElement>(
-    g: &Array<F>,
-    z: &Array<F>,
-    v: &mut Array<F>,
-    v_tilde: &mut Array<F>,
-    h: &mut Array<F>,
-    hbar: &mut Array<F>,
-    x: &mut Array<F>,
-    inv_a: F,
-    c_hbar: F,
-    c_x: F,
-    c_h: F,
+    g: &[F],
+    z: &[F],
+    v: &mut [F],
+    v_tilde: &mut [F],
+    h: &mut [F],
+    hbar: &mut [F],
+    x: &mut [F],
+    inv_a: InputScalar,
+    c_hbar: InputScalar,
+    c_x: InputScalar,
+    c_h: InputScalar,
     n_u32: u32,
     #[comptime] update_v: bool,
     #[comptime] is_identity: bool,
 ) {
+    let inv_a = inv_a.get::<F>();
+    let c_hbar = c_hbar.get::<F>();
+    let c_x = c_x.get::<F>();
+    let c_h = c_h.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -629,15 +644,16 @@ fn lsmr_update_v_hbar_x_h_kernel<F: Float + CubeElement>(
 /// Fused `v = inv_a * g`, `v_tilde = inv_a * z` (skipped when `is_identity`), `dir = vt`.
 #[cube(launch_unchecked)]
 fn init_v_dir_kernel<F: Float + CubeElement>(
-    g: &Array<F>,
-    z: &Array<F>,
-    v: &mut Array<F>,
-    v_tilde: &mut Array<F>,
-    dir: &mut Array<F>,
-    inv_a: F,
+    g: &[F],
+    z: &[F],
+    v: &mut [F],
+    v_tilde: &mut [F],
+    dir: &mut [F],
+    inv_a: InputScalar,
     n_u32: u32,
     #[comptime] is_identity: bool,
 ) {
+    let inv_a = inv_a.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -655,8 +671,8 @@ fn init_v_dir_kernel<F: Float + CubeElement>(
     }
 }
 
-fn read_f64_tri<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn read_f64_tri<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     handle: &Handle,
 ) -> Result<[f64; 3]> {
     let bytes = client
@@ -694,26 +710,26 @@ fn read_f64_tri<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - C. C. Paige and M. A. Saunders (1982), *LSQR: An Algorithm for Sparse Linear Equations and
 ///   Sparse Least Squares*, ACM Trans. Math. Softw., 8(1):43–71.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Chapter 8.
-pub struct LsqrSolver<R: Runtime, F: Float> {
+pub struct LsqrSolver<F: Float> {
     nrows: usize,
     ncols: usize,
-    scratch_n: DotScratch<R, F>,
-    scalar_tmp: DeviceScalar<R, F>,
-    partials_a: DeviceVec<R, F>,
-    partials_b: DeviceVec<R, F>,
-    partials_c: DeviceVec<R, F>,
+    scratch_n: DotScratch<F>,
+    scalar_tmp: DeviceScalar<F>,
+    partials_a: DeviceVec<F>,
+    partials_b: DeviceVec<F>,
+    partials_c: DeviceVec<F>,
     scalar_tri: Handle,
-    u: DeviceVec<R, F>,       // m
-    u_d: DeviceVec<R, F>,     // n (for optional diagonal damping D)
-    au: DeviceVec<R, F>,      // m scratch
-    v: DeviceVec<R, F>,       // n
-    v_tilde: DeviceVec<R, F>, // n (= M^{-1} v)
-    g: DeviceVec<R, F>,       // n scratch
-    z: DeviceVec<R, F>,       // n scratch
-    w: DeviceVec<R, F>,       // n search direction
+    u: DeviceVec<F>,       // m
+    u_d: DeviceVec<F>,     // n (for optional diagonal damping D)
+    au: DeviceVec<F>,      // m scratch
+    v: DeviceVec<F>,       // n
+    v_tilde: DeviceVec<F>, // n (= M^{-1} v)
+    g: DeviceVec<F>,       // n scratch
+    z: DeviceVec<F>,       // n scratch
+    w: DeviceVec<F>,       // n search direction
 }
 
-impl<R: Runtime, F: Float + CubeElement> LsqrSolver<R, F> {
+impl<F: Float + CubeElement> LsqrSolver<F> {
     /// Pre-allocate a reusable LSQR GPU workspace for `nrows × ncols` rectangular operators.
     ///
     /// # Parameters
@@ -724,12 +740,12 @@ impl<R: Runtime, F: Float + CubeElement> LsqrSolver<R, F> {
     /// # Returns
     /// An initialized [`LsqrSolver`] whose internal buffers are reused across [`Self::solve`] calls
     /// with zero per-solve GPU allocations.
-    pub fn new(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
+    pub fn new(client: &Client, nrows: usize, ncols: usize) -> Self {
         Self {
             nrows,
             ncols,
-            scratch_n: DotScratch::<R, F>::new(client, ncols.max(1)),
-            scalar_tmp: DeviceScalar::<R, F>::zero(client),
+            scratch_n: DotScratch::<F>::new(client, ncols.max(1)),
+            scalar_tmp: DeviceScalar::<F>::zero(client),
             partials_a: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
             partials_b: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
             partials_c: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
@@ -764,7 +780,7 @@ impl<R: Runtime, F: Float + CubeElement> LsqrSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> LsqrSolver<F> {
     /// Solve the rectangular or damped least-squares problem
     /// `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²` (or `min_x ‖A x - b‖₂²` when `diag_damp` is `None`)
     /// via `M`-preconditioned Golub–Kahan bidiagonalization and Givens QR updates.
@@ -812,17 +828,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
     #[allow(clippy::too_many_arguments)]
     pub fn solve<A, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &A,
         precond: &P,
-        diag_damp: Option<&DeviceVec<R, F>>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        diag_damp: Option<&DeviceVec<F>>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        A: RectangularOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        A: RectangularOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
         let m = self.nrows;
@@ -873,7 +889,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
         // Single-sync setup: compute g = A^T b and (||b||^2, ||x_0||^2, ||A^T b||^2) in one readback.
         op.apply_transpose(client, b, &mut self.g)?;
         unsafe {
-            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+            norm_sq_pass1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks_m, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -884,7 +900,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 use_plane,
                 num_warps,
             );
-            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+            norm_sq_pass1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks_n, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -895,7 +911,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 use_plane,
                 num_warps,
             );
-            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+            norm_sq_pass1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks_n, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -906,14 +922,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 use_plane,
                 num_warps,
             );
-            reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+            reduce_partials_tri_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                 self.partials_a.as_array_arg(),
                 self.partials_b.as_array_arg(),
                 self.partials_c.as_array_arg(),
-                ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                BufferArg::from_raw_parts(self.scalar_tri.clone(), 3),
                 blocks_m,
                 blocks_n,
                 blocks_n,
@@ -922,7 +938,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 num_warps,
             );
         }
-        let [b_sq, x0_sq, atb_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+        let [b_sq, x0_sq, atb_sq] = read_f64_tri::<F>(client, &self.scalar_tri)?;
         let b_norm = b_sq.sqrt();
         let atb_norm = atb_sq.sqrt();
         let tol_r = config.atol.max(config.rtol * b_norm);
@@ -953,14 +969,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             // Non-zero initial guess: u = b - A x_0, u_d = -D x_0, g = A^T u + D u_d (1 sync).
             op.apply(client, x, &mut self.u)?;
             unsafe {
-                xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                xpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(blocks_m, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                     b.as_array_arg(),
                     self.u.as_array_arg(),
                     self.partials_a.as_array_arg(),
-                    F::new(-1.0),
+                    InputScalar::new(F::new(-1.0), F::elem_type_native()),
                     m as u32,
                     block_size,
                     use_plane,
@@ -970,7 +986,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             op.apply_transpose(client, &self.u, &mut self.g)?;
             let nb = if let Some(d) = diag_damp {
                 unsafe {
-                    diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_n, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -978,8 +994,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                         x.as_array_arg(),
                         self.u_d.as_array_arg(),
                         self.partials_b.as_array_arg(),
-                        F::new(-1.0),
-                        F::new(0.0),
+                        InputScalar::new(F::new(-1.0), F::elem_type_native()),
+                        InputScalar::new(F::new(0.0), F::elem_type_native()),
                         n as u32,
                         true,
                         block_size,
@@ -993,7 +1009,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 0u32
             };
             unsafe {
-                norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                norm_sq_pass1_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(blocks_n, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1004,14 +1020,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                     use_plane,
                     num_warps,
                 );
-                reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                reduce_partials_tri_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                     self.partials_a.as_array_arg(),
                     self.partials_b.as_array_arg(),
                     self.partials_c.as_array_arg(),
-                    ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                    BufferArg::from_raw_parts(self.scalar_tri.clone(), 3),
                     blocks_m,
                     nb,
                     blocks_n,
@@ -1020,7 +1036,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                     num_warps,
                 );
             }
-            let [u_sq, ud_sq, g_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+            let [u_sq, ud_sq, g_sq] = read_f64_tri::<F>(client, &self.scalar_tri)?;
             let b1 = (u_sq + ud_sq).sqrt();
             let ig = g_sq.sqrt();
             if b1 <= tol_r || ig <= tol_n {
@@ -1036,13 +1052,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             let inv_beta1 = f_from_f64::<F>(1.0 / b1);
             if diag_damp.is_some() {
                 unsafe {
-                    dual_scal_kernel::launch_unchecked::<F, R>(
+                    dual_scal_kernel::launch_unchecked::<F>(
                         client,
                         cc_mn.clone(),
                         cd_mn,
                         self.u.as_array_arg(),
                         self.u_d.as_array_arg(),
-                        inv_beta1,
+                        InputScalar::new(inv_beta1, F::elem_type_native()),
                         m as u32,
                         n as u32,
                     );
@@ -1096,7 +1112,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
 
         let inv_a1 = f_from_f64::<F>(inv_v1_scale);
         unsafe {
-            init_v_dir_kernel::launch_unchecked::<F, R>(
+            init_v_dir_kernel::launch_unchecked::<F>(
                 client,
                 cc_n.clone(),
                 cd_n,
@@ -1105,7 +1121,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 self.v.as_array_arg(),
                 self.v_tilde.as_array_arg(),
                 self.w.as_array_arg(),
-                inv_a1,
+                InputScalar::new(inv_a1, F::elem_type_native()),
                 n as u32,
                 is_identity,
             );
@@ -1122,7 +1138,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             let neg_alpha = f_from_f64::<F>(-alpha);
             if let Some(d) = diag_damp {
                 unsafe {
-                    damped_u_update_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    damped_u_update_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_mn, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1132,14 +1148,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                         v_cur.as_array_arg(),
                         self.u_d.as_array_arg(),
                         self.partials_a.as_array_arg(),
-                        neg_alpha,
+                        InputScalar::new(neg_alpha, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         block_size,
                         use_plane,
                         num_warps,
                     );
-                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                    reduce_partials_sum2_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1155,20 +1171,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 }
             } else {
                 unsafe {
-                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_m, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                         self.au.as_array_arg(),
                         self.u.as_array_arg(),
                         self.partials_a.as_array_arg(),
-                        neg_alpha,
+                        InputScalar::new(neg_alpha, F::elem_type_native()),
                         m as u32,
                         block_size,
                         use_plane,
                         num_warps,
                     );
-                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                    reduce_partials_sum2_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1189,13 +1205,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 let inv_b = f_from_f64::<F>(1.0 / beta);
                 if diag_damp.is_some() {
                     unsafe {
-                        dual_scal_kernel::launch_unchecked::<F, R>(
+                        dual_scal_kernel::launch_unchecked::<F>(
                             client,
                             cc_mn.clone(),
                             cd_mn,
                             self.u.as_array_arg(),
                             self.u_d.as_array_arg(),
-                            inv_b,
+                            InputScalar::new(inv_b, F::elem_type_native()),
                             m as u32,
                             n as u32,
                         );
@@ -1210,7 +1226,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             let a_sq = if is_identity {
                 let d_arg = diag_damp.unwrap_or(&self.v);
                 unsafe {
-                    g_update_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    g_update_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_n, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1219,14 +1235,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                         self.u_d.as_array_arg(),
                         self.v.as_array_arg(),
                         self.partials_a.as_array_arg(),
-                        f_from_f64::<F>(-beta),
+                        InputScalar::new(f_from_f64::<F>(-beta), F::elem_type_native()),
                         n as u32,
                         diag_damp.is_some(),
                         block_size,
                         use_plane,
                         num_warps,
                     );
-                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                    reduce_partials_sum2_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1244,7 +1260,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             } else {
                 if let Some(d) = diag_damp {
                     unsafe {
-                        damped_g_update_kernel::launch_unchecked::<F, R>(
+                        damped_g_update_kernel::launch_unchecked::<F>(
                             client,
                             cc_n.clone(),
                             cd_n,
@@ -1252,7 +1268,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                             d.as_array_arg(),
                             self.u_d.as_array_arg(),
                             self.v.as_array_arg(),
-                            f_from_f64::<F>(-beta),
+                            InputScalar::new(f_from_f64::<F>(-beta), F::elem_type_native()),
                             n as u32,
                         );
                     }
@@ -1304,7 +1320,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             let c_x = f_from_f64::<F>(phi / rho);
             let c_w = f_from_f64::<F>(-theta / rho);
             unsafe {
-                lsqr_update_v_x_w_kernel::launch_unchecked::<F, R>(
+                lsqr_update_v_x_w_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -1314,9 +1330,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                     self.v_tilde.as_array_arg(),
                     x.as_array_arg(),
                     self.w.as_array_arg(),
-                    inv_a,
-                    c_x,
-                    c_w,
+                    InputScalar::new(inv_a, F::elem_type_native()),
+                    InputScalar::new(c_x, F::elem_type_native()),
+                    InputScalar::new(c_w, F::elem_type_native()),
                     n as u32,
                     alpha > 0.0,
                     is_identity,
@@ -1336,14 +1352,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 // Single-sync true residual and normal residual verification on GPU.
                 op.apply(client, x, &mut self.au)?;
                 unsafe {
-                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_m, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                         b.as_array_arg(),
                         self.au.as_array_arg(),
                         self.partials_a.as_array_arg(),
-                        F::new(-1.0),
+                        InputScalar::new(F::new(-1.0), F::elem_type_native()),
                         m as u32,
                         block_size,
                         use_plane,
@@ -1353,7 +1369,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                 op.apply_transpose(client, &self.au, &mut self.g)?;
                 let nb_v = if let Some(d) = diag_damp {
                     unsafe {
-                        diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(blocks_n, 1, 1),
                             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1361,8 +1377,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                             x.as_array_arg(),
                             self.z.as_array_arg(),
                             self.partials_b.as_array_arg(),
-                            F::new(-1.0),
-                            F::new(0.0),
+                            InputScalar::new(F::new(-1.0), F::elem_type_native()),
+                            InputScalar::new(F::new(0.0), F::elem_type_native()),
                             n as u32,
                             true,
                             block_size,
@@ -1376,7 +1392,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                     0u32
                 };
                 unsafe {
-                    norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_n, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1387,14 +1403,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                         use_plane,
                         num_warps,
                     );
-                    reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                    reduce_partials_tri_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                         self.partials_a.as_array_arg(),
                         self.partials_b.as_array_arg(),
                         self.partials_c.as_array_arg(),
-                        ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                        BufferArg::from_raw_parts(self.scalar_tri.clone(), 3),
                         blocks_m,
                         nb_v,
                         blocks_n,
@@ -1403,7 +1419,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
                         num_warps,
                     );
                 }
-                let [au_sq, z_sq, g_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+                let [au_sq, z_sq, g_sq] = read_f64_tri::<F>(client, &self.scalar_tri)?;
                 let true_r = (au_sq + z_sq).sqrt();
                 let true_n = g_sq.sqrt();
                 last_grad = true_n;
@@ -1474,22 +1490,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
 /// Propagates all validation, dimension, numerical breakdown, and device errors from
 /// [`LsqrSolver::solve`].
 #[allow(clippy::too_many_arguments)]
-pub fn lsqr_solve<R, F, A, P>(
-    client: &ComputeClient<R>,
+pub fn lsqr_solve<F, A, P>(
+    client: &Client,
     op: &A,
     precond: &P,
-    diag_damp: Option<&DeviceVec<R, F>>,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    diag_damp: Option<&DeviceVec<F>>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: RectangularOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    A: RectangularOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
-    let mut solver = LsqrSolver::<R, F>::new(client, op.nrows(), op.ncols());
+    let mut solver = LsqrSolver::<F>::new(client, op.nrows(), op.ncols());
     solver.solve(client, op, precond, diag_damp, b, x, config)
 }
 
@@ -1519,27 +1534,27 @@ where
 /// # References
 /// - D. C.-L. Fong and M. A. Saunders (2011), *LSMR: An Iterative Algorithm for Sparse
 ///   Least-Squares Problems*, SIAM J. Sci. Comput., 33(5):2950–2971.
-pub struct LsmrSolver<R: Runtime, F: Float> {
+pub struct LsmrSolver<F: Float> {
     nrows: usize,
     ncols: usize,
-    scratch_n: DotScratch<R, F>,
-    scalar_tmp: DeviceScalar<R, F>,
-    partials_a: DeviceVec<R, F>,
-    partials_b: DeviceVec<R, F>,
-    partials_c: DeviceVec<R, F>,
+    scratch_n: DotScratch<F>,
+    scalar_tmp: DeviceScalar<F>,
+    partials_a: DeviceVec<F>,
+    partials_b: DeviceVec<F>,
+    partials_c: DeviceVec<F>,
     scalar_tri: Handle,
-    u: DeviceVec<R, F>,
-    u_d: DeviceVec<R, F>,
-    au: DeviceVec<R, F>,
-    v: DeviceVec<R, F>,
-    v_tilde: DeviceVec<R, F>,
-    g: DeviceVec<R, F>,
-    z: DeviceVec<R, F>,
-    h: DeviceVec<R, F>,
-    hbar: DeviceVec<R, F>,
+    u: DeviceVec<F>,
+    u_d: DeviceVec<F>,
+    au: DeviceVec<F>,
+    v: DeviceVec<F>,
+    v_tilde: DeviceVec<F>,
+    g: DeviceVec<F>,
+    z: DeviceVec<F>,
+    h: DeviceVec<F>,
+    hbar: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> LsmrSolver<R, F> {
+impl<F: Float + CubeElement> LsmrSolver<F> {
     /// Pre-allocate a reusable LSMR GPU workspace for `nrows × ncols` rectangular operators.
     ///
     /// # Parameters
@@ -1550,12 +1565,12 @@ impl<R: Runtime, F: Float + CubeElement> LsmrSolver<R, F> {
     /// # Returns
     /// An initialized [`LsmrSolver`] whose internal buffers are reused across [`Self::solve`] calls
     /// with zero per-solve GPU allocations.
-    pub fn new(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
+    pub fn new(client: &Client, nrows: usize, ncols: usize) -> Self {
         Self {
             nrows,
             ncols,
-            scratch_n: DotScratch::<R, F>::new(client, ncols.max(1)),
-            scalar_tmp: DeviceScalar::<R, F>::zero(client),
+            scratch_n: DotScratch::<F>::new(client, ncols.max(1)),
+            scalar_tmp: DeviceScalar::<F>::zero(client),
             partials_a: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
             partials_b: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
             partials_c: DeviceVec::uninit(client, FUSED_NORM_MAX_BLOCKS),
@@ -1591,7 +1606,7 @@ impl<R: Runtime, F: Float + CubeElement> LsmrSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> LsmrSolver<F> {
     /// Solve the rectangular or damped least-squares problem
     /// `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²` (or `min_x ‖A x - b‖₂²` when `diag_damp` is `None`)
     /// via preconditioned Fong–Saunders **LSMR**.
@@ -1635,17 +1650,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
     #[allow(clippy::too_many_arguments)]
     pub fn solve<A, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &A,
         precond: &P,
-        diag_damp: Option<&DeviceVec<R, F>>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        diag_damp: Option<&DeviceVec<F>>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        A: RectangularOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        A: RectangularOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
         let m = self.nrows;
@@ -1688,7 +1703,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
 
         op.apply_transpose(client, b, &mut self.g)?;
         unsafe {
-            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+            norm_sq_pass1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks_m, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1699,7 +1714,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 use_plane,
                 num_warps,
             );
-            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+            norm_sq_pass1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks_n, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1710,7 +1725,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 use_plane,
                 num_warps,
             );
-            norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+            norm_sq_pass1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks_n, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1721,14 +1736,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 use_plane,
                 num_warps,
             );
-            reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+            reduce_partials_tri_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                 self.partials_a.as_array_arg(),
                 self.partials_b.as_array_arg(),
                 self.partials_c.as_array_arg(),
-                ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                BufferArg::from_raw_parts(self.scalar_tri.clone(), 3),
                 blocks_m,
                 blocks_n,
                 blocks_n,
@@ -1737,7 +1752,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 num_warps,
             );
         }
-        let [b_sq, x0_sq, atb_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+        let [b_sq, x0_sq, atb_sq] = read_f64_tri::<F>(client, &self.scalar_tri)?;
         let b_norm = b_sq.sqrt();
         let atb_norm = atb_sq.sqrt();
         let tol_r = config.atol.max(config.rtol * b_norm);
@@ -1766,14 +1781,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
         } else {
             op.apply(client, x, &mut self.u)?;
             unsafe {
-                xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                xpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(blocks_m, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                     b.as_array_arg(),
                     self.u.as_array_arg(),
                     self.partials_a.as_array_arg(),
-                    F::new(-1.0),
+                    InputScalar::new(F::new(-1.0), F::elem_type_native()),
                     m as u32,
                     block_size,
                     use_plane,
@@ -1783,7 +1798,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             op.apply_transpose(client, &self.u, &mut self.g)?;
             let nb = if let Some(d) = diag_damp {
                 unsafe {
-                    diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_n, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1791,8 +1806,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                         x.as_array_arg(),
                         self.u_d.as_array_arg(),
                         self.partials_b.as_array_arg(),
-                        F::new(-1.0),
-                        F::new(0.0),
+                        InputScalar::new(F::new(-1.0), F::elem_type_native()),
+                        InputScalar::new(F::new(0.0), F::elem_type_native()),
                         n as u32,
                         true,
                         block_size,
@@ -1806,7 +1821,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 0u32
             };
             unsafe {
-                norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                norm_sq_pass1_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(blocks_n, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1817,14 +1832,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                     use_plane,
                     num_warps,
                 );
-                reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                reduce_partials_tri_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                     self.partials_a.as_array_arg(),
                     self.partials_b.as_array_arg(),
                     self.partials_c.as_array_arg(),
-                    ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                    BufferArg::from_raw_parts(self.scalar_tri.clone(), 3),
                     blocks_m,
                     nb,
                     blocks_n,
@@ -1833,7 +1848,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                     num_warps,
                 );
             }
-            let [u_sq, ud_sq, g_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+            let [u_sq, ud_sq, g_sq] = read_f64_tri::<F>(client, &self.scalar_tri)?;
             let b1 = (u_sq + ud_sq).sqrt();
             let ig = g_sq.sqrt();
             if b1 <= tol_r || ig <= tol_n {
@@ -1849,13 +1864,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             let inv_beta1 = f_from_f64::<F>(1.0 / b1);
             if diag_damp.is_some() {
                 unsafe {
-                    dual_scal_kernel::launch_unchecked::<F, R>(
+                    dual_scal_kernel::launch_unchecked::<F>(
                         client,
                         cc_mn.clone(),
                         cd_mn,
                         self.u.as_array_arg(),
                         self.u_d.as_array_arg(),
-                        inv_beta1,
+                        InputScalar::new(inv_beta1, F::elem_type_native()),
                         m as u32,
                         n as u32,
                     );
@@ -1907,7 +1922,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
 
         let inv_a1 = f_from_f64::<F>(inv_v1_scale);
         unsafe {
-            init_v_dir_kernel::launch_unchecked::<F, R>(
+            init_v_dir_kernel::launch_unchecked::<F>(
                 client,
                 cc_n.clone(),
                 cd_n,
@@ -1916,7 +1931,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 self.v.as_array_arg(),
                 self.v_tilde.as_array_arg(),
                 self.h.as_array_arg(),
-                inv_a1,
+                InputScalar::new(inv_a1, F::elem_type_native()),
                 n as u32,
                 is_identity,
             );
@@ -1938,7 +1953,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             let neg_alpha = f_from_f64::<F>(-alpha);
             if let Some(d) = diag_damp {
                 unsafe {
-                    damped_u_update_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    damped_u_update_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_mn, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1948,14 +1963,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                         v_cur.as_array_arg(),
                         self.u_d.as_array_arg(),
                         self.partials_a.as_array_arg(),
-                        neg_alpha,
+                        InputScalar::new(neg_alpha, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         block_size,
                         use_plane,
                         num_warps,
                     );
-                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                    reduce_partials_sum2_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1971,20 +1986,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 }
             } else {
                 unsafe {
-                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_m, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                         self.au.as_array_arg(),
                         self.u.as_array_arg(),
                         self.partials_a.as_array_arg(),
-                        neg_alpha,
+                        InputScalar::new(neg_alpha, F::elem_type_native()),
                         m as u32,
                         block_size,
                         use_plane,
                         num_warps,
                     );
-                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                    reduce_partials_sum2_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -2005,13 +2020,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 let inv_b = f_from_f64::<F>(1.0 / beta);
                 if diag_damp.is_some() {
                     unsafe {
-                        dual_scal_kernel::launch_unchecked::<F, R>(
+                        dual_scal_kernel::launch_unchecked::<F>(
                             client,
                             cc_mn.clone(),
                             cd_mn,
                             self.u.as_array_arg(),
                             self.u_d.as_array_arg(),
-                            inv_b,
+                            InputScalar::new(inv_b, F::elem_type_native()),
                             m as u32,
                             n as u32,
                         );
@@ -2025,7 +2040,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             let a_sq = if is_identity {
                 let d_arg = diag_damp.unwrap_or(&self.v);
                 unsafe {
-                    g_update_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    g_update_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_n, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -2034,14 +2049,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                         self.u_d.as_array_arg(),
                         self.v.as_array_arg(),
                         self.partials_a.as_array_arg(),
-                        f_from_f64::<F>(-beta),
+                        InputScalar::new(f_from_f64::<F>(-beta), F::elem_type_native()),
                         n as u32,
                         diag_damp.is_some(),
                         block_size,
                         use_plane,
                         num_warps,
                     );
-                    reduce_partials_sum2_kernel::launch_unchecked::<F, R>(
+                    reduce_partials_sum2_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -2059,7 +2074,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             } else {
                 if let Some(d) = diag_damp {
                     unsafe {
-                        damped_g_update_kernel::launch_unchecked::<F, R>(
+                        damped_g_update_kernel::launch_unchecked::<F>(
                             client,
                             cc_n.clone(),
                             cd_n,
@@ -2067,7 +2082,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                             d.as_array_arg(),
                             self.u_d.as_array_arg(),
                             self.v.as_array_arg(),
-                            f_from_f64::<F>(-beta),
+                            InputScalar::new(f_from_f64::<F>(-beta), F::elem_type_native()),
                             n as u32,
                         );
                     }
@@ -2139,7 +2154,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             let c_x = f_from_f64::<F>(zeta / (rho * rhobar));
             let c_h = f_from_f64::<F>(-theta_new / rho);
             unsafe {
-                lsmr_update_v_hbar_x_h_kernel::launch_unchecked::<F, R>(
+                lsmr_update_v_hbar_x_h_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -2150,10 +2165,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                     self.h.as_array_arg(),
                     self.hbar.as_array_arg(),
                     x.as_array_arg(),
-                    inv_a,
-                    c_hbar,
-                    c_x,
-                    c_h,
+                    InputScalar::new(inv_a, F::elem_type_native()),
+                    InputScalar::new(c_hbar, F::elem_type_native()),
+                    InputScalar::new(c_x, F::elem_type_native()),
+                    InputScalar::new(c_h, F::elem_type_native()),
                     n as u32,
                     alpha > 0.0,
                     is_identity,
@@ -2166,14 +2181,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             if est_n <= tol_n || alpha == 0.0 || beta == 0.0 {
                 op.apply(client, x, &mut self.au)?;
                 unsafe {
-                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    xpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_m, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                         b.as_array_arg(),
                         self.au.as_array_arg(),
                         self.partials_a.as_array_arg(),
-                        F::new(-1.0),
+                        InputScalar::new(F::new(-1.0), F::elem_type_native()),
                         m as u32,
                         block_size,
                         use_plane,
@@ -2183,7 +2198,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                 op.apply_transpose(client, &self.au, &mut self.g)?;
                 let nb_v = if let Some(d) = diag_damp {
                     unsafe {
-                        diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                        diag_axpby_norm_sq_pass1_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(blocks_n, 1, 1),
                             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -2191,8 +2206,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                             x.as_array_arg(),
                             self.z.as_array_arg(),
                             self.partials_b.as_array_arg(),
-                            F::new(-1.0),
-                            F::new(0.0),
+                            InputScalar::new(F::new(-1.0), F::elem_type_native()),
+                            InputScalar::new(F::new(0.0), F::elem_type_native()),
                             n as u32,
                             true,
                             block_size,
@@ -2206,7 +2221,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                     0u32
                 };
                 unsafe {
-                    norm_sq_pass1_kernel::launch_unchecked::<F, R>(
+                    norm_sq_pass1_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(blocks_n, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -2217,14 +2232,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                         use_plane,
                         num_warps,
                     );
-                    reduce_partials_tri_kernel::launch_unchecked::<F, R>(
+                    reduce_partials_tri_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                         self.partials_a.as_array_arg(),
                         self.partials_b.as_array_arg(),
                         self.partials_c.as_array_arg(),
-                        ArrayArg::from_raw_parts(self.scalar_tri.clone(), 3),
+                        BufferArg::from_raw_parts(self.scalar_tri.clone(), 3),
                         blocks_m,
                         nb_v,
                         blocks_n,
@@ -2233,7 +2248,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
                         num_warps,
                     );
                 }
-                let [au_sq, z_sq, g_sq] = read_f64_tri::<R, F>(client, &self.scalar_tri)?;
+                let [au_sq, z_sq, g_sq] = read_f64_tri::<F>(client, &self.scalar_tri)?;
                 let true_r = (au_sq + z_sq).sqrt();
                 let true_n = g_sq.sqrt();
                 last_grad = true_n;
@@ -2306,22 +2321,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
 /// Propagates all validation, dimension, numerical breakdown, and device errors from
 /// [`LsmrSolver::solve`].
 #[allow(clippy::too_many_arguments)]
-pub fn lsmr_solve<R, F, A, P>(
-    client: &ComputeClient<R>,
+pub fn lsmr_solve<F, A, P>(
+    client: &Client,
     op: &A,
     precond: &P,
-    diag_damp: Option<&DeviceVec<R, F>>,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    diag_damp: Option<&DeviceVec<F>>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: RectangularOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    A: RectangularOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
-    let mut solver = LsmrSolver::<R, F>::new(client, op.nrows(), op.ncols());
+    let mut solver = LsmrSolver::<F>::new(client, op.nrows(), op.ncols());
     solver.solve(client, op, precond, diag_damp, b, x, config)
 }
 
@@ -2349,16 +2363,16 @@ where
 /// - Y. Saad (1993), *A Flexible Inner-Outer Preconditioned GMRES Algorithm*, SIAM J. Sci.
 ///   Comput., 14(2):461–469.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 9.4.1.
-pub struct FgmresSolver<R: Runtime, F: Float> {
+pub struct FgmresSolver<F: Float> {
     dim: usize,
     max_restart: usize,
-    scratch: DotScratch<R, F>,
-    scalar_tmp: DeviceScalar<R, F>,
-    v_basis: DenseMatrix<R, F>,
-    z_basis: DenseMatrix<R, F>,
-    r: DeviceVec<R, F>,
-    w: DeviceVec<R, F>,
-    z: DeviceVec<R, F>,
+    scratch: DotScratch<F>,
+    scalar_tmp: DeviceScalar<F>,
+    v_basis: DenseMatrix<F>,
+    z_basis: DenseMatrix<F>,
+    r: DeviceVec<F>,
+    w: DeviceVec<F>,
+    z: DeviceVec<F>,
     h_handle: Handle,
     dh_handle: Handle,
     h_mat: Vec<f64>,
@@ -2369,7 +2383,7 @@ pub struct FgmresSolver<R: Runtime, F: Float> {
     y_f: Vec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> FgmresSolver<R, F> {
+impl<F: Float + CubeElement> FgmresSolver<F> {
     /// Allocate a reusable FGMRES GPU workspace for `n × n` linear systems up to restart
     /// dimension `max_restart`.
     ///
@@ -2384,13 +2398,13 @@ impl<R: Runtime, F: Float + CubeElement> FgmresSolver<R, F> {
     ///
     /// # Returns
     /// An initialized [`FgmresSolver`] workspace.
-    pub fn new(client: &ComputeClient<R>, n: usize, max_restart: usize) -> Self {
+    pub fn new(client: &Client, n: usize, max_restart: usize) -> Self {
         let cap = max_restart.max(1);
         Self {
             dim: n,
             max_restart: cap,
-            scratch: DotScratch::<R, F>::new(client, n.max(1)),
-            scalar_tmp: DeviceScalar::<R, F>::zero(client),
+            scratch: DotScratch::<F>::new(client, n.max(1)),
+            scalar_tmp: DeviceScalar::<F>::zero(client),
             v_basis: DenseMatrix::uninit(client, n, cap + 1),
             z_basis: DenseMatrix::uninit(client, n, cap),
             r: DeviceVec::uninit(client, n),
@@ -2425,7 +2439,7 @@ impl<R: Runtime, F: Float + CubeElement> FgmresSolver<R, F> {
         self.max_restart
     }
 
-    fn ensure_restart_capacity(&mut self, client: &ComputeClient<R>, m: usize) {
+    fn ensure_restart_capacity(&mut self, client: &Client, m: usize) {
         if m <= self.max_restart {
             return;
         }
@@ -2442,7 +2456,7 @@ impl<R: Runtime, F: Float + CubeElement> FgmresSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> FgmresSolver<F> {
     /// Solve a general non-symmetric linear system `A x = b` with a possibly variable right
     /// preconditioner using restarted Flexible GMRES (`FGMRES(m)`).
     ///
@@ -2485,16 +2499,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
     ///   `gemv`.
     pub fn solve<A, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &A,
         precond: &P,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &GmresConfig,
     ) -> Result<SolveReport>
     where
-        A: LinearOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        A: LinearOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         if config.max_iters == 0 || config.restart == 0 {
             return Err(LibreSparseError::InvalidConfig(
@@ -2561,13 +2575,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
 
             // V[:, 0] = r / beta
             unsafe {
-                write_scaled_col_kernel::launch_unchecked::<F, R>(
+                write_scaled_col_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
                     self.r.as_array_arg(),
                     self.v_basis.as_array_arg(),
-                    f_from_f64::<F>(1.0 / beta),
+                    InputScalar::new(f_from_f64::<F>(1.0 / beta), F::elem_type_native()),
                     0u32,
                     n as u32,
                 );
@@ -2589,7 +2603,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
 
                 // r <- V[:, j]; z = M_j^{-1} r; Z[:, j] = z; w = A z.
                 unsafe {
-                    read_col_kernel::launch_unchecked::<F, R>(
+                    read_col_kernel::launch_unchecked::<F>(
                         client,
                         cc_n.clone(),
                         cd_n,
@@ -2601,13 +2615,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
                 }
                 precond.apply(client, &self.r, &mut self.z)?;
                 unsafe {
-                    write_scaled_col_kernel::launch_unchecked::<F, R>(
+                    write_scaled_col_kernel::launch_unchecked::<F>(
                         client,
                         cc_n.clone(),
                         cd_n,
                         self.z.as_array_arg(),
                         self.z_basis.as_array_arg(),
-                        F::new(1.0),
+                        InputScalar::new(F::new(1.0), F::elem_type_native()),
                         (j * n) as u32,
                         n as u32,
                     );
@@ -2616,7 +2630,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
 
                 // BLAS-2 CGS / CGS2 orthogonalization against V[:, 0..=j].
                 let v_sub = self.v_basis.prefix_cols_view(j + 1);
-                let mut h_col = DeviceVec::<R, F>::from_handle(self.h_handle.clone(), j + 1);
+                let mut h_col = DeviceVec::<F>::from_handle(self.h_handle.clone(), j + 1);
                 gemv(
                     client,
                     Transpose::Trans,
@@ -2636,7 +2650,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
                     &mut self.w,
                 )?;
                 if config.reorthogonalize {
-                    let mut dh_col = DeviceVec::<R, F>::from_handle(self.dh_handle.clone(), j + 1);
+                    let mut dh_col = DeviceVec::<F>::from_handle(self.dh_handle.clone(), j + 1);
                     gemv(
                         client,
                         Transpose::Trans,
@@ -2674,13 +2688,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
 
                 if w_norm > 0.0 {
                     unsafe {
-                        write_scaled_col_kernel::launch_unchecked::<F, R>(
+                        write_scaled_col_kernel::launch_unchecked::<F>(
                             client,
                             cc_n.clone(),
                             cd_n,
                             self.w.as_array_arg(),
                             self.v_basis.as_array_arg(),
-                            f_from_f64::<F>(1.0 / w_norm),
+                            InputScalar::new(f_from_f64::<F>(1.0 / w_norm), F::elem_type_native()),
                             ((j + 1) * n) as u32,
                             n as u32,
                         );
@@ -2732,7 +2746,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
                 self.y_f.clear();
                 self.y_f
                     .extend(self.y_host[..k_done].iter().map(|&v| f_from_f64::<F>(v)));
-                let y_dev = DeviceVec::<R, F>::from_slice(client, &self.y_f);
+                let y_dev = DeviceVec::<F>::from_slice(client, &self.y_f);
                 let z_sub = self.z_basis.prefix_cols_view(k_done);
                 // x <- x + Z[:, 0..k_done] * y
                 gemv(
@@ -2816,26 +2830,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
 /// - Propagates [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DimensionMismatch`],
 ///   [`LibreSparseError::DeviceError`], and operator/preconditioner errors from
 ///   [`FgmresSolver::solve`].
-pub fn fgmres_solve<R, F, A, P>(
-    client: &ComputeClient<R>,
+pub fn fgmres_solve<F, A, P>(
+    client: &Client,
     op: &A,
     precond: &P,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &GmresConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    A: LinearOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
     let n = op.nrows();
     if n == 0 {
         return Err(LibreSparseError::EmptyInput("fgmres_solve"));
     }
     let m = config.restart.min(n).min(config.max_iters.max(1));
-    let mut solver = FgmresSolver::<R, F>::new(client, n, m);
+    let mut solver = FgmresSolver::<F>::new(client, n, m);
     solver.solve(client, op, precond, b, x, config)
 }
 
@@ -2917,23 +2930,23 @@ impl FcgConfig {
 ///
 /// # References
 /// - Y. Notay (2000), *Flexible Conjugate Gradients*, SIAM J. Sci. Comput., 22(4):1444–1460.
-pub struct FcgSolver<R: Runtime, F: Float> {
+pub struct FcgSolver<F: Float> {
     dim: usize,
     max_trunc: usize,
-    scratch: DotScratch<R, F>,
-    scalar_tmp: DeviceScalar<R, F>,
-    d_hist: DenseMatrix<R, F>,
-    q_hist: DenseMatrix<R, F>,
-    r: DeviceVec<R, F>,
-    z: DeviceVec<R, F>,
-    d: DeviceVec<R, F>,
-    q: DeviceVec<R, F>,
+    scratch: DotScratch<F>,
+    scalar_tmp: DeviceScalar<F>,
+    d_hist: DenseMatrix<F>,
+    q_hist: DenseMatrix<F>,
+    r: DeviceVec<F>,
+    z: DeviceVec<F>,
+    d: DeviceVec<F>,
+    q: DeviceVec<F>,
     coeffs_handle: Handle,
     dq_dots: Vec<f64>,
     coeffs_f: Vec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> FcgSolver<R, F> {
+impl<F: Float + CubeElement> FcgSolver<F> {
     /// Pre-allocate a reusable FCG GPU workspace for `n × n` SPD linear systems with initial
     /// truncation window capacity `max_trunc`.
     ///
@@ -2949,13 +2962,13 @@ impl<R: Runtime, F: Float + CubeElement> FcgSolver<R, F> {
     ///
     /// # Returns
     /// An initialized [`FcgSolver`] workspace.
-    pub fn new(client: &ComputeClient<R>, n: usize, max_trunc: usize) -> Self {
+    pub fn new(client: &Client, n: usize, max_trunc: usize) -> Self {
         let cap = max_trunc.max(1);
         Self {
             dim: n,
             max_trunc: cap,
-            scratch: DotScratch::<R, F>::new(client, n.max(1)),
-            scalar_tmp: DeviceScalar::<R, F>::zero(client),
+            scratch: DotScratch::<F>::new(client, n.max(1)),
+            scalar_tmp: DeviceScalar::<F>::zero(client),
             d_hist: DenseMatrix::uninit(client, n, cap),
             q_hist: DenseMatrix::uninit(client, n, cap),
             r: DeviceVec::uninit(client, n),
@@ -2977,7 +2990,7 @@ impl<R: Runtime, F: Float + CubeElement> FcgSolver<R, F> {
         self.dim
     }
 
-    fn ensure_trunc_capacity(&mut self, client: &ComputeClient<R>, trunc: usize) {
+    fn ensure_trunc_capacity(&mut self, client: &Client, trunc: usize) {
         if trunc <= self.max_trunc {
             return;
         }
@@ -2989,7 +3002,7 @@ impl<R: Runtime, F: Float + CubeElement> FcgSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> FcgSolver<F> {
     /// Solve the symmetric positive-definite linear system `A x = b` with a possibly variable
     /// preconditioner using Notay's truncated Flexible Conjugate Gradient `FCG(m_max)`.
     ///
@@ -3032,16 +3045,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
     /// - [`LibreSparseError::DeviceError`] or errors propagated from `op`, `precond`, or `gemv`.
     pub fn solve<A, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &A,
         precond: &P,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &FcgConfig,
     ) -> Result<SolveReport>
     where
-        A: LinearOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        A: LinearOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = self.dim;
@@ -3108,7 +3121,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
                 let q_sub = self.q_hist.prefix_cols_view(hist_len);
                 let d_sub = self.d_hist.prefix_cols_view(hist_len);
                 let mut dots_dev =
-                    DeviceVec::<R, F>::from_handle(self.coeffs_handle.clone(), hist_len);
+                    DeviceVec::<F>::from_handle(self.coeffs_handle.clone(), hist_len);
                 gemv(
                     client,
                     Transpose::Trans,
@@ -3129,7 +3142,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
                     };
                     self.coeffs_f.push(f_from_f64::<F>(beta_j));
                 }
-                let coeffs_dev = DeviceVec::<R, F>::from_slice(client, &self.coeffs_f);
+                let coeffs_dev = DeviceVec::<F>::from_slice(client, &self.coeffs_f);
                 gemv(
                     client,
                     Transpose::NoTrans,
@@ -3194,23 +3207,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
             let slot = iter % trunc;
             self.dq_dots[slot] = dq;
             unsafe {
-                write_scaled_col_kernel::launch_unchecked::<F, R>(
+                write_scaled_col_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
                     self.d.as_array_arg(),
                     self.d_hist.as_array_arg(),
-                    F::new(1.0),
+                    InputScalar::new(F::new(1.0), F::elem_type_native()),
                     (slot * n) as u32,
                     n as u32,
                 );
-                write_scaled_col_kernel::launch_unchecked::<F, R>(
+                write_scaled_col_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
                     self.q.as_array_arg(),
                     self.q_hist.as_array_arg(),
-                    F::new(1.0),
+                    InputScalar::new(F::new(1.0), F::elem_type_native()),
                     (slot * n) as u32,
                     n as u32,
                 );
@@ -3277,25 +3290,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
 /// - [`LibreSparseError::NumericalBreakdown`] if `⟨d, A d⟩ ≤ 0` or is non-finite (indicating
 ///   `A` is not SPD).
 /// - [`LibreSparseError::DeviceError`] if a device readback fails.
-pub fn fcg_solve<R, F, A, P>(
-    client: &ComputeClient<R>,
+pub fn fcg_solve<F, A, P>(
+    client: &Client,
     op: &A,
     precond: &P,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &FcgConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    A: LinearOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
     let n = op.nrows();
     if n == 0 {
         return Err(LibreSparseError::EmptyInput("fcg_solve"));
     }
-    let mut solver = FcgSolver::<R, F>::new(client, n, config.truncation.min(n).max(1));
+    let mut solver = FcgSolver::<F>::new(client, n, config.truncation.min(n).max(1));
     solver.solve(client, op, precond, b, x, config)
 }
 
@@ -3458,22 +3470,22 @@ fn splitmix64(mut z: u64) -> u64 {
 ///   2011.
 /// - G. L. G. Sleijpen and H. A. van der Vorst, *"Maintaining Convergence Properties of
 ///   BiCGstab Methods in Finite Precision Arithmetic"*, Numerical Algorithms, 10(2):203–223, 1995.
-pub struct IdrsSolver<R: Runtime, F: Float> {
+pub struct IdrsSolver<F: Float> {
     dim: usize,
     max_s: usize,
-    scratch: DotScratch<R, F>,
-    scalar_tmp: DeviceScalar<R, F>,
-    p_mat: DenseMatrix<R, F>, // n x s (orthonormal shadow basis)
-    g_mat: DenseMatrix<R, F>, // n x s
-    u_mat: DenseMatrix<R, F>, // n x s
-    r: DeviceVec<R, F>,
-    v: DeviceVec<R, F>,
-    t: DeviceVec<R, F>,
-    z: DeviceVec<R, F>,
+    scratch: DotScratch<F>,
+    scalar_tmp: DeviceScalar<F>,
+    p_mat: DenseMatrix<F>, // n x s (orthonormal shadow basis)
+    g_mat: DenseMatrix<F>, // n x s
+    u_mat: DenseMatrix<F>, // n x s
+    r: DeviceVec<F>,
+    v: DeviceVec<F>,
+    t: DeviceVec<F>,
+    z: DeviceVec<F>,
     s_handle: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> IdrsSolver<F> {
     /// Pre-allocates an IDR(s) workspace for `n × n` linear systems up to shadow dimension
     /// `max_s`.
     ///
@@ -3490,14 +3502,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
     /// # Returns
     ///
     /// A new [`IdrsSolver`] ready for repeated solves of dimension `n`.
-    pub fn new(client: &ComputeClient<R>, n: usize, max_s: usize) -> Self {
+    pub fn new(client: &Client, n: usize, max_s: usize) -> Self {
         let cap = max_s.max(1);
         let p_mat = Self::build_shadow_basis(client, n, cap);
         Self {
             dim: n,
             max_s: cap,
-            scratch: DotScratch::<R, F>::new(client, n.max(1)),
-            scalar_tmp: DeviceScalar::<R, F>::zero(client),
+            scratch: DotScratch::<F>::new(client, n.max(1)),
+            scalar_tmp: DeviceScalar::<F>::zero(client),
             p_mat,
             g_mat: DenseMatrix::zeros(client, n, cap),
             u_mat: DenseMatrix::zeros(client, n, cap),
@@ -3509,7 +3521,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
         }
     }
 
-    fn build_shadow_basis(client: &ComputeClient<R>, n: usize, s: usize) -> DenseMatrix<R, F> {
+    fn build_shadow_basis(client: &Client, n: usize, s: usize) -> DenseMatrix<F> {
         let s_eff = s.min(n.max(1));
         let mut cols = vec![0.0f64; n * s];
         for j in 0..s {
@@ -3552,7 +3564,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
         self.dim
     }
 
-    fn ensure_s_capacity(&mut self, client: &ComputeClient<R>, s: usize) {
+    fn ensure_s_capacity(&mut self, client: &Client, s: usize) {
         if s <= self.max_s {
             return;
         }
@@ -3617,16 +3629,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
     /// - [`LibreSparseError::DeviceError`] if a device readback fails.
     pub fn solve<A, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &A,
         precond: &P,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IdrsConfig,
     ) -> Result<SolveReport>
     where
-        A: LinearOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        A: LinearOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = self.dim;
@@ -3682,26 +3694,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
         }
 
         // Zero G and U columns 0..s.
-        let zero_col = DeviceVec::<R, F>::zeros(client, n);
+        let zero_col = DeviceVec::<F>::zeros(client, n);
         for j in 0..s {
             unsafe {
-                write_scaled_col_kernel::launch_unchecked::<F, R>(
+                write_scaled_col_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
                     zero_col.as_array_arg(),
                     self.g_mat.as_array_arg(),
-                    F::new(0.0),
+                    InputScalar::new(F::new(0.0), F::elem_type_native()),
                     (j * n) as u32,
                     n as u32,
                 );
-                write_scaled_col_kernel::launch_unchecked::<F, R>(
+                write_scaled_col_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
                     zero_col.as_array_arg(),
                     self.u_mat.as_array_arg(),
-                    F::new(0.0),
+                    InputScalar::new(F::new(0.0), F::elem_type_native()),
                     (j * n) as u32,
                     n as u32,
                 );
@@ -3720,7 +3732,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
 
         while r_norm > tol && iter < config.max_iters {
             // f = P^T r
-            let mut f_dev = DeviceVec::<R, F>::from_handle(self.s_handle.clone(), s);
+            let mut f_dev = DeviceVec::<F>::from_handle(self.s_handle.clone(), s);
             gemv(
                 client,
                 Transpose::Trans,
@@ -3754,7 +3766,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
                     if ci != 0.0 {
                         let col = k + offset;
                         unsafe {
-                            read_col_kernel::launch_unchecked::<F, R>(
+                            read_col_kernel::launch_unchecked::<F>(
                                 client,
                                 cc_n.clone(),
                                 cd_n,
@@ -3777,7 +3789,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
                     if ci != 0.0 {
                         let col = k + offset;
                         unsafe {
-                            read_col_kernel::launch_unchecked::<F, R>(
+                            read_col_kernel::launch_unchecked::<F>(
                                 client,
                                 cc_n.clone(),
                                 cd_n,
@@ -3796,7 +3808,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
 
                 // Bi-orthogonalize G[:, k] and U[:, k] against previous columns 0..k.
                 // First compute p_g = P^T * G[:, k] (`self.t`).
-                let mut pg_dev = DeviceVec::<R, F>::from_handle(self.s_handle.clone(), s);
+                let mut pg_dev = DeviceVec::<F>::from_handle(self.s_handle.clone(), s);
                 gemv(
                     client,
                     Transpose::Trans,
@@ -3818,7 +3830,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
                     if alpha != 0.0 {
                         // G[:, k] -= alpha * G[:, i]
                         unsafe {
-                            read_col_kernel::launch_unchecked::<F, R>(
+                            read_col_kernel::launch_unchecked::<F>(
                                 client,
                                 cc_n.clone(),
                                 cd_n,
@@ -3831,7 +3843,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
                         axpy(client, f_from_f64::<F>(-alpha), &self.z, &mut self.t)?;
                         // U[:, k] -= alpha * U[:, i]
                         unsafe {
-                            read_col_kernel::launch_unchecked::<F, R>(
+                            read_col_kernel::launch_unchecked::<F>(
                                 client,
                                 cc_n.clone(),
                                 cd_n,
@@ -3850,23 +3862,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
 
                 // Store updated U[:, k] (`self.v`), G[:, k] (`self.t`), and column k of M.
                 unsafe {
-                    write_scaled_col_kernel::launch_unchecked::<F, R>(
+                    write_scaled_col_kernel::launch_unchecked::<F>(
                         client,
                         cc_n.clone(),
                         cd_n,
                         self.v.as_array_arg(),
                         self.u_mat.as_array_arg(),
-                        F::new(1.0),
+                        InputScalar::new(F::new(1.0), F::elem_type_native()),
                         (k * n) as u32,
                         n as u32,
                     );
-                    write_scaled_col_kernel::launch_unchecked::<F, R>(
+                    write_scaled_col_kernel::launch_unchecked::<F>(
                         client,
                         cc_n.clone(),
                         cd_n,
                         self.t.as_array_arg(),
                         self.g_mat.as_array_arg(),
-                        F::new(1.0),
+                        InputScalar::new(F::new(1.0), F::elem_type_native()),
                         (k * n) as u32,
                         n as u32,
                     );
@@ -4022,24 +4034,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
 /// - [`LibreSparseError::NumericalBreakdown`] if the small shadow matrix `M` is singular, a
 ///   diagonal pivot `M[k, k]` vanishes, `‖A M⁻¹ r‖₂ == 0`, or `ω` is zero/non-finite.
 /// - [`LibreSparseError::DeviceError`] if a device readback fails.
-pub fn idrs_solve<R, F, A, P>(
-    client: &ComputeClient<R>,
+pub fn idrs_solve<F, A, P>(
+    client: &Client,
     op: &A,
     precond: &P,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &IdrsConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: LinearOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    A: LinearOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
     let n = op.nrows();
     if n == 0 {
         return Err(LibreSparseError::EmptyInput("idrs_solve"));
     }
-    let mut solver = IdrsSolver::<R, F>::new(client, n, config.s.min(n).max(1));
+    let mut solver = IdrsSolver::<F>::new(client, n, config.s.min(n).max(1));
     solver.solve(client, op, precond, b, x, config)
 }

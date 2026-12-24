@@ -47,12 +47,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn bench_gpu<R: Runtime, F: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: F,
-) -> f64 {
+fn bench_gpu<F: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: F) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -157,7 +152,7 @@ fn build_laplacian_3d(
     (row_ptr, col_ind, vals)
 }
 
-fn run_gemm_benchmarks<R: Backend>(client: &ComputeClient<R>, supports_f64: bool) {
+fn run_gemm_benchmarks(client: &Client, supports_f64: bool) {
     println!("\n=== 1. Dense GEMM (N x N x N) ===");
     println!(
         "{:<6} {:<18} {:>10} {:>12} {:>10}",
@@ -172,9 +167,9 @@ fn run_gemm_benchmarks<R: Backend>(client: &ComputeClient<R>, supports_f64: bool
         let flops = 2.0 * (n as f64).powi(3);
         let iters = if n >= 4096 { 5 } else { 10 };
 
-        let a32 = DenseMatrix::<R, f32>::from_col_major(client, n, n, &a_h).unwrap();
-        let b32 = DenseMatrix::<R, f32>::from_col_major(client, n, n, &b_h).unwrap();
-        let mut c32 = DenseMatrix::<R, f32>::zeros(client, n, n);
+        let a32 = DenseMatrix::<f32>::from_col_major(client, n, n, &a_h).unwrap();
+        let b32 = DenseMatrix::<f32>::from_col_major(client, n, n, &b_h).unwrap();
+        let mut c32 = DenseMatrix::<f32>::zeros(client, n, n);
 
         let f32_ms = bench_gpu(client, 2, iters, || {
             gemm(
@@ -201,9 +196,9 @@ fn run_gemm_benchmarks<R: Backend>(client: &ComputeClient<R>, supports_f64: bool
         if supports_f64 {
             let a64_h: Vec<f64> = a_h.iter().map(|&v| v as f64).collect();
             let b64_h: Vec<f64> = b_h.iter().map(|&v| v as f64).collect();
-            let a64 = DenseMatrix::<R, f64>::from_col_major(client, n, n, &a64_h).unwrap();
-            let b64 = DenseMatrix::<R, f64>::from_col_major(client, n, n, &b64_h).unwrap();
-            let mut c64 = DenseMatrix::<R, f64>::zeros(client, n, n);
+            let a64 = DenseMatrix::<f64>::from_col_major(client, n, n, &a64_h).unwrap();
+            let b64 = DenseMatrix::<f64>::from_col_major(client, n, n, &b64_h).unwrap();
+            let mut c64 = DenseMatrix::<f64>::zeros(client, n, n);
             let f64_ms = bench_gpu(client, 1, iters.min(5), || {
                 gemm(
                     client,
@@ -259,9 +254,9 @@ fn run_gemm_benchmarks<R: Backend>(client: &ComputeClient<R>, supports_f64: bool
         // Native f16 / bf16 inputs
         let a16_h: Vec<f16> = a_h.iter().map(|&v| f16::from_f32(v)).collect();
         let b16_h: Vec<f16> = b_h.iter().map(|&v| f16::from_f32(v)).collect();
-        let a16 = DenseMatrix::<R, f16>::from_col_major(client, n, n, &a16_h).unwrap();
-        let b16 = DenseMatrix::<R, f16>::from_col_major(client, n, n, &b16_h).unwrap();
-        let mut c16 = DenseMatrix::<R, f16>::zeros(client, n, n);
+        let a16 = DenseMatrix::<f16>::from_col_major(client, n, n, &a16_h).unwrap();
+        let b16 = DenseMatrix::<f16>::from_col_major(client, n, n, &b16_h).unwrap();
+        let mut c16 = DenseMatrix::<f16>::zeros(client, n, n);
 
         let f16_f32_ms = bench_gpu(client, 2, iters, || {
             gemm_f16(
@@ -311,8 +306,8 @@ fn run_gemm_benchmarks<R: Backend>(client: &ComputeClient<R>, supports_f64: bool
         if caps.bf16_f32 {
             let abf_h: Vec<bf16> = a_h.iter().map(|&v| bf16::from_f32(v)).collect();
             let bbf_h: Vec<bf16> = b_h.iter().map(|&v| bf16::from_f32(v)).collect();
-            let abf = DenseMatrix::<R, bf16>::from_col_major(client, n, n, &abf_h).unwrap();
-            let bbf = DenseMatrix::<R, bf16>::from_col_major(client, n, n, &bbf_h).unwrap();
+            let abf = DenseMatrix::<bf16>::from_col_major(client, n, n, &abf_h).unwrap();
+            let bbf = DenseMatrix::<bf16>::from_col_major(client, n, n, &bbf_h).unwrap();
             let bf16_ms = bench_gpu(client, 2, iters, || {
                 gemm_bf16(
                     client,
@@ -338,7 +333,7 @@ fn run_gemm_benchmarks<R: Backend>(client: &ComputeClient<R>, supports_f64: bool
     }
 }
 
-fn run_spmm_sddmm_benchmarks<R: Backend>(client: &ComputeClient<R>) {
+fn run_spmm_sddmm_benchmarks(client: &Client) {
     let caps = tensor_core_capabilities(client);
     let n = 4096usize;
     let (rp, ci, vals) = build_block_sparse_csr(n, 16, 16);
@@ -352,17 +347,17 @@ fn run_spmm_sddmm_benchmarks<R: Backend>(client: &ComputeClient<R>) {
     );
     println!("{}", "-".repeat(76));
 
-    let a_csr32 = CsrMatrix::<R, f32>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+    let a_csr32 = CsrMatrix::<f32>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
     let vals_f16: Vec<f16> = vals.iter().map(|&v| f16::from_f32(v)).collect();
-    let a_csr16 = CsrMatrix::<R, f16>::from_host(client, n, n, &rp, &ci, &vals_f16).unwrap();
+    let a_csr16 = CsrMatrix::<f16>::from_host(client, n, n, &rp, &ci, &vals_f16).unwrap();
 
     for &nrhs in &[128usize, 256] {
         let mut seed = 0x5555_u64 + nrhs as u64;
         let b_h: Vec<f32> = (0..n * nrhs).map(|_| lcg_f32(&mut seed)).collect();
-        let b32 = DenseMatrix::<R, f32>::from_col_major(client, n, nrhs, &b_h).unwrap();
+        let b32 = DenseMatrix::<f32>::from_col_major(client, n, nrhs, &b_h).unwrap();
         let b16_h: Vec<f16> = b_h.iter().map(|&v| f16::from_f32(v)).collect();
-        let b16 = DenseMatrix::<R, f16>::from_col_major(client, n, nrhs, &b16_h).unwrap();
-        let mut c32 = DenseMatrix::<R, f32>::zeros(client, n, nrhs);
+        let b16 = DenseMatrix::<f16>::from_col_major(client, n, nrhs, &b16_h).unwrap();
+        let mut c32 = DenseMatrix::<f32>::zeros(client, n, nrhs);
         let flops = 2.0 * (nnz as f64) * (nrhs as f64);
         let wl = format!("SpMM N={nrhs}");
 
@@ -438,10 +433,9 @@ fn run_spmm_sddmm_benchmarks<R: Backend>(client: &ComputeClient<R>) {
 
         if caps.bf16_f32 {
             let vals_bf16: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
-            let a_csrbf =
-                CsrMatrix::<R, bf16>::from_host(client, n, n, &rp, &ci, &vals_bf16).unwrap();
+            let a_csrbf = CsrMatrix::<bf16>::from_host(client, n, n, &rp, &ci, &vals_bf16).unwrap();
             let bbf_h: Vec<bf16> = b_h.iter().map(|&v| bf16::from_f32(v)).collect();
-            let bbf = DenseMatrix::<R, bf16>::from_col_major(client, n, nrhs, &bbf_h).unwrap();
+            let bbf = DenseMatrix::<bf16>::from_col_major(client, n, nrhs, &bbf_h).unwrap();
             let bf_ms = bench_gpu(client, 2, 10, || {
                 csr_spmm_bf16(
                     client,
@@ -470,13 +464,13 @@ fn run_spmm_sddmm_benchmarks<R: Backend>(client: &ComputeClient<R>) {
         let mut seed = 0x7777_u64 + k as u64;
         let a_h: Vec<f32> = (0..n * k).map(|_| lcg_f32(&mut seed)).collect();
         let b_h: Vec<f32> = (0..k * n).map(|_| lcg_f32(&mut seed)).collect();
-        let a32 = DenseMatrix::<R, f32>::from_col_major(client, n, k, &a_h).unwrap();
-        let b32 = DenseMatrix::<R, f32>::from_col_major(client, k, n, &b_h).unwrap();
+        let a32 = DenseMatrix::<f32>::from_col_major(client, n, k, &a_h).unwrap();
+        let b32 = DenseMatrix::<f32>::from_col_major(client, k, n, &b_h).unwrap();
         let a16_h: Vec<f16> = a_h.iter().map(|&v| f16::from_f32(v)).collect();
         let b16_h: Vec<f16> = b_h.iter().map(|&v| f16::from_f32(v)).collect();
-        let a16 = DenseMatrix::<R, f16>::from_col_major(client, n, k, &a16_h).unwrap();
-        let b16 = DenseMatrix::<R, f16>::from_col_major(client, k, n, &b16_h).unwrap();
-        let mut c_csr = CsrMatrix::<R, f32>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let a16 = DenseMatrix::<f16>::from_col_major(client, n, k, &a16_h).unwrap();
+        let b16 = DenseMatrix::<f16>::from_col_major(client, k, n, &b16_h).unwrap();
+        let mut c_csr = CsrMatrix::<f32>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let flops = 2.0 * (nnz as f64) * (k as f64);
         let wl = format!("SDDMM K={k}");
 
@@ -556,8 +550,8 @@ fn run_spmm_sddmm_benchmarks<R: Backend>(client: &ComputeClient<R>) {
         if caps.bf16_f32 {
             let abf_h: Vec<bf16> = a_h.iter().map(|&v| bf16::from_f32(v)).collect();
             let bbf_h: Vec<bf16> = b_h.iter().map(|&v| bf16::from_f32(v)).collect();
-            let abf = DenseMatrix::<R, bf16>::from_col_major(client, n, k, &abf_h).unwrap();
-            let bbf = DenseMatrix::<R, bf16>::from_col_major(client, k, n, &bbf_h).unwrap();
+            let abf = DenseMatrix::<bf16>::from_col_major(client, n, k, &abf_h).unwrap();
+            let bbf = DenseMatrix::<bf16>::from_col_major(client, k, n, &bbf_h).unwrap();
             let bf_ms = bench_gpu(client, 2, 10, || {
                 csr_sddmm_bf16(
                     client,
@@ -583,7 +577,7 @@ fn run_spmm_sddmm_benchmarks<R: Backend>(client: &ComputeClient<R>) {
     }
 }
 
-fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
+fn run_refinement_benchmarks_f64(client: &Client) {
     println!("\n=== 3. Low-Precision Mixed-Precision Iterative Refinement (-> f64) ===");
     println!(
         "{:<24} {:<18} {:>10} {:>6} {:>12} {:>10}",
@@ -614,9 +608,9 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
             b_host[i] += spd[i + j * n] * xj;
         }
     }
-    let a64 = DenseMatrix::<R, f64>::from_col_major(client, n, n, &spd).unwrap();
-    let b64 = DeviceVec::<R, f64>::from_slice(client, &b_host);
-    let mut x64 = DeviceVec::<R, f64>::zeros(client, n);
+    let a64 = DenseMatrix::<f64>::from_col_major(client, n, n, &spd).unwrap();
+    let b64 = DeviceVec::<f64>::from_slice(client, &b_host);
+    let mut x64 = DeviceVec::<f64>::zeros(client, n);
 
     let f64_chol_ms = bench_gpu(client, 1, 5, || {
         let mut l = a64.clone_device(client);
@@ -699,8 +693,8 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
             b_gen[i] += gen_mat[i + j * n] * xj;
         }
     }
-    let g64 = DenseMatrix::<R, f64>::from_col_major(client, n, n, &gen_mat).unwrap();
-    let bg64 = DeviceVec::<R, f64>::from_slice(client, &b_gen);
+    let g64 = DenseMatrix::<f64>::from_col_major(client, n, n, &gen_mat).unwrap();
+    let bg64 = DeviceVec::<f64>::from_slice(client, &b_gen);
 
     let f64_lu_ms = bench_gpu(client, 1, 5, || {
         let mut lu = g64.clone_device(client);
@@ -745,7 +739,7 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
     // 3c. Sparse 3D SPD Cholesky (18x18x18, n = 5832)
     let (rp3, ci3, vals3) = build_laplacian_3d(18, 18, 18, 0.0);
     let ns = 18 * 18 * 18;
-    let a_sp = CsrMatrix::<R, f64>::from_host(client, ns, ns, &rp3, &ci3, &vals3).unwrap();
+    let a_sp = CsrMatrix::<f64>::from_host(client, ns, ns, &rp3, &ci3, &vals3).unwrap();
     let xs_true: Vec<f64> = (0..ns).map(|i| ((i as f64) * 0.017).cos()).collect();
     let mut bs_host = vec![0.0f64; ns];
     for r in 0..ns {
@@ -755,13 +749,13 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
         }
         bs_host[r] = s;
     }
-    let bs = DeviceVec::<R, f64>::from_slice(client, &bs_host);
-    let mut xs = DeviceVec::<R, f64>::zeros(client, ns);
+    let bs = DeviceVec::<f64>::from_slice(client, &bs_host);
+    let mut xs = DeviceVec::<f64>::zeros(client, ns);
 
     let mut chol64 =
-        SparseCholesky::<R, f64>::analyze_csr(client, &a_sp, Ordering::NestedDissection).unwrap();
+        SparseCholesky::<f64>::analyze_csr(client, &a_sp, Ordering::NestedDissection).unwrap();
     let mut chol32 =
-        SparseCholesky::<R, f32>::analyze_csr(client, &a_sp, Ordering::NestedDissection).unwrap();
+        SparseCholesky::<f32>::analyze_csr(client, &a_sp, Ordering::NestedDissection).unwrap();
 
     let sp_f64_ms = bench_gpu(client, 1, 5, || {
         chol64.factorize(client, &a_sp).unwrap();
@@ -835,7 +829,7 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
     // 3d. Sparse 3D Unsymmetric LU (16x16x16, n = 4096)
     let (rpl, cil, valsl) = build_laplacian_3d(16, 16, 16, 0.25);
     let nl = 16 * 16 * 16;
-    let al_sp = CsrMatrix::<R, f64>::from_host(client, nl, nl, &rpl, &cil, &valsl).unwrap();
+    let al_sp = CsrMatrix::<f64>::from_host(client, nl, nl, &rpl, &cil, &valsl).unwrap();
     let xl_true: Vec<f64> = (0..nl).map(|i| ((i as f64) * 0.023).sin()).collect();
     let mut bl_host = vec![0.0f64; nl];
     for r in 0..nl {
@@ -845,16 +839,15 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
         }
         bl_host[r] = s;
     }
-    let bl = DeviceVec::<R, f64>::from_slice(client, &bl_host);
-    let mut xl = DeviceVec::<R, f64>::zeros(client, nl);
+    let bl = DeviceVec::<f64>::from_slice(client, &bl_host);
+    let mut xl = DeviceVec::<f64>::zeros(client, nl);
 
     let lu_cfg = SparseLuConfig {
         ordering: Ordering::NestedDissection,
         ..SparseLuConfig::default()
     };
-    let mut lu64 = SparseLu::<R, f64>::analyze_csr_with_config(client, &al_sp, &lu_cfg).unwrap();
-    let mut lu32 =
-        SparseLu::<R, f32>::analyze_with_config(client, nl, &rpl, &cil, &lu_cfg).unwrap();
+    let mut lu64 = SparseLu::<f64>::analyze_csr_with_config(client, &al_sp, &lu_cfg).unwrap();
+    let mut lu32 = SparseLu::<f32>::analyze_with_config(client, nl, &rpl, &cil, &lu_cfg).unwrap();
 
     let splu_f64_ms = bench_gpu(client, 1, 5, || {
         lu64.factorize(client, &al_sp).unwrap();
@@ -896,7 +889,7 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
     }
 }
 
-fn run_suite<R: Backend>(name: &str, client: &ComputeClient<R>, supports_f64: bool) {
+fn run_suite(name: &str, client: &Client, supports_f64: bool) {
     let caps = tensor_core_capabilities(client);
     println!("================================================================================");
     println!("libresparse Tensor Core Benchmark Suite — Backend: {name}");

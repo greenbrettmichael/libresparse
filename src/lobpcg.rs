@@ -94,14 +94,14 @@ impl Default for LobpcgConfig {
 }
 
 /// Apply optional SPD mass matrix `B` to a block `X`, returning `None` for standard problems ($B = I$).
-fn apply_b_block_opt<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    b_op: Option<&dyn LinearOperator<R, F>>,
-    x: &DenseMatrix<R, F>,
-) -> Result<Option<DenseMatrix<R, F>>> {
+fn apply_b_block_opt<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    b_op: Option<&dyn LinearOperator<F>>,
+    x: &DenseMatrix<F>,
+) -> Result<Option<DenseMatrix<F>>> {
     match b_op {
         Some(b) => {
-            let mut bx = DenseMatrix::<R, F>::uninit(client, x.nrows(), x.ncols());
+            let mut bx = DenseMatrix::<F>::uninit(client, x.nrows(), x.ncols());
             b.apply_mat(client, x, &mut bx)?;
             Ok(Some(bx))
         }
@@ -110,17 +110,17 @@ fn apply_b_block_opt<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Compute `C = X^T * Y` (`x.ncols() x y.ncols()`) on GPU from zero-copy views and read back as host `f64`.
-fn small_gram_views_f64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: DenseView<'_, R, F>,
-    y: DenseView<'_, R, F>,
+fn small_gram_views_f64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: DenseView<'_, F>,
+    y: DenseView<'_, F>,
 ) -> Result<Vec<f64>> {
     let m = x.ncols();
     let n = y.ncols();
     if m == 0 || n == 0 {
         return Ok(Vec::new());
     }
-    let mut g = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut g = DenseMatrix::<F>::zeros(client, m, n);
     {
         let mut g_view = g.as_view_mut();
         gemm_view(
@@ -141,21 +141,21 @@ fn small_gram_views_f64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// via one CGS pass: `coeff = BU^T * V`, `V <- V - U * coeff`, and optionally apply the exact same
 /// linear update to `AV` and `BV` (skipped when `B = I`).
 #[allow(clippy::too_many_arguments)]
-fn project_out_b_ortho_views<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    u: DenseView<'_, R, F>,
-    au: Option<DenseView<'_, R, F>>,
-    bu: DenseView<'_, R, F>,
-    v: &mut DenseViewMut<'_, R, F>,
-    av: Option<&mut DenseViewMut<'_, R, F>>,
-    bv: Option<&mut DenseViewMut<'_, R, F>>,
+fn project_out_b_ortho_views<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    u: DenseView<'_, F>,
+    au: Option<DenseView<'_, F>>,
+    bu: DenseView<'_, F>,
+    v: &mut DenseViewMut<'_, F>,
+    av: Option<&mut DenseViewMut<'_, F>>,
+    bv: Option<&mut DenseViewMut<'_, F>>,
 ) -> Result<()> {
     let ku = u.ncols();
     let kv = v.ncols();
     if ku == 0 || kv == 0 {
         return Ok(());
     }
-    let mut coeff = DenseMatrix::<R, F>::zeros(client, ku, kv);
+    let mut coeff = DenseMatrix::<F>::zeros(client, ku, kv);
     {
         let mut c_view = coeff.as_view_mut();
         let v_ro = v.as_view();
@@ -213,25 +213,25 @@ fn project_out_b_ortho_views<R: Runtime, F: Float + CubeElement + num_traits::Fl
 /// Returns `(V_out, AV_out, BV_out, well_conditioned)` where `well_conditioned` indicates whether
 /// the kept correlation eigenvalues had $\sigma_{\min} / \sigma_{\max} \ge 10^{-4}$ (no 2nd pass needed).
 #[allow(clippy::type_complexity)]
-fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    v: &DenseMatrix<R, F>,
-    av: Option<&DenseMatrix<R, F>>,
-    bv: Option<&DenseMatrix<R, F>>,
+fn svqb_b_orthonormalize_opt<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    v: &DenseMatrix<F>,
+    av: Option<&DenseMatrix<F>>,
+    bv: Option<&DenseMatrix<F>>,
     tau_drop: f64,
 ) -> Result<(
-    DenseMatrix<R, F>,
-    Option<DenseMatrix<R, F>>,
-    Option<DenseMatrix<R, F>>,
+    DenseMatrix<F>,
+    Option<DenseMatrix<F>>,
+    Option<DenseMatrix<F>>,
     bool,
 )> {
     let n = v.nrows();
     let m = v.ncols();
     if m == 0 {
         return Ok((
-            DenseMatrix::<R, F>::zeros(client, n, 0),
-            av.map(|_| DenseMatrix::<R, F>::zeros(client, n, 0)),
-            bv.map(|_| DenseMatrix::<R, F>::zeros(client, n, 0)),
+            DenseMatrix::<F>::zeros(client, n, 0),
+            av.map(|_| DenseMatrix::<F>::zeros(client, n, 0)),
+            bv.map(|_| DenseMatrix::<F>::zeros(client, n, 0)),
             true,
         ));
     }
@@ -256,9 +256,9 @@ fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let ma = alive.len();
     if ma == 0 {
         return Ok((
-            DenseMatrix::<R, F>::zeros(client, n, 0),
-            av.map(|_| DenseMatrix::<R, F>::zeros(client, n, 0)),
-            bv.map(|_| DenseMatrix::<R, F>::zeros(client, n, 0)),
+            DenseMatrix::<F>::zeros(client, n, 0),
+            av.map(|_| DenseMatrix::<F>::zeros(client, n, 0)),
+            bv.map(|_| DenseMatrix::<F>::zeros(client, n, 0)),
             true,
         ));
     }
@@ -276,9 +276,9 @@ fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let sigma_max = evals.last().copied().unwrap_or(0.0);
     if sigma_max <= 0.0 || !sigma_max.is_finite() {
         return Ok((
-            DenseMatrix::<R, F>::zeros(client, n, 0),
-            av.map(|_| DenseMatrix::<R, F>::zeros(client, n, 0)),
-            bv.map(|_| DenseMatrix::<R, F>::zeros(client, n, 0)),
+            DenseMatrix::<F>::zeros(client, n, 0),
+            av.map(|_| DenseMatrix::<F>::zeros(client, n, 0)),
+            bv.map(|_| DenseMatrix::<F>::zeros(client, n, 0)),
             true,
         ));
     }
@@ -287,9 +287,9 @@ fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let mk = keep.len();
     if mk == 0 {
         return Ok((
-            DenseMatrix::<R, F>::zeros(client, n, 0),
-            av.map(|_| DenseMatrix::<R, F>::zeros(client, n, 0)),
-            bv.map(|_| DenseMatrix::<R, F>::zeros(client, n, 0)),
+            DenseMatrix::<F>::zeros(client, n, 0),
+            av.map(|_| DenseMatrix::<F>::zeros(client, n, 0)),
+            bv.map(|_| DenseMatrix::<F>::zeros(client, n, 0)),
             true,
         ));
     }
@@ -304,9 +304,9 @@ fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Fl
             t_host[orig_r + out_c * m] = inv_sqrt_d[ic] * evecs[ic + eig_idx * ma] * inv_s;
         }
     }
-    let t_dev = f64_col_major_to_dense::<R, F>(client, m, mk, &t_host)?;
+    let t_dev = f64_col_major_to_dense::<F>(client, m, mk, &t_host)?;
 
-    let mut v_out = DenseMatrix::<R, F>::uninit(client, n, mk);
+    let mut v_out = DenseMatrix::<F>::uninit(client, n, mk);
     gemm(
         client,
         Transpose::NoTrans,
@@ -319,7 +319,7 @@ fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Fl
     )?;
 
     let av_out = if let Some(av_m) = av {
-        let mut out = DenseMatrix::<R, F>::uninit(client, n, mk);
+        let mut out = DenseMatrix::<F>::uninit(client, n, mk);
         gemm(
             client,
             Transpose::NoTrans,
@@ -336,7 +336,7 @@ fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Fl
     };
 
     let bv_out = if let Some(bv_m) = bv {
-        let mut out = DenseMatrix::<R, F>::uninit(client, n, mk);
+        let mut out = DenseMatrix::<F>::uninit(client, n, mk);
         gemm(
             client,
             Transpose::NoTrans,
@@ -403,14 +403,14 @@ fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Fl
 ///   Physics*, 218(1), 324–332.
 /// - Duersch, J. A., Shao, M., Yang, C., & Gu, M. (2018). A robust and efficient implementation
 ///   of LOBPCG. *SIAM Journal on Scientific Computing*, 40(5), C655–C676.
-pub fn lobpcg_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &dyn LinearOperator<R, F>,
-    precond: &dyn Preconditioner<R, F>,
+pub fn lobpcg_solve<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &dyn LinearOperator<F>,
+    precond: &dyn Preconditioner<F>,
     config: &LobpcgConfig,
-    x0: Option<&DenseMatrix<R, F>>,
-    constraints: Option<&DenseMatrix<R, F>>,
-) -> Result<SparseEigenResult<R, F>> {
+    x0: Option<&DenseMatrix<F>>,
+    constraints: Option<&DenseMatrix<F>>,
+) -> Result<SparseEigenResult<F>> {
     lobpcg_solve_generalized(client, a, None, precond, config, x0, constraints)
 }
 
@@ -470,15 +470,15 @@ pub fn lobpcg_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Physics*, 218(1), 324–332.
 /// - Duersch, J. A., Shao, M., Yang, C., & Gu, M. (2018). A robust and efficient implementation
 ///   of LOBPCG. *SIAM Journal on Scientific Computing*, 40(5), C655–C676.
-pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &dyn LinearOperator<R, F>,
-    b_op: Option<&dyn LinearOperator<R, F>>,
-    precond: &dyn Preconditioner<R, F>,
+pub fn lobpcg_solve_generalized<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &dyn LinearOperator<F>,
+    b_op: Option<&dyn LinearOperator<F>>,
+    precond: &dyn Preconditioner<F>,
     config: &LobpcgConfig,
-    x0: Option<&DenseMatrix<R, F>>,
-    constraints: Option<&DenseMatrix<R, F>>,
-) -> Result<SparseEigenResult<R, F>> {
+    x0: Option<&DenseMatrix<F>>,
+    constraints: Option<&DenseMatrix<F>>,
+) -> Result<SparseEigenResult<F>> {
     let n = a.nrows();
     let k = config.num_eigenvalues;
     if n == 0 || k == 0 {
@@ -562,13 +562,13 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
             let cols: Vec<usize> = (0..block_size).collect();
             gather_dense_cols(client, x_init, &cols)?
         } else {
-            let mut full = random_gaussian_matrix::<R, F>(client, n, block_size, config.seed);
+            let mut full = random_gaussian_matrix::<F>(client, n, block_size, config.seed);
             let mut dst_view = full.submatrix_mut(0, 0, n, x_init.ncols())?;
             dst_view.copy_from(client, x_init.as_view())?;
             full
         }
     } else {
-        random_gaussian_matrix::<R, F>(client, n, block_size, config.seed)
+        random_gaussian_matrix::<F>(client, n, block_size, config.seed)
     };
 
     let mut matvecs = 0usize;
@@ -593,7 +593,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
     if x.ncols() < block_size {
         let deficit = block_size - x.ncols();
         let mut extra =
-            random_gaussian_matrix::<R, F>(client, n, deficit, config.seed ^ 0x9e37_79b9_7f4a_7c15);
+            random_gaussian_matrix::<F>(client, n, deficit, config.seed ^ 0x9e37_79b9_7f4a_7c15);
         let mut b_extra = apply_b_block_opt(client, b_op, &extra)?;
         for _ in 0..2 {
             if let Some(ref yo) = y_ortho {
@@ -627,7 +627,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
             svqb_b_orthonormalize_opt(client, &extra, None, b_extra.as_ref(), tau_svqb)?;
         let cur_b = x.ncols();
         let new_b = cur_b + extra.ncols();
-        let mut x_comb = DenseMatrix::<R, F>::zeros(client, n, new_b);
+        let mut x_comb = DenseMatrix::<F>::zeros(client, n, new_b);
         if cur_b > 0 {
             x_comb
                 .submatrix_mut(0, 0, n, cur_b)?
@@ -639,7 +639,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
                 .copy_from(client, extra.as_view())?;
         }
         let bx_comb = if b_op.is_some() {
-            let mut comb = DenseMatrix::<R, F>::zeros(client, n, new_b);
+            let mut comb = DenseMatrix::<F>::zeros(client, n, new_b);
             if let Some(ref bxm) = bx
                 && cur_b > 0
             {
@@ -670,7 +670,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
     }
 
     // Initial AX = A * X and initial Rayleigh-Ritz rotation.
-    let mut ax = DenseMatrix::<R, F>::uninit(client, n, b_dim);
+    let mut ax = DenseMatrix::<F>::uninit(client, n, b_dim);
     a.apply_mat(client, &x, &mut ax)?;
     matvecs += b_dim;
 
@@ -682,10 +682,10 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
             }
         }
         let (evals, evecs) = cpu_sym_eigen(b_dim, &h_xx);
-        let c_dev = f64_col_major_to_dense::<R, F>(client, b_dim, b_dim, &evecs)?;
+        let c_dev = f64_col_major_to_dense::<F>(client, b_dim, b_dim, &evecs)?;
 
-        let mut x_rot = DenseMatrix::<R, F>::uninit(client, n, b_dim);
-        let mut ax_rot = DenseMatrix::<R, F>::uninit(client, n, b_dim);
+        let mut x_rot = DenseMatrix::<F>::uninit(client, n, b_dim);
+        let mut ax_rot = DenseMatrix::<F>::uninit(client, n, b_dim);
         gemm(
             client,
             Transpose::NoTrans,
@@ -707,7 +707,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
             &mut ax_rot,
         )?;
         if let Some(ref bxm) = bx {
-            let mut bx_rot = DenseMatrix::<R, F>::uninit(client, n, b_dim);
+            let mut bx_rot = DenseMatrix::<F>::uninit(client, n, b_dim);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -727,18 +727,14 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
 
     // Pre-allocated contiguous subspace workspace S = [X, W, P] (n x 3*b_dim), AS, and optional BS.
     let max_s = 3 * b_dim;
-    let mut s_buf = DenseMatrix::<R, F>::uninit(client, n, max_s);
-    let mut as_buf = DenseMatrix::<R, F>::uninit(client, n, max_s);
-    let mut bs_buf = b_op.map(|_| DenseMatrix::<R, F>::uninit(client, n, max_s));
-    let mut r_mat = DenseMatrix::<R, F>::uninit(client, n, b_dim);
+    let mut s_buf = DenseMatrix::<F>::uninit(client, n, max_s);
+    let mut as_buf = DenseMatrix::<F>::uninit(client, n, max_s);
+    let mut bs_buf = b_op.map(|_| DenseMatrix::<F>::uninit(client, n, max_s));
+    let mut r_mat = DenseMatrix::<F>::uninit(client, n, b_dim);
 
     // Conjugate search direction state (empty on iteration 0).
-    type SearchDirTriple<R, F> = (
-        DenseMatrix<R, F>,
-        DenseMatrix<R, F>,
-        Option<DenseMatrix<R, F>>,
-    );
-    let mut p_opt: Option<SearchDirTriple<R, F>> = None;
+    type SearchDirTriple<F> = (DenseMatrix<F>, DenseMatrix<F>, Option<DenseMatrix<F>>);
+    let mut p_opt: Option<SearchDirTriple<F>> = None;
 
     let mut iterations = 0usize;
     let mut converged = false;
@@ -782,7 +778,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
         } else {
             gather_dense_cols(client, &r_mat, &active_cols)?
         };
-        let mut w = DenseMatrix::<R, F>::zeros(client, n, r_act.ncols());
+        let mut w = DenseMatrix::<F>::zeros(client, n, r_act.ncols());
         precond.apply_mat(client, &r_act, &mut w)?;
 
         // 3. Explicit CGS2 B-orthogonalization of W against [Y, X] + adaptive SVQB.
@@ -845,7 +841,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
         }
 
         // Compute AW = A * W (the ONLY matvec block of A per LOBPCG iteration!).
-        let mut aw = DenseMatrix::<R, F>::uninit(client, n, m_w);
+        let mut aw = DenseMatrix::<F>::uninit(client, n, m_w);
         a.apply_mat(client, &w, &mut aw)?;
         matvecs += m_w;
 
@@ -999,18 +995,18 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
                 c_wp_host[i + j * n_wp] = evecs_s[(b_dim + i) + j * m_s];
             }
         }
-        let c_x_dev = f64_col_major_to_dense::<R, F>(client, m_s, b_dim, &c_x_host)?;
-        let c_wp_dev = f64_col_major_to_dense::<R, F>(client, n_wp, b_dim, &c_wp_host)?;
+        let c_x_dev = f64_col_major_to_dense::<F>(client, m_s, b_dim, &c_x_host)?;
+        let c_wp_dev = f64_col_major_to_dense::<F>(client, n_wp, b_dim, &c_wp_host)?;
 
         let s_all = s_buf.submatrix(0, 0, n, m_s)?;
         let as_all = as_buf.submatrix(0, 0, n, m_s)?;
         let wp_view = s_buf.submatrix(0, b_dim, n, n_wp)?;
         let awp_view = as_buf.submatrix(0, b_dim, n, n_wp)?;
 
-        let mut x_new = DenseMatrix::<R, F>::uninit(client, n, b_dim);
-        let mut ax_new = DenseMatrix::<R, F>::uninit(client, n, b_dim);
-        let mut p_new = DenseMatrix::<R, F>::uninit(client, n, b_dim);
-        let mut ap_new = DenseMatrix::<R, F>::uninit(client, n, b_dim);
+        let mut x_new = DenseMatrix::<F>::uninit(client, n, b_dim);
+        let mut ax_new = DenseMatrix::<F>::uninit(client, n, b_dim);
+        let mut p_new = DenseMatrix::<F>::uninit(client, n, b_dim);
+        let mut ap_new = DenseMatrix::<F>::uninit(client, n, b_dim);
 
         {
             let mut xv = x_new.as_view_mut();
@@ -1062,8 +1058,8 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
         let (bx_new, bp_new) = if let Some(ref bsb) = bs_buf {
             let bs_all = bsb.submatrix(0, 0, n, m_s)?;
             let bwp_view = bsb.submatrix(0, b_dim, n, n_wp)?;
-            let mut bxn = DenseMatrix::<R, F>::uninit(client, n, b_dim);
-            let mut bpn = DenseMatrix::<R, F>::uninit(client, n, b_dim);
+            let mut bxn = DenseMatrix::<F>::uninit(client, n, b_dim);
+            let mut bpn = DenseMatrix::<F>::uninit(client, n, b_dim);
             {
                 let mut bxv = bxn.as_view_mut();
                 gemm_view(
@@ -1115,7 +1111,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
     let cols_k: Vec<usize> = (0..k).collect();
     let x_k = gather_dense_cols(client, &x, &cols_k)?;
     let bx_k = apply_b_block_opt(client, b_op, &x_k)?;
-    let mut ax_k = DenseMatrix::<R, F>::uninit(client, n, k);
+    let mut ax_k = DenseMatrix::<F>::uninit(client, n, k);
     a.apply_mat(client, &x_k, &mut ax_k)?;
     matvecs += k;
 
@@ -1133,7 +1129,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
         exact_evals.push(lam);
     }
 
-    let mut final_res = DenseMatrix::<R, F>::uninit(client, n, k);
+    let mut final_res = DenseMatrix::<F>::uninit(client, n, k);
     compute_block_residual(client, &ax_k, bx_k_ref, &exact_evals, &mut final_res)?;
     let residual_norms = dense_col_norms(client, &final_res)?;
 

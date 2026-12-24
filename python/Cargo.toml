@@ -2,7 +2,7 @@
 name = "libresparse-python"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 description = "PyO3 + DLPack v1.0 Python bindings for libresparse"
 license = "MIT OR Apache-2.0"
 
@@ -18,7 +18,7 @@ wgpu-spirv = ["wgpu", "libresparse/wgpu-spirv"]
 
 [dependencies]
 libresparse = { path = ".." }
-pyo3 = { version = "0.24", features = ["extension-module"] }
-numpy = "0.24"
+pyo3 = { version = "0.30", features = ["extension-module"] }
+numpy = "0.30"
 
 [workspace]

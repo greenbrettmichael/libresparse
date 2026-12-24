@@ -50,9 +50,9 @@ pub(crate) fn grid_2d_for_blocks(num_blocks: usize) -> (CubeCount, u32) {
 #[cube(launch_unchecked)]
 #[allow(clippy::manual_is_multiple_of)]
 fn scan_block_u32_kernel(
-    input: &Array<u32>,
-    output: &mut Array<u32>,
-    block_sums: &mut Array<u32>,
+    input: &[u32],
+    output: &mut [u32],
+    block_sums: &mut [u32],
     n_u32: u32,
     num_blocks_u32: u32,
     grid_x_u32: u32,
@@ -66,7 +66,7 @@ fn scan_block_u32_kernel(
     let n = n_u32 as usize;
     let idx = bid * SCAN_BLOCK + tid;
 
-    let mut s = SharedMemory::<u32>::new(SCAN_BLOCK);
+    let mut s = Shared::<[u32]>::new_slice(SCAN_BLOCK);
     let mut v_in = 0u32;
     if idx < n {
         v_in = input[idx];
@@ -115,8 +115,8 @@ fn scan_block_u32_kernel(
 /// Add scanned per-block prefix offsets back into each 256-element block.
 #[cube(launch_unchecked)]
 fn scan_add_offsets_u32_kernel(
-    data: &mut Array<u32>,
-    block_offsets: &Array<u32>,
+    data: &mut [u32],
+    block_offsets: &[u32],
     n_u32: u32,
     num_blocks_u32: u32,
     grid_x_u32: u32,
@@ -135,12 +135,7 @@ fn scan_add_offsets_u32_kernel(
 ///
 /// `input` and `output` may alias only if not needed simultaneously; for safety pass distinct
 /// handles.
-pub(crate) fn exclusive_scan_u32<R: Runtime>(
-    client: &ComputeClient<R>,
-    input: &Handle,
-    output: &Handle,
-    n: usize,
-) {
+pub(crate) fn exclusive_scan_u32(client: &Client, input: &Handle, output: &Handle, n: usize) {
     if n == 0 {
         return;
     }
@@ -149,13 +144,13 @@ pub(crate) fn exclusive_scan_u32<R: Runtime>(
     let (grid, gx) = grid_2d_for_blocks(num_blocks);
 
     unsafe {
-        scan_block_u32_kernel::launch_unchecked::<R>(
+        scan_block_u32_kernel::launch_unchecked(
             client,
             grid,
             CubeDim::new_1d(SCAN_BLOCK as u32),
-            ArrayArg::from_raw_parts(input.clone(), n),
-            ArrayArg::from_raw_parts(output.clone(), n),
-            ArrayArg::from_raw_parts(block_sums.clone(), num_blocks.max(1)),
+            BufferArg::from_raw_parts(input.clone(), n),
+            BufferArg::from_raw_parts(output.clone(), n),
+            BufferArg::from_raw_parts(block_sums.clone(), num_blocks.max(1)),
             n as u32,
             num_blocks as u32,
             gx,
@@ -167,12 +162,12 @@ pub(crate) fn exclusive_scan_u32<R: Runtime>(
         exclusive_scan_u32(client, &block_sums, &scanned_sums, num_blocks);
         let (grid2, gx2) = grid_2d_for_blocks(num_blocks);
         unsafe {
-            scan_add_offsets_u32_kernel::launch_unchecked::<R>(
+            scan_add_offsets_u32_kernel::launch_unchecked(
                 client,
                 grid2,
                 CubeDim::new_1d(SCAN_BLOCK as u32),
-                ArrayArg::from_raw_parts(output.clone(), n),
-                ArrayArg::from_raw_parts(scanned_sums, num_blocks),
+                BufferArg::from_raw_parts(output.clone(), n),
+                BufferArg::from_raw_parts(scanned_sums, num_blocks),
                 n as u32,
                 num_blocks as u32,
                 gx2,
@@ -185,8 +180,8 @@ pub(crate) fn exclusive_scan_u32<R: Runtime>(
 /// 100% thread utilization, zero atomics, and 2 KB shared memory.
 #[cube(launch_unchecked)]
 fn radix_histogram_kernel(
-    keys: &Array<u32>,
-    block_hist: &mut Array<u32>,
+    keys: &[u32],
+    block_hist: &mut [u32],
     n_u32: u32,
     num_blocks_u32: u32,
     grid_x_u32: u32,
@@ -200,8 +195,8 @@ fn radix_histogram_kernel(
     let tid = UNIT_POS_X as usize;
     let idx = bid * RADIX_BLOCK + tid;
 
-    let mut s_digits = SharedMemory::<u32>::new(RADIX_BLOCK);
-    let mut s_part = SharedMemory::<u32>::new(RADIX_BLOCK);
+    let mut s_digits = Shared::<[u32]>::new_slice(RADIX_BLOCK);
+    let mut s_part = Shared::<[u32]>::new_slice(RADIX_BLOCK);
 
     let mut d_in = 16u32;
     if idx < n_u32 as usize {
@@ -243,11 +238,11 @@ fn radix_histogram_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn radix_scatter_kernel(
-    keys_in: &Array<u32>,
-    vals_in: &Array<u32>,
-    global_off: &Array<u32>,
-    keys_out: &mut Array<u32>,
-    vals_out: &mut Array<u32>,
+    keys_in: &[u32],
+    vals_in: &[u32],
+    global_off: &[u32],
+    keys_out: &mut [u32],
+    vals_out: &mut [u32],
     n_u32: u32,
     num_blocks_u32: u32,
     grid_x_u32: u32,
@@ -262,8 +257,8 @@ fn radix_scatter_kernel(
     let idx = bid * RADIX_BLOCK + tid;
     let valid = idx < n_u32 as usize;
 
-    let mut s_digits = SharedMemory::<u32>::new(RADIX_BLOCK);
-    let mut s_chunk_off = SharedMemory::<u32>::new(RADIX_BLOCK);
+    let mut s_digits = Shared::<[u32]>::new_slice(RADIX_BLOCK);
+    let mut s_chunk_off = Shared::<[u32]>::new_slice(RADIX_BLOCK);
 
     let mut key = 0u32;
     let mut val = 0u32;
@@ -328,8 +323,8 @@ fn radix_scatter_kernel(
 }
 
 /// Internal handle-level stable GPU 4-bit LSD radix sort of `n` `(u32 key, u32 value)` pairs.
-pub(crate) fn radix_sort_u32_pairs_handles<R: Runtime>(
-    client: &ComputeClient<R>,
+pub(crate) fn radix_sort_u32_pairs_handles(
+    client: &Client,
     keys_in: &Handle,
     vals_in: &Handle,
     n: usize,
@@ -367,12 +362,12 @@ pub(crate) fn radix_sort_u32_pairs_handles<R: Runtime>(
 
         // 1. Histogram.
         unsafe {
-            radix_histogram_kernel::launch_unchecked::<R>(
+            radix_histogram_kernel::launch_unchecked(
                 client,
                 grid.clone(),
                 CubeDim::new_1d(RADIX_BLOCK as u32),
-                ArrayArg::from_raw_parts(src_k.clone(), n),
-                ArrayArg::from_raw_parts(block_hist.clone(), hist_len),
+                BufferArg::from_raw_parts(src_k.clone(), n),
+                BufferArg::from_raw_parts(block_hist.clone(), hist_len),
                 n as u32,
                 num_blocks as u32,
                 gx,
@@ -385,15 +380,15 @@ pub(crate) fn radix_sort_u32_pairs_handles<R: Runtime>(
 
         // 3. Stable scatter.
         unsafe {
-            radix_scatter_kernel::launch_unchecked::<R>(
+            radix_scatter_kernel::launch_unchecked(
                 client,
                 grid.clone(),
                 CubeDim::new_1d(RADIX_BLOCK as u32),
-                ArrayArg::from_raw_parts(src_k.clone(), n),
-                ArrayArg::from_raw_parts(src_v.clone(), n),
-                ArrayArg::from_raw_parts(global_off.clone(), hist_len),
-                ArrayArg::from_raw_parts(dst_k.clone(), n),
-                ArrayArg::from_raw_parts(dst_v.clone(), n),
+                BufferArg::from_raw_parts(src_k.clone(), n),
+                BufferArg::from_raw_parts(src_v.clone(), n),
+                BufferArg::from_raw_parts(global_off.clone(), hist_len),
+                BufferArg::from_raw_parts(dst_k.clone(), n),
+                BufferArg::from_raw_parts(dst_v.clone(), n),
                 n as u32,
                 num_blocks as u32,
                 gx,
@@ -426,7 +421,7 @@ pub(crate) fn radix_sort_u32_pairs_handles<R: Runtime>(
 /// - Blelloch, G. E. (1990). *Prefix Sums and Their Applications*. CMU-CS-90-190.
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+/// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
 /// - `keys_in`: Input device vector of `n` unsigned 32-bit sort keys (left unmodified).
 /// - `vals_in`: Input device vector of `n` associated `u32` payload values (left unmodified).
 /// - `num_bits`: Number of least-significant key bits to sort (clamped to `4..=32` and rounded
@@ -438,12 +433,12 @@ pub(crate) fn radix_sort_u32_pairs_handles<R: Runtime>(
 ///
 /// # Errors
 /// Returns [`LibreSparseError::DimensionMismatch`] if `keys_in.len() != vals_in.len()`.
-pub fn radix_sort_u32_pairs_device<R: Runtime>(
-    client: &ComputeClient<R>,
-    keys_in: &DeviceVec<R, u32>,
-    vals_in: &DeviceVec<R, u32>,
+pub fn radix_sort_u32_pairs_device(
+    client: &Client,
+    keys_in: &DeviceVec<u32>,
+    vals_in: &DeviceVec<u32>,
     num_bits: u32,
-) -> Result<(DeviceVec<R, u32>, DeviceVec<R, u32>)> {
+) -> Result<(DeviceVec<u32>, DeviceVec<u32>)> {
     if keys_in.len() != vals_in.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "radix_sort_u32_pairs_device",
@@ -470,7 +465,7 @@ pub fn radix_sort_u32_pairs_device<R: Runtime>(
 /// - Blelloch, G. E. (1990). *Prefix Sums and Their Applications*. CMU-CS-90-190.
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] used to upload, sort on GPU, and read back results.
+/// - `client`: CubeCL [`Client`] used to upload, sort on GPU, and read back results.
 /// - `keys`: Host slice of `n` unsigned 32-bit sort keys.
 /// - `values`: Host slice of `n` associated `u32` payload values.
 ///
@@ -481,8 +476,8 @@ pub fn radix_sort_u32_pairs_device<R: Runtime>(
 /// # Errors
 /// - [`LibreSparseError::DimensionMismatch`] if `keys.len() != values.len()`.
 /// - [`LibreSparseError::DeviceError`] if reading the sorted device buffers back to host fails.
-pub fn radix_sort_u32_pairs<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn radix_sort_u32_pairs(
+    client: &Client,
     keys: &[u32],
     values: &[u32],
 ) -> Result<(Vec<u32>, Vec<u32>)> {
@@ -508,7 +503,7 @@ pub fn radix_sort_u32_pairs<R: Runtime>(
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn iota_u32_kernel(out: &mut Array<u32>, n_u32: u32) {
+fn iota_u32_kernel(out: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -519,7 +514,7 @@ fn iota_u32_kernel(out: &mut Array<u32>, n_u32: u32) {
 }
 
 #[cube(launch_unchecked)]
-fn gather_i32_to_u32_kernel(src: &Array<i32>, perm: &Array<u32>, dst: &mut Array<u32>, n_u32: u32) {
+fn gather_i32_to_u32_kernel(src: &[i32], perm: &[u32], dst: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -532,13 +527,13 @@ fn gather_i32_to_u32_kernel(src: &Array<i32>, perm: &Array<u32>, dst: &mut Array
 
 #[cube(launch_unchecked)]
 fn gather_coo_sorted_kernel<F: Float>(
-    rows_in: &Array<i32>,
-    cols_in: &Array<i32>,
-    vals_in: &Array<F>,
-    perm: &Array<u32>,
-    rows_out: &mut Array<i32>,
-    cols_out: &mut Array<i32>,
-    vals_out: &mut Array<F>,
+    rows_in: &[i32],
+    cols_in: &[i32],
+    vals_in: &[F],
+    perm: &[u32],
+    rows_out: &mut [i32],
+    cols_out: &mut [i32],
+    vals_out: &mut [F],
     n_u32: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -555,12 +550,7 @@ fn gather_coo_sorted_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 #[allow(clippy::if_same_then_else)]
-fn mark_unique_runs_kernel(
-    rows: &Array<i32>,
-    cols: &Array<i32>,
-    is_head: &mut Array<u32>,
-    n_u32: u32,
-) {
+fn mark_unique_runs_kernel(rows: &[i32], cols: &[i32], is_head: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -578,9 +568,9 @@ fn mark_unique_runs_kernel(
 
 #[cube(launch_unchecked)]
 fn record_run_bounds_kernel(
-    is_head: &Array<u32>,
-    run_id: &Array<u32>,
-    run_starts: &mut Array<u32>,
+    is_head: &[u32],
+    run_id: &[u32],
+    run_starts: &mut [u32],
     n_u32: u32,
     nnz_unique_u32: u32,
 ) {
@@ -603,13 +593,13 @@ fn record_run_bounds_kernel(
 /// ascending index order.
 #[cube(launch_unchecked)]
 fn merge_unique_entries_kernel<F: Float>(
-    s_rows: &Array<i32>,
-    s_cols: &Array<i32>,
-    s_vals: &Array<F>,
-    run_starts: &Array<u32>,
-    u_rows: &mut Array<i32>,
-    csr_cols: &mut Array<i32>,
-    csr_vals: &mut Array<F>,
+    s_rows: &[i32],
+    s_cols: &[i32],
+    s_vals: &[F],
+    run_starts: &[u32],
+    u_rows: &mut [i32],
+    csr_cols: &mut [i32],
+    csr_vals: &mut [F],
     nnz_unique_u32: u32,
 ) {
     let mut u = ABSOLUTE_POS;
@@ -634,12 +624,7 @@ fn merge_unique_entries_kernel<F: Float>(
 /// Construct `row_ptr[0..=nrows]` from sorted `u_rows[0..nnz_unique]` via lock-free binary search
 /// (handles empty rows automatically with zero atomics).
 #[cube(launch_unchecked)]
-fn build_row_ptr_kernel(
-    u_rows: &Array<i32>,
-    row_ptr: &mut Array<i32>,
-    nrows_u32: u32,
-    nnz_unique_u32: u32,
-) {
+fn build_row_ptr_kernel(u_rows: &[i32], row_ptr: &mut [i32], nrows_u32: u32, nnz_unique_u32: u32) {
     let mut r = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
@@ -662,12 +647,7 @@ fn build_row_ptr_kernel(
 }
 
 #[cube(launch_unchecked)]
-fn read_total_unique_kernel(
-    is_head: &Array<u32>,
-    run_id: &Array<u32>,
-    out_total: &mut Array<u32>,
-    last_idx: u32,
-) {
+fn read_total_unique_kernel(is_head: &[u32], run_id: &[u32], out_total: &mut [u32], last_idx: u32) {
     if ABSOLUTE_POS == 0 {
         let idx = last_idx as usize;
         out_total[0] = run_id[idx] + is_head[idx];
@@ -706,7 +686,7 @@ pub(crate) fn bits_needed(max_exclusive: usize) -> u32 {
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM, §3.4.
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU assembly kernels.
+/// - `client`: CubeCL [`Client`] used to enqueue GPU assembly kernels.
 /// - `nrows`: Number of rows of the resulting sparse matrix.
 /// - `ncols`: Number of columns of the resulting sparse matrix.
 /// - `rows`: Device vector of `nnz_coo` 0-based row indices (`0 <= rows[k] < nrows`).
@@ -722,14 +702,14 @@ pub(crate) fn bits_needed(max_exclusive: usize) -> u32 {
 ///   lengths.
 /// - [`LibreSparseError::DeviceError`] if reading back the single `u32` unique-entry count
 ///   from device memory fails.
-pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn coo_to_csr_device<F: Float + CubeElement>(
+    client: &Client,
     nrows: usize,
     ncols: usize,
-    rows: &DeviceVec<R, i32>,
-    cols: &DeviceVec<R, i32>,
-    values: &DeviceVec<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+    rows: &DeviceVec<i32>,
+    cols: &DeviceVec<i32>,
+    values: &DeviceVec<F>,
+) -> Result<CsrMatrix<F>> {
     let nnz_coo = rows.len();
     if cols.len() != nnz_coo || values.len() != nnz_coo {
         return Err(LibreSparseError::InvalidCsr(format!(
@@ -749,11 +729,11 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     // 1. Initialize identity permutation [0, 1, ..., nnz_coo - 1].
     let perm0 = client.empty(nnz_coo * size_of::<u32>());
     unsafe {
-        iota_u32_kernel::launch_unchecked::<R>(
+        iota_u32_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(perm0.clone(), nnz_coo),
+            BufferArg::from_raw_parts(perm0.clone(), nnz_coo),
             nnz_coo as u32,
         );
     }
@@ -766,13 +746,13 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     // 3. Gather row indices in column-sorted order, then stably LSD radix sort by row index.
     let rows_by_col = client.empty(nnz_coo * size_of::<u32>());
     unsafe {
-        gather_i32_to_u32_kernel::launch_unchecked::<R>(
+        gather_i32_to_u32_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
             rows.as_array_arg(),
-            ArrayArg::from_raw_parts(perm1.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(rows_by_col.clone(), nnz_coo),
+            BufferArg::from_raw_parts(perm1.clone(), nnz_coo),
+            BufferArg::from_raw_parts(rows_by_col.clone(), nnz_coo),
             nnz_coo as u32,
         );
     }
@@ -785,17 +765,17 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     let s_cols = client.empty(nnz_coo * size_of::<i32>());
     let s_vals = client.empty(nnz_coo * size_of::<F>());
     unsafe {
-        gather_coo_sorted_kernel::launch_unchecked::<F, R>(
+        gather_coo_sorted_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
             rows.as_array_arg(),
             cols.as_array_arg(),
             values.as_array_arg(),
-            ArrayArg::from_raw_parts(perm2, nnz_coo),
-            ArrayArg::from_raw_parts(s_rows.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(s_cols.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(s_vals.clone(), nnz_coo),
+            BufferArg::from_raw_parts(perm2, nnz_coo),
+            BufferArg::from_raw_parts(s_rows.clone(), nnz_coo),
+            BufferArg::from_raw_parts(s_cols.clone(), nnz_coo),
+            BufferArg::from_raw_parts(s_vals.clone(), nnz_coo),
             nnz_coo as u32,
         );
     }
@@ -803,13 +783,13 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     // 5. Identify unique (row, col) runs and compute their indices via exclusive prefix sum.
     let is_head = client.empty(nnz_coo * size_of::<u32>());
     unsafe {
-        mark_unique_runs_kernel::launch_unchecked::<R>(
+        mark_unique_runs_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(s_rows.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(s_cols.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(is_head.clone(), nnz_coo),
+            BufferArg::from_raw_parts(s_rows.clone(), nnz_coo),
+            BufferArg::from_raw_parts(s_cols.clone(), nnz_coo),
+            BufferArg::from_raw_parts(is_head.clone(), nnz_coo),
             nnz_coo as u32,
         );
     }
@@ -819,13 +799,13 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     // Read the single u32 unique entry count to size the final CSR buffers tightly.
     let total_buf = client.empty(size_of::<u32>());
     unsafe {
-        read_total_unique_kernel::launch_unchecked::<R>(
+        read_total_unique_kernel::launch_unchecked(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
-            ArrayArg::from_raw_parts(is_head.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(run_id.clone(), nnz_coo),
-            ArrayArg::from_raw_parts(total_buf.clone(), 1),
+            BufferArg::from_raw_parts(is_head.clone(), nnz_coo),
+            BufferArg::from_raw_parts(run_id.clone(), nnz_coo),
+            BufferArg::from_raw_parts(total_buf.clone(), 1),
             (nnz_coo - 1) as u32,
         );
     }
@@ -837,13 +817,13 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     // 6. Record unique run boundaries and deterministically sum duplicate values.
     let run_starts = client.empty((nnz_unique + 1) * size_of::<u32>());
     unsafe {
-        record_run_bounds_kernel::launch_unchecked::<R>(
+        record_run_bounds_kernel::launch_unchecked(
             client,
             cc,
             cd,
-            ArrayArg::from_raw_parts(is_head, nnz_coo),
-            ArrayArg::from_raw_parts(run_id, nnz_coo),
-            ArrayArg::from_raw_parts(run_starts.clone(), nnz_unique + 1),
+            BufferArg::from_raw_parts(is_head, nnz_coo),
+            BufferArg::from_raw_parts(run_id, nnz_coo),
+            BufferArg::from_raw_parts(run_starts.clone(), nnz_unique + 1),
             nnz_coo as u32,
             nnz_unique as u32,
         );
@@ -854,17 +834,17 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     let csr_vals = client.empty(nnz_unique.max(1) * size_of::<F>());
     let (cc_u, cd_u) = launch_config_1d(nnz_unique);
     unsafe {
-        merge_unique_entries_kernel::launch_unchecked::<F, R>(
+        merge_unique_entries_kernel::launch_unchecked::<F>(
             client,
             cc_u,
             cd_u,
-            ArrayArg::from_raw_parts(s_rows, nnz_coo),
-            ArrayArg::from_raw_parts(s_cols, nnz_coo),
-            ArrayArg::from_raw_parts(s_vals, nnz_coo),
-            ArrayArg::from_raw_parts(run_starts, nnz_unique + 1),
-            ArrayArg::from_raw_parts(u_rows.clone(), nnz_unique.max(1)),
-            ArrayArg::from_raw_parts(csr_cols.clone(), nnz_unique.max(1)),
-            ArrayArg::from_raw_parts(csr_vals.clone(), nnz_unique.max(1)),
+            BufferArg::from_raw_parts(s_rows, nnz_coo),
+            BufferArg::from_raw_parts(s_cols, nnz_coo),
+            BufferArg::from_raw_parts(s_vals, nnz_coo),
+            BufferArg::from_raw_parts(run_starts, nnz_unique + 1),
+            BufferArg::from_raw_parts(u_rows.clone(), nnz_unique.max(1)),
+            BufferArg::from_raw_parts(csr_cols.clone(), nnz_unique.max(1)),
+            BufferArg::from_raw_parts(csr_vals.clone(), nnz_unique.max(1)),
             nnz_unique as u32,
         );
     }
@@ -873,12 +853,12 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     let row_ptr = client.empty((nrows + 1) * size_of::<i32>());
     let (cc_r, cd_r) = launch_config_1d(nrows + 1);
     unsafe {
-        build_row_ptr_kernel::launch_unchecked::<R>(
+        build_row_ptr_kernel::launch_unchecked(
             client,
             cc_r,
             cd_r,
-            ArrayArg::from_raw_parts(u_rows, nnz_unique.max(1)),
-            ArrayArg::from_raw_parts(row_ptr.clone(), nrows + 1),
+            BufferArg::from_raw_parts(u_rows, nnz_unique.max(1)),
+            BufferArg::from_raw_parts(row_ptr.clone(), nrows + 1),
             nrows as u32,
             nnz_unique as u32,
         );
@@ -902,7 +882,7 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
 /// - Blelloch, G. E. (1990). *Prefix Sums and Their Applications*. CMU-CS-90-190.
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] used to upload triplets and enqueue GPU assembly kernels.
+/// - `client`: CubeCL [`Client`] used to upload triplets and enqueue GPU assembly kernels.
 /// - `nrows`: Number of rows of the resulting sparse matrix.
 /// - `ncols`: Number of columns of the resulting sparse matrix.
 /// - `rows`: Host slice of `nnz_coo` 0-based row indices (`0 <= rows[k] < nrows`).
@@ -917,14 +897,14 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::InvalidCsr`] if `rows`, `cols`, and `values` differ in length or if
 ///   any row or column index is negative or out of bounds.
 /// - [`LibreSparseError::DeviceError`] if reading back the unique-entry count from GPU fails.
-pub fn coo_to_csr<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn coo_to_csr<F: Float + CubeElement>(
+    client: &Client,
     nrows: usize,
     ncols: usize,
     rows: &[i32],
     cols: &[i32],
     values: &[F],
-) -> Result<CsrMatrix<R, F>> {
+) -> Result<CsrMatrix<F>> {
     if rows.len() != cols.len() || rows.len() != values.len() {
         return Err(LibreSparseError::InvalidCsr(format!(
             "COO array lengths mismatch: rows={}, cols={}, values={}",
@@ -958,12 +938,7 @@ pub fn coo_to_csr<R: Runtime, F: Float + CubeElement>(
 }
 
 #[cube(launch_unchecked)]
-fn csr_expand_rows_kernel(
-    row_ptr: &Array<i32>,
-    rows_out: &mut Array<i32>,
-    nrows_u32: u32,
-    nnz_u32: u32,
-) {
+fn csr_expand_rows_kernel(row_ptr: &[i32], rows_out: &mut [i32], nrows_u32: u32, nnz_u32: u32) {
     let mut k = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nnz = nnz_u32 as usize;
@@ -986,7 +961,7 @@ fn csr_expand_rows_kernel(
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
+impl<F: Float + CubeElement> CsrMatrix<F> {
     /// Returns a canonically sorted copy of this [`CsrMatrix`] with strictly ascending column
     /// indices per row and any duplicate `(row, col)` entries deterministically summed on GPU.
     ///
@@ -1007,7 +982,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     /// # Parameters
     /// - `self`: Input 0-based [`CsrMatrix`] residing in device memory (possibly unsorted or
     ///   containing duplicate `(row, col)` entries).
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU sorting and assembly kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU sorting and assembly kernels.
     ///
     /// # Returns
     /// A canonically sorted (`is_sorted() == true`) [`CsrMatrix`] with duplicate entries summed.
@@ -1015,12 +990,12 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading back the unique-entry count from GPU
     /// fails during unsorted re-assembly.
-    pub fn sort_indices(&self, client: &ComputeClient<R>) -> Result<Self> {
+    pub fn sort_indices(&self, client: &Client) -> Result<Self> {
         let nrows = self.nrows();
         let ncols = self.ncols();
         let nnz = self.nnz();
         if self.is_sorted() || nnz == 0 {
-            let vals_src = DeviceVec::<R, F>::from_handle(self.values_handle().clone(), nnz);
+            let vals_src = DeviceVec::<F>::from_handle(self.values_handle().clone(), nnz);
             let vals_copy = vals_src.clone_device(client);
             return Ok(CsrMatrix::from_raw_parts_with_meta(
                 nrows,
@@ -1034,10 +1009,10 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
             ));
         }
 
-        let rows_dev = DeviceVec::<R, i32>::uninit(client, nnz);
+        let rows_dev = DeviceVec::<i32>::uninit(client, nnz);
         let (cc, cd) = launch_config_1d(nnz);
         unsafe {
-            csr_expand_rows_kernel::launch_unchecked::<R>(
+            csr_expand_rows_kernel::launch_unchecked(
                 client,
                 cc,
                 cd,
@@ -1047,8 +1022,8 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
                 nnz as u32,
             );
         }
-        let cols_dev = DeviceVec::<R, i32>::from_handle(self.col_ind_handle().clone(), nnz);
-        let vals_dev = DeviceVec::<R, F>::from_handle(self.values_handle().clone(), nnz);
+        let cols_dev = DeviceVec::<i32>::from_handle(self.col_ind_handle().clone(), nnz);
+        let vals_dev = DeviceVec::<F>::from_handle(self.values_handle().clone(), nnz);
         coo_to_csr_device(client, nrows, ncols, &rows_dev, &cols_dev, &vals_dev)
     }
 }

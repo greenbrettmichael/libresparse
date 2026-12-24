@@ -107,9 +107,7 @@ mod suite {
     // ============================================================================
 
     #[cfg(feature = "cuda")]
-    pub fn check_cuda_zero_copy_interop<F: TestFloat>(
-        client: &ComputeClient<cubecl::cuda::CudaRuntime>,
-    ) {
+    pub fn check_cuda_zero_copy_interop<F: TestFloat>(client: &Client) {
         use libresparse::{
             GpuMemoryKind, complex_dense_as_cuda_views, complex_vec_as_cuda_views,
             csr_update_values_from_cuda_ptr, csr_values_as_cuda_view,
@@ -171,8 +169,7 @@ mod suite {
         let rp32 = vec![0i32, 2, 4];
         let ci32 = vec![0i32, 1, 0, 1];
         let init_vals: Vec<F> = vec![F::from_f64(1.0); 4];
-        let mut csr32 =
-            CsrMatrix::<RCuda, F>::from_host(client, 2, 2, &rp32, &ci32, &init_vals).unwrap();
+        let mut csr32 = CsrMatrix::<F>::from_host(client, 2, 2, &rp32, &ci32, &init_vals).unwrap();
         let c32_view = csr_values_as_cuda_view(client, &csr32).unwrap();
         assert_eq!(c32_view.byte_len() as usize, 4 * core::mem::size_of::<F>());
         drop(c32_view);
@@ -181,18 +178,18 @@ mod suite {
         let rp64 = vec![0i64, 2, 4];
         let ci64 = vec![0i64, 1, 0, 1];
         let mut csr64 =
-            CsrMatrix64::<RCuda, F>::from_host(client, 2, 2, &rp64, &ci64, &init_vals).unwrap();
+            CsrMatrix64::<F>::from_host(client, 2, 2, &rp64, &ci64, &init_vals).unwrap();
         let c64_view = csr64_values_as_cuda_view(client, &csr64).unwrap();
         assert_eq!(c64_view.byte_len() as usize, 4 * core::mem::size_of::<F>());
         drop(c64_view);
         unsafe { csr64_update_values_from_cuda_ptr(client, &mut csr64, ext_in).unwrap() };
 
         // 6. Complex views
-        let cv = ComplexDeviceVec::<RCuda, F>::zeros(client, 8);
+        let cv = ComplexDeviceVec::<F>::zeros(client, 8);
         let (vr, vi) = complex_vec_as_cuda_views(client, &cv).unwrap();
         assert_eq!(vr.byte_len() as usize, 8 * core::mem::size_of::<F>());
         assert_eq!(vi.byte_len() as usize, 8 * core::mem::size_of::<F>());
-        let cd = ComplexDenseMatrix::<RCuda, F>::zeros(client, 4, 4);
+        let cd = ComplexDenseMatrix::<F>::zeros(client, 4, 4);
         let (dr, di) = complex_dense_as_cuda_views(client, &cd).unwrap();
         assert_eq!(dr.byte_len() as usize, 16 * core::mem::size_of::<F>());
         assert_eq!(di.byte_len() as usize, 16 * core::mem::size_of::<F>());
@@ -203,28 +200,19 @@ mod suite {
         }
     }
 
-    #[cfg(feature = "cuda")]
-    type RCuda = cubecl::cuda::CudaRuntime;
-
     #[cfg(feature = "wgpu")]
-    pub fn shared_wgpu_client_and_setup() -> &'static (
-        ComputeClient<cubecl::wgpu::WgpuRuntime>,
-        cubecl::wgpu::WgpuSetup,
-    ) {
-        static SHARED: std::sync::OnceLock<(
-            ComputeClient<cubecl::wgpu::WgpuRuntime>,
-            cubecl::wgpu::WgpuSetup,
-        )> = std::sync::OnceLock::new();
+    pub fn shared_wgpu_client_and_setup() -> &'static (Client, cubecl::wgpu::WgpuSetup) {
+        static SHARED: std::sync::OnceLock<(Client, cubecl::wgpu::WgpuSetup)> =
+            std::sync::OnceLock::new();
         SHARED.get_or_init(|| {
-            let (ctx, setup) =
-                libresparse::GpuContext::<cubecl::wgpu::WgpuRuntime>::wgpu_with_setup();
+            let (ctx, setup) = libresparse::GpuContext::wgpu_with_setup();
             (ctx.client().clone(), setup)
         })
     }
 
     #[cfg(feature = "wgpu")]
     pub fn check_wgpu_zero_copy_interop<F: TestFloat>(
-        client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
+        client: &Client,
         setup: &cubecl::wgpu::WgpuSetup,
     ) {
         use libresparse::{
@@ -237,7 +225,7 @@ mod suite {
         let host_in: Vec<F> = (0..n).map(|i| F::from_f64(2.0 * i as f64 + 1.0)).collect();
         let nbytes = (n * core::mem::size_of::<F>()) as u64;
 
-        let v = DeviceVec::<cubecl::wgpu::WgpuRuntime, F>::from_slice(client, &host_in);
+        let v = DeviceVec::<F>::from_slice(client, &host_in);
         let view = vec_as_wgpu_view(client, &v).unwrap();
         let desc = view.as_desc();
         assert_eq!(desc.kind, GpuMemoryKind::WgpuBuffer);
@@ -261,7 +249,7 @@ mod suite {
         }
 
         // Write back into another libresparse buffer's underlying wgpu::Buffer via D2D
-        let v_dst = DeviceVec::<cubecl::wgpu::WgpuRuntime, F>::zeros(client, n);
+        let v_dst = DeviceVec::<F>::zeros(client, n);
         let dst_view = vec_as_wgpu_view(client, &v_dst).unwrap();
         vec_copy_to_wgpu_buffer(
             client,
@@ -279,9 +267,7 @@ mod suite {
         }
 
         // DenseMatrix & CSR/CSR64 views + D2D
-        let dm =
-            DenseMatrix::<cubecl::wgpu::WgpuRuntime, F>::from_col_major(client, 4, 8, &host_in)
-                .unwrap();
+        let dm = DenseMatrix::<F>::from_col_major(client, 4, 8, &host_in).unwrap();
         let dview = dense_as_wgpu_view(client, &dm).unwrap();
         let dm2 = dense_from_wgpu_buffer::<F>(
             client,
@@ -294,7 +280,7 @@ mod suite {
         )
         .unwrap();
         drop(dview);
-        let dm_dst = DenseMatrix::<cubecl::wgpu::WgpuRuntime, F>::zeros(client, 4, 8);
+        let dm_dst = DenseMatrix::<F>::zeros(client, 4, 8);
         let dm_dst_view = dense_as_wgpu_view(client, &dm_dst).unwrap();
         dense_copy_to_wgpu_buffer(
             client,
@@ -314,19 +300,14 @@ mod suite {
         let rp32 = vec![0i32, 2, 4];
         let ci32 = vec![0i32, 1, 0, 1];
         let vals = vec![F::from_f64(1.0); 4];
-        let csr32 =
-            CsrMatrix::<cubecl::wgpu::WgpuRuntime, F>::from_host(client, 2, 2, &rp32, &ci32, &vals)
-                .unwrap();
+        let csr32 = CsrMatrix::<F>::from_host(client, 2, 2, &rp32, &ci32, &vals).unwrap();
         let c32v = csr_values_as_wgpu_view(client, &csr32).unwrap();
         assert_eq!(c32v.byte_len() as usize, 4 * core::mem::size_of::<F>());
         drop(c32v);
 
         let rp64 = vec![0i64, 2, 4];
         let ci64 = vec![0i64, 1, 0, 1];
-        let csr64 = CsrMatrix64::<cubecl::wgpu::WgpuRuntime, F>::from_host(
-            client, 2, 2, &rp64, &ci64, &vals,
-        )
-        .unwrap();
+        let csr64 = CsrMatrix64::<F>::from_host(client, 2, 2, &rp64, &ci64, &vals).unwrap();
         let c64v = csr64_values_as_wgpu_view(client, &csr64).unwrap();
         assert_eq!(c64v.byte_len() as usize, 4 * core::mem::size_of::<F>());
     }
@@ -336,8 +317,7 @@ use suite::*;
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_zero_copy_interop_f64_and_f32() {
-    use cubecl::Runtime;
-    let client = cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
+    let client = libresparse::GpuContext::cuda_default().into_client();
     check_cuda_zero_copy_interop::<f64>(&client);
     check_cuda_zero_copy_interop::<f32>(&client);
 }

@@ -38,9 +38,9 @@
 ```rust
 use libresparse::prelude::*;
 
-fn trace_logdet<R: Backend>(
-    ctx: &GpuContext<R>,
-    a: &CsrMatrix<R, f64>,
+fn trace_logdet(
+    ctx: &GpuContext,
+    a: &CsrMatrix<f64>,
 ) -> libresparse::Result<TraceResult> {
     let cfg = MatrixFunTraceConfig::new(MatrixFunction::Log, 48).with_lanczos_steps(25);
     hutchpp_trace_fun(ctx, a, &cfg)

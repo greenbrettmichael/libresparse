@@ -352,7 +352,7 @@ pub struct AmgHierarchyStats {
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn u32_to_i32_amg_kernel(src: &Array<u32>, dst: &mut Array<i32>, len_u32: u32) {
+fn u32_to_i32_amg_kernel(src: &[u32], dst: &mut [i32], len_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
@@ -366,14 +366,15 @@ fn u32_to_i32_amg_kernel(src: &Array<u32>, dst: &mut Array<i32>, len_u32: u32) {
 /// `A[i,j]^2 >= theta^2 * |A[i,i]| * |A[j,j]|` for `j != i`.
 #[cube(launch_unchecked)]
 fn sa_strength_count_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    diag: &Array<F>,
-    counts: &mut Array<u32>,
-    theta_sq: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    diag: &[F],
+    counts: &mut [u32],
+    theta_sq: InputScalar,
     n_u32: u32,
 ) {
+    let theta_sq = theta_sq.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -406,15 +407,16 @@ fn sa_strength_count_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn sa_strength_fill_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    diag: &Array<F>,
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &mut Array<i32>,
-    theta_sq: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    diag: &[F],
+    s_row_ptr: &[i32],
+    s_col_ind: &mut [i32],
+    theta_sq: InputScalar,
     n_u32: u32,
 ) {
+    let theta_sq = theta_sq.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -445,13 +447,14 @@ fn sa_strength_fill_kernel<F: Float + CubeElement>(
 /// off-diagonals exist).
 #[cube(launch_unchecked)]
 fn classical_strength_count_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    counts: &mut Array<u32>,
-    theta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    counts: &mut [u32],
+    theta: InputScalar,
     n_u32: u32,
 ) {
+    let theta = theta.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -512,14 +515,15 @@ fn classical_strength_count_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn classical_strength_fill_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &mut Array<i32>,
-    theta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    s_row_ptr: &[i32],
+    s_col_ind: &mut [i32],
+    theta: InputScalar,
     n_u32: u32,
 ) {
+    let theta = theta.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -579,12 +583,7 @@ fn classical_strength_fill_kernel<F: Float + CubeElement>(
 /// Isolated vertices (`s_deg == 0`) start as `OUT` (`state = 0`) so they don't seed trivial
 /// aggregates; connected vertices start as `UNDECIDED` (`state = 1`).
 #[cube(launch_unchecked)]
-fn mis2_init_keys_kernel(
-    s_row_ptr: &Array<i32>,
-    keys: &mut Array<u32>,
-    ids: &mut Array<u32>,
-    n_u32: u32,
-) {
+fn mis2_init_keys_kernel(s_row_ptr: &[i32], keys: &mut [u32], ids: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -615,12 +614,12 @@ fn mis2_init_keys_kernel(
 /// 1-hop max propagation over `{i} U N_S(i)` for `(key, id)` pairs (6 storage buffers).
 #[cube(launch_unchecked)]
 fn mis2_propagate_max_kernel(
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &Array<i32>,
-    key_in: &Array<u32>,
-    id_in: &Array<u32>,
-    key_out: &mut Array<u32>,
-    id_out: &mut Array<u32>,
+    s_row_ptr: &[i32],
+    s_col_ind: &[i32],
+    key_in: &[u32],
+    id_in: &[u32],
+    key_out: &mut [u32],
+    id_out: &mut [u32],
     n_u32: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -652,10 +651,10 @@ fn mis2_propagate_max_kernel(
 /// Update MIS-2 vertex states from 2-hop propagated maximum `(key2, id2)`.
 #[cube(launch_unchecked)]
 fn mis2_update_state_kernel(
-    key_cur: &mut Array<u32>,
-    key_2hop: &Array<u32>,
-    id_2hop: &Array<u32>,
-    remaining: &mut Array<Atomic<u32>>,
+    key_cur: &mut [u32],
+    key_2hop: &[u32],
+    id_2hop: &[u32],
+    remaining: &mut [Atomic<u32>],
     n_u32: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -684,7 +683,7 @@ fn mis2_update_state_kernel(
 
 /// Extract `is_root[i] = 1` if `state == 2` (`IN`), else `0`.
 #[cube(launch_unchecked)]
-fn extract_in_flags_kernel(keys: &Array<u32>, flags: &mut Array<u32>, n_u32: u32) {
+fn extract_in_flags_kernel(keys: &[u32], flags: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -703,12 +702,7 @@ fn extract_in_flags_kernel(keys: &Array<u32>, flags: &mut Array<u32>, n_u32: u32
 
 /// Initialize `agg_id[i] = scanned[i]` for `IN` roots, else `-1`.
 #[cube(launch_unchecked)]
-fn init_agg_ids_kernel(
-    keys: &Array<u32>,
-    scanned: &Array<u32>,
-    agg_id: &mut Array<i32>,
-    n_u32: u32,
-) {
+fn init_agg_ids_kernel(keys: &[u32], scanned: &[u32], agg_id: &mut [i32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -727,13 +721,13 @@ fn init_agg_ids_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn agg_attach_strongest_kernel<F: Float>(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    a_values: &Array<F>,
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &Array<i32>,
-    agg_in: &Array<i32>,
-    agg_out: &mut Array<i32>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    a_values: &[F],
+    s_row_ptr: &[i32],
+    s_col_ind: &[i32],
+    agg_in: &[i32],
+    agg_out: &mut [i32],
     n_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -796,7 +790,7 @@ fn agg_attach_strongest_kernel<F: Float>(
 
 /// Count tentative prolongator entries per row (`1` if `agg_id[i] >= 0`, else `0`).
 #[cube(launch_unchecked)]
-fn p0_count_kernel(agg_id: &Array<i32>, counts: &mut Array<u32>, n_u32: u32) {
+fn p0_count_kernel(agg_id: &[i32], counts: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -816,11 +810,11 @@ fn p0_count_kernel(agg_id: &Array<i32>, counts: &mut Array<u32>, n_u32: u32) {
 /// Fill unnormalized tentative prolongator `P_0`: `col = agg_id[i]`, `val = B[i]`.
 #[cube(launch_unchecked)]
 fn p0_fill_unnorm_kernel<F: Float>(
-    agg_id: &Array<i32>,
-    b_vec: &Array<F>,
-    p0_row_ptr: &Array<i32>,
-    p0_col_ind: &mut Array<i32>,
-    p0_values: &mut Array<F>,
+    agg_id: &[i32],
+    b_vec: &[F],
+    p0_row_ptr: &[i32],
+    p0_col_ind: &mut [i32],
+    p0_values: &mut [F],
     n_u32: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -841,9 +835,9 @@ fn p0_fill_unnorm_kernel<F: Float>(
 /// `b_coarse[k] = sqrt(sum_{i in A_k} val^2)`.
 #[cube(launch_unchecked)]
 fn aggregate_norms_kernel<F: Float>(
-    p0t_row_ptr: &Array<i32>,
-    p0t_values: &Array<F>,
-    b_coarse: &mut Array<F>,
+    p0t_row_ptr: &[i32],
+    p0t_values: &[F],
+    b_coarse: &mut [F],
     num_aggs_u32: u32,
 ) {
     let mut k = ABSOLUTE_POS;
@@ -867,9 +861,9 @@ fn aggregate_norms_kernel<F: Float>(
 /// Normalize `P_0` columns in-place by `1 / b_coarse[col]`.
 #[cube(launch_unchecked)]
 fn p0_normalize_kernel<F: Float>(
-    p0_col_ind: &Array<i32>,
-    p0_values: &mut Array<F>,
-    b_coarse: &Array<F>,
+    p0_col_ind: &[i32],
+    p0_values: &mut [F],
+    b_coarse: &[F],
     nnz_u32: u32,
 ) {
     let mut idx = ABSOLUTE_POS;
@@ -890,7 +884,7 @@ fn p0_normalize_kernel<F: Float>(
 
 /// Count filtered matrix `A_f` entries per row: `1` (diagonal) + strong off-diagonal degree.
 #[cube(launch_unchecked)]
-fn filtered_count_kernel(s_row_ptr: &Array<i32>, counts: &mut Array<u32>, n_u32: u32) {
+fn filtered_count_kernel(s_row_ptr: &[i32], counts: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -916,10 +910,10 @@ fn filtered_count_kernel(s_row_ptr: &Array<i32>, counts: &mut Array<u32>, n_u32:
 ///   to write `af_values` and `inv_d_f`!
 #[cube(launch_unchecked)]
 fn filtered_fill_cols_kernel(
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &Array<i32>,
-    af_row_ptr: &Array<i32>,
-    af_col_ind: &mut Array<i32>,
+    s_row_ptr: &[i32],
+    s_col_ind: &[i32],
+    af_row_ptr: &[i32],
+    af_col_ind: &mut [i32],
     n_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -955,14 +949,14 @@ fn filtered_fill_cols_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn filtered_fill_vals_kernel<F: Float>(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    a_values: &Array<F>,
-    b_vec: &Array<F>,
-    af_row_ptr: &Array<i32>,
-    af_col_ind: &Array<i32>,
-    af_values: &mut Array<F>,
-    inv_d_f: &mut Array<F>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    a_values: &[F],
+    b_vec: &[F],
+    af_row_ptr: &[i32],
+    af_col_ind: &[i32],
+    af_values: &mut [F],
+    inv_d_f: &mut [F],
     n_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -1043,13 +1037,14 @@ fn filtered_fill_vals_kernel<F: Float>(
 /// Transform `A_f` in-place into Jacobi smoother matrix `M_s = I - omega * D_f^{-1} * A_f`.
 #[cube(launch_unchecked)]
 fn build_jacobi_smoother_matrix_kernel<F: Float + CubeElement>(
-    af_row_ptr: &Array<i32>,
-    af_col_ind: &Array<i32>,
-    af_values: &mut Array<F>,
-    inv_d_f: &Array<F>,
-    omega: F,
+    af_row_ptr: &[i32],
+    af_col_ind: &[i32],
+    af_values: &mut [F],
+    inv_d_f: &[F],
+    omega: InputScalar,
     n_u32: u32,
 ) {
+    let omega = omega.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -1076,12 +1071,7 @@ fn build_jacobi_smoother_matrix_kernel<F: Float + CubeElement>(
 /// Initialize PMIS keys: `(state << 30) | (weight8 << 22) | hash22`.
 /// Isolated vertices (`s_deg == 0 && w == 0`) start as `F` (`0`); others start `UNDECIDED` (`1`).
 #[cube(launch_unchecked)]
-fn pmis_init_keys_kernel(
-    s_row_ptr: &Array<i32>,
-    st_row_ptr: &Array<i32>,
-    keys: &mut Array<u32>,
-    n_u32: u32,
-) {
+fn pmis_init_keys_kernel(s_row_ptr: &[i32], st_row_ptr: &[i32], keys: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -1112,10 +1102,10 @@ fn pmis_init_keys_kernel(
 /// becomes a `C`-point (`state = 2`). Double-buffered `keys_in` -> `keys_out`.
 #[cube(launch_unchecked)]
 fn pmis_mark_c_kernel(
-    sym_row_ptr: &Array<i32>,
-    sym_col_ind: &Array<i32>,
-    keys_in: &Array<u32>,
-    keys_out: &mut Array<u32>,
+    sym_row_ptr: &[i32],
+    sym_col_ind: &[i32],
+    keys_in: &[u32],
+    keys_out: &mut [u32],
     n_u32: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -1156,11 +1146,11 @@ fn pmis_mark_c_kernel(
 /// (or in `S_sym[i]` if it has no `S[i]` entries) becomes an `F`-point (`state = 0`).
 #[cube(launch_unchecked)]
 fn pmis_mark_f_kernel(
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &Array<i32>,
-    keys_in: &Array<u32>,
-    keys_out: &mut Array<u32>,
-    remaining: &mut Array<Atomic<u32>>,
+    s_row_ptr: &[i32],
+    s_col_ind: &[i32],
+    keys_in: &[u32],
+    keys_out: &mut [u32],
+    remaining: &mut [Atomic<u32>],
     n_u32: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -1200,10 +1190,10 @@ fn pmis_mark_f_kernel(
 /// Count classical direct interpolation entries per row (`1` for C-points, `|C_i|` for F-points).
 #[cube(launch_unchecked)]
 fn classical_p_count_kernel(
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &Array<i32>,
-    c_idx: &Array<i32>,
-    counts: &mut Array<u32>,
+    s_row_ptr: &[i32],
+    s_col_ind: &[i32],
+    c_idx: &[i32],
+    counts: &mut [u32],
     n_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -1238,11 +1228,11 @@ fn classical_p_count_kernel(
 /// (monotonic because `s_col_ind` is sorted and `c_idx` is strictly increasing!).
 #[cube(launch_unchecked)]
 fn classical_p_cols_kernel(
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &Array<i32>,
-    c_idx: &Array<i32>,
-    p_row_ptr: &Array<i32>,
-    p_col_ind: &mut Array<i32>,
+    s_row_ptr: &[i32],
+    s_col_ind: &[i32],
+    c_idx: &[i32],
+    p_row_ptr: &[i32],
+    p_col_ind: &mut [i32],
     n_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -1276,14 +1266,14 @@ fn classical_p_cols_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn classical_p_vals_kernel<F: Float>(
-    a_row_ptr: &Array<i32>,
-    a_col_ind: &Array<i32>,
-    a_values: &Array<F>,
-    s_row_ptr: &Array<i32>,
-    s_col_ind: &Array<i32>,
-    c_idx: &Array<i32>,
-    p_row_ptr: &Array<i32>,
-    p_values: &mut Array<F>,
+    a_row_ptr: &[i32],
+    a_col_ind: &[i32],
+    a_values: &[F],
+    s_row_ptr: &[i32],
+    s_col_ind: &[i32],
+    c_idx: &[i32],
+    p_row_ptr: &[i32],
+    p_values: &mut [F],
     n_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -1409,10 +1399,10 @@ fn classical_p_vals_kernel<F: Float>(
 /// Scatter a small CSR matrix directly into a zero-initialized column-major `DenseMatrix`.
 #[cube(launch_unchecked)]
 fn csr_to_dense_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    dense: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    dense: &mut [F],
     n_u32: u32,
     ld_u32: u32,
 ) {
@@ -1437,18 +1427,14 @@ fn csr_to_dense_kernel<F: Float>(
 // Internal Level & Coarse Solver Structures
 // ============================================================================
 
-enum LevelSmoother<R: Runtime, F: Float> {
-    Chebyshev(ChebyshevSmoother<R, F>),
-    L1Jacobi(L1JacobiSmoother<R, F>),
-    MulticolorGs(MulticolorGsSmoother<R, F>),
+enum LevelSmoother<F: Float> {
+    Chebyshev(ChebyshevSmoother<F>),
+    L1Jacobi(L1JacobiSmoother<F>),
+    MulticolorGs(MulticolorGsSmoother<F>),
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LevelSmoother<R, F> {
-    fn build(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        kind: AmgSmootherKind,
-    ) -> Result<Self> {
+impl<F: Float + CubeElement + num_traits::Float> LevelSmoother<F> {
+    fn build(client: &Client, a: &CsrMatrix<F>, kind: AmgSmootherKind) -> Result<Self> {
         match kind {
             AmgSmootherKind::Chebyshev {
                 degree,
@@ -1478,7 +1464,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LevelSmoother<R, F>
         }
     }
 
-    fn update_values(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    fn update_values(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         match self {
             Self::Chebyshev(s) => s.update_values(client, a),
             Self::L1Jacobi(s) => s.update_values(client, a),
@@ -1489,10 +1475,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LevelSmoother<R, F>
     #[allow(clippy::too_many_arguments)]
     fn smooth(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         sweeps: usize,
         zero_initial: bool,
         direction: SweepDirection,
@@ -1505,16 +1491,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LevelSmoother<R, F>
     }
 }
 
-enum CoarseSolver<R: Runtime, F: Float + CubeElement> {
-    DenseCholesky(DenseMatrix<R, F>),
-    SparseCholesky(Box<Mutex<SparseCholesky<R, F>>>),
+enum CoarseSolver<F: Float + CubeElement> {
+    DenseCholesky(DenseMatrix<F>),
+    SparseCholesky(Box<Mutex<SparseCholesky<F>>>),
     DenseLu {
-        factor: DenseMatrix<R, F>,
-        pivots: LuPivots<R>,
+        factor: DenseMatrix<F>,
+        pivots: LuPivots,
     },
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CoarseSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> CoarseSolver<F> {
     fn kind(&self) -> CoarseSolverKind {
         match self {
             Self::DenseCholesky(_) => CoarseSolverKind::DenseCholesky,
@@ -1523,11 +1509,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CoarseSolver<R, F> 
         }
     }
 
-    fn build(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        dense_threshold: usize,
-    ) -> Result<Self> {
+    fn build(client: &Client, a: &CsrMatrix<F>, dense_threshold: usize) -> Result<Self> {
         let n = a.nrows();
         if n == 0 {
             return Ok(Self::DenseCholesky(DenseMatrix::zeros(client, 0, 0)));
@@ -1561,12 +1543,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CoarseSolver<R, F> 
         }
     }
 
-    fn solve(
-        &self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn solve(&self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         match self {
             Self::DenseCholesky(factor) => {
                 x.copy_from(client, b)?;
@@ -1586,16 +1563,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CoarseSolver<R, F> 
     }
 }
 
-fn csr_to_dense<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> DenseMatrix<R, F> {
+fn csr_to_dense<F: Float + CubeElement>(client: &Client, a: &CsrMatrix<F>) -> DenseMatrix<F> {
     let n = a.nrows();
-    let dense = DenseMatrix::<R, F>::zeros(client, n, n);
+    let dense = DenseMatrix::<F>::zeros(client, n, n);
     if n > 0 && a.nnz() > 0 {
         let (cc, cd) = launch_config_1d(n);
         unsafe {
-            csr_to_dense_kernel::launch_unchecked::<F, R>(
+            csr_to_dense_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1611,7 +1585,7 @@ fn csr_to_dense<R: Runtime, F: Float + CubeElement>(
     dense
 }
 
-fn read_u32_at<R: Runtime>(client: &ComputeClient<R>, buf: &Handle, idx: usize) -> Result<u32> {
+fn read_u32_at(client: &Client, buf: &Handle, idx: usize) -> Result<u32> {
     let bytes = client
         .read_one(buf.clone())
         .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -1631,9 +1605,9 @@ struct StrengthGraph {
     nnz: usize,
 }
 
-fn build_strength_graph<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn build_strength_graph<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     method: AmgMethod,
     theta: f64,
 ) -> Result<StrengthGraph> {
@@ -1646,7 +1620,7 @@ fn build_strength_graph<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let diag = a.extract_diagonal(client)?;
             let theta_sq = f64_to_f::<F>(theta * theta);
             unsafe {
-                sa_strength_count_kernel::launch_unchecked::<F, R>(
+                sa_strength_count_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -1654,8 +1628,8 @@ fn build_strength_graph<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     a.col_ind_arg(),
                     a.values_arg(),
                     diag.as_array_arg(),
-                    ArrayArg::from_raw_parts(counts.clone(), n + 1),
-                    theta_sq,
+                    BufferArg::from_raw_parts(counts.clone(), n + 1),
+                    InputScalar::new(theta_sq, F::elem_type_native()),
                     n as u32,
                 );
             }
@@ -1666,19 +1640,19 @@ fn build_strength_graph<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let s_row_ptr = client.empty((n + 1) * size_of::<i32>());
             let (cc1, cd1) = launch_config_1d(n + 1);
             unsafe {
-                u32_to_i32_amg_kernel::launch_unchecked::<R>(
+                u32_to_i32_amg_kernel::launch_unchecked(
                     client,
                     cc1,
                     cd1,
-                    ArrayArg::from_raw_parts(scanned, n + 1),
-                    ArrayArg::from_raw_parts(s_row_ptr.clone(), n + 1),
+                    BufferArg::from_raw_parts(scanned, n + 1),
+                    BufferArg::from_raw_parts(s_row_ptr.clone(), n + 1),
                     (n + 1) as u32,
                 );
             }
             let s_col_ind = client.empty(s_nnz.max(1) * size_of::<i32>());
             if s_nnz > 0 {
                 unsafe {
-                    sa_strength_fill_kernel::launch_unchecked::<F, R>(
+                    sa_strength_fill_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -1686,9 +1660,9 @@ fn build_strength_graph<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         a.col_ind_arg(),
                         a.values_arg(),
                         diag.as_array_arg(),
-                        ArrayArg::from_raw_parts(s_row_ptr.clone(), n + 1),
-                        ArrayArg::from_raw_parts(s_col_ind.clone(), s_nnz),
-                        theta_sq,
+                        BufferArg::from_raw_parts(s_row_ptr.clone(), n + 1),
+                        BufferArg::from_raw_parts(s_col_ind.clone(), s_nnz),
+                        InputScalar::new(theta_sq, F::elem_type_native()),
                         n as u32,
                     );
                 }
@@ -1702,15 +1676,15 @@ fn build_strength_graph<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         AmgMethod::Classical => {
             let theta_f = f64_to_f::<F>(theta);
             unsafe {
-                classical_strength_count_kernel::launch_unchecked::<F, R>(
+                classical_strength_count_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
                     a.row_ptr_arg(),
                     a.col_ind_arg(),
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(counts.clone(), n + 1),
-                    theta_f,
+                    BufferArg::from_raw_parts(counts.clone(), n + 1),
+                    InputScalar::new(theta_f, F::elem_type_native()),
                     n as u32,
                 );
             }
@@ -1721,28 +1695,28 @@ fn build_strength_graph<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let s_row_ptr = client.empty((n + 1) * size_of::<i32>());
             let (cc1, cd1) = launch_config_1d(n + 1);
             unsafe {
-                u32_to_i32_amg_kernel::launch_unchecked::<R>(
+                u32_to_i32_amg_kernel::launch_unchecked(
                     client,
                     cc1,
                     cd1,
-                    ArrayArg::from_raw_parts(scanned, n + 1),
-                    ArrayArg::from_raw_parts(s_row_ptr.clone(), n + 1),
+                    BufferArg::from_raw_parts(scanned, n + 1),
+                    BufferArg::from_raw_parts(s_row_ptr.clone(), n + 1),
                     (n + 1) as u32,
                 );
             }
             let s_col_ind = client.empty(s_nnz.max(1) * size_of::<i32>());
             if s_nnz > 0 {
                 unsafe {
-                    classical_strength_fill_kernel::launch_unchecked::<F, R>(
+                    classical_strength_fill_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         a.row_ptr_arg(),
                         a.col_ind_arg(),
                         a.values_arg(),
-                        ArrayArg::from_raw_parts(s_row_ptr.clone(), n + 1),
-                        ArrayArg::from_raw_parts(s_col_ind.clone(), s_nnz),
-                        theta_f,
+                        BufferArg::from_raw_parts(s_row_ptr.clone(), n + 1),
+                        BufferArg::from_raw_parts(s_col_ind.clone(), s_nnz),
+                        InputScalar::new(theta_f, F::elem_type_native()),
                         n as u32,
                     );
                 }
@@ -1756,17 +1730,17 @@ fn build_strength_graph<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-type SaProlongator<R, F> = (CsrMatrix<R, F>, DeviceVec<R, F>);
+type SaProlongator<F> = (CsrMatrix<F>, DeviceVec<F>);
 
 /// Build SA-AMG prolongator `P` and next-level near-nullspace vector `B_coarse` on GPU via
 /// Bell–Dalton–Olson MIS-2 parallel aggregation + optional Jacobi prolongator smoothing.
-fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn build_sa_prolongator<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     s: &StrengthGraph,
-    b_fine: &DeviceVec<R, F>,
+    b_fine: &DeviceVec<F>,
     smooth_prolongator: bool,
-) -> Result<Option<SaProlongator<R, F>>> {
+) -> Result<Option<SaProlongator<F>>> {
     let n = a.nrows();
     if s.nnz == 0 {
         return Ok(None);
@@ -1782,13 +1756,13 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let id2 = client.empty(n * size_of::<u32>());
 
     unsafe {
-        mis2_init_keys_kernel::launch_unchecked::<R>(
+        mis2_init_keys_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(s.row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(key0.clone(), n),
-            ArrayArg::from_raw_parts(id0.clone(), n),
+            BufferArg::from_raw_parts(s.row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(key0.clone(), n),
+            BufferArg::from_raw_parts(id0.clone(), n),
             n as u32,
         );
     }
@@ -1797,40 +1771,40 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let rem_buf = client.create_from_slice(u32::as_bytes(&[0u32]));
         unsafe {
             // Hop 1: key0 -> key1
-            mis2_propagate_max_kernel::launch_unchecked::<R>(
+            mis2_propagate_max_kernel::launch_unchecked(
                 client,
                 cc.clone(),
                 cd,
-                ArrayArg::from_raw_parts(s.row_ptr.clone(), n + 1),
-                ArrayArg::from_raw_parts(s.col_ind.clone(), s.nnz.max(1)),
-                ArrayArg::from_raw_parts(key0.clone(), n),
-                ArrayArg::from_raw_parts(id0.clone(), n),
-                ArrayArg::from_raw_parts(key1.clone(), n),
-                ArrayArg::from_raw_parts(id1.clone(), n),
+                BufferArg::from_raw_parts(s.row_ptr.clone(), n + 1),
+                BufferArg::from_raw_parts(s.col_ind.clone(), s.nnz.max(1)),
+                BufferArg::from_raw_parts(key0.clone(), n),
+                BufferArg::from_raw_parts(id0.clone(), n),
+                BufferArg::from_raw_parts(key1.clone(), n),
+                BufferArg::from_raw_parts(id1.clone(), n),
                 n as u32,
             );
             // Hop 2: key1 -> key2
-            mis2_propagate_max_kernel::launch_unchecked::<R>(
+            mis2_propagate_max_kernel::launch_unchecked(
                 client,
                 cc.clone(),
                 cd,
-                ArrayArg::from_raw_parts(s.row_ptr.clone(), n + 1),
-                ArrayArg::from_raw_parts(s.col_ind.clone(), s.nnz.max(1)),
-                ArrayArg::from_raw_parts(key1.clone(), n),
-                ArrayArg::from_raw_parts(id1.clone(), n),
-                ArrayArg::from_raw_parts(key2.clone(), n),
-                ArrayArg::from_raw_parts(id2.clone(), n),
+                BufferArg::from_raw_parts(s.row_ptr.clone(), n + 1),
+                BufferArg::from_raw_parts(s.col_ind.clone(), s.nnz.max(1)),
+                BufferArg::from_raw_parts(key1.clone(), n),
+                BufferArg::from_raw_parts(id1.clone(), n),
+                BufferArg::from_raw_parts(key2.clone(), n),
+                BufferArg::from_raw_parts(id2.clone(), n),
                 n as u32,
             );
             // State update
-            mis2_update_state_kernel::launch_unchecked::<R>(
+            mis2_update_state_kernel::launch_unchecked(
                 client,
                 cc.clone(),
                 cd,
-                ArrayArg::from_raw_parts(key0.clone(), n),
-                ArrayArg::from_raw_parts(key2.clone(), n),
-                ArrayArg::from_raw_parts(id2.clone(), n),
-                ArrayArg::from_raw_parts(rem_buf.clone(), 1),
+                BufferArg::from_raw_parts(key0.clone(), n),
+                BufferArg::from_raw_parts(key2.clone(), n),
+                BufferArg::from_raw_parts(id2.clone(), n),
+                BufferArg::from_raw_parts(rem_buf.clone(), 1),
                 n as u32,
             );
         }
@@ -1844,12 +1818,12 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let flags = client.empty((n + 1) * size_of::<u32>());
     let scanned = client.empty((n + 1) * size_of::<u32>());
     unsafe {
-        extract_in_flags_kernel::launch_unchecked::<R>(
+        extract_in_flags_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(key0.clone(), n),
-            ArrayArg::from_raw_parts(flags.clone(), n + 1),
+            BufferArg::from_raw_parts(key0.clone(), n),
+            BufferArg::from_raw_parts(flags.clone(), n + 1),
             n as u32,
         );
     }
@@ -1863,29 +1837,29 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let mut agg_a = client.empty(n * size_of::<i32>());
     let mut agg_b = client.empty(n * size_of::<i32>());
     unsafe {
-        init_agg_ids_kernel::launch_unchecked::<R>(
+        init_agg_ids_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(key0, n),
-            ArrayArg::from_raw_parts(scanned, n + 1),
-            ArrayArg::from_raw_parts(agg_a.clone(), n),
+            BufferArg::from_raw_parts(key0, n),
+            BufferArg::from_raw_parts(scanned, n + 1),
+            BufferArg::from_raw_parts(agg_a.clone(), n),
             n as u32,
         );
     }
     for _ in 0..3 {
         unsafe {
-            agg_attach_strongest_kernel::launch_unchecked::<F, R>(
+            agg_attach_strongest_kernel::launch_unchecked::<F>(
                 client,
                 cc.clone(),
                 cd,
                 a.row_ptr_arg(),
                 a.col_ind_arg(),
                 a.values_arg(),
-                ArrayArg::from_raw_parts(s.row_ptr.clone(), n + 1),
-                ArrayArg::from_raw_parts(s.col_ind.clone(), s.nnz.max(1)),
-                ArrayArg::from_raw_parts(agg_a.clone(), n),
-                ArrayArg::from_raw_parts(agg_b.clone(), n),
+                BufferArg::from_raw_parts(s.row_ptr.clone(), n + 1),
+                BufferArg::from_raw_parts(s.col_ind.clone(), s.nnz.max(1)),
+                BufferArg::from_raw_parts(agg_a.clone(), n),
+                BufferArg::from_raw_parts(agg_b.clone(), n),
                 n as u32,
             );
         }
@@ -1896,12 +1870,12 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let p0_counts = client.empty((n + 1) * size_of::<u32>());
     let p0_scanned = client.empty((n + 1) * size_of::<u32>());
     unsafe {
-        p0_count_kernel::launch_unchecked::<R>(
+        p0_count_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(agg_a.clone(), n),
-            ArrayArg::from_raw_parts(p0_counts.clone(), n + 1),
+            BufferArg::from_raw_parts(agg_a.clone(), n),
+            BufferArg::from_raw_parts(p0_counts.clone(), n + 1),
             n as u32,
         );
     }
@@ -1914,40 +1888,40 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let p0_row_ptr = client.empty((n + 1) * size_of::<i32>());
     let (cc1, cd1) = launch_config_1d(n + 1);
     unsafe {
-        u32_to_i32_amg_kernel::launch_unchecked::<R>(
+        u32_to_i32_amg_kernel::launch_unchecked(
             client,
             cc1,
             cd1,
-            ArrayArg::from_raw_parts(p0_scanned, n + 1),
-            ArrayArg::from_raw_parts(p0_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(p0_scanned, n + 1),
+            BufferArg::from_raw_parts(p0_row_ptr.clone(), n + 1),
             (n + 1) as u32,
         );
     }
     let p0_col_ind = client.empty(p0_nnz * size_of::<i32>());
     let p0_values = client.empty(p0_nnz * size_of::<F>());
     unsafe {
-        p0_fill_unnorm_kernel::launch_unchecked::<F, R>(
+        p0_fill_unnorm_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(agg_a, n),
+            BufferArg::from_raw_parts(agg_a, n),
             b_fine.as_array_arg(),
-            ArrayArg::from_raw_parts(p0_row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(p0_col_ind.clone(), p0_nnz),
-            ArrayArg::from_raw_parts(p0_values.clone(), p0_nnz),
+            BufferArg::from_raw_parts(p0_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(p0_col_ind.clone(), p0_nnz),
+            BufferArg::from_raw_parts(p0_values.clone(), p0_nnz),
             n as u32,
         );
     }
-    let p0 = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let p0 = CsrMatrix::<F>::from_raw_parts_unchecked(
         n, num_aggs, p0_nnz, p0_row_ptr, p0_col_ind, p0_values,
     );
 
     // Compute exact deterministic aggregate norms via P_0^T (zero float atomics).
     let p0_t = csr_transpose(client, &p0)?;
-    let b_coarse = DeviceVec::<R, F>::uninit(client, num_aggs);
+    let b_coarse = DeviceVec::<F>::uninit(client, num_aggs);
     let (cc_a, cd_a) = launch_config_1d(num_aggs);
     unsafe {
-        aggregate_norms_kernel::launch_unchecked::<F, R>(
+        aggregate_norms_kernel::launch_unchecked::<F>(
             client,
             cc_a,
             cd_a,
@@ -1959,7 +1933,7 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (cc_p0, cd_p0) = launch_config_1d(p0_nnz);
     unsafe {
-        p0_normalize_kernel::launch_unchecked::<F, R>(
+        p0_normalize_kernel::launch_unchecked::<F>(
             client,
             cc_p0,
             cd_p0,
@@ -1978,12 +1952,12 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let af_counts = client.empty((n + 1) * size_of::<u32>());
     let af_scanned = client.empty((n + 1) * size_of::<u32>());
     unsafe {
-        filtered_count_kernel::launch_unchecked::<R>(
+        filtered_count_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(s.row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(af_counts.clone(), n + 1),
+            BufferArg::from_raw_parts(s.row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(af_counts.clone(), n + 1),
             n as u32,
         );
     }
@@ -1993,31 +1967,31 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let af_row_ptr = client.empty((n + 1) * size_of::<i32>());
     let (cc1, cd1) = launch_config_1d(n + 1);
     unsafe {
-        u32_to_i32_amg_kernel::launch_unchecked::<R>(
+        u32_to_i32_amg_kernel::launch_unchecked(
             client,
             cc1,
             cd1,
-            ArrayArg::from_raw_parts(af_scanned, n + 1),
-            ArrayArg::from_raw_parts(af_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(af_scanned, n + 1),
+            BufferArg::from_raw_parts(af_row_ptr.clone(), n + 1),
             (n + 1) as u32,
         );
     }
     let af_col_ind = client.empty(af_nnz.max(1) * size_of::<i32>());
     let af_values = client.empty(af_nnz.max(1) * size_of::<F>());
-    let inv_d_f = DeviceVec::<R, F>::uninit(client, n);
+    let inv_d_f = DeviceVec::<F>::uninit(client, n);
 
     unsafe {
-        filtered_fill_cols_kernel::launch_unchecked::<R>(
+        filtered_fill_cols_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(s.row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(s.col_ind.clone(), s.nnz.max(1)),
-            ArrayArg::from_raw_parts(af_row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(af_col_ind.clone(), af_nnz.max(1)),
+            BufferArg::from_raw_parts(s.row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(s.col_ind.clone(), s.nnz.max(1)),
+            BufferArg::from_raw_parts(af_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(af_col_ind.clone(), af_nnz.max(1)),
             n as u32,
         );
-        filtered_fill_vals_kernel::launch_unchecked::<F, R>(
+        filtered_fill_vals_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -2025,22 +1999,21 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             a.col_ind_arg(),
             a.values_arg(),
             b_fine.as_array_arg(),
-            ArrayArg::from_raw_parts(af_row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(af_col_ind.clone(), af_nnz.max(1)),
-            ArrayArg::from_raw_parts(af_values.clone(), af_nnz.max(1)),
+            BufferArg::from_raw_parts(af_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(af_col_ind.clone(), af_nnz.max(1)),
+            BufferArg::from_raw_parts(af_values.clone(), af_nnz.max(1)),
             inv_d_f.as_array_arg(),
             n as u32,
         );
     }
 
-    let a_f = CsrMatrix::<R, F>::from_raw_parts_unchecked(
-        n, n, af_nnz, af_row_ptr, af_col_ind, af_values,
-    );
+    let a_f =
+        CsrMatrix::<F>::from_raw_parts_unchecked(n, n, af_nnz, af_row_ptr, af_col_ind, af_values);
     let lam_max = estimate_spectral_radius(client, &a_f, &inv_d_f, 10)?;
     let omega = (4.0 / (3.0 * lam_max.max(0.5))).clamp(0.1, 1.0);
 
     unsafe {
-        build_jacobi_smoother_matrix_kernel::launch_unchecked::<F, R>(
+        build_jacobi_smoother_matrix_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -2048,7 +2021,7 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             a_f.col_ind_arg(),
             a_f.values_arg(),
             inv_d_f.as_array_arg(),
-            f64_to_f::<F>(omega),
+            InputScalar::new(f64_to_f::<F>(omega), F::elem_type_native()),
             n as u32,
         );
     }
@@ -2058,11 +2031,11 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Build Classical Ruge–Stüben PMIS prolongator `P` on GPU.
-fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn build_classical_prolongator<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     s: &StrengthGraph,
-) -> Result<Option<CsrMatrix<R, F>>> {
+) -> Result<Option<CsrMatrix<F>>> {
     let n = a.nrows();
     if s.nnz == 0 {
         return Ok(None);
@@ -2071,7 +2044,7 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
 
     // Transpose S on GPU to obtain strong-transpose weights `w[i] = |S^T[i]|` and symmetrized S_sym.
     let dummy_s_vals = client.create_from_slice(f32::as_bytes(&vec![1.0f32; s.nnz.max(1)]));
-    let s_csr = CsrMatrix::<R, f32>::from_raw_parts_unchecked(
+    let s_csr = CsrMatrix::<f32>::from_raw_parts_unchecked(
         n,
         n,
         s.nnz,
@@ -2086,13 +2059,13 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
     let keys_a = client.empty(n * size_of::<u32>());
     let keys_b = client.empty(n * size_of::<u32>());
     unsafe {
-        pmis_init_keys_kernel::launch_unchecked::<R>(
+        pmis_init_keys_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
             s_csr.row_ptr_arg(),
             st_csr.row_ptr_arg(),
-            ArrayArg::from_raw_parts(keys_a.clone(), n),
+            BufferArg::from_raw_parts(keys_a.clone(), n),
             n as u32,
         );
     }
@@ -2100,25 +2073,25 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
     for _ in 0..64 {
         let rem_buf = client.create_from_slice(u32::as_bytes(&[0u32]));
         unsafe {
-            pmis_mark_c_kernel::launch_unchecked::<R>(
+            pmis_mark_c_kernel::launch_unchecked(
                 client,
                 cc.clone(),
                 cd,
                 sym_csr.row_ptr_arg(),
                 sym_csr.col_ind_arg(),
-                ArrayArg::from_raw_parts(keys_a.clone(), n),
-                ArrayArg::from_raw_parts(keys_b.clone(), n),
+                BufferArg::from_raw_parts(keys_a.clone(), n),
+                BufferArg::from_raw_parts(keys_b.clone(), n),
                 n as u32,
             );
-            pmis_mark_f_kernel::launch_unchecked::<R>(
+            pmis_mark_f_kernel::launch_unchecked(
                 client,
                 cc.clone(),
                 cd,
                 s_csr.row_ptr_arg(),
                 s_csr.col_ind_arg(),
-                ArrayArg::from_raw_parts(keys_b.clone(), n),
-                ArrayArg::from_raw_parts(keys_a.clone(), n),
-                ArrayArg::from_raw_parts(rem_buf.clone(), 1),
+                BufferArg::from_raw_parts(keys_b.clone(), n),
+                BufferArg::from_raw_parts(keys_a.clone(), n),
+                BufferArg::from_raw_parts(rem_buf.clone(), 1),
                 n as u32,
             );
         }
@@ -2132,12 +2105,12 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
     let flags = client.empty((n + 1) * size_of::<u32>());
     let scanned = client.empty((n + 1) * size_of::<u32>());
     unsafe {
-        extract_in_flags_kernel::launch_unchecked::<R>(
+        extract_in_flags_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(keys_a.clone(), n),
-            ArrayArg::from_raw_parts(flags.clone(), n + 1),
+            BufferArg::from_raw_parts(keys_a.clone(), n),
+            BufferArg::from_raw_parts(flags.clone(), n + 1),
             n as u32,
         );
     }
@@ -2149,13 +2122,13 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
 
     let c_idx = client.empty(n * size_of::<i32>());
     unsafe {
-        init_agg_ids_kernel::launch_unchecked::<R>(
+        init_agg_ids_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
-            ArrayArg::from_raw_parts(keys_a, n),
-            ArrayArg::from_raw_parts(scanned, n + 1),
-            ArrayArg::from_raw_parts(c_idx.clone(), n),
+            BufferArg::from_raw_parts(keys_a, n),
+            BufferArg::from_raw_parts(scanned, n + 1),
+            BufferArg::from_raw_parts(c_idx.clone(), n),
             n as u32,
         );
     }
@@ -2164,14 +2137,14 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
     let p_counts = client.empty((n + 1) * size_of::<u32>());
     let p_scanned = client.empty((n + 1) * size_of::<u32>());
     unsafe {
-        classical_p_count_kernel::launch_unchecked::<R>(
+        classical_p_count_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
             s_csr.row_ptr_arg(),
             s_csr.col_ind_arg(),
-            ArrayArg::from_raw_parts(c_idx.clone(), n),
-            ArrayArg::from_raw_parts(p_counts.clone(), n + 1),
+            BufferArg::from_raw_parts(c_idx.clone(), n),
+            BufferArg::from_raw_parts(p_counts.clone(), n + 1),
             n as u32,
         );
     }
@@ -2184,12 +2157,12 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
     let p_row_ptr = client.empty((n + 1) * size_of::<i32>());
     let (cc1, cd1) = launch_config_1d(n + 1);
     unsafe {
-        u32_to_i32_amg_kernel::launch_unchecked::<R>(
+        u32_to_i32_amg_kernel::launch_unchecked(
             client,
             cc1,
             cd1,
-            ArrayArg::from_raw_parts(p_scanned, n + 1),
-            ArrayArg::from_raw_parts(p_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(p_scanned, n + 1),
+            BufferArg::from_raw_parts(p_row_ptr.clone(), n + 1),
             (n + 1) as u32,
         );
     }
@@ -2197,18 +2170,18 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
     let p_values = client.empty(p_nnz * size_of::<F>());
 
     unsafe {
-        classical_p_cols_kernel::launch_unchecked::<R>(
+        classical_p_cols_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
             s_csr.row_ptr_arg(),
             s_csr.col_ind_arg(),
-            ArrayArg::from_raw_parts(c_idx.clone(), n),
-            ArrayArg::from_raw_parts(p_row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(p_col_ind.clone(), p_nnz),
+            BufferArg::from_raw_parts(c_idx.clone(), n),
+            BufferArg::from_raw_parts(p_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(p_col_ind.clone(), p_nnz),
             n as u32,
         );
-        classical_p_vals_kernel::launch_unchecked::<F, R>(
+        classical_p_vals_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -2217,9 +2190,9 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
             a.values_arg(),
             s_csr.row_ptr_arg(),
             s_csr.col_ind_arg(),
-            ArrayArg::from_raw_parts(c_idx, n),
-            ArrayArg::from_raw_parts(p_row_ptr.clone(), n + 1),
-            ArrayArg::from_raw_parts(p_values.clone(), p_nnz),
+            BufferArg::from_raw_parts(c_idx, n),
+            BufferArg::from_raw_parts(p_row_ptr.clone(), n + 1),
+            BufferArg::from_raw_parts(p_values.clone(), p_nnz),
             n as u32,
         );
     }
@@ -2229,14 +2202,14 @@ fn build_classical_prolongator<R: Runtime, F: Float + CubeElement + num_traits::
     )))
 }
 
-struct AmgLevel<R: Runtime, F: Float> {
-    a: CsrMatrix<R, F>,
-    p: CsrMatrix<R, F>,
-    r: CsrMatrix<R, F>,
-    ap_plan: CsrSpgemmPlan<R>,
-    rap_plan: CsrSpgemmPlan<R>,
-    ap_buf: CsrMatrix<R, F>,
-    smoother: LevelSmoother<R, F>,
+struct AmgLevel<F: Float> {
+    a: CsrMatrix<F>,
+    p: CsrMatrix<F>,
+    r: CsrMatrix<F>,
+    ap_plan: CsrSpgemmPlan,
+    rap_plan: CsrSpgemmPlan,
+    ap_buf: CsrMatrix<F>,
+    smoother: LevelSmoother<F>,
     // Pre-allocated zero-allocation cycle workspace handles:
     res: Handle,
     coarse_rhs: Handle,
@@ -2286,16 +2259,16 @@ struct AmgLevel<R: Runtime, F: Float> {
 ///   27(4):1019–1039, 2006.
 /// - Y. Notay and P. S. Vassilevski, "Recursive Krylov-Based Multigrid Cycles," *Numerical Linear
 ///   Algebra with Applications*, 15(5):473–487, 2008.
-pub struct AmgPreconditioner<R: Runtime, F: Float + CubeElement> {
+pub struct AmgPreconditioner<F: Float + CubeElement> {
     n: usize,
     config: AmgConfig,
-    levels: Vec<AmgLevel<R, F>>,
-    coarse_a: CsrMatrix<R, F>,
-    coarse_solver: CoarseSolver<R, F>,
+    levels: Vec<AmgLevel<F>>,
+    coarse_a: CsrMatrix<F>,
+    coarse_solver: CoarseSolver<F>,
     stats: AmgHierarchyStats,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> AmgPreconditioner<F> {
     /// Constructs an AMG preconditioner using the default Smoothed Aggregation configuration
     /// ([`AmgConfig::smoothed_aggregation`]).
     ///
@@ -2313,7 +2286,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
     /// - [`LibreSparseError::DeviceError`] or factorization errors from the coarsest-level direct
     ///   solver if GPU setup or coarse factorization fails.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, AmgConfig::default())
     }
 
@@ -2347,8 +2320,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
     ///   [`LibreSparseError::NumericalBreakdown`]) if GPU kernels or coarse direct factorization
     ///   fail.
     pub fn from_csr_with_config(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: AmgConfig,
     ) -> Result<Self> {
         config.validate()?;
@@ -2362,7 +2335,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
         }
 
         // Shallow handle clone of fine matrix A_0.
-        let mut cur_a = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+        let mut cur_a = CsrMatrix::<F>::from_raw_parts_unchecked(
             a.nrows(),
             a.ncols(),
             a.nnz(),
@@ -2370,7 +2343,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
             a.col_ind_handle().clone(),
             a.values_handle().clone(),
         );
-        let mut cur_b = DeviceVec::<R, F>::fill(client, n0, F::new(1.0));
+        let mut cur_b = DeviceVec::<F>::fill(client, n0, F::new(1.0));
 
         let mut levels = Vec::new();
         let mut level_dims = vec![n0];
@@ -2388,7 +2361,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
                 }
                 AmgMethod::Classical => build_classical_prolongator(client, &cur_a, &s)?.map(|p| {
                     let nc = p.ncols();
-                    (p, DeviceVec::<R, F>::fill(client, nc, F::new(1.0)))
+                    (p, DeviceVec::<F>::fill(client, nc, F::new(1.0)))
                 }),
             };
 
@@ -2507,7 +2480,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
     ///   (for hierarchies with at least 2 levels).
     /// - [`LibreSparseError::DeviceError`] or coarse-level factorization / smoother update errors
     ///   (such as [`LibreSparseError::NumericalBreakdown`]) if numerical updates fail.
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AmgPreconditioner::refactorize",
@@ -2603,10 +2576,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
     /// starting from zero initial guess.
     fn run_cycle(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         lvl_idx: usize,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
     ) -> Result<()> {
         if lvl_idx == self.levels.len() {
             return self.coarse_solver.solve(client, b, x);
@@ -2632,16 +2605,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
         }
 
         // 2. Residual: r = b - A * x.
-        let mut r = DeviceVec::<R, F>::from_handle(lvl.res.clone(), n);
+        let mut r = DeviceVec::<F>::from_handle(lvl.res.clone(), n);
         r.copy_from(client, b)?;
         csr_spmv(client, F::new(-1.0), &lvl.a, x, F::new(1.0), &mut r)?;
 
         // 3. Restriction: b_c = R * r.
-        let mut b_c = DeviceVec::<R, F>::from_handle(lvl.coarse_rhs.clone(), nc);
+        let mut b_c = DeviceVec::<F>::from_handle(lvl.coarse_rhs.clone(), nc);
         csr_spmv(client, F::new(1.0), &lvl.r, &r, F::new(0.0), &mut b_c)?;
 
         // 4. Coarse solve according to cycle type (V, W, or K).
-        let mut e_c = DeviceVec::<R, F>::from_handle(lvl.coarse_x.clone(), nc);
+        let mut e_c = DeviceVec::<F>::from_handle(lvl.coarse_x.clone(), nc);
         let next_is_coarsest = lvl_idx + 1 == self.levels.len();
 
         match self.config.cycle {
@@ -2652,8 +2625,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
                 self.run_cycle(client, lvl_idx + 1, &b_c, &mut e_c)?;
                 if !next_is_coarsest {
                     let a_next = &self.levels[lvl_idx + 1].a;
-                    let mut r_c = DeviceVec::<R, F>::from_handle(lvl.coarse_aux1.clone(), nc);
-                    let mut delta_c = DeviceVec::<R, F>::from_handle(lvl.coarse_aux2.clone(), nc);
+                    let mut r_c = DeviceVec::<F>::from_handle(lvl.coarse_aux1.clone(), nc);
+                    let mut delta_c = DeviceVec::<F>::from_handle(lvl.coarse_aux2.clone(), nc);
                     r_c.copy_from(client, &b_c)?;
                     csr_spmv(client, F::new(-1.0), a_next, &e_c, F::new(1.0), &mut r_c)?;
                     self.run_cycle(client, lvl_idx + 1, &r_c, &mut delta_c)?;
@@ -2666,11 +2639,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
                 } else {
                     // Notay's 2-step FCG/GCR K-cycle on level `lvl_idx + 1`.
                     let a_next = &self.levels[lvl_idx + 1].a;
-                    let mut c1 = DeviceVec::<R, F>::from_handle(lvl.coarse_aux1.clone(), nc);
-                    let mut v1 = DeviceVec::<R, F>::from_handle(lvl.coarse_aux2.clone(), nc);
-                    let mut t = DeviceVec::<R, F>::from_handle(lvl.coarse_aux3.clone(), nc);
-                    let mut c2 = DeviceVec::<R, F>::from_handle(lvl.coarse_aux4.clone(), nc);
-                    let mut v2 = DeviceVec::<R, F>::from_handle(lvl.coarse_aux5.clone(), nc);
+                    let mut c1 = DeviceVec::<F>::from_handle(lvl.coarse_aux1.clone(), nc);
+                    let mut v1 = DeviceVec::<F>::from_handle(lvl.coarse_aux2.clone(), nc);
+                    let mut t = DeviceVec::<F>::from_handle(lvl.coarse_aux3.clone(), nc);
+                    let mut c2 = DeviceVec::<F>::from_handle(lvl.coarse_aux4.clone(), nc);
+                    let mut v2 = DeviceVec::<F>::from_handle(lvl.coarse_aux5.clone(), nc);
 
                     self.run_cycle(client, lvl_idx + 1, &b_c, &mut c1)?;
                     csr_spmv(client, F::new(1.0), a_next, &c1, F::new(0.0), &mut v1)?;
@@ -2746,9 +2719,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for AmgPreconditioner<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for AmgPreconditioner<F> {
     /// Applies one multigrid cycle (`V`, `W`, or Notay `K`) starting from a zero initial guess to
     /// compute `z = M⁻¹ r` with zero GPU memory allocations.
     ///
@@ -2766,12 +2737,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     /// - Errors propagated from level smoothers, SpMV, or the coarsest-level direct solver.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AmgPreconditioner::apply",

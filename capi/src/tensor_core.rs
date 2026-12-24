@@ -22,14 +22,6 @@ use crate::types::{
 // Capability Queries
 // ============================================================================
 
-fn tc_caps_impl<R: Backend>(ctx: &GpuContext<R>) -> FfiResult<LsTensorCoreCapabilities> {
-    Ok(tensor_core_capabilities(ctx.client()).into())
-}
-
-fn supports_tc_impl<R: Backend>(ctx: &GpuContext<R>, prec: LowPrecision) -> FfiResult<bool> {
-    Ok(supports_tensor_core(ctx.client(), prec))
-}
-
 /// Query hardware Tensor Core / cooperative matrix capabilities of `ctx`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ls_tensor_core_capabilities(
@@ -39,7 +31,7 @@ pub unsafe extern "C" fn ls_tensor_core_capabilities(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let out = unsafe { mut_or_err(out_caps, "out_caps") }?;
-        *out = dispatch_ctx!(ctx, tc_caps_impl)?;
+        *out = tensor_core_capabilities(ctx.gpu_context()?.client()).into();
         Ok(())
     })
 }
@@ -57,8 +49,8 @@ pub unsafe extern "C" fn ls_supports_tensor_core(
     let Ok(prec) = parse_low_precision(precision) else {
         return 0;
     };
-    match dispatch_ctx!(ctx, supports_tc_impl, prec) {
-        Ok(true) => 1,
+    match ctx.gpu_context() {
+        Ok(gpu) if supports_tensor_core(gpu.client(), prec) => 1,
         _ => 0,
     }
 }
@@ -69,7 +61,7 @@ pub unsafe extern "C" fn ls_supports_tensor_core(
 
 #[allow(clippy::too_many_arguments)]
 fn gemm_mixed_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     prec: LowPrecision,
     ta: Transpose,
     tb: Transpose,
@@ -80,7 +72,7 @@ fn gemm_mixed_impl<R: Backend>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
+    LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
 {
     let am = a.borrow_typed("ls_gemm_mixed a")?;
     let bm = b.borrow_typed("ls_gemm_mixed b")?;
@@ -117,7 +109,7 @@ pub unsafe extern "C" fn ls_gemm_mixed(
 
 #[allow(clippy::too_many_arguments)]
 fn csr_spmm_mixed_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     prec: LowPrecision,
     ta: Transpose,
     alpha: f32,
@@ -127,8 +119,8 @@ fn csr_spmm_mixed_impl<R: Backend>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>,
-    LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
+    LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>>,
+    LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
 {
     let am = a.borrow_typed("ls_csr_spmm_mixed a")?;
     let bm = b.borrow_typed("ls_csr_spmm_mixed b")?;
@@ -163,7 +155,7 @@ pub unsafe extern "C" fn ls_csr_spmm_mixed(
 
 #[allow(clippy::too_many_arguments)]
 fn csr_sddmm_mixed_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     prec: LowPrecision,
     ta: Transpose,
     tb: Transpose,
@@ -174,8 +166,8 @@ fn csr_sddmm_mixed_impl<R: Backend>(
     c: &mut LsCsr,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
-    LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>,
+    LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
+    LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>>,
 {
     let am = a.borrow_typed("ls_csr_sddmm_mixed a")?;
     let bm = b.borrow_typed("ls_csr_sddmm_mixed b")?;
@@ -301,15 +293,15 @@ fn parse_lowp_cfg_or_default(
 }
 
 fn mp_dense_chol_lowp_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsVec,
     x: &mut LsVec,
     cfg: &LowPrecisionRefinementConfig,
 ) -> FfiResult<LsRefinementReport>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_dense_cholesky_lowp_solve a")?;
     let bv = b.borrow_typed("ls_mixed_precision_dense_cholesky_lowp_solve b")?;
@@ -319,15 +311,15 @@ where
 }
 
 fn mp_dense_lu_lowp_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsVec,
     x: &mut LsVec,
     cfg: &LowPrecisionRefinementConfig,
 ) -> FfiResult<LsRefinementReport>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_dense_lu_lowp_solve a")?;
     let bv = b.borrow_typed("ls_mixed_precision_dense_lu_lowp_solve b")?;
@@ -337,7 +329,7 @@ where
 }
 
 fn mp_sparse_chol_lowp_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     solver_f32: &mut LsSparseCholesky,
     b: &LsVec,
@@ -345,9 +337,9 @@ fn mp_sparse_chol_lowp_impl<R: Backend, F: FfiScalar>(
     cfg: &LowPrecisionRefinementConfig,
 ) -> FfiResult<LsRefinementReport>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsSparseCholesky: TypedRef<R, f32, Target = SparseCholesky<R, f32>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsSparseCholesky: TypedRef<R, f32, Target = SparseCholesky<f32>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_sparse_cholesky_lowp_solve a")?;
     let sf32 =
@@ -359,7 +351,7 @@ where
 }
 
 fn mp_sparse_lu_lowp_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     solver_f32: &mut LsSparseLu,
     b: &LsVec,
@@ -367,9 +359,9 @@ fn mp_sparse_lu_lowp_impl<R: Backend, F: FfiScalar>(
     cfg: &LowPrecisionRefinementConfig,
 ) -> FfiResult<LsRefinementReport>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsSparseLu: TypedRef<R, f32, Target = SparseLu<R, f32>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsSparseLu: TypedRef<R, f32, Target = SparseLu<f32>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_sparse_lu_lowp_solve a")?;
     let sf32 = solver_f32.borrow_typed_mut("ls_mixed_precision_sparse_lu_lowp_solve solver_f32")?;

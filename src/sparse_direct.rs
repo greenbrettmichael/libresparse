@@ -87,7 +87,7 @@ fn grid_2d_for_threads(total: usize, wg: u32) -> (CubeCount, CubeDim) {
 }
 
 #[inline]
-fn upload_u32_slice<R: Runtime>(client: &ComputeClient<R>, data: &[u32]) -> Handle {
+fn upload_u32_slice(client: &Client, data: &[u32]) -> Handle {
     if data.is_empty() {
         client.create_from_slice(u32::as_bytes(&[0u32]))
     } else {
@@ -364,7 +364,7 @@ impl SymbolicLu {
 }
 
 #[cube(launch_unchecked)]
-fn copy_values_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, len: u32) {
+fn copy_values_kernel<F: Float + CubeElement>(src: &[F], dst: &mut [F], len: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         dst[tid] = src[tid];
@@ -373,23 +373,23 @@ fn copy_values_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>
 
 /// Clone `a`'s values buffer on GPU (preserving `pattern_id`) and apply a diagonal shift
 /// `A[i, i] += sigma` (or `+= diag[i]`) without mutating `a` or touching the host.
-fn csr_shifted_device_copy<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn csr_shifted_device_copy<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     sigma: F,
-    diag: Option<&DeviceVec<R, F>>,
-) -> Result<CsrMatrix<R, F>> {
+    diag: Option<&DeviceVec<F>>,
+) -> Result<CsrMatrix<F>> {
     let nnz = a.nnz();
     let val_copy = client.empty(nnz.max(1) * size_of::<F>());
     if nnz > 0 {
         let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
         unsafe {
-            copy_values_kernel::launch_unchecked::<F, R>(
+            copy_values_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(val_copy.clone(), nnz),
+                BufferArg::from_raw_parts(val_copy.clone(), nnz),
                 nnz as u32,
             );
         }
@@ -410,7 +410,7 @@ fn csr_shifted_device_copy<R: Runtime, F: Float + CubeElement>(
 
 // --- SparseCholesky Tier 15 extensions ---
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
     /// Predicts host RAM and GPU VRAM usage for this Cholesky solver
     /// (`CUDSS_DATA_MEMORY_ESTIMATES`).
     ///
@@ -503,7 +503,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// # References
     ///
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
-    pub fn extract_diag(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
+    pub fn extract_diag(&self, client: &Client) -> Result<DeviceVec<F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseCholesky::extract_diag",
@@ -553,7 +553,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// # References
     ///
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn logdet(&self, client: &ComputeClient<R>) -> Result<LogDetResult> {
+    pub fn logdet(&self, client: &Client) -> Result<LogDetResult> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseCholesky::logdet"));
         }
@@ -617,12 +617,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
     ///   Practice*, SIAM Review 34(1), 82–109.
-    pub fn factorize_shifted(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        sigma: F,
-    ) -> Result<()> {
+    pub fn factorize_shifted(&mut self, client: &Client, a: &CsrMatrix<F>, sigma: F) -> Result<()> {
         let shifted = csr_shifted_device_copy(client, a, sigma, None)?;
         self.factorize(client, &shifted)
     }
@@ -658,9 +653,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   Practice*, SIAM Review 34(1), 82–109.
     pub fn factorize_shifted_diag(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        diag_shift: &DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        diag_shift: &DeviceVec<F>,
     ) -> Result<()> {
         let shifted = csr_shifted_device_copy(client, a, F::new(1.0), Some(diag_shift))?;
         self.factorize(client, &shifted)
@@ -702,10 +697,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_refined(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
         self.solve(client, b, x)?;
@@ -719,8 +714,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             });
         }
         let b_norm = f_to_f64(inf_norm(client, b)?.to_host(client)?).max(1e-30);
-        let mut r = DeviceVec::<R, F>::uninit(client, n);
-        let mut dx = DeviceVec::<R, F>::uninit(client, n);
+        let mut r = DeviceVec::<F>::uninit(client, n);
+        let mut dx = DeviceVec::<F>::uninit(client, n);
 
         // r = b - A*x
         r.copy_from(client, b)?;
@@ -796,10 +791,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_mat_refined(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
         self.solve_mat(client, b, x)?;
@@ -813,8 +808,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 converged: true,
             });
         }
-        let mut r = DenseMatrix::<R, F>::uninit(client, n, nrhs);
-        let mut dx = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+        let mut r = DenseMatrix::<F>::uninit(client, n, nrhs);
+        let mut dx = DenseMatrix::<F>::uninit(client, n, nrhs);
         let b_norm = dense_inf_norm_host(client, b)?.max(1e-30);
         r.copy_from(client, b)?;
         csr_spmm(
@@ -886,7 +881,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   Sparse Matrix*, Comm. ACM 18(3), 177–179.
     /// - L. Lin, C. Yang, J. C. Meza, J. Lu, L. Ying & W. E (2011), *SelInv — An Algorithm for
     ///   Selected Inversion of a Sparse Symmetric Matrix*, ACM Trans. Math. Softw. 37(4), 40.
-    pub fn selected_diag_inv(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
+    pub fn selected_diag_inv(&self, client: &Client) -> Result<DeviceVec<F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseCholesky::selected_diag_inv",
@@ -1064,7 +1059,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
 // --- SparseLdlt Tier 15 extensions ---
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     /// Predicts host RAM and GPU VRAM usage for this symmetric indefinite LDLᵀ solver
     /// (`CUDSS_DATA_MEMORY_ESTIMATES`).
     ///
@@ -1163,7 +1158,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
-    pub fn extract_diag(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
+    pub fn extract_diag(&self, client: &Client) -> Result<DeviceVec<F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt::extract_diag"));
         }
@@ -1211,7 +1206,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn logdet(&self, client: &ComputeClient<R>) -> Result<LogDetResult> {
+    pub fn logdet(&self, client: &Client) -> Result<LogDetResult> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt::logdet"));
         }
@@ -1319,8 +1314,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_shifted(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         sigma: F,
     ) -> Result<Inertia> {
         let shifted = csr_shifted_device_copy(client, a, sigma, None)?;
@@ -1356,9 +1351,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     pub fn factorize_shifted_diag(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        diag_shift: &DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        diag_shift: &DeviceVec<F>,
     ) -> Result<Inertia> {
         let shifted = csr_shifted_device_copy(client, a, F::new(1.0), Some(diag_shift))?;
         self.factorize(client, &shifted)
@@ -1400,10 +1395,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_refined(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
         self.solve(client, b, x)?;
@@ -1417,8 +1412,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             });
         }
         let b_norm = f_to_f64(inf_norm(client, b)?.to_host(client)?).max(1e-30);
-        let mut r = DeviceVec::<R, F>::uninit(client, n);
-        let mut dx = DeviceVec::<R, F>::uninit(client, n);
+        let mut r = DeviceVec::<F>::uninit(client, n);
+        let mut dx = DeviceVec::<F>::uninit(client, n);
         r.copy_from(client, b)?;
         csr_spmv_op(
             client,
@@ -1491,10 +1486,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_mat_refined(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
         self.solve_mat(client, b, x)?;
@@ -1508,8 +1503,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 converged: true,
             });
         }
-        let mut r = DenseMatrix::<R, F>::uninit(client, n, nrhs);
-        let mut dx = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+        let mut r = DenseMatrix::<F>::uninit(client, n, nrhs);
+        let mut dx = DenseMatrix::<F>::uninit(client, n, nrhs);
         let b_norm = dense_inf_norm_host(client, b)?.max(1e-30);
         r.copy_from(client, b)?;
         csr_spmm(
@@ -1581,7 +1576,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     /// - L. Lin, C. Yang, J. C. Meza, J. Lu, L. Ying & W. E (2011), *SelInv — An Algorithm for
     ///   Selected Inversion of a Sparse Symmetric Matrix*, ACM Trans. Math. Softw. 37(4), 40.
-    pub fn selected_diag_inv(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
+    pub fn selected_diag_inv(&self, client: &Client) -> Result<DeviceVec<F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseLdlt::selected_diag_inv",
@@ -1805,7 +1800,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
 
 // --- SparseLu Tier 15 extensions ---
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
     /// Predicts host RAM and GPU VRAM usage for this unsymmetric sparse LU solver
     /// (`CUDSS_DATA_MEMORY_ESTIMATES`).
     ///
@@ -1892,7 +1887,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
     /// # References
     ///
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
-    pub fn extract_diag(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
+    pub fn extract_diag(&self, client: &Client) -> Result<DeviceVec<F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLu::extract_diag"));
         }
@@ -1939,7 +1934,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
     /// # References
     ///
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn logdet(&self, client: &ComputeClient<R>) -> Result<LogDetResult> {
+    pub fn logdet(&self, client: &Client) -> Result<LogDetResult> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLu::logdet"));
         }
@@ -2034,12 +2029,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
     /// # References
     ///
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn factorize_shifted(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        sigma: F,
-    ) -> Result<()> {
+    pub fn factorize_shifted(&mut self, client: &Client, a: &CsrMatrix<F>, sigma: F) -> Result<()> {
         let shifted = csr_shifted_device_copy(client, a, sigma, None)?;
         self.factorize(client, &shifted)
     }
@@ -2069,9 +2059,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_shifted_diag(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        diag_shift: &DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        diag_shift: &DeviceVec<F>,
     ) -> Result<()> {
         let shifted = csr_shifted_device_copy(client, a, F::new(1.0), Some(diag_shift))?;
         self.factorize(client, &shifted)
@@ -2113,10 +2103,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_refined(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
         self.solve(client, b, x)?;
@@ -2130,8 +2120,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             });
         }
         let b_norm = f_to_f64(inf_norm(client, b)?.to_host(client)?).max(1e-30);
-        let mut r = DeviceVec::<R, F>::uninit(client, n);
-        let mut dx = DeviceVec::<R, F>::uninit(client, n);
+        let mut r = DeviceVec::<F>::uninit(client, n);
+        let mut dx = DeviceVec::<F>::uninit(client, n);
         r.copy_from(client, b)?;
         csr_spmv_op(
             client,
@@ -2204,10 +2194,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_mat_refined(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
         self.solve_mat(client, b, x)?;
@@ -2221,8 +2211,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
                 converged: true,
             });
         }
-        let mut r = DenseMatrix::<R, F>::uninit(client, n, nrhs);
-        let mut dx = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+        let mut r = DenseMatrix::<F>::uninit(client, n, nrhs);
+        let mut dx = DenseMatrix::<F>::uninit(client, n, nrhs);
         let b_norm = dense_inf_norm_host(client, b)?.max(1e-30);
         r.copy_from(client, b)?;
         csr_spmm(
@@ -2265,8 +2255,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
 
 #[cube(launch_unchecked)]
 fn dense_add_inplace_kernel<F: Float + CubeElement>(
-    dx: &Array<F>,
-    x: &mut Array<F>,
+    dx: &[F],
+    x: &mut [F],
     nrows: u32,
     ncols: u32,
     ld_dx: u32,
@@ -2282,10 +2272,10 @@ fn dense_add_inplace_kernel<F: Float + CubeElement>(
     }
 }
 
-fn dense_add_inplace<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    dx: &DenseMatrix<R, F>,
-    x: &mut DenseMatrix<R, F>,
+fn dense_add_inplace<F: Float + CubeElement>(
+    client: &Client,
+    dx: &DenseMatrix<F>,
+    x: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let total = x.nrows() * x.ncols();
     if total == 0 {
@@ -2293,7 +2283,7 @@ fn dense_add_inplace<R: Runtime, F: Float + CubeElement>(
     }
     let (cnt, dim) = grid_2d_for_threads(total, WORKGROUP_SIZE);
     unsafe {
-        dense_add_inplace_kernel::launch_unchecked::<F, R>(
+        dense_add_inplace_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
@@ -2308,9 +2298,9 @@ fn dense_add_inplace<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-fn dense_inf_norm_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn dense_inf_norm_host<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
 ) -> Result<f64> {
     let v = a.to_col_major_vec(client)?;
     let mut mx = 0.0f64;
@@ -2348,14 +2338,14 @@ pub enum SchurFactorKind {
     Lu,
 }
 
-enum InteriorDirectSolver<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    Cholesky(SparseCholesky<R, F>),
-    Ldlt(SparseLdlt<R, F>),
-    Lu(SparseLu<R, F>),
+enum InteriorDirectSolver<F: Float + CubeElement + num_traits::Float> {
+    Cholesky(SparseCholesky<F>),
+    Ldlt(SparseLdlt<F>),
+    Lu(SparseLu<F>),
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InteriorDirectSolver<R, F> {
-    fn factorize(&mut self, client: &ComputeClient<R>, a11: &CsrMatrix<R, F>) -> Result<()> {
+impl<F: Float + CubeElement + num_traits::Float> InteriorDirectSolver<F> {
+    fn factorize(&mut self, client: &Client, a11: &CsrMatrix<F>) -> Result<()> {
         match self {
             Self::Cholesky(s) => s.factorize(client, a11),
             Self::Ldlt(s) => s.factorize(client, a11).map(|_| ()),
@@ -2363,12 +2353,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InteriorDirectSolve
         }
     }
 
-    fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         match self {
             Self::Cholesky(s) => s.solve(client, b, x),
             Self::Ldlt(s) => s.solve(client, b, x),
@@ -2378,9 +2363,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InteriorDirectSolve
 
     fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         match self {
             Self::Cholesky(s) => s.solve_mat(client, b, x),
@@ -2392,9 +2377,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InteriorDirectSolve
 
 #[cube(launch_unchecked)]
 fn gather_csr_values_kernel<F: Float + CubeElement>(
-    src_vals: &Array<F>,
-    map: &Array<u32>,
-    dst_vals: &mut Array<F>,
+    src_vals: &[F],
+    map: &[u32],
+    dst_vals: &mut [F],
     nnz: u32,
 ) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
@@ -2405,9 +2390,9 @@ fn gather_csr_values_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn gather_vec_u32_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    indices: &Array<u32>,
-    dst: &mut Array<F>,
+    src: &[F],
+    indices: &[u32],
+    dst: &mut [F],
     len: u32,
 ) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
@@ -2418,9 +2403,9 @@ fn gather_vec_u32_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn scatter_vec_u32_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    indices: &Array<u32>,
-    dst: &mut Array<F>,
+    src: &[F],
+    indices: &[u32],
+    dst: &mut [F],
     len: u32,
 ) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
@@ -2459,29 +2444,29 @@ fn scatter_vec_u32_kernel<F: Float + CubeElement>(
 ///   Practice*, SIAM Review 34(1), 82–109.
 /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
 /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_SCHUR_MODE`.
-pub struct SparseSchurSolver<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub struct SparseSchurSolver<F: Float + CubeElement + num_traits::Float> {
     n: usize,
     n1: usize,
     n2: usize,
     expected_pattern_id: u64,
     interior_indices_dev: Handle,
     schur_indices_dev: Handle,
-    a11: CsrMatrix<R, F>,
-    a12: CsrMatrix<R, F>,
-    a21: CsrMatrix<R, F>,
-    a22: CsrMatrix<R, F>,
+    a11: CsrMatrix<F>,
+    a12: CsrMatrix<F>,
+    a21: CsrMatrix<F>,
+    a22: CsrMatrix<F>,
     map_11: Handle,
     map_12: Handle,
     map_21: Handle,
     map_22: Handle,
-    solver_11: InteriorDirectSolver<R, F>,
-    schur_dense: DenseMatrix<R, F>,
-    a12_dense_work: DenseMatrix<R, F>,
-    w_work: DenseMatrix<R, F>,
+    solver_11: InteriorDirectSolver<F>,
+    schur_dense: DenseMatrix<F>,
+    a12_dense_work: DenseMatrix<F>,
+    w_work: DenseMatrix<F>,
     factorized: bool,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
     /// Performs symbolic partitioning and interior symbolic analysis of `a` for a user-specified
     /// Schur / boundary index set `schur_indices` (`I₂ ⊂ [0, n)`).
     ///
@@ -2516,8 +2501,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
     /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement interface.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         schur_indices: &[usize],
         kind: SchurFactorKind,
         ordering: Ordering,
@@ -2712,7 +2697,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
     /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
     /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
     ///   Practice*, SIAM Review 34(1), 82–109.
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.pattern_id() != self.expected_pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "SparseSchurSolver::factorize: matrix pattern_id differs from analyzed pattern"
@@ -2731,12 +2716,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
             if nnz > 0 {
                 let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
                 unsafe {
-                    gather_csr_values_kernel::launch_unchecked::<F, R>(
+                    gather_csr_values_kernel::launch_unchecked::<F>(
                         client,
                         cnt,
                         dim,
                         a.values_arg(),
-                        ArrayArg::from_raw_parts(map.clone(), nnz),
+                        BufferArg::from_raw_parts(map.clone(), nnz),
                         sub.values_arg(),
                         nnz as u32,
                     );
@@ -2782,7 +2767,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
     /// # References
     ///
     /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
-    pub fn schur_complement_dense(&self) -> Result<&DenseMatrix<R, F>> {
+    pub fn schur_complement_dense(&self) -> Result<&DenseMatrix<F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseSchurSolver::schur_complement_dense",
@@ -2815,11 +2800,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
     /// # References
     ///
     /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
-    pub fn schur_complement_csr(
-        &self,
-        client: &ComputeClient<R>,
-        tol: F,
-    ) -> Result<CsrMatrix<R, F>> {
+    pub fn schur_complement_csr(&self, client: &Client, tol: F) -> Result<CsrMatrix<F>> {
         let s = self.schur_complement_dense()?;
         dense_to_csr(client, s, tol)
     }
@@ -2852,11 +2833,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
     ///
     /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn forward_eliminate(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-    ) -> Result<DeviceVec<R, F>> {
+    pub fn forward_eliminate(&mut self, client: &Client, b: &DeviceVec<F>) -> Result<DeviceVec<F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseSchurSolver::forward_eliminate",
@@ -2869,31 +2846,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
                 actual: b.len(),
             });
         }
-        let b1 = DeviceVec::<R, F>::uninit(client, self.n1);
-        let mut b2 = DeviceVec::<R, F>::uninit(client, self.n2);
+        let b1 = DeviceVec::<F>::uninit(client, self.n1);
+        let mut b2 = DeviceVec::<F>::uninit(client, self.n2);
         let (c1, d1) = grid_2d_for_threads(self.n1, WORKGROUP_SIZE);
         let (c2, d2) = grid_2d_for_threads(self.n2, WORKGROUP_SIZE);
         unsafe {
-            gather_vec_u32_kernel::launch_unchecked::<F, R>(
+            gather_vec_u32_kernel::launch_unchecked::<F>(
                 client,
                 c1,
                 d1,
                 b.as_arg(),
-                ArrayArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
+                BufferArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
                 b1.as_arg(),
                 self.n1 as u32,
             );
-            gather_vec_u32_kernel::launch_unchecked::<F, R>(
+            gather_vec_u32_kernel::launch_unchecked::<F>(
                 client,
                 c2,
                 d2,
                 b.as_arg(),
-                ArrayArg::from_raw_parts(self.schur_indices_dev.clone(), self.n2),
+                BufferArg::from_raw_parts(self.schur_indices_dev.clone(), self.n2),
                 b2.as_arg(),
                 self.n2 as u32,
             );
         }
-        let mut y1 = DeviceVec::<R, F>::uninit(client, self.n1);
+        let mut y1 = DeviceVec::<F>::uninit(client, self.n1);
         self.solver_11.solve(client, &b1, &mut y1)?;
         // g_S = b2 - A_21 * y1
         csr_spmv_op(
@@ -2940,10 +2917,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn back_substitute(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x2: &DeviceVec<R, F>,
-        x_full: &mut DeviceVec<R, F>,
+        client: &Client,
+        b: &DeviceVec<F>,
+        x2: &DeviceVec<F>,
+        x_full: &mut DeviceVec<F>,
     ) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
@@ -2957,16 +2934,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
                 actual: x_full.len(),
             });
         }
-        let mut rhs1 = DeviceVec::<R, F>::uninit(client, self.n1);
+        let mut rhs1 = DeviceVec::<F>::uninit(client, self.n1);
         let (c1, d1) = grid_2d_for_threads(self.n1, WORKGROUP_SIZE);
         let (c2, d2) = grid_2d_for_threads(self.n2, WORKGROUP_SIZE);
         unsafe {
-            gather_vec_u32_kernel::launch_unchecked::<F, R>(
+            gather_vec_u32_kernel::launch_unchecked::<F>(
                 client,
                 c1.clone(),
                 d1,
                 b.as_arg(),
-                ArrayArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
+                BufferArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
                 rhs1.as_arg(),
                 self.n1 as u32,
             );
@@ -2980,25 +2957,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
             F::new(1.0),
             &mut rhs1,
         )?;
-        let mut x1 = DeviceVec::<R, F>::uninit(client, self.n1);
+        let mut x1 = DeviceVec::<F>::uninit(client, self.n1);
         self.solver_11.solve(client, &rhs1, &mut x1)?;
 
         unsafe {
-            scatter_vec_u32_kernel::launch_unchecked::<F, R>(
+            scatter_vec_u32_kernel::launch_unchecked::<F>(
                 client,
                 c1,
                 d1,
                 x1.as_arg(),
-                ArrayArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
+                BufferArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
                 x_full.as_arg(),
                 self.n1 as u32,
             );
-            scatter_vec_u32_kernel::launch_unchecked::<F, R>(
+            scatter_vec_u32_kernel::launch_unchecked::<F>(
                 client,
                 c2,
                 d2,
                 x2.as_arg(),
-                ArrayArg::from_raw_parts(self.schur_indices_dev.clone(), self.n2),
+                BufferArg::from_raw_parts(self.schur_indices_dev.clone(), self.n2),
                 x_full.as_arg(),
                 self.n2 as u32,
             );
@@ -3014,10 +2991,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
 /// Batched scatter `A[b]` -> `L[b]` across all `batch_size` matrices in a single GPU launch.
 #[cube(launch_unchecked)]
 fn batched_scatter_a_to_l_kernel<F: Float + CubeElement>(
-    a_vals_packed: &Array<F>,
-    src_idx: &Array<u32>,
-    dst_idx: &Array<u32>,
-    l_vals_packed: &mut Array<F>,
+    a_vals_packed: &[F],
+    src_idx: &[u32],
+    dst_idx: &[u32],
+    l_vals_packed: &mut [F],
     nnz_a: u32,
     l_stride: u32,
     count: u32,
@@ -3039,9 +3016,9 @@ fn batched_scatter_a_to_l_kernel<F: Float + CubeElement>(
 /// Storage buffers: 3 (`cb`, `snode_meta`, `level_snodes`).
 #[cube(launch_unchecked)]
 fn batched_zero_level_cb_kernel<F: Float + CubeElement>(
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    level_snodes: &Array<u32>,
+    cb: &mut [F],
+    snode_meta: &[u32],
+    level_snodes: &[u32],
     num_snodes: u32,
     batch_size: u32,
     cb_stride: u32,
@@ -3075,10 +3052,10 @@ fn batched_zero_level_cb_kernel<F: Float + CubeElement>(
 /// Storage buffers: 4 (`l_vals`, `cb`, `snode_meta`, `level_snodes`).
 #[cube(launch_unchecked)]
 fn batched_level_cholesky_kernel<F: Float + CubeElement>(
-    l_vals: &mut Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    level_snodes: &Array<u32>,
+    l_vals: &mut [F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    level_snodes: &[u32],
     num_snodes: u32,
     batch_size: u32,
     l_stride: u32,
@@ -3101,7 +3078,7 @@ fn batched_level_cholesky_kernel<F: Float + CubeElement>(
     let cb_off = b * (cb_stride as usize) + (snode_meta[sb + 4] as usize);
     let m_off = nrows - ncols;
 
-    let mut s_l11 = SharedMemory::<F>::new(BATCH_SMEM_MAX_COLS * BATCH_SMEM_STRIDE);
+    let mut s_l11 = Shared::<[F]>::new_slice(BATCH_SMEM_MAX_COLS * BATCH_SMEM_STRIDE);
 
     // Load lower triangle of L_11 into shared memory.
     let mut idx = tid;
@@ -3208,10 +3185,10 @@ fn batched_level_cholesky_kernel<F: Float + CubeElement>(
 /// Storage buffers: 4 (`l_vals`, `cb`, `snode_meta`, `level_snodes`).
 #[cube(launch_unchecked)]
 fn batched_level_cholesky_large_kernel<F: Float + CubeElement>(
-    l_vals: &mut Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    level_snodes: &Array<u32>,
+    l_vals: &mut [F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    level_snodes: &[u32],
     num_snodes: u32,
     batch_size: u32,
     l_stride: u32,
@@ -3297,11 +3274,11 @@ fn batched_level_cholesky_large_kernel<F: Float + CubeElement>(
 /// Storage buffers: 5 (`l_vals`, `cb`, `snode_meta`, `rel_maps`, `pairs`).
 #[cube(launch_unchecked)]
 fn batched_extend_add_kernel<F: Float + CubeElement>(
-    l_vals: &mut Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    rel_maps: &Array<u32>,
-    pairs: &Array<u32>,
+    l_vals: &mut [F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    rel_maps: &[u32],
+    pairs: &[u32],
     num_pairs: u32,
     batch_size: u32,
     l_stride: u32,
@@ -3363,13 +3340,13 @@ fn batched_extend_add_kernel<F: Float + CubeElement>(
 /// Storage buffers: 7 (`l_vals`, `snode_meta`, `snode_rows`, `perm`, `b_in`, `y_work`, `x_out`).
 #[cube(launch_unchecked)]
 fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
-    l_vals: &Array<F>,
-    snode_meta: &Array<u32>,
-    snode_rows: &Array<u32>,
-    perm: &Array<u32>,
-    b_in: &Array<F>,
-    y_work: &mut Array<F>,
-    x_out: &mut Array<F>,
+    l_vals: &[F],
+    snode_meta: &[u32],
+    snode_rows: &[u32],
+    perm: &[u32],
+    b_in: &[F],
+    y_work: &mut [F],
+    x_out: &mut [F],
     n: u32,
     num_snodes: u32,
     batch_size: u32,
@@ -3385,7 +3362,7 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
     let ns = num_snodes as usize;
     let ybase = b * dim;
     let lbase = b * (l_stride as usize);
-    let mut s_y = SharedMemory::<F>::new(16usize);
+    let mut s_y = Shared::<[F]>::new_slice(16usize);
 
     // 1. Permute RHS: y_work[b, i] = b_in[b, perm[i]]
     let mut idx = tid;
@@ -3573,14 +3550,14 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
 }
 
 #[cube(launch_unchecked)]
-fn zero_f_buf_kernel<F: Float + CubeElement>(buf: &mut Array<F>, len: u32) {
+fn zero_f_buf_kernel<F: Float + CubeElement>(buf: &mut [F], len: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         buf[tid] = F::new(0.0);
     }
 }
 
-struct GpuUniformBatchedCholesky<R: Runtime, F: Float + CubeElement> {
+struct GpuUniformBatchedCholesky<F: Float + CubeElement> {
     symbolic: SymbolicCholesky,
     batch_size: usize,
     nnz_a: usize,
@@ -3598,13 +3575,13 @@ struct GpuUniformBatchedCholesky<R: Runtime, F: Float + CubeElement> {
     cb_packed: Handle,
     y_work_packed: Handle,
     factorized: bool,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
 #[allow(clippy::large_enum_variant)]
-enum BatchedCholeskyInner<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    GpuUniform(GpuUniformBatchedCholesky<R, F>),
-    MultiSolver(Vec<SparseCholesky<R, F>>),
+enum BatchedCholeskyInner<F: Float + CubeElement + num_traits::Float> {
+    GpuUniform(GpuUniformBatchedCholesky<F>),
+    MultiSolver(Vec<SparseCholesky<F>>),
 }
 
 /// Batched GPU sparse direct Cholesky solver (`CUDSS_BATCH` parity).
@@ -3630,11 +3607,11 @@ enum BatchedCholeskyInner<R: Runtime, F: Float + CubeElement + num_traits::Float
 ///   Practice*, SIAM Review 34(1), 82–109.
 /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
 /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH` Batched Matrix API.
-pub struct BatchedSparseCholesky<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    inner: BatchedCholeskyInner<R, F>,
+pub struct BatchedSparseCholesky<F: Float + CubeElement + num_traits::Float> {
+    inner: BatchedCholeskyInner<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
     /// Performs a single shared symbolic Cholesky analysis for a uniform-pattern batch of
     /// `batch_size` SPD sparse matrices sharing `template`'s sparsity graph.
     ///
@@ -3670,8 +3647,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
     ///   Practice*, SIAM Review 34(1), 82–109.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_uniform(
-        client: &ComputeClient<R>,
-        template: &CsrMatrix<R, F>,
+        client: &Client,
+        template: &CsrMatrix<F>,
         batch_size: usize,
         ordering: Ordering,
     ) -> Result<Self> {
@@ -3809,8 +3786,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_non_uniform(
-        client: &ComputeClient<R>,
-        matrices: &[&CsrMatrix<R, F>],
+        client: &Client,
+        matrices: &[&CsrMatrix<F>],
         ordering: Ordering,
     ) -> Result<Self> {
         let mut solvers = Vec::with_capacity(matrices.len());
@@ -3878,11 +3855,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
     /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
     ///   Practice*, SIAM Review 34(1), 82–109.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
-    pub fn factorize_batch(
-        &mut self,
-        client: &ComputeClient<R>,
-        matrices: &[&CsrMatrix<R, F>],
-    ) -> Result<()> {
+    pub fn factorize_batch(&mut self, client: &Client, matrices: &[&CsrMatrix<F>]) -> Result<()> {
         if matrices.len() != self.batch_size() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BatchedSparseCholesky::factorize_batch",
@@ -3895,7 +3868,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
                 // Pack the B value arrays contiguously on device (1 GPU copy per matrix, or
                 // callers with packed values can call `factorize_packed_values` directly!).
                 let nnz = g.nnz_a;
-                let packed = DeviceVec::<R, F>::uninit(client, nnz * g.batch_size);
+                let packed = DeviceVec::<F>::uninit(client, nnz * g.batch_size);
                 for (b, a) in matrices.iter().enumerate() {
                     if a.nnz() != nnz {
                         return Err(LibreSparseError::DimensionMismatch {
@@ -3907,7 +3880,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
                     if nnz > 0 {
                         let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
                         unsafe {
-                            copy_offset_kernel::launch_unchecked::<F, R>(
+                            copy_offset_kernel::launch_unchecked::<F>(
                                 client,
                                 cnt,
                                 dim,
@@ -3960,8 +3933,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn factorize_packed_values(
         &mut self,
-        client: &ComputeClient<R>,
-        packed_values: &DeviceVec<R, F>,
+        client: &Client,
+        packed_values: &DeviceVec<F>,
     ) -> Result<()> {
         match &mut self.inner {
             BatchedCholeskyInner::GpuUniform(g) => g.factorize_packed(client, packed_values),
@@ -4003,9 +3976,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn solve_batch(
         &mut self,
-        client: &ComputeClient<R>,
-        rhs: &[&DeviceVec<R, F>],
-        x: &mut [&mut DeviceVec<R, F>],
+        client: &Client,
+        rhs: &[&DeviceVec<F>],
+        x: &mut [&mut DeviceVec<F>],
     ) -> Result<()> {
         let bs = self.batch_size();
         if rhs.len() != bs || x.len() != bs {
@@ -4018,12 +3991,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
         match &mut self.inner {
             BatchedCholeskyInner::GpuUniform(g) => {
                 let n = g.symbolic.n;
-                let b_packed = DeviceVec::<R, F>::uninit(client, n * bs);
-                let mut x_packed = DeviceVec::<R, F>::uninit(client, n * bs);
+                let b_packed = DeviceVec::<F>::uninit(client, n * bs);
+                let mut x_packed = DeviceVec::<F>::uninit(client, n * bs);
                 let (cnt, dim) = grid_2d_for_threads(n, WORKGROUP_SIZE);
                 for (b, rv) in rhs.iter().enumerate() {
                     unsafe {
-                        copy_offset_kernel::launch_unchecked::<F, R>(
+                        copy_offset_kernel::launch_unchecked::<F>(
                             client,
                             cnt.clone(),
                             dim,
@@ -4037,7 +4010,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
                 g.solve_packed(client, &b_packed, &mut x_packed)?;
                 for (b, xv) in x.iter_mut().enumerate() {
                     unsafe {
-                        copy_from_offset_kernel::launch_unchecked::<F, R>(
+                        copy_from_offset_kernel::launch_unchecked::<F>(
                             client,
                             cnt.clone(),
                             dim,
@@ -4093,9 +4066,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn solve_packed(
         &mut self,
-        client: &ComputeClient<R>,
-        b_packed: &DeviceVec<R, F>,
-        x_packed: &mut DeviceVec<R, F>,
+        client: &Client,
+        b_packed: &DeviceVec<F>,
+        x_packed: &mut DeviceVec<F>,
     ) -> Result<()> {
         match &mut self.inner {
             BatchedCholeskyInner::GpuUniform(g) => g.solve_packed(client, b_packed, x_packed),
@@ -4107,12 +4080,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
 }
 
 #[cube(launch_unchecked)]
-fn copy_offset_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    dst_off: u32,
-    len: u32,
-) {
+fn copy_offset_kernel<F: Float + CubeElement>(src: &[F], dst: &mut [F], dst_off: u32, len: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         dst[(dst_off as usize) + tid] = src[tid];
@@ -4121,8 +4089,8 @@ fn copy_offset_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn copy_from_offset_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     src_off: u32,
     len: u32,
 ) {
@@ -4132,12 +4100,8 @@ fn copy_from_offset_kernel<F: Float + CubeElement>(
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
-    fn factorize_packed(
-        &mut self,
-        client: &ComputeClient<R>,
-        packed_values: &DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement> GpuUniformBatchedCholesky<F> {
+    fn factorize_packed(&mut self, client: &Client, packed_values: &DeviceVec<F>) -> Result<()> {
         let bs = self.batch_size;
         let l_stride = self.symbolic.l_total_elems;
         let cb_stride = self.symbolic.cb_workspace_elems.max(1);
@@ -4146,11 +4110,11 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
 
         let (zl_c, zl_d) = grid_2d_for_threads(l_total, WORKGROUP_SIZE);
         unsafe {
-            zero_f_buf_kernel::launch_unchecked::<F, R>(
+            zero_f_buf_kernel::launch_unchecked::<F>(
                 client,
                 zl_c,
                 zl_d,
-                ArrayArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
+                BufferArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
                 l_total as u32,
             );
         }
@@ -4158,14 +4122,14 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
         if self.a_to_l_count > 0 {
             let (sc_c, sc_d) = grid_2d_for_threads(self.a_to_l_count * bs, WORKGROUP_SIZE);
             unsafe {
-                batched_scatter_a_to_l_kernel::launch_unchecked::<F, R>(
+                batched_scatter_a_to_l_kernel::launch_unchecked::<F>(
                     client,
                     sc_c,
                     sc_d,
                     packed_values.as_arg(),
-                    ArrayArg::from_raw_parts(self.a_to_l_src.clone(), self.a_to_l_count),
-                    ArrayArg::from_raw_parts(self.a_to_l_dst.clone(), self.a_to_l_count),
-                    ArrayArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
+                    BufferArg::from_raw_parts(self.a_to_l_src.clone(), self.a_to_l_count),
+                    BufferArg::from_raw_parts(self.a_to_l_dst.clone(), self.a_to_l_count),
+                    BufferArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
                     self.nnz_a as u32,
                     l_stride as u32,
                     self.a_to_l_count as u32,
@@ -4182,13 +4146,13 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
             // 1. Zero recycled contribution-block slots for supernodes allocated at this level.
             if ns > 0 {
                 unsafe {
-                    batched_zero_level_cb_kernel::launch_unchecked::<F, R>(
+                    batched_zero_level_cb_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(ns * bs),
                         CubeDim::new_1d(128),
-                        ArrayArg::from_raw_parts(self.cb_packed.clone(), cb_total),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), snode_meta_len),
-                        ArrayArg::from_raw_parts(sn_h.clone(), ns),
+                        BufferArg::from_raw_parts(self.cb_packed.clone(), cb_total),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), snode_meta_len),
+                        BufferArg::from_raw_parts(sn_h.clone(), ns),
                         ns as u32,
                         bs as u32,
                         cb_stride as u32,
@@ -4199,15 +4163,15 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
             for (pairs_h, np) in &self.level_extend_pairs[lvl] {
                 if *np > 0 {
                     unsafe {
-                        batched_extend_add_kernel::launch_unchecked::<F, R>(
+                        batched_extend_add_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(*np * bs),
                             CubeDim::new_1d(128),
-                            ArrayArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
-                            ArrayArg::from_raw_parts(self.cb_packed.clone(), cb_total),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), snode_meta_len),
-                            ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                            ArrayArg::from_raw_parts(pairs_h.clone(), *np * 2),
+                            BufferArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
+                            BufferArg::from_raw_parts(self.cb_packed.clone(), cb_total),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), snode_meta_len),
+                            BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                            BufferArg::from_raw_parts(pairs_h.clone(), *np * 2),
                             *np as u32,
                             bs as u32,
                             l_stride as u32,
@@ -4220,14 +4184,14 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
             if ns > 0 {
                 if fits_smem {
                     unsafe {
-                        batched_level_cholesky_kernel::launch_unchecked::<F, R>(
+                        batched_level_cholesky_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(ns * bs),
                             CubeDim::new_1d(wg),
-                            ArrayArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
-                            ArrayArg::from_raw_parts(self.cb_packed.clone(), cb_total),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), snode_meta_len),
-                            ArrayArg::from_raw_parts(sn_h.clone(), ns),
+                            BufferArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
+                            BufferArg::from_raw_parts(self.cb_packed.clone(), cb_total),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), snode_meta_len),
+                            BufferArg::from_raw_parts(sn_h.clone(), ns),
                             ns as u32,
                             bs as u32,
                             l_stride as u32,
@@ -4236,14 +4200,14 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
                     }
                 } else {
                     unsafe {
-                        batched_level_cholesky_large_kernel::launch_unchecked::<F, R>(
+                        batched_level_cholesky_large_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(ns * bs),
                             CubeDim::new_1d(wg),
-                            ArrayArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
-                            ArrayArg::from_raw_parts(self.cb_packed.clone(), cb_total),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), snode_meta_len),
-                            ArrayArg::from_raw_parts(sn_h.clone(), ns),
+                            BufferArg::from_raw_parts(self.l_vals_packed.clone(), l_total),
+                            BufferArg::from_raw_parts(self.cb_packed.clone(), cb_total),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), snode_meta_len),
+                            BufferArg::from_raw_parts(sn_h.clone(), ns),
                             ns as u32,
                             bs as u32,
                             l_stride as u32,
@@ -4259,9 +4223,9 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
 
     fn solve_packed(
         &mut self,
-        client: &ComputeClient<R>,
-        b_packed: &DeviceVec<R, F>,
-        x_packed: &mut DeviceVec<R, F>,
+        client: &Client,
+        b_packed: &DeviceVec<F>,
+        x_packed: &mut DeviceVec<F>,
     ) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
@@ -4279,22 +4243,22 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
             });
         }
         unsafe {
-            batched_cholesky_solve_cta_kernel::launch_unchecked::<F, R>(
+            batched_cholesky_solve_cta_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(bs),
                 CubeDim::new_1d(32),
-                ArrayArg::from_raw_parts(
+                BufferArg::from_raw_parts(
                     self.l_vals_packed.clone(),
                     self.symbolic.l_total_elems * bs,
                 ),
-                ArrayArg::from_raw_parts(self.snode_meta.clone(), self.symbolic.snodes.len() * 8),
-                ArrayArg::from_raw_parts(
+                BufferArg::from_raw_parts(self.snode_meta.clone(), self.symbolic.snodes.len() * 8),
+                BufferArg::from_raw_parts(
                     self.snode_rows.clone(),
                     self.symbolic.snode_rows_flat.len().max(1),
                 ),
-                ArrayArg::from_raw_parts(self.perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
                 b_packed.as_arg(),
-                ArrayArg::from_raw_parts(self.y_work_packed.clone(), total),
+                BufferArg::from_raw_parts(self.y_work_packed.clone(), total),
                 x_packed.as_arg(),
                 n as u32,
                 self.symbolic.snodes.len() as u32,
@@ -4324,11 +4288,11 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
 /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
 ///   Practice*, SIAM Review 34(1), 82–109.
 /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
-pub struct BatchedSparseLdlt<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    solvers: Vec<SparseLdlt<R, F>>,
+pub struct BatchedSparseLdlt<F: Float + CubeElement + num_traits::Float> {
+    solvers: Vec<SparseLdlt<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<F> {
     /// Analyzes a uniform-pattern batch of `batch_size` symmetric indefinite matrices sharing a
     /// single [`SymbolicCholesky`] plan derived from `template`.
     ///
@@ -4361,8 +4325,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_uniform(
-        client: &ComputeClient<R>,
-        template: &CsrMatrix<R, F>,
+        client: &Client,
+        template: &CsrMatrix<F>,
         batch_size: usize,
         ordering: Ordering,
         config: LdltConfig,
@@ -4414,8 +4378,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_non_uniform(
-        client: &ComputeClient<R>,
-        matrices: &[&CsrMatrix<R, F>],
+        client: &Client,
+        matrices: &[&CsrMatrix<F>],
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
@@ -4468,8 +4432,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn factorize_batch(
         &mut self,
-        client: &ComputeClient<R>,
-        matrices: &[&CsrMatrix<R, F>],
+        client: &Client,
+        matrices: &[&CsrMatrix<F>],
     ) -> Result<Vec<Inertia>> {
         if matrices.len() != self.solvers.len() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4511,9 +4475,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     pub fn solve_batch(
         &mut self,
-        client: &ComputeClient<R>,
-        rhs: &[&DeviceVec<R, F>],
-        x: &mut [&mut DeviceVec<R, F>],
+        client: &Client,
+        rhs: &[&DeviceVec<F>],
+        x: &mut [&mut DeviceVec<F>],
     ) -> Result<()> {
         if rhs.len() != self.solvers.len() || x.len() != self.solvers.len() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4544,11 +4508,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
 /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
 ///   Practice*, SIAM Review 34(1), 82–109.
 /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
-pub struct BatchedSparseLu<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    solvers: Vec<SparseLu<R, F>>,
+pub struct BatchedSparseLu<F: Float + CubeElement + num_traits::Float> {
+    solvers: Vec<SparseLu<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLu<F> {
     /// Analyzes a uniform-pattern batch of `batch_size` general unsymmetric sparse matrices
     /// sharing a single [`SymbolicLu`] plan derived from `template`.
     ///
@@ -4580,8 +4544,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, 
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_uniform(
-        client: &ComputeClient<R>,
-        template: &CsrMatrix<R, F>,
+        client: &Client,
+        template: &CsrMatrix<F>,
         batch_size: usize,
         config: &SparseLuConfig,
     ) -> Result<Self> {
@@ -4621,8 +4585,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, 
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_non_uniform(
-        client: &ComputeClient<R>,
-        matrices: &[&CsrMatrix<R, F>],
+        client: &Client,
+        matrices: &[&CsrMatrix<F>],
         config: &SparseLuConfig,
     ) -> Result<Self> {
         let mut solvers = Vec::with_capacity(matrices.len());
@@ -4665,11 +4629,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, 
     ///
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
-    pub fn factorize_batch(
-        &mut self,
-        client: &ComputeClient<R>,
-        matrices: &[&CsrMatrix<R, F>],
-    ) -> Result<()> {
+    pub fn factorize_batch(&mut self, client: &Client, matrices: &[&CsrMatrix<F>]) -> Result<()> {
         if matrices.len() != self.solvers.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BatchedSparseLu::factorize_batch",
@@ -4708,9 +4668,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, 
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve_batch(
         &mut self,
-        client: &ComputeClient<R>,
-        rhs: &[&DeviceVec<R, F>],
-        x: &mut [&mut DeviceVec<R, F>],
+        client: &Client,
+        rhs: &[&DeviceVec<F>],
+        x: &mut [&mut DeviceVec<F>],
     ) -> Result<()> {
         if rhs.len() != self.solvers.len() || x.len() != self.solvers.len() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4794,8 +4754,8 @@ struct HostSlab {
 }
 
 #[allow(clippy::large_enum_variant)]
-enum HybridCholeskyMode<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    InVram(SparseCholesky<R, F>),
+enum HybridCholeskyMode<F: Float + CubeElement + num_traits::Float> {
+    InVram(SparseCholesky<F>),
     OutOfCore {
         symbolic: SymbolicCholesky,
         slabs: Vec<HostSlab>,
@@ -4835,12 +4795,12 @@ enum HybridCholeskyMode<R: Runtime, F: Float + CubeElement + num_traits::Float> 
 ///   Multifrontal Solver Using Distributed Dynamic Scheduling*, SIAM J. Matrix Anal. Appl.
 ///   23(1), 15–41 (MUMPS out-of-core / memory-bounded multifrontal scheduling).
 /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE` / `CUDSS_CONFIG_HYBRID_MEMORY_MODE`.
-pub struct HybridSparseCholesky<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    mode: HybridCholeskyMode<R, F>,
+pub struct HybridSparseCholesky<F: Float + CubeElement + num_traits::Float> {
+    mode: HybridCholeskyMode<F>,
     stats: HybridStats,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesky<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> HybridSparseCholesky<F> {
     /// Performs symbolic Cholesky analysis on a device [`CsrMatrix`] and configures in-VRAM or
     /// host-device out-of-core slab scheduling according to `config`.
     ///
@@ -4874,8 +4834,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
     ///   Practice*, SIAM Review 34(1), 82–109.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE`.
     pub fn analyze_csr(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         ordering: Ordering,
         config: HybridMemoryConfig,
     ) -> Result<Self> {
@@ -5006,7 +4966,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
     ///   Multifrontal Solver Using Distributed Dynamic Scheduling*, SIAM J. Matrix Anal. Appl.
     ///   23(1), 15–41.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE`.
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         match &mut self.mode {
             HybridCholeskyMode::InVram(solver) => solver.factorize(client, a),
             HybridCholeskyMode::OutOfCore {
@@ -5196,12 +5156,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
     /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
     ///   Practice*, SIAM Review 34(1), 82–109.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE`.
-    pub fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         match &mut self.mode {
             HybridCholeskyMode::InVram(solver) => solver.solve(client, b, x),
             HybridCholeskyMode::OutOfCore {

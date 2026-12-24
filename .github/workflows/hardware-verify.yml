@@ -45,7 +45,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Hardware & driver diagnostics
         run: |
@@ -102,7 +102,7 @@ jobs:
 
       - name: Upload NVIDIA benchmark artifacts
         if: ${{ inputs.run_benchmarks }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmarks-nvidia-${{ github.run_number }}
           path: artifacts/nvidia
@@ -117,7 +117,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Hardware & driver diagnostics
         run: |
@@ -179,7 +179,7 @@ jobs:
 
       - name: Upload AMD benchmark artifacts
         if: ${{ inputs.run_benchmarks }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmarks-amd-${{ github.run_number }}
           path: artifacts/amd
@@ -196,7 +196,7 @@ jobs:
       fp64_workaround_enabled: ${{ inputs.intel_fp64_workaround && 'true' || 'false' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Hardware & driver diagnostics
         run: |
@@ -250,7 +250,7 @@ jobs:
 
       - name: Upload Intel benchmark artifacts
         if: ${{ inputs.run_benchmarks }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmarks-intel-${{ github.run_number }}
           path: artifacts/intel
@@ -265,7 +265,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Hardware & Metal diagnostics
         run: |
@@ -306,7 +306,7 @@ jobs:
 
       - name: Upload Apple Silicon benchmark artifacts
         if: ${{ inputs.run_benchmarks }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmarks-apple-${{ github.run_number }}
           path: artifacts/apple

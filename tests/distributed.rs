@@ -15,7 +15,6 @@
 
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
-use cubecl::prelude::*;
 use libresparse::{
     BlockJacobiLocalSolver, Communicator, CsrMatrix, DistBlockJacobiPreconditioner,
     DistIdentityPreconditioner, DistJacobiPreconditioner, DistRasPreconditioner,
@@ -268,7 +267,7 @@ fn communicator_collectives_inprocess() {
 // ============================================================================
 
 #[allow(dead_code)]
-fn run_distributed_spblas_and_krylov_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
+fn run_distributed_spblas_and_krylov_f64(mg: &MultiGpuContext) {
     let p = mg.num_devices();
     let (n, rp, ci, vals) = grid_2d_spd(16, 16, 0.25);
     let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.37).sin() + 0.5).collect();
@@ -456,14 +455,13 @@ fn run_distributed_spblas_and_krylov_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
 }
 
 #[allow(dead_code)]
-fn run_distributed_direct_solvers_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
+fn run_distributed_direct_solvers_f64(mg: &MultiGpuContext) {
     // 1. MultiGpuSparseCholesky (single RHS, multi-RHS, refactorize, compare with single-GPU)
     let (n, rp, ci, vals) = grid_2d_spd(20, 20, 0.2);
     let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).sin() + 1.5).collect();
     let b = csr_spmv_host(n, &rp, &ci, &vals, &x_true);
 
-    let mut chol =
-        MultiGpuSparseCholesky::<R, f64>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
+    let mut chol = MultiGpuSparseCholesky::<f64>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
     chol.factorize(mg, &vals).unwrap();
     let x_sol = chol.solve(mg, &b).unwrap();
     let err = rel_err_f64(&x_sol, &x_true);
@@ -514,7 +512,7 @@ fn run_distributed_direct_solvers_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
         .collect();
     let b_ind = csr_spmv_host(n_ind, &rp_ind, &ci_ind, &vals_ind, &x_ind_true);
 
-    let mut ldlt = MultiGpuSparseLdlt::<R, f64>::analyze(
+    let mut ldlt = MultiGpuSparseLdlt::<f64>::analyze(
         mg,
         n_ind,
         &rp_ind,
@@ -571,7 +569,7 @@ fn run_distributed_direct_solvers_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
     let b_lu = csr_spmv_host(n_lu, &rp_lu, &ci_lu, &vals_lu, &x_lu_true);
     let b_lu_t = csr_spmv_trans_host(n_lu, &rp_lu, &ci_lu, &vals_lu, &x_lu_true);
 
-    let mut lu = MultiGpuSparseLu::<R, f64>::analyze(
+    let mut lu = MultiGpuSparseLu::<f64>::analyze(
         mg,
         n_lu,
         &rp_lu,
@@ -627,7 +625,7 @@ fn run_distributed_direct_solvers_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
     assert!(rel_err_f64(&x_lu_sol2, &x_lu_true) < 1e-11);
 }
 
-fn run_distributed_suite_f32<R: Runtime>(mg: &MultiGpuContext<R>) {
+fn run_distributed_suite_f32(mg: &MultiGpuContext) {
     let p = mg.num_devices();
     // 1. Distributed SpMV, SpMM, PCG, GMRES(RAS) in f32
     let (n, rp, ci, vals_f64) = grid_2d_spd(12, 12, 0.3);
@@ -694,8 +692,7 @@ fn run_distributed_suite_f32<R: Runtime>(mg: &MultiGpuContext<R>) {
     .unwrap();
 
     // 2. MultiGpuSparseCholesky (f32)
-    let mut chol =
-        MultiGpuSparseCholesky::<R, f32>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
+    let mut chol = MultiGpuSparseCholesky::<f32>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
     chol.factorize(mg, &vals).unwrap();
     let x_chol = chol.solve(mg, &b_ref).unwrap();
     assert!(rel_err_f32(&x_chol, &x_true) < 1e-4);
@@ -710,7 +707,7 @@ fn run_distributed_suite_f32<R: Runtime>(mg: &MultiGpuContext<R>) {
     let b_ind_f64 = csr_spmv_host(n_ind, &rp_ind, &ci_ind, &vals_ind_f64, &x_ind_f64);
     let b_ind: Vec<f32> = b_ind_f64.iter().map(|&v| v as f32).collect();
 
-    let mut ldlt = MultiGpuSparseLdlt::<R, f32>::analyze(
+    let mut ldlt = MultiGpuSparseLdlt::<f32>::analyze(
         mg,
         n_ind,
         &rp_ind,
@@ -740,7 +737,7 @@ fn run_distributed_suite_f32<R: Runtime>(mg: &MultiGpuContext<R>) {
         .map(|&v| v as f32)
         .collect();
 
-    let mut lu = MultiGpuSparseLu::<R, f32>::analyze(
+    let mut lu = MultiGpuSparseLu::<f32>::analyze(
         mg,
         n_lu,
         &rp_lu,
@@ -803,7 +800,7 @@ fn wgpu_two_rank_and_heterogeneous_two_device_suite() {
     use libresparse::WgpuDevice;
 
     let mg_same =
-        MultiGpuContext::from_wgpu_devices(&[WgpuDevice::DefaultDevice, WgpuDevice::DefaultDevice])
+        MultiGpuContext::from_wgpu_devices(&[WgpuDevice::default(), WgpuDevice::default()])
             .unwrap();
     run_distributed_suite_f32(&mg_same);
 
@@ -818,9 +815,11 @@ fn wgpu_two_rank_and_heterogeneous_two_device_suite() {
     // two distinct Vulkan adapters.
     #[cfg(not(target_os = "macos"))]
     {
-        let mg_hetero =
-            MultiGpuContext::from_wgpu_devices(&[WgpuDevice::DefaultDevice, WgpuDevice::Cpu])
-                .unwrap();
+        let mg_hetero = MultiGpuContext::from_wgpu_devices(&[
+            WgpuDevice::default(),
+            WgpuDevice::new(cubecl::wgpu::WgpuDeviceKind::Cpu),
+        ])
+        .unwrap();
         let (n, rp, ci, vals_f64) = grid_2d_spd(10, 10, 4.5);
         let vals: Vec<f32> = vals_f64.iter().map(|&v| v as f32).collect();
         let x_true_f64: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).sin() + 1.0).collect();

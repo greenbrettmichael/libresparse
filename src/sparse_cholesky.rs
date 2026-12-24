@@ -100,7 +100,7 @@ fn grid_2d_for_blocks(num_blocks: usize, z: usize) -> CubeCount {
 }
 
 #[inline]
-fn upload_u32_slice<R: Runtime>(client: &ComputeClient<R>, data: &[u32]) -> Handle {
+fn upload_u32_slice(client: &Client, data: &[u32]) -> Handle {
     if data.is_empty() {
         client.create_from_slice(u32::as_bytes(&[0u32]))
     } else {
@@ -113,14 +113,14 @@ fn upload_u32_slice<R: Runtime>(client: &ComputeClient<R>, data: &[u32]) -> Hand
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn zero_i32_scalar_kernel(buf: &mut Array<i32>) {
+fn zero_i32_scalar_kernel(buf: &mut [i32]) {
     if ABSOLUTE_POS == 0 {
         buf[0] = 0i32;
     }
 }
 
 #[cube(launch_unchecked)]
-fn zero_f_range_kernel<F: Float>(buf: &mut Array<F>, offset: u32, len: u32) {
+fn zero_f_range_kernel<F: Float>(buf: &mut [F], offset: u32, len: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let base = offset as usize;
@@ -133,10 +133,10 @@ fn zero_f_range_kernel<F: Float>(buf: &mut Array<F>, offset: u32, len: u32) {
 
 #[cube(launch_unchecked)]
 fn scatter_a_to_l_kernel<F: Float>(
-    a_values: &Array<F>,
-    src_idx: &Array<u32>,
-    dst_idx: &Array<u32>,
-    l_values: &mut Array<F>,
+    a_values: &[F],
+    src_idx: &[u32],
+    dst_idx: &[u32],
+    l_values: &mut [F],
     count: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -152,7 +152,7 @@ fn scatter_a_to_l_kernel<F: Float>(
 
 /// Zero coalesced contribution-block chunks (`[offset, len]` pairs) in one batched launch per level.
 #[cube(launch_unchecked)]
-fn batched_zero_chunks_kernel<F: Float>(cb: &mut Array<F>, chunks: &Array<u32>, num_chunks: u32) {
+fn batched_zero_chunks_kernel<F: Float>(cb: &mut [F], chunks: &[u32], num_chunks: u32) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_chunks as usize {
         terminate!();
@@ -176,12 +176,12 @@ fn batched_zero_chunks_kernel<F: Float>(cb: &mut Array<F>, chunks: &Array<u32>, 
 /// zero float atomics.
 #[cube(launch_unchecked)]
 fn batched_parent_extend_add_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    rel_maps: &Array<u32>,
-    parent_meta: &Array<u32>,
-    child_ids: &Array<u32>,
+    l_values: &mut [F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    rel_maps: &[u32],
+    parent_meta: &[u32],
+    child_ids: &[u32],
     num_parents: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -201,7 +201,7 @@ fn batched_parent_extend_add_kernel<F: Float>(
 
     let tid = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
-    let mut s_rel = SharedMemory::<u32>::new(SMALL_CB_MOFF);
+    let mut s_rel = Shared::<[u32]>::new_slice(SMALL_CB_MOFF);
 
     let mut k = c_start;
     while k < c_end {
@@ -251,11 +251,11 @@ fn batched_parent_extend_add_kernel<F: Float>(
 /// launched and all large pairs in the batch execute concurrently in one launch.
 #[cube(launch_unchecked)]
 fn batched_large_extend_add_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    rel_maps: &Array<u32>,
-    tiles: &Array<u32>,
+    l_values: &mut [F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    rel_maps: &[u32],
+    tiles: &[u32],
     num_tiles: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -286,8 +286,8 @@ fn batched_large_extend_add_kernel<F: Float>(
     let i = bi * 16 + tx;
     let j = bj * 16 + ty;
 
-    let mut s_rel_i = SharedMemory::<u32>::new(16usize);
-    let mut s_rel_j = SharedMemory::<u32>::new(16usize);
+    let mut s_rel_i = Shared::<[u32]>::new_slice(16usize);
+    let mut s_rel_j = Shared::<[u32]>::new_slice(16usize);
     if ty == 0 && i < m_off_c {
         s_rel_i[tx] = rel_maps[c_rel_off + i];
     }
@@ -317,10 +317,10 @@ fn batched_large_extend_add_kernel<F: Float>(
 /// resident in shared memory (`32 * 33 * sizeof(F) <= 8.4 KB`).
 #[cube(launch_unchecked)]
 fn batched_snode_potrf_trsm_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    status: &mut Array<i32>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &mut [F],
+    status: &mut [i32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -329,7 +329,7 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
     }
 
     let tid = UNIT_POS_X as usize;
-    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
     if tid == 0 {
         s_flag[0] = status[0];
     }
@@ -345,8 +345,8 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
     let nrows = snode_meta[base + 2] as usize;
     let val_off = snode_meta[base + 3] as usize;
 
-    let mut smem = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_inv = SharedMemory::<F>::new(1usize);
+    let mut smem = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    let mut s_inv = Shared::<[F]>::new_slice(1usize);
 
     // Load lower triangle of L_11 into smem[col * SMALL_SMEM_STRIDE + row].
     if tid < ncols {
@@ -443,10 +443,10 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
 /// multiple medium/large supernodes at the same tree level in one launch.
 #[cube(launch_unchecked)]
 fn batched_snode_potrf_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    status: &mut Array<i32>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &mut [F],
+    status: &mut [i32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
     #[comptime] use_plane: bool,
     #[comptime] is_f32: bool,
@@ -471,10 +471,10 @@ fn batched_snode_potrf_kernel<F: Float>(
 /// (`12.7 KB` SMEM in `f32`, `25.3 KB` in `f64`).
 #[cube(launch_unchecked)]
 fn batched_snode_potrf_64_smem_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    status: &mut Array<i32>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &mut [F],
+    status: &mut [i32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
     #[comptime] use_plane: bool,
     #[comptime] is_f32: bool,
@@ -499,10 +499,10 @@ fn batched_snode_potrf_64_smem_kernel<F: Float>(
 /// (`42.24 KB` SMEM, runtime-gated on `max_shared_memory_size >= 44 KB`).
 #[cube(launch_unchecked)]
 fn batched_snode_potrf_128_smem_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    status: &mut Array<i32>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &mut [F],
+    status: &mut [i32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -528,9 +528,9 @@ fn batched_snode_potrf_128_smem_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::collapsible_if)]
 fn batched_snode_trsm_right_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    tiles: &Array<u32>,
+    l_values: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
     num_tiles: u32,
     #[comptime] use_plane: bool,
 ) {
@@ -564,8 +564,8 @@ fn batched_snode_trsm_right_kernel<F: Float>(
 
     // s_l: 32x33 (reused as two 32x16 strips during trailing GEMM and 32x32 L_diag during TRSM).
     // s_x: 16x33 active 16-row strip of L_21[:, j0..j0+jb].
-    let mut s_l = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_x = SharedMemory::<F>::new(16 * SMALL_SMEM_STRIDE);
+    let mut s_l = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    let mut s_x = Shared::<[F]>::new_slice(16 * SMALL_SMEM_STRIDE);
 
     let mut j0 = 0usize;
     while j0 < ncols {
@@ -726,10 +726,10 @@ fn batched_snode_trsm_right_kernel<F: Float>(
 /// one `32x16` strip of `L_21`; off-diagonal tiles stage two strips (`<= 8.4 KB` SMEM in `f64`).
 #[cube(launch_unchecked)]
 fn batched_snode_syrk_tiled_kernel<F: Float>(
-    l_values: &Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    tiles: &Array<u32>,
+    l_values: &[F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
     num_tiles: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -756,7 +756,7 @@ fn batched_snode_syrk_tiled_kernel<F: Float>(
     let col_base = bj * SMALL_SNODE_COLS;
 
     // Two 32x16 padded strips (1056 elements <= 8.4 KB in f64, 4.2 KB in f32).
-    let mut s_l = SharedMemory::<F>::new(2 * SYRK_HALF_SMEM);
+    let mut s_l = Shared::<[F]>::new_slice(2 * SYRK_HALF_SMEM);
 
     let mut b_smem_off = 0usize;
     if bi != bj {
@@ -853,9 +853,9 @@ fn batched_snode_syrk_tiled_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::collapsible_if)]
 fn batched_snode_trsm_right_32_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    tiles: &Array<u32>,
+    l_values: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
     num_tiles: u32,
     #[comptime] use_plane: bool,
 ) {
@@ -889,8 +889,8 @@ fn batched_snode_trsm_right_32_kernel<F: Float>(
 
     // s_l: 32x33 (two 32x16 strips during trailing GEMM, 32x32 L_diag during TRSM).
     // s_x: 32x33 active 32-row strip of L_21[:, j0..j0+jb].
-    let mut s_l = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_x = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    let mut s_l = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    let mut s_x = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
 
     let mut j0 = 0usize;
     while j0 < ncols {
@@ -1110,10 +1110,10 @@ fn batched_snode_trsm_right_32_kernel<F: Float>(
 /// `f64`, runtime-gated on `max_shared_memory_size >= 20 KB` for `f64`).
 #[cube(launch_unchecked)]
 fn batched_snode_syrk_64_kernel<F: Float>(
-    l_values: &Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    tiles: &Array<u32>,
+    l_values: &[F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
     num_tiles: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -1139,7 +1139,7 @@ fn batched_snode_syrk_64_kernel<F: Float>(
     let row_base = bi * SYRK64_TILE;
     let col_base = bj * SYRK64_TILE;
 
-    let mut s_l = SharedMemory::<F>::new(2 * SYRK64_HALF_SMEM);
+    let mut s_l = Shared::<[F]>::new_slice(2 * SYRK64_HALF_SMEM);
 
     let mut b_smem_off = 0usize;
     if bi != bj {
@@ -1365,9 +1365,9 @@ fn batched_snode_syrk_64_kernel<F: Float>(
 /// `dst[i + col * ld_dst] = src[perm[i] + col * ld_src]`.
 #[cube(launch_unchecked)]
 fn permute_mat_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    perm: &Array<u32>,
+    src: &[F],
+    dst: &mut [F],
+    perm: &[u32],
     n: u32,
     ld_src: u32,
     ld_dst: u32,
@@ -1385,9 +1385,9 @@ fn permute_mat_kernel<F: Float>(
 /// backward-solve GEMM.
 #[cube(launch_unchecked)]
 fn gather_u_rows_mat_kernel<F: Float>(
-    z: &Array<F>,
-    tmp: &mut Array<F>,
-    snode_rows: &Array<u32>,
+    z: &[F],
+    tmp: &mut [F],
+    snode_rows: &[u32],
     row_off_u: u32,
     m_off: u32,
     ld_z: u32,
@@ -1408,11 +1408,11 @@ fn gather_u_rows_mat_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_fwd_snode_kernel<F: Float>(
-    l_values: &Array<F>,
-    y: &mut Array<F>,
-    fwd_work: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &[F],
+    y: &mut [F],
+    fwd_work: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
     ld_y: u32,
     ld_work: u32,
@@ -1436,7 +1436,7 @@ fn batched_fwd_snode_kernel<F: Float>(
     let m_off = nrows - ncols;
 
     let tid = UNIT_POS_X as usize;
-    let mut s_y = SharedMemory::<F>::new(SMALL_SNODE_COLS);
+    let mut s_y = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
 
     if comptime!(use_plane) {
         let mut yi = if tid < ncols {
@@ -1507,11 +1507,11 @@ fn batched_fwd_snode_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn level_fwd_gather_sub_kernel<F: Float>(
-    y: &mut Array<F>,
-    fwd_work: &Array<F>,
-    target_rows: &Array<u32>,
-    row_ptr: &Array<u32>,
-    src_indices: &Array<u32>,
+    y: &mut [F],
+    fwd_work: &[F],
+    target_rows: &[u32],
+    row_ptr: &[u32],
+    src_indices: &[u32],
     num_targets: u32,
     ld_y: u32,
     ld_work: u32,
@@ -1543,11 +1543,11 @@ fn level_fwd_gather_sub_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_bwd_snode_kernel<F: Float>(
-    l_values: &Array<F>,
-    z: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_rows: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &[F],
+    z: &mut [F],
+    snode_meta: &[u32],
+    snode_rows: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
     ld_z: u32,
     #[comptime] use_plane: bool,
@@ -1621,8 +1621,8 @@ fn batched_bwd_snode_kernel<F: Float>(
             z[z_base + col_start + tid] = zi;
         }
     } else {
-        let mut s_z = SharedMemory::<F>::new(SMALL_SNODE_COLS);
-        let mut s_red = SharedMemory::<F>::new(SMALL_SNODE_COLS);
+        let mut s_z = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
+        let mut s_red = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
 
         if tid < ncols {
             s_z[tid] = z[z_base + col_start + tid];
@@ -1742,10 +1742,10 @@ fn batched_bwd_snode_kernel<F: Float>(
     clippy::manual_div_ceil
 )]
 fn batched_snode_trsv_kernel<F: Float>(
-    l_values: &Array<F>,
-    y: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &[F],
+    y: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
     ld_y: u32,
     #[comptime] is_trans: bool,
@@ -1770,9 +1770,9 @@ fn batched_snode_trsv_kernel<F: Float>(
     let lane = tid & 31usize;
     let warp = tid >> 5usize;
 
-    let mut sx = SharedMemory::<F>::new(SOLVE_TRSV_MAX_COLS);
-    let mut sa = SharedMemory::<F>::new(SOLVE_TRSV_PANEL * SOLVE_TRSV_SMEM_STRIDE);
-    let mut sred = SharedMemory::<F>::new(sred_len);
+    let mut sx = Shared::<[F]>::new_slice(SOLVE_TRSV_MAX_COLS);
+    let mut sa = Shared::<[F]>::new_slice(SOLVE_TRSV_PANEL * SOLVE_TRSV_SMEM_STRIDE);
+    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
     let mut idx = tid;
     while idx < ncols {
@@ -2012,11 +2012,11 @@ fn batched_snode_trsv_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_snode_fwd_gemv_kernel<F: Float>(
-    l_values: &Array<F>,
-    y: &Array<F>,
-    fwd_work: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    tiles: &Array<u32>,
+    l_values: &[F],
+    y: &[F],
+    fwd_work: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
     num_tiles: u32,
     ld_y: u32,
     ld_work: u32,
@@ -2044,7 +2044,7 @@ fn batched_snode_fwd_gemv_kernel<F: Float>(
     let row = r0 + tid;
     let valid_row = row < m_off;
 
-    let mut s_y = SharedMemory::<F>::new(SOLVE_FWD_GEMV_KSTEP);
+    let mut s_y = Shared::<[F]>::new_slice(SOLVE_FWD_GEMV_KSTEP);
     let mut acc = F::new(0.0);
 
     let mut k0 = 0usize;
@@ -2091,11 +2091,11 @@ fn batched_snode_fwd_gemv_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_snode_bwd_gemv_kernel<F: Float>(
-    l_values: &Array<F>,
-    z: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_rows: &Array<u32>,
-    tiles: &Array<u32>,
+    l_values: &[F],
+    z: &mut [F],
+    snode_meta: &[u32],
+    snode_rows: &[u32],
+    tiles: &[u32],
     num_tiles: u32,
     ld_z: u32,
     #[comptime] use_plane: bool,
@@ -2127,7 +2127,7 @@ fn batched_snode_bwd_gemv_kernel<F: Float>(
     let col0_base = val_off + ncols + col0 * nrows;
     let col1_base = val_off + ncols + col1 * nrows;
 
-    let mut s_zu = SharedMemory::<F>::new(256usize);
+    let mut s_zu = Shared::<[F]>::new_slice(256usize);
     let mut acc0 = F::new(0.0);
     let mut acc1 = F::new(0.0);
 
@@ -2291,7 +2291,7 @@ struct DeviceLevelSchedule {
 ///
 /// For symmetric **indefinite** matrices, use [`crate::SparseLdlt`]. For nonsymmetric matrices,
 /// use [`crate::SparseLu`]. For rectangular least-squares systems, use [`crate::SparseQr`].
-pub struct SparseCholesky<R: Runtime, F: Float + CubeElement> {
+pub struct SparseCholesky<F: Float + CubeElement> {
     pub(crate) symbolic: SymbolicCholesky,
     pub(crate) expected_pattern_id: Option<u64>,
     // Static device metadata
@@ -2309,13 +2309,13 @@ pub struct SparseCholesky<R: Runtime, F: Float + CubeElement> {
     cb_workspace: Handle,
     perm_vec: Handle,
     fwd_work: Handle,
-    status: CholeskyStatus<R>,
+    status: CholeskyStatus,
     pub(crate) factorized: bool,
     lowp: Option<LowPrecision>,
     _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
     /// Run CPU symbolic Cholesky analysis on a square 0-based CSR pattern with default
     /// [`SupernodeConfig`] settings and pre-allocate all GPU factor and workspace buffers.
     ///
@@ -2348,7 +2348,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidConfig`] if
     ///   `ordering` is an invalid [`Ordering::Custom`] permutation.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -2388,7 +2388,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidConfig`] if
     ///   `ordering` is an invalid [`Ordering::Custom`] permutation.
     pub fn analyze_with_config(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -2430,8 +2430,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   custom permutation is invalid.
     /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern to the host fails.
     pub fn analyze_csr<Src: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, Src>,
+        client: &Client,
+        a: &CsrMatrix<Src>,
         ordering: Ordering,
     ) -> Result<Self> {
         Self::analyze_csr_with_config(client, a, ordering, SupernodeConfig::default())
@@ -2465,8 +2465,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   custom permutation is invalid.
     /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern to the host fails.
     pub fn analyze_csr_with_config<Src: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, Src>,
+        client: &Client,
+        a: &CsrMatrix<Src>,
         ordering: Ordering,
         config: SupernodeConfig,
     ) -> Result<Self> {
@@ -2498,7 +2498,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// # Returns
     /// An unfactorized [`SparseCholesky`] solver ready for [`Self::factorize`] or
     /// [`Self::factorize_device_status`].
-    pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicCholesky) -> Self {
+    pub fn from_symbolic(client: &Client, symbolic: SymbolicCholesky) -> Self {
         let ns = symbolic.snodes.len();
         let mut meta_flat = Vec::with_capacity(ns * 8);
         for s in &symbolic.snodes {
@@ -3049,9 +3049,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   `a.pattern_id()` does not match the analyzed matrix.
     pub fn factorize_device_status(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<CholeskyStatus<R>> {
+        client: &Client,
+        a: &CsrMatrix<F>,
+    ) -> Result<CholeskyStatus> {
         let n = self.symbolic.dim();
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3078,11 +3078,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         // Reset device status to 0.
         unsafe {
-            zero_i32_scalar_kernel::launch_unchecked::<R>(
+            zero_i32_scalar_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
-                ArrayArg::from_raw_parts(self.status.handle().clone(), 1),
+                BufferArg::from_raw_parts(self.status.handle().clone(), 1),
             );
         }
 
@@ -3106,7 +3106,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         // 1. Zero L panel storage and scatter A values into supernodal lower triangle.
         let (zero_cnt, zero_dim) = launch_config_1d(self.symbolic.l_total_elems);
         unsafe {
-            zero_f_range_kernel::launch_unchecked::<F, R>(
+            zero_f_range_kernel::launch_unchecked::<F>(
                 client,
                 zero_cnt,
                 zero_dim,
@@ -3119,13 +3119,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         if self.a_to_l_count > 0 {
             let (sc_cnt, sc_dim) = launch_config_1d(self.a_to_l_count);
             unsafe {
-                scatter_a_to_l_kernel::launch_unchecked::<F, R>(
+                scatter_a_to_l_kernel::launch_unchecked::<F>(
                     client,
                     sc_cnt,
                     sc_dim,
-                    ArrayArg::from_raw_parts(a.values_handle().clone(), a.nnz().max(1)),
-                    ArrayArg::from_raw_parts(self.a_to_l_src.clone(), self.a_to_l_count),
-                    ArrayArg::from_raw_parts(self.a_to_l_dst.clone(), self.a_to_l_count),
+                    BufferArg::from_raw_parts(a.values_handle().clone(), a.nnz().max(1)),
+                    BufferArg::from_raw_parts(self.a_to_l_src.clone(), self.a_to_l_count),
+                    BufferArg::from_raw_parts(self.a_to_l_dst.clone(), self.a_to_l_count),
                     l_buf.as_arg(),
                     self.a_to_l_count as u32,
                 );
@@ -3163,9 +3163,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             None
         };
 
-        let run_full_supernode = |c: &ComputeClient<R>, s: usize| {
+        let run_full_supernode = |c: &Client, s: usize| {
             let sm = &self.symbolic.snodes[s];
-            potrf_submatrix_with_lowp::<R, F>(
+            potrf_submatrix_with_lowp::<F>(
                 c,
                 sm.ncols,
                 l_buf,
@@ -3230,31 +3230,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             }
         };
 
-        let launch_batched_potrf = |c: &ComputeClient<R>, lvl: &DeviceLevelSchedule| {
+        let launch_batched_potrf = |c: &Client, lvl: &DeviceLevelSchedule| {
             if let Some((ref ids, count)) = lvl.panel_small {
                 unsafe {
-                    batched_snode_potrf_trsm_kernel::launch_unchecked::<F, R>(
+                    batched_snode_potrf_trsm_kernel::launch_unchecked::<F>(
                         c,
                         grid_2d_for_blocks(count, 1),
                         CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                         l_buf.as_arg(),
                         status_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(ids.clone(), count),
                         count as u32,
                     );
                 }
             }
             if let Some((ref ids, count)) = lvl.potrf_batched {
                 unsafe {
-                    batched_snode_potrf_kernel::launch_unchecked::<F, R>(
+                    batched_snode_potrf_kernel::launch_unchecked::<F>(
                         c,
                         grid_2d_for_blocks(count, 1),
                         CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
                         l_buf.as_arg(),
                         status_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(ids.clone(), count),
                         count as u32,
                         use_plane,
                         is_f32,
@@ -3263,14 +3263,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             }
             if let Some((ref ids, count)) = lvl.potrf_batched_64 {
                 unsafe {
-                    batched_snode_potrf_64_smem_kernel::launch_unchecked::<F, R>(
+                    batched_snode_potrf_64_smem_kernel::launch_unchecked::<F>(
                         c,
                         grid_2d_for_blocks(count, 1),
                         CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
                         l_buf.as_arg(),
                         status_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(ids.clone(), count),
                         count as u32,
                         use_plane,
                         is_f32,
@@ -3279,30 +3279,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             }
             if let Some((ref ids, count)) = lvl.potrf_batched_128 {
                 unsafe {
-                    batched_snode_potrf_128_smem_kernel::launch_unchecked::<F, R>(
+                    batched_snode_potrf_128_smem_kernel::launch_unchecked::<F>(
                         c,
                         grid_2d_for_blocks(count, 1),
                         CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
                         l_buf.as_arg(),
                         status_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(ids.clone(), count),
                         count as u32,
                     );
                 }
             }
         };
 
-        let launch_batched_trsm = |c: &ComputeClient<R>, lvl: &DeviceLevelSchedule| {
+        let launch_batched_trsm = |c: &Client, lvl: &DeviceLevelSchedule| {
             if let Some((ref tiles, num_tiles)) = lvl.trsm_batched_tiles {
                 unsafe {
-                    batched_snode_trsm_right_kernel::launch_unchecked::<F, R>(
+                    batched_snode_trsm_right_kernel::launch_unchecked::<F>(
                         c,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
                         l_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
                         num_tiles as u32,
                         use_plane,
                     );
@@ -3310,13 +3310,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             }
             if let Some((ref tiles, num_tiles)) = lvl.trsm32_batched_tiles {
                 unsafe {
-                    batched_snode_trsm_right_32_kernel::launch_unchecked::<F, R>(
+                    batched_snode_trsm_right_32_kernel::launch_unchecked::<F>(
                         c,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
                         l_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
                         num_tiles as u32,
                         use_plane,
                     );
@@ -3324,31 +3324,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             }
         };
 
-        let launch_batched_syrk = |c: &ComputeClient<R>, lvl: &DeviceLevelSchedule| {
+        let launch_batched_syrk = |c: &Client, lvl: &DeviceLevelSchedule| {
             if let Some((ref tiles, num_tiles)) = lvl.syrk_batched_tiles {
                 unsafe {
-                    batched_snode_syrk_tiled_kernel::launch_unchecked::<F, R>(
+                    batched_snode_syrk_tiled_kernel::launch_unchecked::<F>(
                         c,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_2d(16, 16),
                         l_buf.as_arg(),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                         num_tiles as u32,
                     );
                 }
             }
             if let Some((ref tiles, num_tiles)) = lvl.syrk64_batched_tiles {
                 unsafe {
-                    batched_snode_syrk_64_kernel::launch_unchecked::<F, R>(
+                    batched_snode_syrk_64_kernel::launch_unchecked::<F>(
                         c,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_2d(16, 16),
                         l_buf.as_arg(),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                         num_tiles as u32,
                     );
                 }
@@ -3360,12 +3360,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             // 2a. Zero coalesced contribution blocks C_p for this level in one launch.
             if let Some((ref chunks, num_chunks)) = lvl.zero_chunks {
                 unsafe {
-                    batched_zero_chunks_kernel::launch_unchecked::<F, R>(
+                    batched_zero_chunks_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(num_chunks, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(chunks.clone(), num_chunks * 2),
+                        BufferArg::from_raw_parts(chunks.clone(), num_chunks * 2),
                         num_chunks as u32,
                     );
                 }
@@ -3374,31 +3374,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             // 2b. Zero-atomic extend-add: parent-centric small children + tiled large rank batches.
             if let Some(ref ext) = lvl.extend_small {
                 unsafe {
-                    batched_parent_extend_add_kernel::launch_unchecked::<F, R>(
+                    batched_parent_extend_add_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(ext.num_parents, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         l_buf.as_arg(),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                        ArrayArg::from_raw_parts(ext.parent_meta.clone(), ext.num_parents * 3),
-                        ArrayArg::from_raw_parts(ext.child_ids.clone(), ext.num_children.max(1)),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                        BufferArg::from_raw_parts(ext.parent_meta.clone(), ext.num_parents * 3),
+                        BufferArg::from_raw_parts(ext.child_ids.clone(), ext.num_children.max(1)),
                         ext.num_parents as u32,
                     );
                 }
             }
             for &(ref tiles, num_tiles) in &lvl.extend_large_batches {
                 unsafe {
-                    batched_large_extend_add_kernel::launch_unchecked::<F, R>(
+                    batched_large_extend_add_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_2d(16, 16),
                         l_buf.as_arg(),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 4),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 4),
                         num_tiles as u32,
                     );
                 }
@@ -3459,7 +3459,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                     } else {
                         let s = lvl.potrf_fallback[idx];
                         let sm = &self.symbolic.snodes[s];
-                        potrf_submatrix_with_lowp::<R, F>(
+                        potrf_submatrix_with_lowp::<F>(
                             c,
                             sm.ncols,
                             l_buf,
@@ -3475,7 +3475,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 launch_batched_potrf(client, lvl);
                 for &s in &lvl.potrf_fallback {
                     let sm = &self.symbolic.snodes[s];
-                    potrf_submatrix_with_lowp::<R, F>(
+                    potrf_submatrix_with_lowp::<F>(
                         client,
                         sm.ncols,
                         l_buf,
@@ -3683,7 +3683,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   match [`Self::dim`].
     /// - [`LibreSparseError::NotPositiveDefinite`] if a zero or negative diagonal pivot is
     ///   encountered during factorization.
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         self.factorized = false;
         let status = self.factorize_device_status(client, a)?;
         if let Err(err) = status.check(client) {
@@ -3701,7 +3701,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// $y = (L L^T)^{-1} P B$.
     fn solve_permuted_in_place(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         y_buf: RawBuf<'_>,
         work_buf: RawBuf<'_>,
         nrhs: usize,
@@ -3721,15 +3721,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         for lvl in &self.levels {
             if let Some((ref ids, count)) = lvl.solve_small {
                 unsafe {
-                    batched_fwd_snode_kernel::launch_unchecked::<F, R>(
+                    batched_fwd_snode_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(count, nrhs),
                         CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                         l_buf.as_arg(),
                         y_buf.as_arg(),
                         work_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(ids.clone(), count),
                         count as u32,
                         n as u32,
                         ld_work as u32,
@@ -3740,14 +3740,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             if use_batched_vec {
                 if let Some((ref ids, count)) = lvl.solve_med_trsv {
                     unsafe {
-                        batched_snode_trsv_kernel::launch_unchecked::<F, R>(
+                        batched_snode_trsv_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(count, nrhs),
                             CubeDim::new_1d(WORKGROUP_SIZE),
                             l_buf.as_arg(),
                             y_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(ids.clone(), count),
                             count as u32,
                             n as u32,
                             false,
@@ -3759,7 +3759,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 for &s in &lvl.solve_huge_trsv {
                     let sm = &self.symbolic.snodes[s];
                     if nrhs == 1 {
-                        trsv_submatrix::<R, F>(
+                        trsv_submatrix::<F>(
                             client,
                             Uplo::Lower,
                             Transpose::NoTrans,
@@ -3792,15 +3792,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 }
                 if let Some((ref tiles, num_tiles)) = lvl.solve_fwd_gemv_tiles {
                     unsafe {
-                        batched_snode_fwd_gemv_kernel::launch_unchecked::<F, R>(
+                        batched_snode_fwd_gemv_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(num_tiles, nrhs),
                             CubeDim::new_1d(SOLVE_FWD_GEMV_ROWS as u32),
                             l_buf.as_arg(),
                             y_buf.as_arg(),
                             work_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
                             num_tiles as u32,
                             n as u32,
                             ld_work as u32,
@@ -3857,15 +3857,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 let rp_len = fg.num_targets + 1;
                 let idx_len = fg.src_indices_len.max(1);
                 unsafe {
-                    level_fwd_gather_sub_kernel::launch_unchecked::<F, R>(
+                    level_fwd_gather_sub_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(blocks, nrhs),
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         y_buf.as_arg(),
                         work_buf.as_arg(),
-                        ArrayArg::from_raw_parts(fg.target_rows.clone(), src_len),
-                        ArrayArg::from_raw_parts(fg.row_ptr.clone(), rp_len),
-                        ArrayArg::from_raw_parts(fg.src_indices.clone(), idx_len),
+                        BufferArg::from_raw_parts(fg.target_rows.clone(), src_len),
+                        BufferArg::from_raw_parts(fg.row_ptr.clone(), rp_len),
+                        BufferArg::from_raw_parts(fg.src_indices.clone(), idx_len),
                         fg.num_targets as u32,
                         n as u32,
                         ld_work as u32,
@@ -3882,15 +3882,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         for lvl in self.levels.iter().rev() {
             if let Some((ref ids, count)) = lvl.solve_small {
                 unsafe {
-                    batched_bwd_snode_kernel::launch_unchecked::<F, R>(
+                    batched_bwd_snode_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(count, nrhs),
                         CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                         l_buf.as_arg(),
                         y_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.snode_rows.clone(), rows_len),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.snode_rows.clone(), rows_len),
+                        BufferArg::from_raw_parts(ids.clone(), count),
                         count as u32,
                         n as u32,
                         use_plane,
@@ -3900,15 +3900,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             if use_batched_vec {
                 if let Some((ref tiles, num_tiles)) = lvl.solve_bwd_gemv_tiles {
                     unsafe {
-                        batched_snode_bwd_gemv_kernel::launch_unchecked::<F, R>(
+                        batched_snode_bwd_gemv_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(num_tiles, nrhs),
                             CubeDim::new_1d(WORKGROUP_SIZE),
                             l_buf.as_arg(),
                             y_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(self.snode_rows.clone(), rows_len),
-                            ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(self.snode_rows.clone(), rows_len),
+                            BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
                             num_tiles as u32,
                             n as u32,
                             use_plane,
@@ -3917,14 +3917,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 }
                 if let Some((ref ids, count)) = lvl.solve_med_trsv {
                     unsafe {
-                        batched_snode_trsv_kernel::launch_unchecked::<F, R>(
+                        batched_snode_trsv_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(count, nrhs),
                             CubeDim::new_1d(WORKGROUP_SIZE),
                             l_buf.as_arg(),
                             y_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(ids.clone(), count),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(ids.clone(), count),
                             count as u32,
                             n as u32,
                             true,
@@ -3936,7 +3936,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 for &s in &lvl.solve_huge_trsv {
                     let sm = &self.symbolic.snodes[s];
                     if nrhs == 1 {
-                        trsv_submatrix::<R, F>(
+                        trsv_submatrix::<F>(
                             client,
                             Uplo::Lower,
                             Transpose::Trans,
@@ -3974,13 +3974,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                     if m_off > 0 {
                         let blocks = m_off.div_ceil(WORKGROUP_SIZE as usize);
                         unsafe {
-                            gather_u_rows_mat_kernel::launch_unchecked::<F, R>(
+                            gather_u_rows_mat_kernel::launch_unchecked::<F>(
                                 client,
                                 grid_2d_for_blocks(blocks, nrhs),
                                 CubeDim::new_1d(WORKGROUP_SIZE),
                                 y_buf.as_arg(),
                                 work_buf.as_arg(),
-                                ArrayArg::from_raw_parts(self.snode_rows.clone(), rows_len),
+                                BufferArg::from_raw_parts(self.snode_rows.clone(), rows_len),
                                 (sm.row_offset + sm.ncols) as u32,
                                 m_off as u32,
                                 n as u32,
@@ -4063,12 +4063,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   [`Self::factorize_device_status`] has not succeeded yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` does not equal
     ///   [`Self::dim`].
-    pub fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseCholesky"));
         }
@@ -4097,13 +4092,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         // y = P * b
         unsafe {
-            permute_mat_kernel::launch_unchecked::<F, R>(
+            permute_mat_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(blocks, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
-                ArrayArg::from_raw_parts(b.handle().clone(), n),
+                BufferArg::from_raw_parts(b.handle().clone(), n),
                 y_buf.as_arg(),
-                ArrayArg::from_raw_parts(self.perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
                 n as u32,
                 n as u32,
                 n as u32,
@@ -4114,13 +4109,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         // x = P^T * y
         unsafe {
-            permute_mat_kernel::launch_unchecked::<F, R>(
+            permute_mat_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(blocks, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
                 y_buf.as_arg(),
-                ArrayArg::from_raw_parts(x.handle().clone(), n),
-                ArrayArg::from_raw_parts(self.inv_perm_dev.clone(), n),
+                BufferArg::from_raw_parts(x.handle().clone(), n),
+                BufferArg::from_raw_parts(self.inv_perm_dev.clone(), n),
                 n as u32,
                 n as u32,
                 n as u32,
@@ -4162,9 +4157,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   `x.nrows() != self.dim()`, or `b.ncols() != x.ncols()`.
     pub fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseCholesky"));
@@ -4210,13 +4205,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         // Y = P * B
         unsafe {
-            permute_mat_kernel::launch_unchecked::<F, R>(
+            permute_mat_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(blocks, nrhs),
                 CubeDim::new_1d(WORKGROUP_SIZE),
                 b.raw_buf().as_arg(),
                 y_buf.as_arg(),
-                ArrayArg::from_raw_parts(self.perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
                 n as u32,
                 b.ld() as u32,
                 n as u32,
@@ -4227,13 +4222,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         // X = P^T * Y
         unsafe {
-            permute_mat_kernel::launch_unchecked::<F, R>(
+            permute_mat_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(blocks, nrhs),
                 CubeDim::new_1d(WORKGROUP_SIZE),
                 y_buf.as_arg(),
                 x.raw_buf().as_arg(),
-                ArrayArg::from_raw_parts(self.inv_perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.inv_perm_dev.clone(), n),
                 n as u32,
                 n as u32,
                 x.ld() as u32,
@@ -4249,9 +4244,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     /// $B^T A^{-1} B = (L^{-1} P B)^T (L^{-1} P B) = Z^T Z$.
     pub(crate) fn forward_solve_permuted_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        z: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        z: &mut DenseMatrix<F>,
     ) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseCholesky"));
@@ -4269,13 +4264,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         let blocks = n.div_ceil(WORKGROUP_SIZE as usize);
         unsafe {
-            permute_mat_kernel::launch_unchecked::<F, R>(
+            permute_mat_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(blocks, nrhs),
                 CubeDim::new_1d(WORKGROUP_SIZE),
                 b.raw_buf().as_arg(),
                 z.raw_buf().as_arg(),
-                ArrayArg::from_raw_parts(self.perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
                 n as u32,
                 b.ld() as u32,
                 z.ld() as u32,
@@ -4287,8 +4282,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<R, F>
-    for SparseCholesky<R, F>
+impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F>
+    for SparseCholesky<F>
 {
     #[inline]
     fn dim(&self) -> usize {
@@ -4300,20 +4295,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::Dire
         self.is_factorized()
     }
 
-    fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         SparseCholesky::solve(self, client, b, x)
     }
 
     fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         SparseCholesky::solve_mat(self, client, b, x)
     }

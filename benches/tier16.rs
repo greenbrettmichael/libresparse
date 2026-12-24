@@ -24,6 +24,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -64,12 +66,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn bench_gpu<R: Runtime, F: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: F,
-) -> f64 {
+fn bench_gpu<F: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: F) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -263,7 +260,7 @@ fn high_contrast_2d_csr<F: BenchFloat>(
     (n, rp, ci, vals)
 }
 
-fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name: &str) {
+fn run_suite<F: BenchFloat>(client: &Client, backend_name: &str) {
     println!(
         "\n====================================================================\n\
          Tier 16 Benchmark — backend: {backend_name}, dtype: {}\n\
@@ -682,21 +679,21 @@ fn main() {
     #[cfg(feature = "cuda")]
     {
         let client = libresparse::CudaRuntime::client(&libresparse::CudaDevice::new(0));
-        run_suite::<libresparse::CudaRuntime, f32>(&client, "CUDA");
-        run_suite::<libresparse::CudaRuntime, f64>(&client, "CUDA");
+        run_suite::<f32>(&client, "CUDA");
+        run_suite::<f64>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         let client = libresparse::WgpuRuntime::client(&libresparse::WgpuDevice::default());
-        run_suite::<libresparse::WgpuRuntime, f32>(&client, "WGPU-SPIRV");
-        run_suite::<libresparse::WgpuRuntime, f64>(&client, "WGPU-SPIRV");
+        run_suite::<f32>(&client, "WGPU-SPIRV");
+        run_suite::<f64>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         let client = libresparse::WgpuRuntime::client(&libresparse::WgpuDevice::default());
-        run_suite::<libresparse::WgpuRuntime, f32>(&client, "WGPU (WGSL)");
+        run_suite::<f32>(&client, "WGPU (WGSL)");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

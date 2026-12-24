@@ -1,7 +1,7 @@
 //! Portable multi-stream execution adapter for `libresparse`.
 //!
 //! Provides a clean, safe-to-call multi-stream abstraction ([`StreamPool`]) that encapsulates
-//! CubeCL 0.10's internal multi-stream machinery (`StreamId`, `ComputeClient::set_stream`, and
+//! CubeCL 0.11's internal multi-stream machinery (`StreamId`, `Client::set_stream`, and
 //! `MultiStream::resolve` cross-stream event synchronization) so callers across dense and sparse
 //! solvers never touch `unsafe` stream plumbing directly.
 //!
@@ -16,21 +16,21 @@
 //!   stream into a 1-thread no-op fence kernel on the destination stream.
 //! - **WGPU / Vulkan SPIR-V / WGSL**: `cubecl-wgpu`'s `SchedulerMultiStream` multiplexes all
 //!   streams onto a single `wgpu::Queue`, so this adapter degrades cleanly to a zero-overhead
-//!   single-stream passthrough of the caller's `ComputeClient`.
+//!   single-stream passthrough of the caller's `Client`.
 //! - Set `LIBRESPARSE_SINGLE_STREAM=1` in the environment to force single-stream execution on all
 //!   backends (useful for A/B benchmarking or debugging stream ordering).
 
 use std::sync::OnceLock;
 
 use cubecl::prelude::*;
-use cubecl::stream_id::StreamId;
+use cubecl_environment::stream::StreamId;
 
 /// 1-thread no-op fence kernel launched on the destination stream with a freshly allocated 4-byte
 /// token handle from the source stream. Because `token` carries the source stream's latest cursor,
 /// `cubecl-runtime`'s `MultiStream::resolve` automatically inserts a hardware
 /// `cuEventRecord(src)` + `cuStreamWaitEvent(dst)` barrier without blocking the host.
 #[cube(launch_unchecked)]
-fn stream_fence_kernel(token: &Array<u32>) {
+fn stream_fence_kernel(token: &[u32]) {
     if UNIT_POS_X == 1u32 {
         let _ = token[0];
     }
@@ -45,26 +45,32 @@ fn single_stream_forced() -> bool {
     })
 }
 
-/// Checks whether CubeCL runtime `R` supports true hardware multi-stream concurrency.
+/// Checks whether the CubeCL [`Client`] backend supports true hardware multi-stream concurrency.
 ///
-/// Currently returns `true` for `CudaRuntime` (when compiled with `--features cuda`), unless
-/// the environment variable `LIBRESPARSE_SINGLE_STREAM` is set to `1` or `true` (cached on
+/// Currently returns `true` for `CudaRuntime` clients (when compiled with `--features cuda`),
+/// unless the environment variable `LIBRESPARSE_SINGLE_STREAM` is set to `1` or `true` (cached on
 /// first query via `OnceLock`). Returns `false` on WebGPU/Vulkan/CPU runtimes where queues
 /// are serialized.
 ///
 /// # Returns
 /// `true` if distinct hardware worker streams will be created by [`StreamPool::new`], or
 /// `false` if all work falls back to the caller's primary stream.
-pub fn multi_stream_supported<R: Runtime>() -> bool {
+pub fn multi_stream_supported(client: &Client) -> bool {
     if single_stream_forced() {
         return false;
     }
     #[cfg(feature = "cuda")]
     {
-        if core::any::TypeId::of::<R>() == core::any::TypeId::of::<cubecl::cuda::CudaRuntime>() {
+        if client.service_id().service
+            == core::any::TypeId::of::<
+                <cubecl::cuda::CudaRuntime as cubecl::__private::Runtime>::Server,
+            >()
+        {
             return true;
         }
     }
+    #[cfg(not(feature = "cuda"))]
+    let _ = client;
     false
 }
 
@@ -80,13 +86,13 @@ pub fn multi_stream_supported<R: Runtime>() -> bool {
 /// memory allocators without leaking streams or bloating VRAM. On backends without hardware
 /// multi-stream support (such as WGPU), every worker accessor transparently aliases the
 /// primary stream and all cross-stream waits become zero-cost no-ops.
-pub struct StreamPool<R: Runtime> {
-    primary: ComputeClient<R>,
-    workers: Vec<ComputeClient<R>>,
+pub struct StreamPool {
+    primary: Client,
+    workers: Vec<Client>,
     enabled: bool,
 }
 
-impl<R: Runtime> StreamPool<R> {
+impl StreamPool {
     /// Creates a stream pool anchored on `primary` with up to `num_workers` auxiliary worker
     /// streams.
     ///
@@ -96,13 +102,13 @@ impl<R: Runtime> StreamPool<R> {
     /// `primary` and all cross-stream waits are zero-cost no-ops.
     ///
     /// # Parameters
-    /// - `primary`: Caller's CubeCL [`ComputeClient`] representing the primary stream.
+    /// - `primary`: Caller's CubeCL [`Client`] representing the primary stream.
     /// - `num_workers`: Desired number of auxiliary hardware worker streams (clamped to `16`).
     ///
     /// # Returns
     /// A configured [`StreamPool`] ready to dispatch concurrent work and device-side fences.
-    pub fn new(primary: &ComputeClient<R>, num_workers: usize) -> Self {
-        let enabled = num_workers > 0 && multi_stream_supported::<R>();
+    pub fn new(primary: &Client, num_workers: usize) -> Self {
+        let enabled = num_workers > 0 && multi_stream_supported(primary);
         if !enabled {
             return Self {
                 primary: primary.clone(),
@@ -162,15 +168,15 @@ impl<R: Runtime> StreamPool<R> {
         self.workers.len()
     }
 
-    /// Returns a reference to the primary (caller's) stream [`ComputeClient`].
+    /// Returns a reference to the primary (caller's) stream [`Client`].
     ///
     /// # Parameters
     /// - `self`: Reference to this [`StreamPool`].
     ///
     /// # Returns
-    /// Borrowed [`ComputeClient`] bound to the primary stream.
+    /// Borrowed [`Client`] bound to the primary stream.
     #[inline]
-    pub fn primary(&self) -> &ComputeClient<R> {
+    pub fn primary(&self) -> &Client {
         &self.primary
     }
 
@@ -183,12 +189,12 @@ impl<R: Runtime> StreamPool<R> {
     ///   [`Self::is_multi_stream`] is `true`).
     ///
     /// # Returns
-    /// Borrowed [`ComputeClient`] bound to worker stream `idx` (or `primary` if single-stream).
+    /// Borrowed [`Client`] bound to worker stream `idx` (or `primary` if single-stream).
     ///
     /// # Panics
     /// Panics if [`Self::is_multi_stream`] is `true` and `idx >= self.num_workers()`.
     #[inline]
-    pub fn worker(&self, idx: usize) -> &ComputeClient<R> {
+    pub fn worker(&self, idx: usize) -> &Client {
         if self.enabled {
             &self.workers[idx]
         } else {
@@ -202,17 +208,17 @@ impl<R: Runtime> StreamPool<R> {
     /// Note: Must be called immediately after the last kernel on `src` that `dst` depends on,
     /// before submitting independent overlapping work to `src`.
     #[inline]
-    fn emit_fence(src: &ComputeClient<R>, dst: &ComputeClient<R>) {
+    fn emit_fence(src: &Client, dst: &Client) {
         // Allocating a 4-byte handle on `src` increments `src`'s logical cursor and stamps the
         // handle with `(src_stream, src_cursor)`. Binding that handle on `dst` forces CubeCL's
         // `MultiStream::resolve` to record a CUDA event on `src` right now and wait on it on `dst`.
         let token = src.empty(4);
         unsafe {
-            stream_fence_kernel::launch_unchecked::<R>(
+            stream_fence_kernel::launch_unchecked(
                 dst,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
-                ArrayArg::from_raw_parts(token, 1),
+                BufferArg::from_raw_parts(token, 1),
             );
         }
     }
@@ -305,11 +311,11 @@ impl<R: Runtime> StreamPool<R> {
     /// - `self`: Reference to this [`StreamPool`].
     /// - `num_jobs`: Total number of independent indexed jobs (`0..num_jobs`).
     /// - `job`: Closure invoked once per index `idx in 0..num_jobs` with the assigned stream's
-    ///   [`ComputeClient`] and job index `idx`. Concurrent jobs must not race on shared
+    ///   [`Client`] and job index `idx`. Concurrent jobs must not race on shared
     ///   mutable device buffers.
     pub fn fork_join_indexed<F>(&self, num_jobs: usize, mut job: F)
     where
-        F: FnMut(&ComputeClient<R>, usize),
+        F: FnMut(&Client, usize),
     {
         if !self.enabled || num_jobs <= 1 {
             for idx in 0..num_jobs {

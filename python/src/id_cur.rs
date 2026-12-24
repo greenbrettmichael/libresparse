@@ -4,10 +4,6 @@
 //! Provides interpretable, structure-preserving low-rank matrix approximations
 //! (`A ≈ C Z`, `A ≈ X R`, and `A ≈ C U R`) using actual columns and rows of the input matrix.
 
-#[cfg(feature = "cuda")]
-use libresparse::CudaRuntime;
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 use libresparse::{
     CurConfig, CurCoreMethod, CurDecomposition, DeviceVec, IdConfig, IdMethod, IdSide,
     InterpolativeDecomp, cur_decomp as core_cur_decomp,
@@ -55,13 +51,13 @@ fn parse_cur_core_method(s: &str) -> PyResult<CurCoreMethod> {
 
 enum IdInner {
     #[cfg(feature = "cuda")]
-    CudaF32(InterpolativeDecomp<CudaRuntime, f32>),
+    CudaF32(InterpolativeDecomp<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(InterpolativeDecomp<CudaRuntime, f64>),
+    CudaF64(InterpolativeDecomp<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(InterpolativeDecomp<WgpuRuntime, f32>),
+    WgpuF32(InterpolativeDecomp<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(InterpolativeDecomp<WgpuRuntime, f64>),
+    WgpuF64(InterpolativeDecomp<f64>),
 }
 
 /// Result of a GPU Interpolative Decomposition (ID).
@@ -333,25 +329,25 @@ impl PyIdResult {
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
             (IdInner::CudaF32(d), VecInner::CudaF32(xv), ClientHandle::Cuda { client, .. }) => {
-                let mut y = DeviceVec::<CudaRuntime, f32>::zeros(client, m);
+                let mut y = DeviceVec::<f32>::zeros(client, m);
                 d.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF32(y)
             }
             #[cfg(feature = "cuda")]
             (IdInner::CudaF64(d), VecInner::CudaF64(xv), ClientHandle::Cuda { client, .. }) => {
-                let mut y = DeviceVec::<CudaRuntime, f64>::zeros(client, m);
+                let mut y = DeviceVec::<f64>::zeros(client, m);
                 d.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF64(y)
             }
             #[cfg(feature = "wgpu")]
             (IdInner::WgpuF32(d), VecInner::WgpuF32(xv), ClientHandle::Wgpu { client, .. }) => {
-                let mut y = DeviceVec::<WgpuRuntime, f32>::zeros(client, m);
+                let mut y = DeviceVec::<f32>::zeros(client, m);
                 d.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF32(y)
             }
             #[cfg(feature = "wgpu-spirv")]
             (IdInner::WgpuF64(d), VecInner::WgpuF64(xv), ClientHandle::Wgpu { client, .. }) => {
-                let mut y = DeviceVec::<WgpuRuntime, f64>::zeros(client, m);
+                let mut y = DeviceVec::<f64>::zeros(client, m);
                 d.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF64(y)
             }
@@ -394,25 +390,25 @@ impl PyIdResult {
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
             (IdInner::CudaF32(d), VecInner::CudaF32(xv), ClientHandle::Cuda { client, .. }) => {
-                let mut y = DeviceVec::<CudaRuntime, f32>::zeros(client, n);
+                let mut y = DeviceVec::<f32>::zeros(client, n);
                 d.apply_transpose(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF32(y)
             }
             #[cfg(feature = "cuda")]
             (IdInner::CudaF64(d), VecInner::CudaF64(xv), ClientHandle::Cuda { client, .. }) => {
-                let mut y = DeviceVec::<CudaRuntime, f64>::zeros(client, n);
+                let mut y = DeviceVec::<f64>::zeros(client, n);
                 d.apply_transpose(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF64(y)
             }
             #[cfg(feature = "wgpu")]
             (IdInner::WgpuF32(d), VecInner::WgpuF32(xv), ClientHandle::Wgpu { client, .. }) => {
-                let mut y = DeviceVec::<WgpuRuntime, f32>::zeros(client, n);
+                let mut y = DeviceVec::<f32>::zeros(client, n);
                 d.apply_transpose(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF32(y)
             }
             #[cfg(feature = "wgpu-spirv")]
             (IdInner::WgpuF64(d), VecInner::WgpuF64(xv), ClientHandle::Wgpu { client, .. }) => {
-                let mut y = DeviceVec::<WgpuRuntime, f64>::zeros(client, n);
+                let mut y = DeviceVec::<f64>::zeros(client, n);
                 d.apply_transpose(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF64(y)
             }
@@ -446,13 +442,13 @@ impl PyIdResult {
 
 enum CurInner {
     #[cfg(feature = "cuda")]
-    CudaF32(CurDecomposition<CudaRuntime, f32>),
+    CudaF32(CurDecomposition<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(CurDecomposition<CudaRuntime, f64>),
+    CudaF64(CurDecomposition<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(CurDecomposition<WgpuRuntime, f32>),
+    WgpuF32(CurDecomposition<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(CurDecomposition<WgpuRuntime, f64>),
+    WgpuF64(CurDecomposition<f64>),
 }
 
 /// Result of a GPU two-sided CUR matrix decomposition (``A ≈ C @ U @ R``).
@@ -746,25 +742,25 @@ impl PyCurResult {
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
             (CurInner::CudaF32(d), VecInner::CudaF32(xv), ClientHandle::Cuda { client, .. }) => {
-                let mut y = DeviceVec::<CudaRuntime, f32>::zeros(client, m);
+                let mut y = DeviceVec::<f32>::zeros(client, m);
                 d.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF32(y)
             }
             #[cfg(feature = "cuda")]
             (CurInner::CudaF64(d), VecInner::CudaF64(xv), ClientHandle::Cuda { client, .. }) => {
-                let mut y = DeviceVec::<CudaRuntime, f64>::zeros(client, m);
+                let mut y = DeviceVec::<f64>::zeros(client, m);
                 d.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF64(y)
             }
             #[cfg(feature = "wgpu")]
             (CurInner::WgpuF32(d), VecInner::WgpuF32(xv), ClientHandle::Wgpu { client, .. }) => {
-                let mut y = DeviceVec::<WgpuRuntime, f32>::zeros(client, m);
+                let mut y = DeviceVec::<f32>::zeros(client, m);
                 d.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF32(y)
             }
             #[cfg(feature = "wgpu-spirv")]
             (CurInner::WgpuF64(d), VecInner::WgpuF64(xv), ClientHandle::Wgpu { client, .. }) => {
-                let mut y = DeviceVec::<WgpuRuntime, f64>::zeros(client, m);
+                let mut y = DeviceVec::<f64>::zeros(client, m);
                 d.apply(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF64(y)
             }
@@ -808,25 +804,25 @@ impl PyCurResult {
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
             (CurInner::CudaF32(d), VecInner::CudaF32(xv), ClientHandle::Cuda { client, .. }) => {
-                let mut y = DeviceVec::<CudaRuntime, f32>::zeros(client, n);
+                let mut y = DeviceVec::<f32>::zeros(client, n);
                 d.apply_transpose(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF32(y)
             }
             #[cfg(feature = "cuda")]
             (CurInner::CudaF64(d), VecInner::CudaF64(xv), ClientHandle::Cuda { client, .. }) => {
-                let mut y = DeviceVec::<CudaRuntime, f64>::zeros(client, n);
+                let mut y = DeviceVec::<f64>::zeros(client, n);
                 d.apply_transpose(client, xv, &mut y).map_err(map_err)?;
                 VecInner::CudaF64(y)
             }
             #[cfg(feature = "wgpu")]
             (CurInner::WgpuF32(d), VecInner::WgpuF32(xv), ClientHandle::Wgpu { client, .. }) => {
-                let mut y = DeviceVec::<WgpuRuntime, f32>::zeros(client, n);
+                let mut y = DeviceVec::<f32>::zeros(client, n);
                 d.apply_transpose(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF32(y)
             }
             #[cfg(feature = "wgpu-spirv")]
             (CurInner::WgpuF64(d), VecInner::WgpuF64(xv), ClientHandle::Wgpu { client, .. }) => {
-                let mut y = DeviceVec::<WgpuRuntime, f64>::zeros(client, n);
+                let mut y = DeviceVec::<f64>::zeros(client, n);
                 d.apply_transpose(client, xv, &mut y).map_err(map_err)?;
                 VecInner::WgpuF64(y)
             }

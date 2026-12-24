@@ -155,7 +155,7 @@ mod sparse_ldlt_suite {
     // ------------------------------------------------------------------------------------------------
     // 6. Sparse Symmetric Indefinite L D L^T (SparseLdlt)
     // ------------------------------------------------------------------------------------------------
-    fn test_sparse_ldlt<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_sparse_ldlt<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
         // 6a. SPD 2D Poisson: inertia == (n, 0, 0)
@@ -163,7 +163,7 @@ mod sparse_ldlt_suite {
         let a_spd =
             CsrMatrix::from_host(client, n_spd, n_spd, &rp_spd, &ci_spd, &vals_spd).unwrap();
         let mut ldlt_spd =
-            SparseLdlt::<R, F>::analyze(client, n_spd, &rp_spd, &ci_spd, Ordering::Amd).unwrap();
+            SparseLdlt::<F>::analyze(client, n_spd, &rp_spd, &ci_spd, Ordering::Amd).unwrap();
         let inertia_spd = ldlt_spd.factorize(client, &a_spd).unwrap();
         assert_eq!(
             inertia_spd,
@@ -234,7 +234,7 @@ mod sparse_ldlt_suite {
         let kkt_csr =
             CsrMatrix::from_host(client, n_kkt, n_kkt, &kkt_rp, &kkt_ci, &kkt_vals).unwrap();
         let mut ldlt_kkt =
-            SparseLdlt::<R, F>::analyze(client, n_kkt, &kkt_rp, &kkt_ci, Ordering::Amd).unwrap();
+            SparseLdlt::<F>::analyze(client, n_kkt, &kkt_rp, &kkt_ci, Ordering::Amd).unwrap();
         let inertia_kkt = ldlt_kkt.factorize(client, &kkt_csr).unwrap();
         assert_eq!(
             inertia_kkt,
@@ -311,7 +311,7 @@ mod sparse_ldlt_suite {
             F::from_f64_lossy(-2.0),
         ];
         let sing_a = CsrMatrix::from_host(client, 3, 3, &sing_rp, &sing_ci, &sing_vals).unwrap();
-        let mut ldlt_sing = SparseLdlt::<R, F>::analyze_with_config(
+        let mut ldlt_sing = SparseLdlt::<F>::analyze_with_config(
             client,
             3,
             &sing_rp,
@@ -326,7 +326,7 @@ mod sparse_ldlt_suite {
             "Expected 1 zero pivot: {inertia_sing:?}"
         );
 
-        let mut ldlt_reg = SparseLdlt::<R, F>::analyze_with_config(
+        let mut ldlt_reg = SparseLdlt::<F>::analyze_with_config(
             client,
             3,
             &sing_rp,
@@ -350,7 +350,7 @@ mod sparse_ldlt_suite {
         let (n_helm, rp_helm, ci_helm, vals_helm) = build_poisson_2d::<F>(48, 48, -0.55);
         let a_helm =
             CsrMatrix::from_host(client, n_helm, n_helm, &rp_helm, &ci_helm, &vals_helm).unwrap();
-        let mut ldlt_helm = SparseLdlt::<R, F>::analyze(
+        let mut ldlt_helm = SparseLdlt::<F>::analyze(
             client,
             n_helm,
             &rp_helm,
@@ -391,8 +391,8 @@ mod sparse_ldlt_suite {
         );
     }
 
-    pub fn check_sparse_ldlt<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_sparse_ldlt::<R, F>(client);
+    pub fn check_sparse_ldlt<F: TestFloat>(client: &Client) {
+        test_sparse_ldlt::<F>(client);
     }
 }
 
@@ -682,16 +682,16 @@ mod sparse_lu_qr_suite {
     // 4. COLAMD Ordering & Sparse Direct Unsymmetric LU (SparseLu)
     // ============================================================================
 
-    fn solve_via_direct_trait<R: Runtime, F: Float + CubeElement, S: DirectSolver<R, F>>(
+    fn solve_via_direct_trait<F: Float + CubeElement, S: DirectSolver<F>>(
         solver: &mut S,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
     ) {
         solver.solve(client, b, x).expect("DirectSolver::solve");
     }
 
-    fn test_sparse_lu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_sparse_lu<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 5e-3 };
 
         // 4a. Direct check of colamd_order on a rectangular matrix
@@ -787,7 +787,7 @@ mod sparse_lu_qr_suite {
             let x_true_f: Vec<F> = x_true_f64.iter().map(|&v| F::from_f64_lossy(v)).collect();
 
             for ord in orderings {
-                let mut solver = SparseLu::<R, F>::analyze_csr(client, &a_dev, ord.clone())
+                let mut solver = SparseLu::<F>::analyze_csr(client, &a_dev, ord.clone())
                     .unwrap_or_else(|e| panic!("SparseLu::analyze_csr {label} {ord:?}: {e}"));
                 assert_eq!(solver.symbolic().matched_count(), n);
 
@@ -912,8 +912,7 @@ mod sparse_lu_qr_suite {
             );
             let mut x_dev = DeviceVec::zeros(client, n);
 
-            let mut solver =
-                SparseLu::<R, F>::analyze_csr(client, &a_dev, Ordering::Colamd).unwrap();
+            let mut solver = SparseLu::<F>::analyze_csr(client, &a_dev, Ordering::Colamd).unwrap();
             assert_eq!(solver.symbolic().matched_count(), n);
             solver.factorize(client, &a_dev).unwrap();
             solver.solve(client, &b_dev, &mut x_dev).unwrap();
@@ -972,7 +971,7 @@ mod sparse_lu_qr_suite {
             let a_sing = CsrMatrix::from_host(client, 4, 4, &rp, &ci, &vals).unwrap();
 
             let mut solver =
-                SparseLu::<R, F>::analyze_csr(client, &a_sing, Ordering::Natural).unwrap();
+                SparseLu::<F>::analyze_csr(client, &a_sing, Ordering::Natural).unwrap();
             let fac_res = solver.factorize(client, &a_sing);
             assert!(
                 matches!(fac_res, Err(LibreSparseError::SingularMatrix { .. })),
@@ -985,7 +984,7 @@ mod sparse_lu_qr_suite {
                 ..SparseLuConfig::default()
             };
             let mut solver_pert =
-                SparseLu::<R, F>::analyze_csr_with_config(client, &a_sing, &cfg).unwrap();
+                SparseLu::<F>::analyze_csr_with_config(client, &a_sing, &cfg).unwrap();
             solver_pert
                 .factorize(client, &a_sing)
                 .expect("pivot_perturbation should prevent exact singularity");
@@ -1018,7 +1017,7 @@ mod sparse_lu_qr_suite {
     // 5. Sparse Direct Multifrontal Householder QR (SparseQr)
     // ============================================================================
 
-    fn test_sparse_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_sparse_qr<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-9 } else { 5e-3 };
 
         // 5a. Overdetermined rectangular least squares:
@@ -1068,7 +1067,7 @@ mod sparse_lu_qr_suite {
             let x_true_f: Vec<F> = x_true.iter().map(|&v| F::from_f64_lossy(v)).collect();
 
             for ord in ords {
-                let mut qr = SparseQr::<R, F>::analyze_csr(client, &a_dev, ord.clone())
+                let mut qr = SparseQr::<F>::analyze_csr(client, &a_dev, ord.clone())
                     .unwrap_or_else(|e| panic!("SparseQr::analyze_csr {nx}x{ny} {ord:?}: {e}"));
                 if nx == 14 {
                     assert!(
@@ -1202,7 +1201,7 @@ mod sparse_lu_qr_suite {
             );
             let mut x_dev = DeviceVec::zeros(client, n);
 
-            let mut qr = SparseQr::<R, F>::analyze_csr(client, &a_dev, Ordering::Colamd).unwrap();
+            let mut qr = SparseQr::<F>::analyze_csr(client, &a_dev, Ordering::Colamd).unwrap();
             qr.factorize(client, &a_dev).unwrap();
             solve_via_direct_trait(&mut qr, client, &b_dev, &mut x_dev);
             let x_true_f: Vec<F> = x_true.iter().map(|&v| F::from_f64_lossy(v)).collect();
@@ -1238,7 +1237,7 @@ mod sparse_lu_qr_suite {
                 F::from_f64_lossy(4.0),
             ];
             let a_rd = CsrMatrix::from_host(client, 4, 3, &rp, &ci, &vals).unwrap();
-            let mut qr = SparseQr::<R, F>::analyze_csr(client, &a_rd, Ordering::Natural).unwrap();
+            let mut qr = SparseQr::<F>::analyze_csr(client, &a_rd, Ordering::Natural).unwrap();
             qr.factorize(client, &a_rd).unwrap();
             let b = DeviceVec::from_slice(
                 client,
@@ -1258,11 +1257,11 @@ mod sparse_lu_qr_suite {
         }
     }
 
-    pub fn check_sparse_lu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_sparse_lu::<R, F>(client);
+    pub fn check_sparse_lu<F: TestFloat>(client: &Client) {
+        test_sparse_lu::<F>(client);
     }
-    pub fn check_sparse_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_sparse_qr::<R, F>(client);
+    pub fn check_sparse_qr<F: TestFloat>(client: &Client) {
+        test_sparse_qr::<F>(client);
     }
 }
 
@@ -1346,10 +1345,7 @@ mod sparse_direct_ext_suite {
             .fold(0.0_f64, f64::max)
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -1357,10 +1353,7 @@ mod sparse_direct_ext_suite {
             .collect()
     }
 
-    fn dense_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        m: &DenseMatrix<R, F>,
-    ) -> Vec<f64> {
+    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
         m.to_col_major_vec(client)
             .unwrap()
             .into_iter()
@@ -1483,9 +1476,7 @@ mod sparse_direct_ext_suite {
     // Pillar 4: cuDSS Diagnostics, Shifted Refactor, IR & Takahashi Selected Inv
     // ============================================================================
 
-    fn check_pillar4_cudss_diagnostics_shift_ir_takahashi<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-    ) {
+    fn check_pillar4_cudss_diagnostics_shift_ir_takahashi<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
         let mut seed = 0x1504_u64;
 
@@ -1783,7 +1774,7 @@ mod sparse_direct_ext_suite {
     // Pillar 5: Schur Complement Mode, Batched Direct Solvers & Hybrid Out-of-Core
     // ============================================================================
 
-    fn check_pillar5_schur_batched_hybrid<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar5_schur_batched_hybrid<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
         let mut seed = 0x1505_u64;
 
@@ -1888,8 +1879,8 @@ mod sparse_direct_ext_suite {
                 x_trues.push(xt);
             }
 
-            let mat_refs: Vec<&CsrMatrix<R, F>> = matrices.iter().collect();
-            let rhs_refs: Vec<&DeviceVec<R, F>> = rhs_vecs.iter().collect();
+            let mat_refs: Vec<&CsrMatrix<F>> = matrices.iter().collect();
+            let rhs_refs: Vec<&DeviceVec<F>> = rhs_vecs.iter().collect();
             let mut bchol =
                 BatchedSparseCholesky::analyze_uniform(client, &matrices[0], batch, Ordering::Amd)
                     .unwrap();
@@ -1898,9 +1889,9 @@ mod sparse_direct_ext_suite {
                 "6x6 2D grid should use true GPU-uniform batched kernel path"
             );
             bchol.factorize_batch(client, &mat_refs).unwrap();
-            let mut x_outs: Vec<DeviceVec<R, F>> =
+            let mut x_outs: Vec<DeviceVec<F>> =
                 (0..batch).map(|_| DeviceVec::zeros(client, n)).collect();
-            let mut x_mut_refs: Vec<&mut DeviceVec<R, F>> = x_outs.iter_mut().collect();
+            let mut x_mut_refs: Vec<&mut DeviceVec<F>> = x_outs.iter_mut().collect();
             bchol
                 .solve_batch(client, &rhs_refs, &mut x_mut_refs)
                 .unwrap();
@@ -1976,9 +1967,8 @@ mod sparse_direct_ext_suite {
             .unwrap();
             let inertias = bldlt.factorize_batch(client, &mat_refs[..4]).unwrap();
             assert_eq!(inertias.len(), 4);
-            let mut lx: Vec<DeviceVec<R, F>> =
-                (0..4).map(|_| DeviceVec::zeros(client, n)).collect();
-            let mut lx_refs: Vec<&mut DeviceVec<R, F>> = lx.iter_mut().collect();
+            let mut lx: Vec<DeviceVec<F>> = (0..4).map(|_| DeviceVec::zeros(client, n)).collect();
+            let mut lx_refs: Vec<&mut DeviceVec<F>> = lx.iter_mut().collect();
             bldlt
                 .solve_batch(client, &rhs_refs[..4], &mut lx_refs)
                 .unwrap();
@@ -1994,9 +1984,8 @@ mod sparse_direct_ext_suite {
             )
             .unwrap();
             blu.factorize_batch(client, &mat_refs[..4]).unwrap();
-            let mut lux: Vec<DeviceVec<R, F>> =
-                (0..4).map(|_| DeviceVec::zeros(client, n)).collect();
-            let mut lux_refs: Vec<&mut DeviceVec<R, F>> = lux.iter_mut().collect();
+            let mut lux: Vec<DeviceVec<F>> = (0..4).map(|_| DeviceVec::zeros(client, n)).collect();
+            let mut lux_refs: Vec<&mut DeviceVec<F>> = lux.iter_mut().collect();
             blu.solve_batch(client, &rhs_refs[..4], &mut lux_refs)
                 .unwrap();
             for b in 0..4 {
@@ -2064,13 +2053,11 @@ mod sparse_direct_ext_suite {
         }
     }
 
-    pub fn check_diagnostics_shift_ir_takahashi<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-    ) {
-        check_pillar4_cudss_diagnostics_shift_ir_takahashi::<R, F>(client);
+    pub fn check_diagnostics_shift_ir_takahashi<F: TestFloat>(client: &Client) {
+        check_pillar4_cudss_diagnostics_shift_ir_takahashi::<F>(client);
     }
-    pub fn check_schur_batched_hybrid<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar5_schur_batched_hybrid::<R, F>(client);
+    pub fn check_schur_batched_hybrid<F: TestFloat>(client: &Client) {
+        check_pillar5_schur_batched_hybrid::<F>(client);
     }
 }
 
@@ -2079,38 +2066,36 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn sparse_ldlt() {
                 let client = $get_client;
-                sparse_ldlt_suite::check_sparse_ldlt::<$runtime, $float>(&client);
+                sparse_ldlt_suite::check_sparse_ldlt::<$float>(&client);
             }
 
             #[test]
             fn sparse_lu() {
                 let client = $get_client;
-                sparse_lu_qr_suite::check_sparse_lu::<$runtime, $float>(&client);
+                sparse_lu_qr_suite::check_sparse_lu::<$float>(&client);
             }
 
             #[test]
             fn sparse_qr() {
                 let client = $get_client;
-                sparse_lu_qr_suite::check_sparse_qr::<$runtime, $float>(&client);
+                sparse_lu_qr_suite::check_sparse_qr::<$float>(&client);
             }
 
             #[test]
             fn diagnostics_shift_ir_takahashi() {
                 let client = $get_client;
-                sparse_direct_ext_suite::check_diagnostics_shift_ir_takahashi::<$runtime, $float>(
-                    &client,
-                );
+                sparse_direct_ext_suite::check_diagnostics_shift_ir_takahashi::<$float>(&client);
             }
 
             #[test]
             fn schur_batched_hybrid() {
                 let client = $get_client;
-                sparse_direct_ext_suite::check_schur_batched_hybrid::<$runtime, $float>(&client);
+                sparse_direct_ext_suite::check_schur_batched_hybrid::<$float>(&client);
             }
         }
     };
@@ -2120,7 +2105,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -2128,7 +2113,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

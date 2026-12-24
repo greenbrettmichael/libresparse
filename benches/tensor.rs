@@ -12,6 +12,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -49,12 +51,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn bench_gpu<R: Runtime, F: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: F,
-) -> f64 {
+fn bench_gpu<F: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: F) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -80,18 +77,18 @@ fn lcg(st: &mut u64) -> f64 {
 
 /// Build a low-rank 3D Kruskal tensor (`n x n x n`, rank `r`) + small noise directly on GPU
 /// by uploading factors and calling `CpDecomposition`-style GPU reconstruction or Tucker core TTM.
-fn build_low_rank_3d<R: Backend, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_low_rank_3d<F: BenchFloat>(
+    client: &Client,
     n: usize,
     rank: usize,
     noise_level: f64,
-) -> DenseTensor<R, F> {
+) -> DenseTensor<F> {
     let mut st = 0x517C_C1B7_2722_0A95u64;
     let core_len = rank * rank * rank;
     let core_vals: Vec<F> = (0..core_len)
         .map(|_| F::from_f64_lossy(lcg(&mut st)))
         .collect();
-    let core = DenseTensor::<R, F>::from_slice(client, &[rank, rank, rank], &core_vals).unwrap();
+    let core = DenseTensor::<F>::from_slice(client, &[rank, rank, rank], &core_vals).unwrap();
     let mut cur = core;
     for mode in 0..3 {
         let mut u = vec![F::from_f64_lossy(0.0); n * rank];
@@ -125,10 +122,7 @@ fn build_low_rank_3d<R: Backend, F: BenchFloat>(
 
 /// Build a smooth 4D function tensor of shape `[n, n, n, n]`:
 /// `f(x0, x1, x2, x3) = sin(x0 + 2*x1 + 0.5*x2 + x3) + cos(x0 - x1 + 0.3*x2 + 1.2*x3) + 0.25*exp(-((x0-0.5)^2+(x1-0.5)^2+(x2-0.5)^2+(x3-0.5)^2))`.
-fn build_smooth_4d<R: Backend, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    n: usize,
-) -> DenseTensor<R, F> {
+fn build_smooth_4d<F: BenchFloat>(client: &Client, n: usize) -> DenseTensor<F> {
     let total = n * n * n * n;
     let mut host = Vec::with_capacity(total);
     let inv = 1.0 / ((n - 1).max(1) as f64);
@@ -155,7 +149,7 @@ fn build_smooth_4d<R: Backend, F: BenchFloat>(
     DenseTensor::from_slice(client, &[n, n, n, n], &host).unwrap()
 }
 
-fn run_suite<R: Backend, F: BenchFloat>(backend_label: &str, client: &ComputeClient<R>) {
+fn run_suite<F: BenchFloat>(backend_label: &str, client: &Client) {
     println!("\n======================================================================");
     println!(
         "  Tensor Decomposition Benchmarks — {backend_label} ({})",
@@ -168,7 +162,7 @@ fn run_suite<R: Backend, F: BenchFloat>(backend_label: &str, client: &ComputeCli
     // -----------------------------------------------------------------------
     for &n in &[64usize, 128usize] {
         let rank = 8usize;
-        let x = build_low_rank_3d::<R, F>(client, n, rank, 1e-3);
+        let x = build_low_rank_3d::<F>(client, n, rank, 1e-3);
         let bytes = (x.numel() * core::mem::size_of::<F>()) as f64;
         println!(
             "\n--- 3D Tensor [{n}, {n}, {n}] ({:.2} MB, true multilinear rank [{rank},{rank},{rank}]) ---",
@@ -196,7 +190,7 @@ fn run_suite<R: Backend, F: BenchFloat>(backend_label: &str, client: &ComputeCli
             println!("  ttm(mode={mode}, {n}->16, Trans) : {ms:8.3} ms");
         }
 
-        let factors_mttkrp: Vec<DenseMatrix<R, F>> = (0..3)
+        let factors_mttkrp: Vec<DenseMatrix<F>> = (0..3)
             .map(|_| {
                 let f: Vec<F> = (0..n * 16)
                     .map(|_| F::from_f64_lossy(lcg(&mut st)))
@@ -275,7 +269,7 @@ fn run_suite<R: Backend, F: BenchFloat>(backend_label: &str, client: &ComputeCli
     // 2. Tensor-Train SVD & Rounding on Smooth 4D Function Tensors
     // -----------------------------------------------------------------------
     for &n4 in &[16usize, 32usize] {
-        let x4 = build_smooth_4d::<R, F>(client, n4);
+        let x4 = build_smooth_4d::<F>(client, n4);
         let bytes = (x4.numel() * core::mem::size_of::<F>()) as f64;
         println!(
             "\n--- 4D Smooth Tensor [{n4}, {n4}, {n4}, {n4}] ({:.2} MB) ---",
@@ -317,17 +311,17 @@ fn main() {
     #[cfg(feature = "cuda")]
     {
         use libresparse::{CudaDevice, CudaRuntime};
-        let client = CudaRuntime::client(&CudaDevice::new(0));
-        run_suite::<CudaRuntime, f64>("CUDA", &client);
-        run_suite::<CudaRuntime, f32>("CUDA", &client);
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        run_suite::<f64>("CUDA", &client);
+        run_suite::<f32>("CUDA", &client);
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "cuda")))]
     {
         use libresparse::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
         #[cfg(feature = "wgpu-spirv")]
-        run_suite::<WgpuRuntime, f64>("WGPU-SPIRV", &client);
-        run_suite::<WgpuRuntime, f32>("WGPU", &client);
+        run_suite::<f64>("WGPU-SPIRV", &client);
+        run_suite::<f32>("WGPU", &client);
     }
 }

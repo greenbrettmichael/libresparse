@@ -211,10 +211,10 @@ impl Default for SchwarzConfig {
 /// Storage buffers: 4 (`r`, `src_idx`, `weights`, `r_ext`).
 #[cube(launch_unchecked)]
 fn schwarz_restrict_kernel<F: Float + CubeElement>(
-    r: &Array<F>,
-    src_idx: &Array<i32>,
-    weights: &Array<F>,
-    r_ext: &mut Array<F>,
+    r: &[F],
+    src_idx: &[i32],
+    weights: &[F],
+    r_ext: &mut [F],
     out_len: u32,
 ) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
@@ -235,11 +235,11 @@ fn schwarz_restrict_kernel<F: Float + CubeElement>(
 /// Storage buffers: 5 (`x_ext`, `prolong_rp`, `prolong_src`, `prolong_w`, `z`).
 #[cube(launch_unchecked)]
 fn schwarz_prolong_gather_kernel<F: Float + CubeElement>(
-    x_ext: &Array<F>,
-    prolong_rp: &Array<i32>,
-    prolong_src: &Array<i32>,
-    prolong_w: &Array<F>,
-    z: &mut Array<F>,
+    x_ext: &[F],
+    prolong_rp: &[i32],
+    prolong_src: &[i32],
+    prolong_w: &[F],
+    z: &mut [F],
     n: u32,
 ) {
     let v = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
@@ -262,48 +262,43 @@ fn schwarz_prolong_gather_kernel<F: Float + CubeElement>(
 // Internal Solver Enums
 // ============================================================================
 
-enum LocalSubdomainSolver<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+enum LocalSubdomainSolver<F: Float + CubeElement + num_traits::Float> {
     BatchedDenseCholesky {
-        factors: BatchedDenseMatrix<R, F>,
+        factors: BatchedDenseMatrix<F>,
         #[allow(dead_code)]
         pad_n: usize,
         #[allow(dead_code)]
         num_sub: usize,
     },
     BatchedDenseLu {
-        factors: BatchedDenseMatrix<R, F>,
-        pivots: BatchedLuPivots<R>,
+        factors: BatchedDenseMatrix<F>,
+        pivots: BatchedLuPivots,
         #[allow(dead_code)]
         pad_n: usize,
         #[allow(dead_code)]
         num_sub: usize,
     },
     BlockSparseCholesky {
-        solver: Box<Mutex<SparseCholesky<R, F>>>,
+        solver: Box<Mutex<SparseCholesky<F>>>,
         #[allow(dead_code)]
         total_ext: usize,
     },
     BlockSparseLu {
-        solver: Box<Mutex<SparseLu<R, F>>>,
+        solver: Box<Mutex<SparseLu<F>>>,
         #[allow(dead_code)]
         total_ext: usize,
     },
 }
 
-enum CoarseSolverFactor<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    DenseChol(Mutex<DenseCholesky<R, F>>),
-    DenseLu(Mutex<DenseLu<R, F>>),
-    SparseChol(Box<Mutex<SparseCholesky<R, F>>>),
-    SparseLu(Box<Mutex<SparseLu<R, F>>>),
+enum CoarseSolverFactor<F: Float + CubeElement + num_traits::Float> {
+    DenseChol(Mutex<DenseCholesky<F>>),
+    DenseLu(Mutex<DenseLu<F>>),
+    SparseChol(Box<Mutex<SparseCholesky<F>>>),
+    SparseLu(Box<Mutex<SparseLu<F>>>),
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CoarseSolverFactor<R, F> {
-    fn solve(
-        &self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement + num_traits::Float> CoarseSolverFactor<F> {
+    fn solve(&self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         match self {
             Self::DenseChol(s) => s
                 .lock()
@@ -325,22 +320,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CoarseSolverFactor<
     }
 }
 
-struct GalerkinCoarse<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    r0: CsrMatrix<R, F>,
-    p0: CsrMatrix<R, F>,
-    a0_solver: CoarseSolverFactor<R, F>,
-    a_ref: Option<CsrMatrix<R, F>>,
+struct GalerkinCoarse<F: Float + CubeElement + num_traits::Float> {
+    r0: CsrMatrix<F>,
+    p0: CsrMatrix<F>,
+    a0_solver: CoarseSolverFactor<F>,
+    a_ref: Option<CsrMatrix<F>>,
     nc: usize,
     multiplicative: bool,
     symmetric: bool,
 }
 
-enum CoarseCorrection<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+#[allow(clippy::large_enum_variant)]
+enum CoarseCorrection<F: Float + CubeElement + num_traits::Float> {
     None,
-    Galerkin(Box<GalerkinCoarse<R, F>>),
+    Galerkin(Box<GalerkinCoarse<F>>),
     ExactSchurInterface {
-        schur: Box<Mutex<SparseSchurSolver<R, F>>>,
-        s_solver: CoarseSolverFactor<R, F>,
+        schur: Box<Mutex<SparseSchurSolver<F>>>,
+        s_solver: CoarseSolverFactor<F>,
         n_schur: usize,
     },
 }
@@ -379,29 +375,29 @@ enum CoarseCorrection<R: Runtime, F: Float + CubeElement + num_traits::Float> {
 ///   Problems," *SIAM Journal on Numerical Analysis*, 24(2):355–365, 1987.
 /// - E. Efstathiou and M. J. Gander, "Why Restricted Additive Schwarz Converges Faster than
 ///   Additive Schwarz," *BIT Numerical Mathematics*, 43(5):945–959, 2003.
-pub struct AdditiveSchwarzPreconditioner<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub struct AdditiveSchwarzPreconditioner<F: Float + CubeElement + num_traits::Float> {
     n: usize,
     config: SchwarzConfig,
     num_subdomains: usize,
     subdomain_core_sizes: Vec<usize>,
     subdomain_ext_sizes: Vec<usize>,
     /// Restriction gather map from global `r` to extended/padded subdomain buffer.
-    restrict_src: DeviceVec<R, i32>,
-    restrict_w: DeviceVec<R, F>,
+    restrict_src: DeviceVec<i32>,
+    restrict_w: DeviceVec<F>,
     ext_buf_len: usize,
     /// Zero-atomic prolongation gather map from extended/padded buffer back to global `z`.
-    prolong_rp: DeviceVec<R, i32>,
-    prolong_src: DeviceVec<R, i32>,
-    prolong_w: DeviceVec<R, F>,
+    prolong_rp: DeviceVec<i32>,
+    prolong_src: DeviceVec<i32>,
+    prolong_w: DeviceVec<F>,
     /// Parallel GPU local subdomain solver.
-    local_solver: LocalSubdomainSolver<R, F>,
+    local_solver: LocalSubdomainSolver<F>,
     /// Optional 2-level coarse correction.
-    coarse: CoarseCorrection<R, F>,
+    coarse: CoarseCorrection<F>,
     coarse_dim: usize,
     used_cholesky: bool,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<F> {
     /// Builds a 1-level or 2-level overlapping Schwarz preconditioner for a square sparse matrix.
     ///
     /// Performs the following setup stages:
@@ -435,11 +431,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPrec
     /// - [`LibreSparseError::NumericalBreakdown`] or other factorization/device errors if
     ///   explicit [`LocalSolverKind::Cholesky`] fails on a non-SPD subdomain block, or if LU /
     ///   coarse-space factorization or GPU memory transfer fails.
-    pub fn build(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        config: SchwarzConfig,
-    ) -> Result<Self> {
+    pub fn build(client: &Client, a: &CsrMatrix<F>, config: SchwarzConfig) -> Result<Self> {
         let n = a.nrows();
         if a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -862,16 +854,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPrec
     }
 
     /// Apply only the 1-level fine overlapping Schwarz operator `M_fine⁻¹ r -> z`.
-    fn apply_fine(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
-        let r_ext = DeviceVec::<R, F>::uninit(client, self.ext_buf_len);
+    fn apply_fine(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        let r_ext = DeviceVec::<F>::uninit(client, self.ext_buf_len);
         let (c_res, d_res) = grid_2d_for_threads(self.ext_buf_len, WORKGROUP_SIZE);
         unsafe {
-            schwarz_restrict_kernel::launch_unchecked::<F, R>(
+            schwarz_restrict_kernel::launch_unchecked::<F>(
                 client,
                 c_res,
                 d_res,
@@ -883,7 +870,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPrec
             );
         }
 
-        let mut x_ext = DeviceVec::<R, F>::uninit(client, self.ext_buf_len);
+        let mut x_ext = DeviceVec::<F>::uninit(client, self.ext_buf_len);
         match &self.local_solver {
             LocalSubdomainSolver::BatchedDenseCholesky { factors, .. } => {
                 potrs_vec_strided_batched(client, factors, &r_ext, &mut x_ext)?;
@@ -916,7 +903,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPrec
 
         let (c_pro, d_pro) = grid_2d_for_threads(self.n, WORKGROUP_SIZE);
         unsafe {
-            schwarz_prolong_gather_kernel::launch_unchecked::<F, R>(
+            schwarz_prolong_gather_kernel::launch_unchecked::<F>(
                 client,
                 c_pro,
                 d_pro,
@@ -932,8 +919,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPrec
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for AdditiveSchwarzPreconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F>
+    for AdditiveSchwarzPreconditioner<F>
 {
     /// Applies the 1-level or 2-level overlapping Schwarz preconditioner `z = M⁻¹ r` on the GPU.
     ///
@@ -957,12 +944,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     /// - Errors propagated from the underlying local or coarse-level direct solvers.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AdditiveSchwarzPreconditioner::apply",
@@ -986,9 +968,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 if !*multiplicative {
                     // Additive 2-level: z = M_fine^{-1} r + P_0 A_0^{-1} R_0 r
                     self.apply_fine(client, r, z)?;
-                    let mut rc = DeviceVec::<R, F>::uninit(client, *nc);
+                    let mut rc = DeviceVec::<F>::uninit(client, *nc);
                     csr_spmv(client, F::new(1.0), r0, r, F::new(0.0), &mut rc)?;
-                    let mut xc = DeviceVec::<R, F>::uninit(client, *nc);
+                    let mut xc = DeviceVec::<F>::uninit(client, *nc);
                     a0_solver.solve(client, &rc, &mut xc)?;
                     csr_spmv(client, F::new(1.0), p0, &xc, F::new(1.0), z)?;
                     Ok(())
@@ -999,8 +981,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                     //   z1 = z0 + M_fine^{-1} r1
                     //   (if symmetric: add post-coarse correction on r - A z1)
                     let a_mat = a_ref.as_ref().expect("multiplicative coarse holds A");
-                    let mut rc = DeviceVec::<R, F>::uninit(client, *nc);
-                    let mut xc = DeviceVec::<R, F>::uninit(client, *nc);
+                    let mut rc = DeviceVec::<F>::uninit(client, *nc);
+                    let mut xc = DeviceVec::<F>::uninit(client, *nc);
                     csr_spmv(client, F::new(1.0), r0, r, F::new(0.0), &mut rc)?;
                     a0_solver.solve(client, &rc, &mut xc)?;
                     csr_spmv(client, F::new(1.0), p0, &xc, F::new(0.0), z)?;
@@ -1008,7 +990,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                     let mut r1 = r.clone_device(client);
                     csr_spmv(client, F::new(-1.0), a_mat, z, F::new(1.0), &mut r1)?;
 
-                    let mut z_fine = DeviceVec::<R, F>::uninit(client, self.n);
+                    let mut z_fine = DeviceVec::<F>::uninit(client, self.n);
                     self.apply_fine(client, &r1, &mut z_fine)?;
                     axpy(client, F::new(1.0), &z_fine, z)?;
 
@@ -1033,7 +1015,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 //   z1 = A11^{-1} (r1 - A12 z2)
                 let mut guard = schur.lock().expect("SparseSchurSolver mutex poisoned");
                 let g_s = guard.forward_eliminate(client, r)?;
-                let mut z2 = DeviceVec::<R, F>::uninit(client, *n_schur);
+                let mut z2 = DeviceVec::<F>::uninit(client, *n_schur);
                 s_solver.solve(client, &g_s, &mut z2)?;
                 guard.back_substitute(client, r, &z2, z)?;
                 Ok(())
@@ -1082,9 +1064,9 @@ fn looks_spd<F: num_traits::Float>(n: usize, rp: &[i32], ci: &[i32], vals: &[F])
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_coarse_correction<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn build_coarse_correction<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     n: usize,
     rp: &[i32],
     ci: &[i32],
@@ -1094,7 +1076,7 @@ fn build_coarse_correction<R: Runtime, F: Float + CubeElement + num_traits::Floa
     cores: &[Vec<usize>],
     config: SchwarzConfig,
     is_spd: bool,
-) -> Result<(CoarseCorrection<R, F>, usize)> {
+) -> Result<(CoarseCorrection<F>, usize)> {
     match config.coarse_space {
         CoarseSpaceKind::None => Ok((CoarseCorrection::None, 0)),
         CoarseSpaceKind::Nicolaides => {
@@ -1348,9 +1330,9 @@ fn normalize_vec(v: &mut [f64]) -> bool {
 /// Assemble GPU `R_0` (`nc × n`), `P_0 = R_0^T` (`n × nc`), and factored Galerkin coarse operator
 /// `A_0 = R_0 A P_0` (`nc × nc`).
 #[allow(clippy::too_many_arguments)]
-fn build_galerkin_coarse<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn build_galerkin_coarse<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     n: usize,
     rp: &[i32],
     ci: &[i32],
@@ -1358,7 +1340,7 @@ fn build_galerkin_coarse<R: Runtime, F: Float + CubeElement + num_traits::Float>
     basis: &[Vec<(usize, f64)>],
     config: SchwarzConfig,
     is_spd: bool,
-) -> Result<(CoarseCorrection<R, F>, usize)> {
+) -> Result<(CoarseCorrection<F>, usize)> {
     let nc = basis.len();
     if nc == 0 {
         return Ok((CoarseCorrection::None, 0));

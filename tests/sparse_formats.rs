@@ -50,11 +50,11 @@ mod suite {
     }
 
     #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> ComputeClient<cubecl::wgpu::WgpuRuntime> {
+    fn shared_wgpu_client() -> Client {
         use std::sync::OnceLock;
-        static CLIENT: OnceLock<ComputeClient<cubecl::wgpu::WgpuRuntime>> = OnceLock::new();
+        static CLIENT: OnceLock<Client> = OnceLock::new();
         CLIENT
-            .get_or_init(|| cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default()))
+            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
             .clone()
     }
 
@@ -310,7 +310,7 @@ mod suite {
         (rp, ci, vals)
     }
 
-    fn check_pillar1_sellcs<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar1_sellcs<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
 
         // 1. Skewed power-law rectangular matrix: verify sigma sorting improves fill ratio and
@@ -540,7 +540,7 @@ mod suite {
         assert!(rel_err_slice(&got_f64, &exp_f64) < if F::is_f64() { 1e-8 } else { 1e-3 });
     }
 
-    fn check_pillar1_blocked_ell<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar1_blocked_ell<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
         let mut st = 0xB10C_E110_5678u64;
 
@@ -776,11 +776,11 @@ mod suite {
         assert!(rel_err_slice(&h_f64, &r_f64) < tol);
     }
 
-    pub fn check_sellcs<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar1_sellcs::<R, F>(client);
+    pub fn check_sellcs<F: TestFloat>(client: &Client) {
+        check_pillar1_sellcs::<F>(client);
     }
-    pub fn check_blocked_ell<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar1_blocked_ell::<R, F>(client);
+    pub fn check_blocked_ell<F: TestFloat>(client: &Client) {
+        check_pillar1_blocked_ell::<F>(client);
     }
 }
 
@@ -789,18 +789,18 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn sellcs() {
                 let client = $get_client;
-                suite::check_sellcs::<$runtime, $float>(&client);
+                suite::check_sellcs::<$float>(&client);
             }
 
             #[test]
             fn blocked_ell() {
                 let client = $get_client;
-                suite::check_blocked_ell::<$runtime, $float>(&client);
+                suite::check_blocked_ell::<$float>(&client);
             }
         }
     };
@@ -810,7 +810,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -818,7 +818,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

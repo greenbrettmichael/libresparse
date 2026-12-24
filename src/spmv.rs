@@ -21,16 +21,18 @@ use crate::types::{
 
 #[cube(launch_unchecked)]
 fn csr_spmv_scalar_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = nrows as usize;
@@ -64,18 +66,20 @@ fn csr_spmv_scalar_kernel<F: Float + CubeElement>(
 /// butterfly `plane_shuffle_xor` reduction.
 #[cube(launch_unchecked)]
 fn csr_spmv_subwarp_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     padded_nrows: u32,
     #[comptime] lanes: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let lanes_usize = lanes as usize;
     let rows_per_block = (CUBE_DIM_X / lanes) as usize;
     let sub_lane = (UNIT_POS_X % lanes) as usize;
@@ -131,12 +135,12 @@ fn csr_spmv_subwarp_kernel<F: Float + CubeElement>(
 /// Fused CSR SpMV + inner product: computes `y <- A * x` and reduces `x^T y` per workgroup.
 #[cube(launch_unchecked)]
 fn csr_spmv_and_dot_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    dot_out: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    x: &[F],
+    y: &mut [F],
+    dot_out: &mut [F],
     nrows: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -172,11 +176,7 @@ fn csr_spmv_and_dot_kernel<F: Float + CubeElement>(
 
 /// Choose sub-warp lane count for CSR-Vector SpMV, or `None` to use the 1-thread-per-row kernel.
 #[inline]
-fn choose_spmv_subwarp_lanes<R: Runtime>(
-    client: &ComputeClient<R>,
-    nrows: usize,
-    nnz: usize,
-) -> Option<u32> {
+fn choose_spmv_subwarp_lanes(client: &Client, nrows: usize, nnz: usize) -> Option<u32> {
     let plane_dim = plane_reduction_dim(client)?;
     if nrows == 0 || nnz == 0 {
         return None;
@@ -234,13 +234,13 @@ fn choose_spmv_subwarp_lanes<R: Runtime>(
 /// - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
 ///   CSR Storage Format*, SC14.
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub fn csr_spmv<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn csr_spmv<F: Float + CubeElement>(
+    client: &Client,
     alpha: F,
-    a: &CsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &CsrMatrix<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     if x.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -270,7 +270,7 @@ pub fn csr_spmv<R: Runtime, F: Float + CubeElement>(
             .clamp(1, MAX_GRID_BLOCKS as u64) as u32;
         let padded_nrows = nrows.div_ceil(rows_per_block) * rows_per_block;
         unsafe {
-            csr_spmv_subwarp_kernel::launch_unchecked::<F, R>(
+            csr_spmv_subwarp_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks, 1, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -279,8 +279,8 @@ pub fn csr_spmv<R: Runtime, F: Float + CubeElement>(
                 a.values_arg(),
                 x.as_array_arg(),
                 y.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 nrows as u32,
                 padded_nrows as u32,
                 lanes,
@@ -292,7 +292,7 @@ pub fn csr_spmv<R: Runtime, F: Float + CubeElement>(
 
     let (cube_count, cube_dim) = launch_config_1d(nrows);
     unsafe {
-        csr_spmv_scalar_kernel::launch_unchecked::<F, R>(
+        csr_spmv_scalar_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -301,8 +301,8 @@ pub fn csr_spmv<R: Runtime, F: Float + CubeElement>(
             a.values_arg(),
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             nrows as u32,
             beta_is_zero,
         );
@@ -313,13 +313,13 @@ pub fn csr_spmv<R: Runtime, F: Float + CubeElement>(
 
 /// Fused CSR SpMV + inner product for square matrices: computes `y <- A * x` and `dot_out <- x^T y`
 /// without re-reading `y` from device memory.
-pub(crate) fn csr_spmv_and_dot<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
-    dot_out: &mut DeviceScalar<R, F>,
-    scratch: &mut DotScratch<R, F>,
+pub(crate) fn csr_spmv_and_dot<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
+    dot_out: &mut DeviceScalar<F>,
+    scratch: &mut DotScratch<F>,
 ) -> Result<()> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -357,7 +357,7 @@ pub(crate) fn csr_spmv_and_dot<R: Runtime, F: Float + CubeElement>(
 
     if blocks == 1 {
         unsafe {
-            csr_spmv_and_dot_kernel::launch_unchecked::<F, R>(
+            csr_spmv_and_dot_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -378,7 +378,7 @@ pub(crate) fn csr_spmv_and_dot<R: Runtime, F: Float + CubeElement>(
 
     scratch.ensure_capacity(client, blocks as usize);
     unsafe {
-        csr_spmv_and_dot_kernel::launch_unchecked::<F, R>(
+        csr_spmv_and_dot_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks, 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -404,17 +404,19 @@ pub(crate) fn csr_spmv_and_dot<R: Runtime, F: Float + CubeElement>(
 /// when `wide_index == true`.
 #[cube(launch_unchecked)]
 fn csr_spmv_i64_kernel<F: Float + CubeElement>(
-    row_ptr_u32: &Array<u32>,
-    col_ind_u32: &Array<u32>,
-    values: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    row_ptr_u32: &[u32],
+    col_ind_u32: &[u32],
+    values: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     #[comptime] beta_is_zero: bool,
     #[comptime] wide_index: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = nrows as usize;
@@ -497,13 +499,13 @@ fn csr_spmv_i64_kernel<F: Float + CubeElement>(
 /// - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
 ///   CSR Storage Format*, SC14.
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub fn csr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn csr_spmv_i64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    a: &CsrMatrix64<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &CsrMatrix64<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     if x.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -527,7 +529,7 @@ pub fn csr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let wide_index = a.nnz() > u32::MAX as usize || a.ncols() > u32::MAX as usize;
     let (cc, cd) = launch_config_1d(a.nrows());
     unsafe {
-        csr_spmv_i64_kernel::launch_unchecked::<F, R>(
+        csr_spmv_i64_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -536,8 +538,8 @@ pub fn csr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             a.values_arg(),
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             a.nrows() as u32,
             beta_is_zero,
             wide_index,
@@ -546,18 +548,13 @@ pub fn csr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-impl<R: Runtime, F: Float + CubeElement> LinearOperator<R, F> for CsrMatrix<R, F> {
+impl<F: Float + CubeElement> LinearOperator<F> for CsrMatrix<F> {
     #[inline]
     fn nrows(&self) -> usize {
         CsrMatrix::nrows(self)
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "LinearOperator::apply (CsrMatrix must be square)",
@@ -570,9 +567,9 @@ impl<R: Runtime, F: Float + CubeElement> LinearOperator<R, F> for CsrMatrix<R, F
 
     fn apply_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &crate::dense::DenseMatrix<R, F>,
-        y: &mut crate::dense::DenseMatrix<R, F>,
+        client: &Client,
+        x: &crate::dense::DenseMatrix<F>,
+        y: &mut crate::dense::DenseMatrix<F>,
     ) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
@@ -596,24 +593,17 @@ impl<R: Runtime, F: Float + CubeElement> LinearOperator<R, F> for CsrMatrix<R, F
     }
 
     #[inline]
-    fn as_csr(&self) -> Option<&CsrMatrix<R, F>> {
+    fn as_csr(&self) -> Option<&CsrMatrix<F>> {
         Some(self)
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for CsrMatrix64<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for CsrMatrix64<F> {
     fn nrows(&self) -> usize {
         self.nrows()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         crate::csr64::csr_spmv_op_i64(
             client,
             crate::Transpose::NoTrans,

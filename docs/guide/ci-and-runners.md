@@ -58,7 +58,7 @@ cmake --build capi/build-lvp
 ctest --test-dir capi/build-lvp --output-on-failure
 ./capi/build-lvp/ceres_style_lm
 
-# Python bindings (Python 3.10–3.13; PyO3 0.24 supports up to CPython 3.13)
+# Python bindings (Python 3.10–3.14; PyO3 0.30 supports up to CPython 3.14)
 cd python
 maturin develop --release --no-default-features --features wgpu-spirv
 pytest -v tests/test_libresparse.py
@@ -119,11 +119,11 @@ gh workflow run hardware-verify.yml -f backends=all -f run_benchmarks=true
 ### Common Linux Prerequisites (All Runners)
 
 ```bash
-# Base toolchain & Python (CPython 3.12 recommended for PyO3 0.24)
+# Base toolchain & Python (CPython 3.12+ recommended; PyO3 0.30 supports 3.10–3.14)
 sudo apt-get update && sudo apt-get install -y \
   build-essential cmake pkg-config git curl vulkan-tools python3.12 python3.12-venv
 
-# Rust stable toolchain (edition 2024, MSRV 1.92+)
+# Rust stable toolchain (edition 2024, MSRV 1.95+)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
 
 # Grant GPU device node access to the runner service user

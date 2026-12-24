@@ -2620,13 +2620,10 @@ pub(crate) fn resolve_square_ordering(
 /// - [`crate::LibreSparseError::DimensionMismatch`] if `a` is not square.
 /// - [`crate::LibreSparseError::InvalidCsr`] or [`crate::LibreSparseError::DeviceError`] if
 ///   coloring setup or device transfers fail.
-pub fn multicolor_order<
-    R: cubecl::prelude::Runtime,
-    F: cubecl::prelude::Float + cubecl::prelude::CubeElement,
->(
-    client: &cubecl::prelude::ComputeClient<R>,
-    a: &crate::types::CsrMatrix<R, F>,
-) -> crate::error::Result<(Vec<usize>, crate::smoothers::GraphColoring<R>)> {
+pub fn multicolor_order<F: cubecl::prelude::Float + cubecl::prelude::CubeElement>(
+    client: &cubecl::prelude::Client,
+    a: &crate::types::CsrMatrix<F>,
+) -> crate::error::Result<(Vec<usize>, crate::smoothers::GraphColoring)> {
     let coloring = crate::smoothers::gpu_graph_coloring(client, a)?;
     let perm = coloring.ordering();
     Ok((perm, coloring))
@@ -2637,9 +2634,9 @@ mod permute_kernel {
 
     #[cube(launch_unchecked)]
     pub(super) fn permute_gather_values_kernel<F: Float>(
-        src_vals: &Array<F>,
-        src_map: &Array<i32>,
-        dst_vals: &mut Array<F>,
+        src_vals: &[F],
+        src_map: &[i32],
+        dst_vals: &mut [F],
         nnz_u32: u32,
     ) {
         let mut k = ABSOLUTE_POS;
@@ -2715,15 +2712,12 @@ pub(crate) fn build_permuted_csr_pattern(
 /// - [`crate::LibreSparseError::InvalidConfig`] if `row_perm` or `col_perm` is not a valid
 ///   bijection of `0..nrows` / `0..ncols`.
 /// - [`crate::LibreSparseError::DeviceError`] if reading the CSR pattern from the device fails.
-pub fn csr_permute<
-    R: cubecl::prelude::Runtime,
-    F: cubecl::prelude::Float + cubecl::prelude::CubeElement,
->(
-    client: &cubecl::prelude::ComputeClient<R>,
-    a: &crate::types::CsrMatrix<R, F>,
+pub fn csr_permute<F: cubecl::prelude::Float + cubecl::prelude::CubeElement>(
+    client: &cubecl::prelude::Client,
+    a: &crate::types::CsrMatrix<F>,
     row_perm: &[usize],
     col_perm: &[usize],
-) -> crate::error::Result<crate::types::CsrMatrix<R, F>> {
+) -> crate::error::Result<crate::types::CsrMatrix<F>> {
     use cubecl::prelude::*;
     let nrows = a.nrows();
     let ncols = a.ncols();
@@ -2742,13 +2736,13 @@ pub fn csr_permute<
         let map_h = client.create_from_slice(i32::as_bytes(&src_map));
         let (cc, cd) = crate::types::launch_config_1d(nnz);
         unsafe {
-            permute_gather_values_kernel::launch_unchecked::<F, R>(
+            permute_gather_values_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(map_h, nnz),
-                ArrayArg::from_raw_parts(val_h.clone(), nnz),
+                BufferArg::from_raw_parts(map_h, nnz),
+                BufferArg::from_raw_parts(val_h.clone(), nnz),
                 nnz as u32,
             );
         }
@@ -2778,14 +2772,11 @@ pub fn csr_permute<
 /// - [`crate::LibreSparseError::DimensionMismatch`] if `a` is not square or `perm.len() != a.nrows()`.
 /// - [`crate::LibreSparseError::InvalidConfig`] if `perm` is not a valid bijection of `0..n`.
 /// - [`crate::LibreSparseError::DeviceError`] if reading the CSR pattern from the device fails.
-pub fn csr_permute_symmetric<
-    R: cubecl::prelude::Runtime,
-    F: cubecl::prelude::Float + cubecl::prelude::CubeElement,
->(
-    client: &cubecl::prelude::ComputeClient<R>,
-    a: &crate::types::CsrMatrix<R, F>,
+pub fn csr_permute_symmetric<F: cubecl::prelude::Float + cubecl::prelude::CubeElement>(
+    client: &cubecl::prelude::Client,
+    a: &crate::types::CsrMatrix<F>,
     perm: &[usize],
-) -> crate::error::Result<crate::types::CsrMatrix<R, F>> {
+) -> crate::error::Result<crate::types::CsrMatrix<F>> {
     if a.nrows() != a.ncols() {
         return Err(crate::error::LibreSparseError::DimensionMismatch {
             context: "csr_permute_symmetric (matrix must be square)",

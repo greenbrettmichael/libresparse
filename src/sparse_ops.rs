@@ -99,13 +99,13 @@ fn grid_2d_for_threads(total: usize, wg: u32) -> (CubeCount, CubeDim) {
 /// sparse basis vectors in linear programming / simplex updates, and sparse search directions
 /// paired with dense state vectors via Level-1 sparse BLAS primitives ([`spvv`], [`spvec_axpby`],
 /// [`spvec_rot`], [`gather_vec`], and [`scatter_vec`]).
-pub struct SparseVec<R: Runtime, F: Float + CubeElement> {
+pub struct SparseVec<F: Float + CubeElement> {
     indices: Handle,
-    values: DeviceVec<R, F>,
+    values: DeviceVec<F>,
     len: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement> SparseVec<R, F> {
+impl<F: Float + CubeElement> SparseVec<F> {
     /// Validate and upload a 0-based sparse vector `(len, indices, values)` to GPU device memory.
     ///
     /// # Parameters
@@ -124,12 +124,7 @@ impl<R: Runtime, F: Float + CubeElement> SparseVec<R, F> {
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `indices.len() != values.len()`.
     /// - [`LibreSparseError::InvalidCsr`] if any index is negative or `≥ len`.
-    pub fn from_host(
-        client: &ComputeClient<R>,
-        len: usize,
-        indices: &[i32],
-        values: &[F],
-    ) -> Result<Self> {
+    pub fn from_host(client: &Client, len: usize, indices: &[i32], values: &[F]) -> Result<Self> {
         if indices.len() != values.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseVec::from_host (indices vs values)",
@@ -182,19 +177,19 @@ impl<R: Runtime, F: Float + CubeElement> SparseVec<R, F> {
 
     /// Borrow the underlying device values vector of length `self.nnz()`.
     #[inline]
-    pub fn values(&self) -> &DeviceVec<R, F> {
+    pub fn values(&self) -> &DeviceVec<F> {
         &self.values
     }
 
     /// Mutably borrow the underlying device values vector of length `self.nnz()`.
     #[inline]
-    pub fn values_mut(&mut self) -> &mut DeviceVec<R, F> {
+    pub fn values_mut(&mut self) -> &mut DeviceVec<F> {
         &mut self.values
     }
 
     #[inline]
-    pub(crate) fn indices_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.indices.clone(), self.nnz().max(1)) }
+    pub(crate) fn indices_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.indices.clone(), self.nnz().max(1)) }
     }
 
     /// Download the stored `(indices, values)` pair back to host memory.
@@ -210,7 +205,7 @@ impl<R: Runtime, F: Float + CubeElement> SparseVec<R, F> {
     /// # Errors
     ///
     /// - [`LibreSparseError::DeviceError`] if reading the device index or value buffer fails.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<F>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<F>)> {
         if self.nnz() == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -225,9 +220,9 @@ impl<R: Runtime, F: Float + CubeElement> SparseVec<R, F> {
 
 #[cube(launch_unchecked)]
 fn gather_vec_kernel<F: Float + CubeElement>(
-    dense: &Array<F>,
-    indices: &Array<i32>,
-    sparse_vals: &mut Array<F>,
+    dense: &[F],
+    indices: &[i32],
+    sparse_vals: &mut [F],
     nnz: u32,
 ) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
@@ -239,9 +234,9 @@ fn gather_vec_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn scatter_vec_kernel<F: Float + CubeElement>(
-    sparse_vals: &Array<F>,
-    indices: &Array<i32>,
-    dense: &mut Array<F>,
+    sparse_vals: &[F],
+    indices: &[i32],
+    dense: &mut [F],
     nnz: u32,
 ) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
@@ -253,12 +248,13 @@ fn scatter_vec_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn spvec_axpy_scatter_kernel<F: Float + CubeElement>(
-    alpha: F,
-    sparse_vals: &Array<F>,
-    indices: &Array<i32>,
-    dense: &mut Array<F>,
+    alpha: InputScalar,
+    sparse_vals: &[F],
+    indices: &[i32],
+    dense: &mut [F],
     nnz: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < nnz as usize {
         let idx = indices[tid] as usize;
@@ -268,13 +264,15 @@ fn spvec_axpy_scatter_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn spvec_rot_kernel<F: Float + CubeElement>(
-    indices: &Array<i32>,
-    x_vals: &mut Array<F>,
-    y_dense: &mut Array<F>,
-    c: F,
-    s: F,
+    indices: &[i32],
+    x_vals: &mut [F],
+    y_dense: &mut [F],
+    c: InputScalar,
+    s: InputScalar,
     nnz: u32,
 ) {
+    let c = c.get::<F>();
+    let s = s.get::<F>();
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < nnz as usize {
         let idx = indices[tid] as usize;
@@ -314,10 +312,10 @@ fn spvec_rot_kernel<F: Float + CubeElement>(
 /// # Errors
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
-pub fn gather_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    y_dense: &DeviceVec<R, F>,
-    x_sparse: &mut SparseVec<R, F>,
+pub fn gather_vec<F: Float + CubeElement>(
+    client: &Client,
+    y_dense: &DeviceVec<F>,
+    x_sparse: &mut SparseVec<F>,
 ) -> Result<()> {
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -332,7 +330,7 @@ pub fn gather_vec<R: Runtime, F: Float + CubeElement>(
     }
     let (count, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
     unsafe {
-        gather_vec_kernel::launch_unchecked::<F, R>(
+        gather_vec_kernel::launch_unchecked::<F>(
             client,
             count,
             dim,
@@ -374,10 +372,10 @@ pub fn gather_vec<R: Runtime, F: Float + CubeElement>(
 /// # Errors
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
-pub fn scatter_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x_sparse: &SparseVec<R, F>,
-    y_dense: &mut DeviceVec<R, F>,
+pub fn scatter_vec<F: Float + CubeElement>(
+    client: &Client,
+    x_sparse: &SparseVec<F>,
+    y_dense: &mut DeviceVec<F>,
 ) -> Result<()> {
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -392,7 +390,7 @@ pub fn scatter_vec<R: Runtime, F: Float + CubeElement>(
     }
     let (count, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
     unsafe {
-        scatter_vec_kernel::launch_unchecked::<F, R>(
+        scatter_vec_kernel::launch_unchecked::<F>(
             client,
             count,
             dim,
@@ -409,10 +407,10 @@ pub fn scatter_vec<R: Runtime, F: Float + CubeElement>(
 /// per CTA without materializing a temporary gathered vector.
 #[cube(launch_unchecked)]
 fn spvv_reduce_pass1_kernel<F: Float + CubeElement>(
-    x_indices: &Array<i32>,
-    x_vals: &Array<F>,
-    y_dense: &Array<F>,
-    partials: &mut Array<F>,
+    x_indices: &[i32],
+    x_vals: &[F],
+    y_dense: &[F],
+    partials: &mut [F],
     nnz: u32,
 ) {
     let tid = UNIT_POS_X as usize;
@@ -426,7 +424,7 @@ fn spvv_reduce_pass1_kernel<F: Float + CubeElement>(
         i += total_threads;
     }
 
-    let mut s_red = SharedMemory::<F>::new(256usize);
+    let mut s_red = Shared::<[F]>::new_slice(256usize);
     s_red[tid] = acc;
     sync_cube();
 
@@ -445,11 +443,7 @@ fn spvv_reduce_pass1_kernel<F: Float + CubeElement>(
 }
 
 #[cube(launch_unchecked)]
-fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(
-    partials: &Array<F>,
-    out: &mut Array<F>,
-    count: u32,
-) {
+fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(partials: &[F], out: &mut [F], count: u32) {
     let tid = UNIT_POS_X as usize;
     let mut acc = F::new(0.0);
     let mut i = tid;
@@ -457,7 +451,7 @@ fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(
         acc += partials[i];
         i += 256usize;
     }
-    let mut s_red = SharedMemory::<F>::new(256usize);
+    let mut s_red = Shared::<[F]>::new_slice(256usize);
     s_red[tid] = acc;
     sync_cube();
     let mut offset = 128usize;
@@ -506,10 +500,10 @@ fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
 /// - [`LibreSparseError::DeviceError`] if reading back the reduced scalar from device fails.
-pub fn spvv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x_sparse: &SparseVec<R, F>,
-    y_dense: &DeviceVec<R, F>,
+pub fn spvv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x_sparse: &SparseVec<F>,
+    y_dense: &DeviceVec<F>,
 ) -> Result<F> {
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -523,10 +517,10 @@ pub fn spvv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return Ok(F::new(0.0));
     }
     let num_blocks = nnz.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 256);
-    let partials = DeviceVec::<R, F>::uninit(client, num_blocks);
-    let out = DeviceVec::<R, F>::uninit(client, 1);
+    let partials = DeviceVec::<F>::uninit(client, num_blocks);
+    let out = DeviceVec::<F>::uninit(client, 1);
     unsafe {
-        spvv_reduce_pass1_kernel::launch_unchecked::<F, R>(
+        spvv_reduce_pass1_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(num_blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -536,7 +530,7 @@ pub fn spvv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             partials.as_arg(),
             nnz as u32,
         );
-        spvv_reduce_pass2_kernel::launch_unchecked::<F, R>(
+        spvv_reduce_pass2_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -581,12 +575,12 @@ pub fn spvv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # Errors
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
-pub fn spvec_axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn spvec_axpby<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    x_sparse: &SparseVec<R, F>,
+    x_sparse: &SparseVec<F>,
     beta: F,
-    y_dense: &mut DeviceVec<R, F>,
+    y_dense: &mut DeviceVec<F>,
 ) -> Result<()> {
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -606,11 +600,11 @@ pub fn spvec_axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (count, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
     unsafe {
-        spvec_axpy_scatter_kernel::launch_unchecked::<F, R>(
+        spvec_axpy_scatter_kernel::launch_unchecked::<F>(
             client,
             count,
             dim,
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             x_sparse.values.as_arg(),
             x_sparse.indices_arg(),
             y_dense.as_arg(),
@@ -657,10 +651,10 @@ pub fn spvec_axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # Errors
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
-pub fn spvec_rot<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x_sparse: &mut SparseVec<R, F>,
-    y_dense: &mut DeviceVec<R, F>,
+pub fn spvec_rot<F: Float + CubeElement>(
+    client: &Client,
+    x_sparse: &mut SparseVec<F>,
+    y_dense: &mut DeviceVec<F>,
     c: F,
     s: F,
 ) -> Result<()> {
@@ -677,15 +671,15 @@ pub fn spvec_rot<R: Runtime, F: Float + CubeElement>(
     }
     let (count, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
     unsafe {
-        spvec_rot_kernel::launch_unchecked::<F, R>(
+        spvec_rot_kernel::launch_unchecked::<F>(
             client,
             count,
             dim,
             x_sparse.indices_arg(),
             x_sparse.values.as_arg(),
             y_dense.as_arg(),
-            c,
-            s,
+            InputScalar::new(c, F::elem_type_native()),
+            InputScalar::new(s, F::elem_type_native()),
             nnz as u32,
         );
     }
@@ -698,14 +692,15 @@ pub fn spvec_rot<R: Runtime, F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn copy_scale_dense_kernel<F: Float + CubeElement>(
-    b: &Array<F>,
-    x: &mut Array<F>,
-    alpha: F,
+    b: &[F],
+    x: &mut [F],
+    alpha: InputScalar,
     nrows: u32,
     ncols: u32,
     ldb: u32,
     ldx: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     let m = nrows as usize;
     let k = ncols as usize;
@@ -720,11 +715,11 @@ fn copy_scale_dense_kernel<F: Float + CubeElement>(
 /// index/value reads 4x. Storage buffers: 5 (`row_ptr`, `col_ind`, `values`, `level_rows`, `x`).
 #[cube(launch_unchecked)]
 fn csr_spsm_wide_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    level_rows: &Array<i32>,
-    x: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    level_rows: &[i32],
+    x: &mut [F],
     level_start: u32,
     level_count: u32,
     nrhs: u32,
@@ -805,12 +800,12 @@ fn csr_spsm_wide_kernel<F: Float + CubeElement>(
 /// `level_rows`, `level_offsets`, `x`).
 #[cube(launch_unchecked)]
 fn csr_spsm_fused_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
-    x: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    x: &mut [F],
     lvl_start: u32,
     lvl_end: u32,
     nrhs: u32,
@@ -943,14 +938,14 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
 ///   are incompatible with `n` or have differing column counts.
 /// - [`LibreSparseError::InvalidCsr`] if `analysis` was built for a different `pattern_id` than
 ///   `a.pattern_id()`.
-pub fn csr_spsm<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    analysis: &CsrTriangularAnalysis<R>,
-    a: &CsrMatrix<R, F>,
+pub fn csr_spsm<F: Float + CubeElement>(
+    client: &Client,
+    analysis: &CsrTriangularAnalysis,
+    a: &CsrMatrix<F>,
     diag: Diag,
     alpha: F,
-    b: &DenseMatrix<R, F>,
-    x: &mut DenseMatrix<R, F>,
+    b: &DenseMatrix<F>,
+    x: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let n = analysis.n;
     if a.nrows() != n || a.ncols() != n {
@@ -982,13 +977,13 @@ pub fn csr_spsm<R: Runtime, F: Float + CubeElement>(
     // X <- alpha * B
     let (copy_count, copy_dim) = grid_2d_for_threads(n * nrhs, WORKGROUP_SIZE);
     unsafe {
-        copy_scale_dense_kernel::launch_unchecked::<F, R>(
+        copy_scale_dense_kernel::launch_unchecked::<F>(
             client,
             copy_count,
             copy_dim,
             b.as_array_arg(),
             x.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             n as u32,
             nrhs as u32,
             b.ld() as u32,
@@ -1007,15 +1002,15 @@ pub fn csr_spsm<R: Runtime, F: Float + CubeElement>(
                 lvl_end,
                 threads,
             } => unsafe {
-                csr_spsm_fused_kernel::launch_unchecked::<F, R>(
+                csr_spsm_fused_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(col_tiles as u32, 1, 1),
                     CubeDim::new_1d(threads),
                     a.row_ptr_arg(),
                     a.col_ind_arg(),
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
-                    ArrayArg::from_raw_parts(
+                    BufferArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
+                    BufferArg::from_raw_parts(
                         analysis.level_offsets_dev.clone(),
                         analysis.num_levels + 1,
                     ),
@@ -1031,14 +1026,14 @@ pub fn csr_spsm<R: Runtime, F: Float + CubeElement>(
             WavefrontGroup::Wide { start, count } => {
                 let row_blocks = count.div_ceil(WORKGROUP_SIZE as usize).max(1);
                 unsafe {
-                    csr_spsm_wide_kernel::launch_unchecked::<F, R>(
+                    csr_spsm_wide_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(row_blocks as u32, col_tiles as u32, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         a.row_ptr_arg(),
                         a.col_ind_arg(),
                         a.values_arg(),
-                        ArrayArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
+                        BufferArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
                         x.as_array_arg(),
                         start as u32,
                         count as u32,
@@ -1095,15 +1090,15 @@ pub fn csr_spsm<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::DeviceError`] if analysis or GPU
 ///   transposition fails.
 #[allow(clippy::too_many_arguments)]
-pub fn csr_spsm_op<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+pub fn csr_spsm_op<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     uplo: Uplo,
     diag: Diag,
     trans: Transpose,
     alpha: F,
-    b: &DenseMatrix<R, F>,
-    x: &mut DenseMatrix<R, F>,
+    b: &DenseMatrix<F>,
+    x: &mut DenseMatrix<F>,
 ) -> Result<()> {
     match trans {
         Transpose::NoTrans => {
@@ -1124,11 +1119,11 @@ pub fn csr_spsm_op<R: Runtime, F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn csr_spsm_i64_wide_kernel<F: Float + CubeElement>(
-    row_ptr_u32: &Array<u32>,
-    col_ind_u32: &Array<u32>,
-    values: &Array<F>,
-    level_rows: &Array<i32>,
-    x: &mut Array<F>,
+    row_ptr_u32: &[u32],
+    col_ind_u32: &[u32],
+    values: &[F],
+    level_rows: &[i32],
+    x: &mut [F],
     level_start: u32,
     level_count: u32,
     nrhs: u32,
@@ -1204,12 +1199,12 @@ fn csr_spsm_i64_wide_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn csr_spsm_i64_fused_kernel<F: Float + CubeElement>(
-    row_ptr_u32: &Array<u32>,
-    col_ind_u32: &Array<u32>,
-    values: &Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
-    x: &mut Array<F>,
+    row_ptr_u32: &[u32],
+    col_ind_u32: &[u32],
+    values: &[F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    x: &mut [F],
     lvl_start: u32,
     lvl_end: u32,
     nrhs: u32,
@@ -1339,14 +1334,14 @@ fn csr_spsm_i64_fused_kernel<F: Float + CubeElement>(
 ///   are incompatible with `n` or each other.
 /// - [`LibreSparseError::InvalidCsr`] if `analysis` was built for a different `pattern_id` than
 ///   `a.pattern_id()`.
-pub fn csr_spsm_i64<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    analysis: &CsrTriangularAnalysis64<R>,
-    a: &CsrMatrix64<R, F>,
+pub fn csr_spsm_i64<F: Float + CubeElement>(
+    client: &Client,
+    analysis: &CsrTriangularAnalysis64,
+    a: &CsrMatrix64<F>,
     diag: Diag,
     alpha: F,
-    b: &DenseMatrix<R, F>,
-    x: &mut DenseMatrix<R, F>,
+    b: &DenseMatrix<F>,
+    x: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let n = analysis.n;
     if a.nrows() != n || a.ncols() != n {
@@ -1378,13 +1373,13 @@ pub fn csr_spsm_i64<R: Runtime, F: Float + CubeElement>(
 
     let (copy_count, copy_dim) = grid_2d_for_threads(n * nrhs, WORKGROUP_SIZE);
     unsafe {
-        copy_scale_dense_kernel::launch_unchecked::<F, R>(
+        copy_scale_dense_kernel::launch_unchecked::<F>(
             client,
             copy_count,
             copy_dim,
             b.as_array_arg(),
             x.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             n as u32,
             nrhs as u32,
             b.ld() as u32,
@@ -1403,15 +1398,15 @@ pub fn csr_spsm_i64<R: Runtime, F: Float + CubeElement>(
                 lvl_end,
                 threads,
             } => unsafe {
-                csr_spsm_i64_fused_kernel::launch_unchecked::<F, R>(
+                csr_spsm_i64_fused_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(col_tiles as u32, 1, 1),
                     CubeDim::new_1d(threads),
                     a.row_ptr_u32_arg(),
                     a.col_ind_u32_arg(),
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
-                    ArrayArg::from_raw_parts(
+                    BufferArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
+                    BufferArg::from_raw_parts(
                         analysis.level_offsets_dev.clone(),
                         analysis.num_levels + 1,
                     ),
@@ -1427,14 +1422,14 @@ pub fn csr_spsm_i64<R: Runtime, F: Float + CubeElement>(
             WavefrontGroup::Wide { start, count } => {
                 let row_blocks = count.div_ceil(WORKGROUP_SIZE as usize).max(1);
                 unsafe {
-                    csr_spsm_i64_wide_kernel::launch_unchecked::<F, R>(
+                    csr_spsm_i64_wide_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(row_blocks as u32, col_tiles as u32, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         a.row_ptr_u32_arg(),
                         a.col_ind_u32_arg(),
                         a.values_arg(),
-                        ArrayArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
+                        BufferArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
                         x.as_array_arg(),
                         start as u32,
                         count as u32,
@@ -1453,17 +1448,19 @@ pub fn csr_spsm_i64<R: Runtime, F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn zcopy_scale_dense_kernel<F: Float + CubeElement>(
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
+    b_re: &[F],
+    b_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
     nrows: u32,
     ncols: u32,
     ldb: u32,
     ldx: u32,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     let m = nrows as usize;
     let k = ncols as usize;
@@ -1482,13 +1479,13 @@ fn zcopy_scale_dense_kernel<F: Float + CubeElement>(
 /// Complex CSR SpSM kernel (7 storage buffers: row_ptr, col_ind, val_re, val_im, level_rows, x_re, x_im).
 #[cube(launch_unchecked)]
 fn zcsr_spsm_wide_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    level_rows: &Array<i32>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    val_re: &[F],
+    val_im: &[F],
+    level_rows: &[i32],
+    x_re: &mut [F],
+    x_im: &mut [F],
     level_start: u32,
     level_count: u32,
     nrhs: u32,
@@ -1613,14 +1610,14 @@ fn zcsr_spsm_wide_kernel<F: Float + CubeElement>(
 /// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n` or if `b` / `x` dimensions
 ///   are incompatible with `n` or each other.
 /// - [`LibreSparseError::DeviceError`] if reading `analysis.level_offsets_dev` fails.
-pub fn zcsr_spsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    analysis: &CsrTriangularAnalysis<R>,
-    a: &ComplexCsrMatrix<R, F>,
+pub fn zcsr_spsm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    analysis: &CsrTriangularAnalysis,
+    a: &ComplexCsrMatrix<F>,
     diag: Diag,
     alpha: Complex<F>,
-    b: &ComplexDenseMatrix<R, F>,
-    x: &mut ComplexDenseMatrix<R, F>,
+    b: &ComplexDenseMatrix<F>,
+    x: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     let n = analysis.n;
     if a.nrows() != n || a.ncols() != n {
@@ -1644,7 +1641,7 @@ pub fn zcsr_spsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let (copy_count, copy_dim) = grid_2d_for_threads(n * nrhs, WORKGROUP_SIZE);
     unsafe {
-        zcopy_scale_dense_kernel::launch_unchecked::<F, R>(
+        zcopy_scale_dense_kernel::launch_unchecked::<F>(
             client,
             copy_count,
             copy_dim,
@@ -1652,8 +1649,8 @@ pub fn zcsr_spsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             b.im().as_array_arg(),
             x.re_mut().as_array_arg(),
             x.im_mut().as_array_arg(),
-            alpha.re,
-            alpha.im,
+            InputScalar::new(alpha.re, F::elem_type_native()),
+            InputScalar::new(alpha.im, F::elem_type_native()),
             n as u32,
             nrhs as u32,
             b.ld() as u32,
@@ -1678,7 +1675,7 @@ pub fn zcsr_spsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         let row_blocks = count.div_ceil(WORKGROUP_SIZE as usize).max(1);
         unsafe {
-            zcsr_spsm_wide_kernel::launch_unchecked::<F, R>(
+            zcsr_spsm_wide_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(row_blocks as u32, col_tiles as u32, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1686,7 +1683,7 @@ pub fn zcsr_spsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 a.col_ind_arg(),
                 a.val_re_arg(),
                 a.val_im_arg(),
-                ArrayArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
+                BufferArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
                 x.re().as_array_arg(),
                 x.im().as_array_arg(),
                 start as u32,
@@ -1706,11 +1703,11 @@ pub fn zcsr_spsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// solving the small `b x b` triangular diagonal block directly in-place on `x`.
 #[cube(launch_unchecked)]
 fn bsr_spsm_wide_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    level_rows: &Array<i32>,
-    x: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    level_rows: &[i32],
+    x: &mut [F],
     level_start: u32,
     level_count: u32,
     bs: u32,
@@ -1734,7 +1731,7 @@ fn bsr_spsm_wide_kernel<F: Float + CubeElement>(
     let start = row_ptr[br] as usize;
     let end = row_ptr[br + 1] as usize;
 
-    let mut diag_blk: u32 = 0xFFFF_FFFFu32;
+    let mut diag_blk = 0xFFFF_FFFFu32;
     let mut k = start;
     while k < end {
         let bc = col_ind[k] as usize;
@@ -1840,14 +1837,14 @@ fn bsr_spsm_wide_kernel<F: Float + CubeElement>(
 /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions or block size do not match
 ///   `analysis`, or if `b` / `x` dimensions are incompatible with `n = mb · bs` or each other.
 /// - [`LibreSparseError::DeviceError`] if reading `analysis.level_offsets_dev` fails.
-pub fn bsr_spsm<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    analysis: &BsrTriangularAnalysis<R>,
-    a: &BsrMatrix<R, F>,
+pub fn bsr_spsm<F: Float + CubeElement>(
+    client: &Client,
+    analysis: &BsrTriangularAnalysis,
+    a: &BsrMatrix<F>,
     diag: Diag,
     alpha: F,
-    b: &DenseMatrix<R, F>,
-    x: &mut DenseMatrix<R, F>,
+    b: &DenseMatrix<F>,
+    x: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let mb = analysis.mb;
     let bs = analysis.block_size;
@@ -1873,13 +1870,13 @@ pub fn bsr_spsm<R: Runtime, F: Float + CubeElement>(
 
     let (copy_count, copy_dim) = grid_2d_for_threads(n * nrhs, WORKGROUP_SIZE);
     unsafe {
-        copy_scale_dense_kernel::launch_unchecked::<F, R>(
+        copy_scale_dense_kernel::launch_unchecked::<F>(
             client,
             copy_count,
             copy_dim,
             b.as_array_arg(),
             x.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             n as u32,
             nrhs as u32,
             b.ld() as u32,
@@ -1904,14 +1901,14 @@ pub fn bsr_spsm<R: Runtime, F: Float + CubeElement>(
                 if count > 0 {
                     let row_blocks = count.div_ceil(WORKGROUP_SIZE as usize).max(1);
                     unsafe {
-                        bsr_spsm_wide_kernel::launch_unchecked::<F, R>(
+                        bsr_spsm_wide_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(row_blocks as u32, nrhs as u32, 1),
                             CubeDim::new_1d(WORKGROUP_SIZE),
                             a.row_ptr_arg(),
                             a.col_ind_arg(),
                             a.values_arg(),
-                            ArrayArg::from_raw_parts(analysis.level_rows.clone(), mb.max(1)),
+                            BufferArg::from_raw_parts(analysis.level_rows.clone(), mb.max(1)),
                             x.as_array_arg(),
                             start as u32,
                             count as u32,
@@ -1934,14 +1931,14 @@ pub fn bsr_spsm<R: Runtime, F: Float + CubeElement>(
             }
             let row_blocks = count.div_ceil(WORKGROUP_SIZE as usize).max(1);
             unsafe {
-                bsr_spsm_wide_kernel::launch_unchecked::<F, R>(
+                bsr_spsm_wide_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(row_blocks as u32, nrhs as u32, 1),
                     CubeDim::new_1d(WORKGROUP_SIZE),
                     a.row_ptr_arg(),
                     a.col_ind_arg(),
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), mb.max(1)),
+                    BufferArg::from_raw_parts(analysis.level_rows.clone(), mb.max(1)),
                     x.as_array_arg(),
                     start as u32,
                     count as u32,
@@ -1964,7 +1961,7 @@ pub fn bsr_spsm<R: Runtime, F: Float + CubeElement>(
 
 /// Expand CSR `row_ptr` into explicit `row_ind[0..nnz]` on GPU via lock-free binary search.
 #[cube(launch_unchecked)]
-fn csr_expand_row_ind_kernel(row_ptr: &Array<i32>, row_ind: &mut Array<i32>, nrows: u32, nnz: u32) {
+fn csr_expand_row_ind_kernel(row_ptr: &[i32], row_ind: &mut [i32], nrows: u32, nnz: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid >= nnz as usize {
         terminate!();
@@ -1987,13 +1984,13 @@ fn csr_expand_row_ind_kernel(row_ptr: &Array<i32>, row_ind: &mut Array<i32>, nro
 /// Computes `c[nz] = alpha * dot(op(A)[r, :], op(B)[:, col]) + beta * c[nz]`.
 #[cube(launch_unchecked)]
 fn csr_sddmm_scalar_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    row_ind: &Array<i32>,
-    col_ind: &Array<i32>,
-    c_vals: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    row_ind: &[i32],
+    col_ind: &[i32],
+    c_vals: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     k_dim: u32,
     lda: u32,
     ldb: u32,
@@ -2002,6 +1999,8 @@ fn csr_sddmm_scalar_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let nz = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if nz >= nnz as usize {
         terminate!();
@@ -2041,13 +2040,13 @@ fn csr_sddmm_scalar_kernel<F: Float + CubeElement>(
 /// workgroup-uniform shared-memory reduction (WGSL/SPIR-V/CUDA safe).
 #[cube(launch_unchecked)]
 fn csr_sddmm_group_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    row_ind: &Array<i32>,
-    col_ind: &Array<i32>,
-    c_vals: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    row_ind: &[i32],
+    col_ind: &[i32],
+    c_vals: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     k_dim: u32,
     lda: u32,
     ldb: u32,
@@ -2056,6 +2055,8 @@ fn csr_sddmm_group_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tid = UNIT_POS_X as usize;
     let group_in_cta = tid / SDDMM_WARP_GROUP;
     let lane = tid % SDDMM_WARP_GROUP;
@@ -2063,7 +2064,7 @@ fn csr_sddmm_group_kernel<F: Float + CubeElement>(
     let cta_id = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     let nz = cta_id * groups_per_cta + group_in_cta;
 
-    let mut s_partial = SharedMemory::<F>::new(256usize);
+    let mut s_partial = Shared::<[F]>::new_slice(256usize);
     let mut acc = F::new(0.0);
 
     if nz < nnz as usize {
@@ -2128,13 +2129,13 @@ fn csr_sddmm_group_kernel<F: Float + CubeElement>(
 #[allow(clippy::manual_div_ceil)]
 #[cube(launch_unchecked)]
 fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    c_vals: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    c_vals: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_rows: u32,
     k_dim: u32,
     lda: u32,
@@ -2143,6 +2144,8 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let cta_id = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     let m_u = m_rows as usize;
     let r0 = cta_id * SDDMM_ROW_TILE;
@@ -2155,7 +2158,7 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
         rows_in_tile = SDDMM_ROW_TILE;
     }
 
-    let mut s_rp = SharedMemory::<u32>::new(SDDMM_ROW_TILE + 1);
+    let mut s_rp = Shared::<[u32]>::new_slice(SDDMM_ROW_TILE + 1);
     if tid <= rows_in_tile {
         s_rp[tid] = row_ptr[r0 + tid] as u32;
     }
@@ -2173,8 +2176,8 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
     let la = lda as usize;
     let lb = ldb as usize;
 
-    let mut s_a = SharedMemory::<F>::new(SDDMM_ROW_TILE * SDDMM_K_STRIDE);
-    let mut s_red = SharedMemory::<F>::new(256usize);
+    let mut s_a = Shared::<[F]>::new_slice(SDDMM_ROW_TILE * SDDMM_K_STRIDE);
+    let mut s_red = Shared::<[F]>::new_slice(256usize);
 
     let group = tid / SDDMM_WARP_GROUP;
     let lane = tid % SDDMM_WARP_GROUP;
@@ -2347,15 +2350,15 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
 /// - [`LibreSparseError::DimensionMismatch`] if the inner dimension `k` of `op(A)` and `op(B)`
 ///   disagrees, or if `c.nrows() != m` or `c.ncols() != n`.
 #[allow(clippy::too_many_arguments)]
-pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: F,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
     beta: F,
-    c: &mut CsrMatrix<R, F>,
+    c: &mut CsrMatrix<F>,
 ) -> Result<()> {
     let (m, ka) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
@@ -2392,7 +2395,7 @@ pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if ka >= 16 && m > 0 && nnz <= m.saturating_mul(256) {
         let num_ctas = m.div_ceil(SDDMM_ROW_TILE).max(1);
         unsafe {
-            csr_sddmm_row_tiled_kernel::launch_unchecked::<F, R>(
+            csr_sddmm_row_tiled_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(num_ctas, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -2401,8 +2404,8 @@ pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 c.row_ptr_arg(),
                 c.col_ind_arg(),
                 c.values_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 ka as u32,
                 a.ld() as u32,
@@ -2418,23 +2421,23 @@ pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let row_ind = client.empty(nnz * core::mem::size_of::<i32>());
     let (ec, ed) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
     unsafe {
-        csr_expand_row_ind_kernel::launch_unchecked::<R>(
+        csr_expand_row_ind_kernel::launch_unchecked(
             client,
             ec,
             ed,
             c.row_ptr_arg(),
-            ArrayArg::from_raw_parts(row_ind.clone(), nnz),
+            BufferArg::from_raw_parts(row_ind.clone(), nnz),
             m as u32,
             nnz as u32,
         );
     }
-    let row_ind_arg: ArrayArg<R> = unsafe { ArrayArg::from_raw_parts(row_ind, nnz) };
+    let row_ind_arg: BufferArg = unsafe { BufferArg::from_raw_parts(row_ind, nnz) };
 
     if ka >= 32 {
         let groups_per_cta = (WORKGROUP_SIZE as usize) / SDDMM_WARP_GROUP;
         let num_ctas = nnz.div_ceil(groups_per_cta).max(1);
         unsafe {
-            csr_sddmm_group_kernel::launch_unchecked::<F, R>(
+            csr_sddmm_group_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(num_ctas, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -2443,8 +2446,8 @@ pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 row_ind_arg,
                 c.col_ind_arg(),
                 c.values_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 ka as u32,
                 a.ld() as u32,
                 b.ld() as u32,
@@ -2457,7 +2460,7 @@ pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     } else {
         let (sc, sd) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
         unsafe {
-            csr_sddmm_scalar_kernel::launch_unchecked::<F, R>(
+            csr_sddmm_scalar_kernel::launch_unchecked::<F>(
                 client,
                 sc,
                 sd,
@@ -2466,8 +2469,8 @@ pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 row_ind_arg,
                 c.col_ind_arg(),
                 c.values_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 ka as u32,
                 a.ld() as u32,
                 b.ld() as u32,
@@ -2531,15 +2534,15 @@ pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`] if the inner dimension `k` of `op(A)` and `op(B)`
 ///   disagrees or if `c.nrows() != m` or `c.ncols() != n`.
 #[allow(clippy::too_many_arguments)]
-pub fn zcsr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsr_sddmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op_a: ComplexOp,
     op_b: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexDenseMatrix<R, F>,
-    b: &ComplexDenseMatrix<R, F>,
+    a: &ComplexDenseMatrix<F>,
+    b: &ComplexDenseMatrix<F>,
     beta: Complex<F>,
-    c: &mut ComplexCsrMatrix<R, F>,
+    c: &mut ComplexCsrMatrix<F>,
 ) -> Result<()> {
     let trans_a = op_a.transpose();
     let trans_b = op_b.transpose();
@@ -2577,7 +2580,7 @@ pub fn zcsr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Temporary CSR buffers holding Re(P) and Im(P) where P = op(A) * op(B) on spy(C).
     let zero_vals_re = client.empty(nnz * core::mem::size_of::<F>());
     let zero_vals_im = client.empty(nnz * core::mem::size_of::<F>());
-    let mut p_re = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let mut p_re = CsrMatrix::<F>::from_raw_parts_unchecked(
         m,
         n,
         nnz,
@@ -2585,7 +2588,7 @@ pub fn zcsr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         c.col_ind_handle().clone(),
         zero_vals_re,
     );
-    let mut p_im = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let mut p_im = CsrMatrix::<F>::from_raw_parts_unchecked(
         m,
         n,
         nnz,
@@ -2641,7 +2644,7 @@ pub fn zcsr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Combine C <- alpha * P + beta * C on GPU.
     let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
     unsafe {
-        zaxpby_raw_kernel::launch_unchecked::<F, R>(
+        zaxpby_raw_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
@@ -2649,10 +2652,10 @@ pub fn zcsr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             p_im.values_arg(),
             c.val_re_arg(),
             c.val_im_arg(),
-            alpha.re,
-            alpha.im,
-            beta.re,
-            beta.im,
+            InputScalar::new(alpha.re, F::elem_type_native()),
+            InputScalar::new(alpha.im, F::elem_type_native()),
+            InputScalar::new(beta.re, F::elem_type_native()),
+            InputScalar::new(beta.im, F::elem_type_native()),
             nnz as u32,
             beta.re == F::new(0.0) && beta.im == F::new(0.0),
         );
@@ -2662,17 +2665,21 @@ pub fn zcsr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 #[cube(launch_unchecked)]
 fn zaxpby_raw_kernel<F: Float + CubeElement>(
-    p_re: &Array<F>,
-    p_im: &Array<F>,
-    c_re: &mut Array<F>,
-    c_im: &mut Array<F>,
-    ar: F,
-    ai: F,
-    br: F,
-    bi: F,
+    p_re: &[F],
+    p_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    ar: InputScalar,
+    ai: InputScalar,
+    br: InputScalar,
+    bi: InputScalar,
     len: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let ar = ar.get::<F>();
+    let ai = ai.get::<F>();
+    let br = br.get::<F>();
+    let bi = bi.get::<F>();
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         let pr = p_re[tid];
@@ -2714,12 +2721,12 @@ fn zaxpby_raw_kernel<F: Float + CubeElement>(
 ///
 /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2).
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
-pub struct CscMatrix<R: Runtime, F: Float + CubeElement> {
+pub struct CscMatrix<F: Float + CubeElement> {
     /// Stored as `(ncols × nrows)` CSR representing `Aᵀ`.
-    as_csr_t: CsrMatrix<R, F>,
+    as_csr_t: CsrMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
+impl<F: Float + CubeElement> CscMatrix<F> {
     /// Validate and upload a 0-based CSC matrix `(nrows, ncols, col_ptr, row_ind, values)` to GPU
     /// device memory.
     ///
@@ -2742,7 +2749,7 @@ impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
     /// - [`LibreSparseError::InvalidCsr`] if `col_ptr`, `row_ind`, or `values` fail structural
     ///   CSC/CSR validation (length mismatch, non-monotonic pointers, or out-of-range row indices).
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         col_ptr: &[i32],
@@ -2774,7 +2781,7 @@ impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
     /// Borrow a zero-copy view of this `m × n` CSC matrix as an `n × m` [`CsrMatrix`]
     /// representing `Aᵀ`.
     #[inline]
-    pub fn as_csr_transpose(&self) -> &CsrMatrix<R, F> {
+    pub fn as_csr_transpose(&self) -> &CsrMatrix<F> {
         &self.as_csr_t
     }
 
@@ -2791,7 +2798,7 @@ impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
     /// # Errors
     ///
     /// - [`LibreSparseError::DeviceError`] if reading any GPU buffer fails.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
         self.as_csr_t.to_host(client)
     }
 
@@ -2812,7 +2819,7 @@ impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
     ///
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         csr_to_csc(client, a)
     }
 
@@ -2832,7 +2839,7 @@ impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
     ///
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
-    pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
+    pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
         csc_to_csr(client, self)
     }
 }
@@ -2864,10 +2871,10 @@ impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
 ///
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU transposition
 ///   fails.
-pub fn csr_to_csc<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<CscMatrix<R, F>> {
+pub fn csr_to_csc<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+) -> Result<CscMatrix<F>> {
     let at = csr_transpose(client, a)?;
     Ok(CscMatrix { as_csr_t: at })
 }
@@ -2896,10 +2903,10 @@ pub fn csr_to_csc<R: Runtime, F: Float + CubeElement>(
 ///
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU transposition
 ///   fails.
-pub fn csc_to_csr<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CscMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+pub fn csc_to_csr<F: Float + CubeElement>(
+    client: &Client,
+    a: &CscMatrix<F>,
+) -> Result<CsrMatrix<F>> {
     csr_transpose(client, &a.as_csr_t)
 }
 
@@ -2932,13 +2939,13 @@ pub fn csc_to_csr<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal transpose
 ///   execution fails.
-pub fn csc_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn csc_spmv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    a: &CscMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &CscMatrix<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     csr_spmv_op(client, Transpose::Trans, alpha, &a.as_csr_t, x, beta, y)
 }
@@ -2976,14 +2983,14 @@ pub fn csc_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`] if `x.len()` or `y.len()` does not match `op(A)`.
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal transpose
 ///   execution fails under [`Transpose::NoTrans`].
-pub fn csc_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn csc_spmv_op<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
     alpha: F,
-    a: &CscMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &CscMatrix<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     let csr_op = match trans {
         Transpose::NoTrans => Transpose::Trans,
@@ -3024,14 +3031,14 @@ pub fn csc_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, and `c` dimensions are incompatible.
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal transpose
 ///   execution fails.
-pub fn csc_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn csc_spmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
     alpha: F,
-    a: &CscMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+    a: &CscMatrix<F>,
+    b: &DenseMatrix<F>,
     beta: F,
-    c: &mut DenseMatrix<R, F>,
+    c: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let csr_op = match trans {
         Transpose::NoTrans => Transpose::Trans,
@@ -3060,11 +3067,11 @@ pub fn csc_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2).
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
-pub struct ComplexCscMatrix<R: Runtime, F: Float + CubeElement> {
-    as_csr_t: ComplexCsrMatrix<R, F>,
+pub struct ComplexCscMatrix<F: Float + CubeElement> {
+    as_csr_t: ComplexCsrMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<F> {
     /// Validate and upload a 0-based complex CSC matrix `(nrows, ncols, col_ptr, row_ind, values)`
     /// to GPU device memory.
     ///
@@ -3086,7 +3093,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
     /// - [`LibreSparseError::InvalidCsr`] if `col_ptr`, `row_ind`, or `values` fail structural
     ///   validation.
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         col_ptr: &[i32],
@@ -3129,10 +3136,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
     ///
     /// - [`LibreSparseError::DeviceError`] if reading any GPU buffer fails.
     #[allow(clippy::type_complexity)]
-    pub fn to_host(
-        &self,
-        client: &ComputeClient<R>,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
         self.as_csr_t.to_host(client)
     }
 
@@ -3156,7 +3160,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
     ///
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
-    pub fn from_complex_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_complex_csr(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
         let at = zcsr_transpose(client, a, false)?;
         Ok(Self { as_csr_t: at })
     }
@@ -3179,7 +3183,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
     ///
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
-    pub fn to_complex_csr(&self, client: &ComputeClient<R>) -> Result<ComplexCsrMatrix<R, F>> {
+    pub fn to_complex_csr(&self, client: &Client) -> Result<ComplexCsrMatrix<F>> {
         zcsr_transpose(client, &self.as_csr_t, false)
     }
 }
@@ -3219,14 +3223,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
 /// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` lengths do not match `op(A)`.
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal transpose
 ///   fails.
-pub fn zcsc_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsc_spmv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexCscMatrix<R, F>,
-    x: &ComplexDeviceVec<R, F>,
+    a: &ComplexCscMatrix<F>,
+    x: &ComplexDeviceVec<F>,
     beta: Complex<F>,
-    y: &mut ComplexDeviceVec<R, F>,
+    y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     let csr_op = match op {
         ComplexOp::NoTrans => ComplexOp::Trans,
@@ -3275,14 +3279,14 @@ pub fn zcsc_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, and `c` dimensions are incompatible.
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal GPU
 ///   transposition fails.
-pub fn zcsc_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsc_spmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexCscMatrix<R, F>,
-    b: &ComplexDenseMatrix<R, F>,
+    a: &ComplexCscMatrix<F>,
+    b: &ComplexDenseMatrix<F>,
     beta: Complex<F>,
-    c: &mut ComplexDenseMatrix<R, F>,
+    c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     match op {
         ComplexOp::NoTrans => {
@@ -3312,17 +3316,17 @@ pub fn zcsc_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
 /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2, triplet form).
-pub struct CooMatrix<R: Runtime, F: Float + CubeElement> {
+pub struct CooMatrix<F: Float + CubeElement> {
     row_ind: Handle,
     col_ind: Handle,
     values: Handle,
     nrows: usize,
     ncols: usize,
     nnz: usize,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> CooMatrix<R, F> {
+impl<F: Float + CubeElement> CooMatrix<F> {
     /// Validate and upload a 0-based COO triplet matrix `(nrows, ncols, row_ind, col_ind, values)`
     /// to GPU device memory.
     ///
@@ -3349,7 +3353,7 @@ impl<R: Runtime, F: Float + CubeElement> CooMatrix<R, F> {
     ///   identical lengths.
     /// - [`LibreSparseError::InvalidCsr`] if any row or column index is negative or out of bounds.
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ind: &[i32],
@@ -3435,7 +3439,7 @@ impl<R: Runtime, F: Float + CubeElement> CooMatrix<R, F> {
     /// # Errors
     ///
     /// - [`LibreSparseError::DeviceError`] if reading any device triplet buffer fails.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
         if self.nnz == 0 {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
@@ -3475,7 +3479,7 @@ impl<R: Runtime, F: Float + CubeElement> CooMatrix<R, F> {
     ///
     /// - [`LibreSparseError::DeviceError`] if reading the device triplet buffers fails.
     /// - [`LibreSparseError::InvalidCsr`] if CSR assembly fails validation.
-    pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
+    pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
         let (rows, cols, vals) = self.to_host(client)?;
         coo_to_csr(client, self.nrows, self.ncols, &rows, &cols, &vals)
     }
@@ -3509,10 +3513,10 @@ impl<R: Runtime, F: Float + CubeElement> CooMatrix<R, F> {
 ///
 /// Currently infallible for a valid [`CsrMatrix`]; returns `Result` for API consistency across
 /// format conversions.
-pub fn csr_to_coo<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<CooMatrix<R, F>> {
+pub fn csr_to_coo<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+) -> Result<CooMatrix<F>> {
     let nnz = a.nnz();
     if nnz == 0 {
         return Ok(CooMatrix {
@@ -3526,10 +3530,10 @@ pub fn csr_to_coo<R: Runtime, F: Float + CubeElement>(
         });
     }
     let row_ind = client.empty(nnz * core::mem::size_of::<i32>());
-    let row_ind_arg: ArrayArg<R> = unsafe { ArrayArg::from_raw_parts(row_ind.clone(), nnz) };
+    let row_ind_arg: BufferArg = unsafe { BufferArg::from_raw_parts(row_ind.clone(), nnz) };
     let (ec, ed) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
     unsafe {
-        csr_expand_row_ind_kernel::launch_unchecked::<R>(
+        csr_expand_row_ind_kernel::launch_unchecked(
             client,
             ec.clone(),
             ed,
@@ -3543,20 +3547,20 @@ pub fn csr_to_coo<R: Runtime, F: Float + CubeElement>(
     let col_copy = client.empty(nnz * core::mem::size_of::<i32>());
     let val_copy = client.empty(nnz * core::mem::size_of::<F>());
     unsafe {
-        copy_i32_kernel::launch_unchecked::<R>(
+        copy_i32_kernel::launch_unchecked(
             client,
             ec.clone(),
             ed,
             a.col_ind_arg(),
-            ArrayArg::from_raw_parts(col_copy.clone(), nnz),
+            BufferArg::from_raw_parts(col_copy.clone(), nnz),
             nnz as u32,
         );
-        copy_f_kernel::launch_unchecked::<F, R>(
+        copy_f_kernel::launch_unchecked::<F>(
             client,
             ec,
             ed,
             a.values_arg(),
-            ArrayArg::from_raw_parts(val_copy.clone(), nnz),
+            BufferArg::from_raw_parts(val_copy.clone(), nnz),
             nnz as u32,
         );
     }
@@ -3572,7 +3576,7 @@ pub fn csr_to_coo<R: Runtime, F: Float + CubeElement>(
 }
 
 #[cube(launch_unchecked)]
-fn copy_i32_kernel(src: &Array<i32>, dst: &mut Array<i32>, len: u32) {
+fn copy_i32_kernel(src: &[i32], dst: &mut [i32], len: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         dst[tid] = src[tid];
@@ -3580,7 +3584,7 @@ fn copy_i32_kernel(src: &Array<i32>, dst: &mut Array<i32>, len: u32) {
 }
 
 #[cube(launch_unchecked)]
-fn copy_f_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, len: u32) {
+fn copy_f_kernel<F: Float + CubeElement>(src: &[F], dst: &mut [F], len: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         dst[tid] = src[tid];
@@ -3618,13 +3622,13 @@ fn copy_f_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, len
 /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if COO-to-CSR
 ///   conversion fails.
-pub fn coo_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn coo_spmv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    a: &CooMatrix<R, F>,
-    x: &DeviceVec<R, F>,
+    a: &CooMatrix<F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     let csr = a.to_csr(client)?;
     csr_spmv_op(client, Transpose::NoTrans, alpha, &csr, x, beta, y)
@@ -3662,14 +3666,14 @@ pub fn coo_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if `row_ind`, `col_ind`, and `values` lengths differ.
 /// - [`LibreSparseError::InvalidCsr`] if any index is negative or out of bounds.
-pub fn coo_to_csr_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn coo_to_csr_i64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     nrows: usize,
     ncols: usize,
     row_ind: &[i64],
     col_ind: &[i64],
     values: &[F],
-) -> Result<CsrMatrix64<R, F>> {
+) -> Result<CsrMatrix64<F>> {
     CsrMatrix64::from_coo_i64(client, nrows, ncols, row_ind, col_ind, values)
 }
 
@@ -3707,14 +3711,14 @@ pub fn coo_to_csr_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`] if `row_ind`, `col_ind`, and `values` lengths differ.
 /// - [`LibreSparseError::InvalidCsr`] if any row or column index is negative or out of bounds.
 /// - [`LibreSparseError::DeviceError`] if intermediate GPU readback fails.
-pub fn zcoo_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcoo_to_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     nrows: usize,
     ncols: usize,
     row_ind: &[i32],
     col_ind: &[i32],
     values: &[Complex<F>],
-) -> Result<ComplexCsrMatrix<R, F>> {
+) -> Result<ComplexCsrMatrix<F>> {
     let nnz = row_ind.len();
     if col_ind.len() != nnz || values.len() != nnz {
         return Err(LibreSparseError::DimensionMismatch {
@@ -3748,10 +3752,10 @@ pub fn zcoo_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 #[cube(launch_unchecked)]
 fn csr_to_dense_scatter_kernel<F: Float + CubeElement>(
-    row_ind: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    dense: &mut Array<F>,
+    row_ind: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    dense: &mut [F],
     ld: u32,
     nnz: u32,
 ) {
@@ -3791,13 +3795,13 @@ fn csr_to_dense_scatter_kernel<F: Float + CubeElement>(
 ///
 /// Currently infallible for a valid [`CsrMatrix`]; returns `Result` for API consistency across
 /// format conversions.
-pub fn csr_to_dense<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn csr_to_dense<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+) -> Result<DenseMatrix<F>> {
     let m = a.nrows();
     let n = a.ncols();
-    let out = DenseMatrix::<R, F>::zeros(client, m, n);
+    let out = DenseMatrix::<F>::zeros(client, m, n);
     let nnz = a.nnz();
     if nnz == 0 {
         return Ok(out);
@@ -3805,20 +3809,20 @@ pub fn csr_to_dense<R: Runtime, F: Float + CubeElement>(
     let row_ind = client.empty(nnz * core::mem::size_of::<i32>());
     let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
     unsafe {
-        csr_expand_row_ind_kernel::launch_unchecked::<R>(
+        csr_expand_row_ind_kernel::launch_unchecked(
             client,
             cnt.clone(),
             dim,
             a.row_ptr_arg(),
-            ArrayArg::from_raw_parts(row_ind.clone(), nnz),
+            BufferArg::from_raw_parts(row_ind.clone(), nnz),
             m as u32,
             nnz as u32,
         );
-        csr_to_dense_scatter_kernel::launch_unchecked::<F, R>(
+        csr_to_dense_scatter_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
-            ArrayArg::from_raw_parts(row_ind, nnz),
+            BufferArg::from_raw_parts(row_ind, nnz),
             a.col_ind_arg(),
             a.values_arg(),
             out.as_array_arg(),
@@ -3855,44 +3859,44 @@ pub fn csr_to_dense<R: Runtime, F: Float + CubeElement>(
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if constructing [`ComplexDenseMatrix`] from the
 ///   real/imaginary parts fails (unreachable for valid inputs).
-pub fn zcsr_to_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexCsrMatrix<R, F>,
-) -> Result<ComplexDenseMatrix<R, F>> {
+pub fn zcsr_to_dense<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexCsrMatrix<F>,
+) -> Result<ComplexDenseMatrix<F>> {
     let m = a.nrows();
     let n = a.ncols();
-    let out_re = DenseMatrix::<R, F>::zeros(client, m, n);
-    let out_im = DenseMatrix::<R, F>::zeros(client, m, n);
+    let out_re = DenseMatrix::<F>::zeros(client, m, n);
+    let out_im = DenseMatrix::<F>::zeros(client, m, n);
     let nnz = a.nnz();
     if nnz > 0 {
         let row_ind = client.empty(nnz * core::mem::size_of::<i32>());
         let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
         unsafe {
-            csr_expand_row_ind_kernel::launch_unchecked::<R>(
+            csr_expand_row_ind_kernel::launch_unchecked(
                 client,
                 cnt.clone(),
                 dim,
                 a.row_ptr_arg(),
-                ArrayArg::from_raw_parts(row_ind.clone(), nnz),
+                BufferArg::from_raw_parts(row_ind.clone(), nnz),
                 m as u32,
                 nnz as u32,
             );
-            csr_to_dense_scatter_kernel::launch_unchecked::<F, R>(
+            csr_to_dense_scatter_kernel::launch_unchecked::<F>(
                 client,
                 cnt.clone(),
                 dim,
-                ArrayArg::from_raw_parts(row_ind.clone(), nnz),
+                BufferArg::from_raw_parts(row_ind.clone(), nnz),
                 a.col_ind_arg(),
                 a.val_re_arg(),
                 out_re.as_array_arg(),
                 out_re.ld() as u32,
                 nnz as u32,
             );
-            csr_to_dense_scatter_kernel::launch_unchecked::<F, R>(
+            csr_to_dense_scatter_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
-                ArrayArg::from_raw_parts(row_ind, nnz),
+                BufferArg::from_raw_parts(row_ind, nnz),
                 a.col_ind_arg(),
                 a.val_im_arg(),
                 out_im.as_array_arg(),
@@ -3906,13 +3910,14 @@ pub fn zcsr_to_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 #[cube(launch_unchecked)]
 fn dense_count_row_nnz_kernel<F: Float + CubeElement>(
-    dense: &Array<F>,
-    row_counts: &mut Array<i32>,
-    tol: F,
+    dense: &[F],
+    row_counts: &mut [i32],
+    tol: InputScalar,
     nrows: u32,
     ncols: u32,
     ld: u32,
 ) {
+    let tol = tol.get::<F>();
     let row = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if row >= nrows as usize {
         terminate!();
@@ -3933,15 +3938,16 @@ fn dense_count_row_nnz_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn dense_compact_csr_kernel<F: Float + CubeElement>(
-    dense: &Array<F>,
-    row_ptr: &Array<i32>,
-    col_ind: &mut Array<i32>,
-    values: &mut Array<F>,
-    tol: F,
+    dense: &[F],
+    row_ptr: &[i32],
+    col_ind: &mut [i32],
+    values: &mut [F],
+    tol: InputScalar,
     nrows: u32,
     ncols: u32,
     ld: u32,
 ) {
+    let tol = tol.get::<F>();
     let row = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if row >= nrows as usize {
         terminate!();
@@ -3994,27 +4000,27 @@ fn dense_compact_csr_kernel<F: Float + CubeElement>(
 ///
 /// - [`LibreSparseError::DeviceError`] if reading back the per-row nonzero counts fails.
 /// - [`LibreSparseError::InvalidCsr`] if constructing an empty CSR matrix fails validation.
-pub fn dense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn dense_to_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     tol: F,
-) -> Result<CsrMatrix<R, F>> {
+) -> Result<CsrMatrix<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if m == 0 || n == 0 {
         return CsrMatrix::from_host(client, m, n, &vec![0i32; m + 1], &[], &[]);
     }
     let counts_h = client.empty(m * core::mem::size_of::<i32>());
-    let counts_arg: ArrayArg<R> = unsafe { ArrayArg::from_raw_parts(counts_h.clone(), m) };
+    let counts_arg: BufferArg = unsafe { BufferArg::from_raw_parts(counts_h.clone(), m) };
     let (cnt, dim) = grid_2d_for_threads(m, WORKGROUP_SIZE);
     unsafe {
-        dense_count_row_nnz_kernel::launch_unchecked::<F, R>(
+        dense_count_row_nnz_kernel::launch_unchecked::<F>(
             client,
             cnt.clone(),
             dim,
             a.as_array_arg(),
             counts_arg,
-            tol,
+            InputScalar::new(tol, F::elem_type_native()),
             m as u32,
             n as u32,
             a.ld() as u32,
@@ -4048,15 +4054,15 @@ pub fn dense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let ci_h = client.empty(nnz * core::mem::size_of::<i32>());
     let val_h = client.empty(nnz * core::mem::size_of::<F>());
     unsafe {
-        dense_compact_csr_kernel::launch_unchecked::<F, R>(
+        dense_compact_csr_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
             a.as_array_arg(),
-            ArrayArg::from_raw_parts(rp_h.clone(), m + 1),
-            ArrayArg::from_raw_parts(ci_h.clone(), nnz),
-            ArrayArg::from_raw_parts(val_h.clone(), nnz),
-            tol,
+            BufferArg::from_raw_parts(rp_h.clone(), m + 1),
+            BufferArg::from_raw_parts(ci_h.clone(), nnz),
+            BufferArg::from_raw_parts(val_h.clone(), nnz),
+            InputScalar::new(tol, F::elem_type_native()),
             m as u32,
             n as u32,
             a.ld() as u32,
@@ -4076,14 +4082,15 @@ pub fn dense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 #[cube(launch_unchecked)]
 fn zdense_count_row_nnz_kernel<F: Float + CubeElement>(
-    re: &Array<F>,
-    im: &Array<F>,
-    row_counts: &mut Array<i32>,
-    tol_sq: F,
+    re: &[F],
+    im: &[F],
+    row_counts: &mut [i32],
+    tol_sq: InputScalar,
     nrows: u32,
     ncols: u32,
     ld: u32,
 ) {
+    let tol_sq = tol_sq.get::<F>();
     let row = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if row >= nrows as usize {
         terminate!();
@@ -4106,17 +4113,18 @@ fn zdense_count_row_nnz_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn zdense_compact_csr_kernel<F: Float + CubeElement>(
-    re: &Array<F>,
-    im: &Array<F>,
-    row_ptr: &Array<i32>,
-    col_ind: &mut Array<i32>,
-    val_re: &mut Array<F>,
-    val_im: &mut Array<F>,
-    tol_sq: F,
+    re: &[F],
+    im: &[F],
+    row_ptr: &[i32],
+    col_ind: &mut [i32],
+    val_re: &mut [F],
+    val_im: &mut [F],
+    tol_sq: InputScalar,
     nrows: u32,
     ncols: u32,
     ld: u32,
 ) {
+    let tol_sq = tol_sq.get::<F>();
     let row = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if row >= nrows as usize {
         terminate!();
@@ -4169,11 +4177,11 @@ fn zdense_compact_csr_kernel<F: Float + CubeElement>(
 ///
 /// - [`LibreSparseError::DeviceError`] if reading back the per-row counts fails.
 /// - [`LibreSparseError::InvalidCsr`] if constructing an empty [`ComplexCsrMatrix`] fails.
-pub fn zdense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexDenseMatrix<R, F>,
+pub fn zdense_to_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexDenseMatrix<F>,
     tol: F,
-) -> Result<ComplexCsrMatrix<R, F>> {
+) -> Result<ComplexCsrMatrix<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if m == 0 || n == 0 {
@@ -4183,14 +4191,14 @@ pub fn zdense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let counts_h = client.empty(m * core::mem::size_of::<i32>());
     let (cnt, dim) = grid_2d_for_threads(m, WORKGROUP_SIZE);
     unsafe {
-        zdense_count_row_nnz_kernel::launch_unchecked::<F, R>(
+        zdense_count_row_nnz_kernel::launch_unchecked::<F>(
             client,
             cnt.clone(),
             dim,
             a.re().as_array_arg(),
             a.im().as_array_arg(),
-            ArrayArg::from_raw_parts(counts_h.clone(), m),
-            tol_sq,
+            BufferArg::from_raw_parts(counts_h.clone(), m),
+            InputScalar::new(tol_sq, F::elem_type_native()),
             m as u32,
             n as u32,
             a.ld() as u32,
@@ -4216,17 +4224,17 @@ pub fn zdense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let vr_h = client.empty(nnz * core::mem::size_of::<F>());
     let vi_h = client.empty(nnz * core::mem::size_of::<F>());
     unsafe {
-        zdense_compact_csr_kernel::launch_unchecked::<F, R>(
+        zdense_compact_csr_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
             a.re().as_array_arg(),
             a.im().as_array_arg(),
-            ArrayArg::from_raw_parts(rp_h.clone(), m + 1),
-            ArrayArg::from_raw_parts(ci_h.clone(), nnz),
-            ArrayArg::from_raw_parts(vr_h.clone(), nnz),
-            ArrayArg::from_raw_parts(vi_h.clone(), nnz),
-            tol_sq,
+            BufferArg::from_raw_parts(rp_h.clone(), m + 1),
+            BufferArg::from_raw_parts(ci_h.clone(), nnz),
+            BufferArg::from_raw_parts(vr_h.clone(), nnz),
+            BufferArg::from_raw_parts(vi_h.clone(), nnz),
+            InputScalar::new(tol_sq, F::elem_type_native()),
             m as u32,
             n as u32,
             a.ld() as u32,
@@ -4239,12 +4247,13 @@ pub fn zdense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 #[cube(launch_unchecked)]
 fn csr_prune_count_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    values: &Array<F>,
-    row_counts: &mut Array<i32>,
-    tol: F,
+    row_ptr: &[i32],
+    values: &[F],
+    row_counts: &mut [i32],
+    tol: InputScalar,
     nrows: u32,
 ) {
+    let tol = tol.get::<F>();
     let row = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if row >= nrows as usize {
         terminate!();
@@ -4264,15 +4273,16 @@ fn csr_prune_count_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn csr_prune_compact_kernel<F: Float + CubeElement>(
-    in_rp: &Array<i32>,
-    in_ci: &Array<i32>,
-    in_val: &Array<F>,
-    out_rp: &Array<i32>,
-    out_ci: &mut Array<i32>,
-    out_val: &mut Array<F>,
-    tol: F,
+    in_rp: &[i32],
+    in_ci: &[i32],
+    in_val: &[F],
+    out_rp: &[i32],
+    out_ci: &mut [i32],
+    out_val: &mut [F],
+    tol: InputScalar,
     nrows: u32,
 ) {
+    let tol = tol.get::<F>();
     let row = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if row >= nrows as usize {
         terminate!();
@@ -4329,11 +4339,11 @@ fn csr_prune_compact_kernel<F: Float + CubeElement>(
 ///
 /// - [`LibreSparseError::DeviceError`] if reading back the per-row surviving counts fails.
 /// - [`LibreSparseError::InvalidCsr`] if constructing an empty [`CsrMatrix`] fails.
-pub fn csr_prune<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+pub fn csr_prune<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     tol: F,
-) -> Result<CsrMatrix<R, F>> {
+) -> Result<CsrMatrix<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if m == 0 || a.nnz() == 0 {
@@ -4342,14 +4352,14 @@ pub fn csr_prune<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let counts_h = client.empty(m * core::mem::size_of::<i32>());
     let (cnt, dim) = grid_2d_for_threads(m, WORKGROUP_SIZE);
     unsafe {
-        csr_prune_count_kernel::launch_unchecked::<F, R>(
+        csr_prune_count_kernel::launch_unchecked::<F>(
             client,
             cnt.clone(),
             dim,
             a.row_ptr_arg(),
             a.values_arg(),
-            ArrayArg::from_raw_parts(counts_h.clone(), m),
-            tol,
+            BufferArg::from_raw_parts(counts_h.clone(), m),
+            InputScalar::new(tol, F::elem_type_native()),
             m as u32,
         );
     }
@@ -4381,17 +4391,17 @@ pub fn csr_prune<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let ci_h = client.empty(out_nnz * core::mem::size_of::<i32>());
     let val_h = client.empty(out_nnz * core::mem::size_of::<F>());
     unsafe {
-        csr_prune_compact_kernel::launch_unchecked::<F, R>(
+        csr_prune_compact_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
             a.row_ptr_arg(),
             a.col_ind_arg(),
             a.values_arg(),
-            ArrayArg::from_raw_parts(rp_h.clone(), m + 1),
-            ArrayArg::from_raw_parts(ci_h.clone(), out_nnz),
-            ArrayArg::from_raw_parts(val_h.clone(), out_nnz),
-            tol,
+            BufferArg::from_raw_parts(rp_h.clone(), m + 1),
+            BufferArg::from_raw_parts(ci_h.clone(), out_nnz),
+            BufferArg::from_raw_parts(val_h.clone(), out_nnz),
+            InputScalar::new(tol, F::elem_type_native()),
             m as u32,
         );
     }
@@ -4435,10 +4445,10 @@ pub fn csr_prune<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if COO expansion or
 ///   radix-sorted CSR re-assembly fails.
-pub fn csr_sort_indices<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+pub fn csr_sort_indices<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+) -> Result<CsrMatrix<F>> {
     let nnz = a.nnz();
     if nnz == 0 {
         return CsrMatrix::from_host(
@@ -4459,28 +4469,28 @@ pub fn csr_sort_indices<R: Runtime, F: Float + CubeElement>(
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn negate_f_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, len: u32) {
+fn negate_f_kernel<F: Float + CubeElement>(src: &[F], dst: &mut [F], len: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         dst[tid] = -src[tid];
     }
 }
 
-fn zcsr_conjugate<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexCsrMatrix<R, F>,
-) -> Result<ComplexCsrMatrix<R, F>> {
+fn zcsr_conjugate<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexCsrMatrix<F>,
+) -> Result<ComplexCsrMatrix<F>> {
     let nnz = a.nnz();
     let im_neg = client.empty(nnz.max(1) * core::mem::size_of::<F>());
     if nnz > 0 {
         let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
         unsafe {
-            negate_f_kernel::launch_unchecked::<F, R>(
+            negate_f_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
                 a.val_im_arg(),
-                ArrayArg::from_raw_parts(im_neg.clone(), nnz),
+                BufferArg::from_raw_parts(im_neg.clone(), nnz),
                 nnz as u32,
             );
         }
@@ -4524,12 +4534,12 @@ fn zcsr_conjugate<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// - [`LibreSparseError::InvalidCsr`] if the sparsity pattern of `a` fails transpose-plan analysis.
 /// - [`LibreSparseError::DeviceError`] if device memory readback or kernel submission fails.
-pub fn zcsr_transpose<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexCsrMatrix<R, F>,
+pub fn zcsr_transpose<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexCsrMatrix<F>,
     conj: bool,
-) -> Result<ComplexCsrMatrix<R, F>> {
-    let re_view = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+) -> Result<ComplexCsrMatrix<F>> {
+    let re_view = CsrMatrix::<F>::from_raw_parts_unchecked(
         a.nrows(),
         a.ncols(),
         a.nnz(),
@@ -4539,7 +4549,7 @@ pub fn zcsr_transpose<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     );
     let plan = CsrTransposePlan::analyze(client, &re_view)?;
     let at_re = plan.transpose(client, &re_view)?;
-    let im_view = CsrMatrix::<R, F>::from_raw_parts_with_meta(
+    let im_view = CsrMatrix::<F>::from_raw_parts_with_meta(
         a.nrows(),
         a.ncols(),
         a.nnz(),
@@ -4555,12 +4565,12 @@ pub fn zcsr_transpose<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let neg = client.empty(nnz * core::mem::size_of::<F>());
         let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
         unsafe {
-            negate_f_kernel::launch_unchecked::<F, R>(
+            negate_f_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
                 at_im.values_arg(),
-                ArrayArg::from_raw_parts(neg.clone(), nnz),
+                BufferArg::from_raw_parts(neg.clone(), nnz),
                 nnz as u32,
             );
         }
@@ -4614,13 +4624,13 @@ pub fn zcsr_transpose<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   dimensions.
 /// - [`LibreSparseError::InvalidCsr`] if either input matrix fails CSR validation during merge.
 /// - [`LibreSparseError::DeviceError`] if device memory allocation or readback fails.
-pub fn zcsr_geam<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsr_geam<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: Complex<F>,
-    a: &ComplexCsrMatrix<R, F>,
+    a: &ComplexCsrMatrix<F>,
     beta: Complex<F>,
-    b: &ComplexCsrMatrix<R, F>,
-) -> Result<ComplexCsrMatrix<R, F>> {
+    b: &ComplexCsrMatrix<F>,
+) -> Result<ComplexCsrMatrix<F>> {
     if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "zcsr_geam (A vs B)",
@@ -4634,7 +4644,7 @@ pub fn zcsr_geam<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return ComplexCsrMatrix::from_host(client, m, n, &vec![0i32; m + 1], &[], &[]);
     }
 
-    let a_re_csr = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let a_re_csr = CsrMatrix::<F>::from_raw_parts_unchecked(
         m,
         n,
         a.nnz(),
@@ -4642,7 +4652,7 @@ pub fn zcsr_geam<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         a.col_ind_handle().clone(),
         a.val_re_handle().clone(),
     );
-    let a_im_csr = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let a_im_csr = CsrMatrix::<F>::from_raw_parts_unchecked(
         m,
         n,
         a.nnz(),
@@ -4650,7 +4660,7 @@ pub fn zcsr_geam<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         a.col_ind_handle().clone(),
         a.val_im_handle().clone(),
     );
-    let b_re_csr = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let b_re_csr = CsrMatrix::<F>::from_raw_parts_unchecked(
         m,
         n,
         b.nnz(),
@@ -4658,7 +4668,7 @@ pub fn zcsr_geam<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         b.col_ind_handle().clone(),
         b.val_re_handle().clone(),
     );
-    let b_im_csr = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let b_im_csr = CsrMatrix::<F>::from_raw_parts_unchecked(
         m,
         n,
         b.nnz(),
@@ -4727,11 +4737,11 @@ pub fn zcsr_geam<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::InvalidCsr`] if an intermediate sparse product or addition fails CSR
 ///   validation.
 /// - [`LibreSparseError::DeviceError`] if GPU allocation or buffer readback fails.
-pub fn zcsr_spgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &ComplexCsrMatrix<R, F>,
-    b: &ComplexCsrMatrix<R, F>,
-) -> Result<ComplexCsrMatrix<R, F>> {
+pub fn zcsr_spgemm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &ComplexCsrMatrix<F>,
+    b: &ComplexCsrMatrix<F>,
+) -> Result<ComplexCsrMatrix<F>> {
     if a.ncols() != b.nrows() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "zcsr_spgemm (A.ncols vs B.nrows)",
@@ -4746,7 +4756,7 @@ pub fn zcsr_spgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return ComplexCsrMatrix::from_host(client, m, n, &vec![0i32; m + 1], &[], &[]);
     }
 
-    let a_re = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let a_re = CsrMatrix::<F>::from_raw_parts_unchecked(
         m,
         k,
         a.nnz(),
@@ -4754,7 +4764,7 @@ pub fn zcsr_spgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         a.col_ind_handle().clone(),
         a.val_re_handle().clone(),
     );
-    let a_im = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let a_im = CsrMatrix::<F>::from_raw_parts_unchecked(
         m,
         k,
         a.nnz(),
@@ -4762,7 +4772,7 @@ pub fn zcsr_spgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         a.col_ind_handle().clone(),
         a.val_im_handle().clone(),
     );
-    let b_re = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let b_re = CsrMatrix::<F>::from_raw_parts_unchecked(
         k,
         n,
         b.nnz(),
@@ -4770,7 +4780,7 @@ pub fn zcsr_spgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         b.col_ind_handle().clone(),
         b.val_re_handle().clone(),
     );
-    let b_im = CsrMatrix::<R, F>::from_raw_parts_unchecked(
+    let b_im = CsrMatrix::<F>::from_raw_parts_unchecked(
         k,
         n,
         b.nnz(),
@@ -4831,12 +4841,12 @@ pub fn zcsr_spgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Duff, I. S., Grimes, R. G., & Lewis, J. G. (1989). Sparse matrix test problems. *ACM
 ///   Transactions on Mathematical Software*, 15(1), 1–14.
 /// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 2. SIAM.
-pub struct ComplexCsrMatrix64<R: Runtime, F: Float + CubeElement> {
-    re_csr: CsrMatrix64<R, F>,
+pub struct ComplexCsrMatrix64<F: Float + CubeElement> {
+    re_csr: CsrMatrix64<F>,
     val_im: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<F> {
     /// Validates and uploads a 0-based 64-bit complex CSR matrix from host slices to the GPU.
     ///
     /// Deinterleaves `values` into contiguous real and imaginary arrays, validates the CSR
@@ -4864,7 +4874,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
     /// - [`LibreSparseError::InvalidCsr`] if `row_ptr`, `col_ind`, or `values` have inconsistent
     ///   lengths, non-monotonic row pointers, or out-of-range column indices.
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i64],
@@ -4900,10 +4910,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
     ///
     /// - [`LibreSparseError::InvalidCsr`] if validation of the promoted CSR arrays fails.
     /// - [`LibreSparseError::DeviceError`] if reading back `a` from the device fails.
-    pub fn from_complex_csr32(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
-    ) -> Result<Self> {
+    pub fn from_complex_csr32(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
         let (rp, ci, vals) = a.to_host(client)?;
         let rp64: Vec<i64> = rp.into_iter().map(i64::from).collect();
         let ci64: Vec<i64> = ci.into_iter().map(i64::from).collect();
@@ -4929,7 +4936,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
     /// - [`LibreSparseError::InvalidCsr`] if `nrows`, `ncols`, `nnz`, or any stored row pointer
     ///   or column index exceeds `i32::MAX`.
     /// - [`LibreSparseError::DeviceError`] if device readback during index narrowing fails.
-    pub fn to_complex_csr32(&self, client: &ComputeClient<R>) -> Result<ComplexCsrMatrix<R, F>> {
+    pub fn to_complex_csr32(&self, client: &Client) -> Result<ComplexCsrMatrix<F>> {
         let re32 = self.re_csr.to_csr32(client)?;
         Ok(ComplexCsrMatrix::from_raw_parts_unchecked(
             re32.row_ptr_handle().clone(),
@@ -4996,12 +5003,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
     ///
     /// A shared reference `&CsrMatrix64<R, F>` to the real channel.
     #[inline]
-    pub fn re_csr64(&self) -> &CsrMatrix64<R, F> {
+    pub fn re_csr64(&self) -> &CsrMatrix64<F> {
         &self.re_csr
     }
 
     #[inline]
-    pub(crate) fn im_csr64(&self) -> CsrMatrix64<R, F> {
+    pub(crate) fn im_csr64(&self) -> CsrMatrix64<F> {
         CsrMatrix64::from_raw_parts(
             self.nrows(),
             self.ncols(),
@@ -5034,10 +5041,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
     /// - [`LibreSparseError::DeviceError`] if reading back the real or imaginary buffers from the
     ///   device fails.
     #[allow(clippy::type_complexity)]
-    pub fn to_host(
-        &self,
-        client: &ComputeClient<R>,
-    ) -> Result<(Vec<i64>, Vec<i64>, Vec<Complex<F>>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i64>, Vec<i64>, Vec<Complex<F>>)> {
         let (rp, ci, vr) = self.re_csr.to_host(client)?;
         let vi = if self.nnz() == 0 {
             Vec::new()
@@ -5093,14 +5097,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
 /// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` does not match the dimensions of
 ///   `op(A)`.
 /// - [`LibreSparseError::DeviceError`] if a 64-bit SpMV pass fails on the device.
-pub fn zcsr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsr_spmv_i64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexCsrMatrix64<R, F>,
-    x: &ComplexDeviceVec<R, F>,
+    a: &ComplexCsrMatrix64<F>,
+    x: &ComplexDeviceVec<F>,
     beta: Complex<F>,
-    y: &mut ComplexDeviceVec<R, F>,
+    y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     let trans = op.transpose();
     let sa = if op.is_conj() {
@@ -5110,8 +5114,8 @@ pub fn zcsr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
     let a_re = a.re_csr64();
     let a_im = a.im_csr64();
-    let mut pr = DeviceVec::<R, F>::zeros(client, y.len());
-    let mut pi = DeviceVec::<R, F>::zeros(client, y.len());
+    let mut pr = DeviceVec::<F>::zeros(client, y.len());
+    let mut pi = DeviceVec::<F>::zeros(client, y.len());
     crate::csr64::csr_spmv_op_i64(
         client,
         trans,
@@ -5136,7 +5140,7 @@ pub fn zcsr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let (cnt, dim) = grid_2d_for_threads(y.len().max(1), WORKGROUP_SIZE);
     if !y.is_empty() {
         unsafe {
-            zaxpby_raw_kernel::launch_unchecked::<F, R>(
+            zaxpby_raw_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
@@ -5144,10 +5148,10 @@ pub fn zcsr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 pi.as_arg(),
                 y.re().as_arg(),
                 y.im().as_arg(),
-                alpha.re,
-                alpha.im,
-                beta.re,
-                beta.im,
+                InputScalar::new(alpha.re, F::elem_type_native()),
+                InputScalar::new(alpha.im, F::elem_type_native()),
+                InputScalar::new(beta.re, F::elem_type_native()),
+                InputScalar::new(beta.im, F::elem_type_native()),
                 y.len() as u32,
                 beta.re == F::new(0.0) && beta.im == F::new(0.0),
             );
@@ -5193,14 +5197,14 @@ pub fn zcsr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`] if `b` or `c` has incompatible dimensions with
 ///   `op(A)` or with each other.
 /// - [`LibreSparseError::DeviceError`] if a 64-bit SpMM pass fails on the device.
-pub fn zcsr_spmm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zcsr_spmm_i64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexCsrMatrix64<R, F>,
-    b: &ComplexDenseMatrix<R, F>,
+    a: &ComplexCsrMatrix64<F>,
+    b: &ComplexDenseMatrix<F>,
     beta: Complex<F>,
-    c: &mut ComplexDenseMatrix<R, F>,
+    c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     let trans = op.transpose();
     let sa = if op.is_conj() {
@@ -5210,8 +5214,8 @@ pub fn zcsr_spmm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
     let a_re = a.re_csr64();
     let a_im = a.im_csr64();
-    let mut pr = DenseMatrix::<R, F>::zeros(client, c.nrows(), c.ncols());
-    let mut pi = DenseMatrix::<R, F>::zeros(client, c.nrows(), c.ncols());
+    let mut pr = DenseMatrix::<F>::zeros(client, c.nrows(), c.ncols());
+    let mut pi = DenseMatrix::<F>::zeros(client, c.nrows(), c.ncols());
     crate::csr64::csr_spmm_i64(
         client,
         trans,
@@ -5237,7 +5241,7 @@ pub fn zcsr_spmm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if total > 0 {
         let (cnt, dim) = grid_2d_for_threads(total, WORKGROUP_SIZE);
         unsafe {
-            zaxpby_dense_kernel::launch_unchecked::<F, R>(
+            zaxpby_dense_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
@@ -5245,10 +5249,10 @@ pub fn zcsr_spmm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 pi.as_array_arg(),
                 c.re().as_array_arg(),
                 c.im().as_array_arg(),
-                alpha.re,
-                alpha.im,
-                beta.re,
-                beta.im,
+                InputScalar::new(alpha.re, F::elem_type_native()),
+                InputScalar::new(alpha.im, F::elem_type_native()),
+                InputScalar::new(beta.re, F::elem_type_native()),
+                InputScalar::new(beta.im, F::elem_type_native()),
                 c.nrows() as u32,
                 c.ncols() as u32,
                 pr.ld() as u32,
@@ -5262,20 +5266,24 @@ pub fn zcsr_spmm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 #[cube(launch_unchecked)]
 fn zaxpby_dense_kernel<F: Float + CubeElement>(
-    p_re: &Array<F>,
-    p_im: &Array<F>,
-    c_re: &mut Array<F>,
-    c_im: &mut Array<F>,
-    ar: F,
-    ai: F,
-    br: F,
-    bi: F,
+    p_re: &[F],
+    p_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    ar: InputScalar,
+    ai: InputScalar,
+    br: InputScalar,
+    bi: InputScalar,
     nrows: u32,
     ncols: u32,
     ldp: u32,
     ldc: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let ar = ar.get::<F>();
+    let ai = ai.get::<F>();
+    let br = br.get::<F>();
+    let bi = bi.get::<F>();
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     let m = nrows as usize;
     let k = ncols as usize;
@@ -5335,13 +5343,13 @@ fn zaxpby_dense_kernel<F: Float + CubeElement>(
 /// - [`LibreSparseError::SingularMatrix`] if `diag` is [`Diag::NonUnit`] and a zero diagonal
 ///   entry is encountered.
 /// - [`LibreSparseError::DeviceError`] if device readback or kernel submission fails.
-pub fn zcsr_sptrsv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    analysis: &CsrTriangularAnalysis64<R>,
-    a: &ComplexCsrMatrix64<R, F>,
+pub fn zcsr_sptrsv_i64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    analysis: &CsrTriangularAnalysis64,
+    a: &ComplexCsrMatrix64<F>,
     diag: Diag,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     let a32 = a.to_complex_csr32(client)?;
     let a32_ana = CsrTriangularAnalysis::analyze_complex_csr(client, &a32, analysis.uplo)?;
@@ -5386,14 +5394,14 @@ pub fn zcsr_sptrsv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::SingularMatrix`] if `diag` is [`Diag::NonUnit`] and a zero diagonal
 ///   entry is encountered.
 /// - [`LibreSparseError::DeviceError`] if device readback or kernel submission fails.
-pub fn zcsr_spsm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    analysis: &CsrTriangularAnalysis64<R>,
-    a: &ComplexCsrMatrix64<R, F>,
+pub fn zcsr_spsm_i64<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    analysis: &CsrTriangularAnalysis64,
+    a: &ComplexCsrMatrix64<F>,
     diag: Diag,
     alpha: Complex<F>,
-    b: &ComplexDenseMatrix<R, F>,
-    x: &mut ComplexDenseMatrix<R, F>,
+    b: &ComplexDenseMatrix<F>,
+    x: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     let a32 = a.to_complex_csr32(client)?;
     let a32_ana = CsrTriangularAnalysis::analyze_complex_csr(client, &a32, analysis.uplo)?;
@@ -5421,12 +5429,12 @@ pub fn zcsr_spsm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), §3.4. SIAM.
 /// - Vuduc, R., Demmel, J. W., & Yelick, K. A. (2005). OSKI: A library of automatically tuned
 ///   sparse matrix kernels. *Journal of Physics: Conference Series*, 16, 521–530.
-pub struct ComplexBsrMatrix<R: Runtime, F: Float + CubeElement> {
-    re_bsr: BsrMatrix<R, F>,
-    im_bsr: BsrMatrix<R, F>,
+pub struct ComplexBsrMatrix<F: Float + CubeElement> {
+    re_bsr: BsrMatrix<F>,
+    im_bsr: BsrMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<F> {
     /// Validates and uploads a 0-based complex BSR matrix from host slices to the GPU.
     ///
     /// Deinterleaves `values` into separate real and imaginary block arrays and validates the
@@ -5455,7 +5463,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<R,
     ///   invalid length, any block-column index is out of `0..nb`, or `values.len()` does not
     ///   equal `nnzb * block_size * block_size`.
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         mb: usize,
         nb: usize,
         block_size: usize,
@@ -5529,10 +5537,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<R,
     /// - [`LibreSparseError::DeviceError`] if reading back either the real or imaginary BSR
     ///   channel from the device fails.
     #[allow(clippy::type_complexity)]
-    pub fn to_host(
-        &self,
-        client: &ComputeClient<R>,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
         let (rp, ci, vr) = self.re_bsr.to_host(client)?;
         let (_, _, vi) = self.im_bsr.to_host(client)?;
         let vals = vr
@@ -5579,14 +5584,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<R,
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` has incompatible length with `op(A)`.
 /// - [`LibreSparseError::DeviceError`] if a real BSR SpMV pass fails on the device.
-pub fn zbsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zbsr_spmv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexBsrMatrix<R, F>,
-    x: &ComplexDeviceVec<R, F>,
+    a: &ComplexBsrMatrix<F>,
+    x: &ComplexDeviceVec<F>,
     beta: Complex<F>,
-    y: &mut ComplexDeviceVec<R, F>,
+    y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     let trans = op.transpose();
     let sa = if op.is_conj() {
@@ -5594,8 +5599,8 @@ pub fn zbsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     } else {
         F::new(1.0)
     };
-    let mut pr = DeviceVec::<R, F>::zeros(client, y.len());
-    let mut pi = DeviceVec::<R, F>::zeros(client, y.len());
+    let mut pr = DeviceVec::<F>::zeros(client, y.len());
+    let mut pi = DeviceVec::<F>::zeros(client, y.len());
     crate::bsr::bsr_spmv_op(
         client,
         trans,
@@ -5620,7 +5625,7 @@ pub fn zbsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if !y.is_empty() {
         let (cnt, dim) = grid_2d_for_threads(y.len(), WORKGROUP_SIZE);
         unsafe {
-            zaxpby_raw_kernel::launch_unchecked::<F, R>(
+            zaxpby_raw_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
@@ -5628,10 +5633,10 @@ pub fn zbsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 pi.as_arg(),
                 y.re().as_arg(),
                 y.im().as_arg(),
-                alpha.re,
-                alpha.im,
-                beta.re,
-                beta.im,
+                InputScalar::new(alpha.re, F::elem_type_native()),
+                InputScalar::new(alpha.im, F::elem_type_native()),
+                InputScalar::new(beta.re, F::elem_type_native()),
+                InputScalar::new(beta.im, F::elem_type_native()),
                 y.len() as u32,
                 beta.re == F::new(0.0) && beta.im == F::new(0.0),
             );
@@ -5678,14 +5683,14 @@ pub fn zbsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - [`LibreSparseError::DimensionMismatch`] if `b` or `c` has dimensions incompatible with
 ///   `op(A)` or with each other.
 /// - [`LibreSparseError::DeviceError`] if a real BSR SpMM pass fails on the device.
-pub fn zbsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zbsr_spmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: ComplexOp,
     alpha: Complex<F>,
-    a: &ComplexBsrMatrix<R, F>,
-    b: &ComplexDenseMatrix<R, F>,
+    a: &ComplexBsrMatrix<F>,
+    b: &ComplexDenseMatrix<F>,
     beta: Complex<F>,
-    c: &mut ComplexDenseMatrix<R, F>,
+    c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
     let trans = op.transpose();
     let sa = if op.is_conj() {
@@ -5693,8 +5698,8 @@ pub fn zbsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     } else {
         F::new(1.0)
     };
-    let mut pr = DenseMatrix::<R, F>::zeros(client, c.nrows(), c.ncols());
-    let mut pi = DenseMatrix::<R, F>::zeros(client, c.nrows(), c.ncols());
+    let mut pr = DenseMatrix::<F>::zeros(client, c.nrows(), c.ncols());
+    let mut pi = DenseMatrix::<F>::zeros(client, c.nrows(), c.ncols());
     crate::bsr::bsr_spmm(
         client,
         trans,
@@ -5720,7 +5725,7 @@ pub fn zbsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if total > 0 {
         let (cnt, dim) = grid_2d_for_threads(total, WORKGROUP_SIZE);
         unsafe {
-            zaxpby_dense_kernel::launch_unchecked::<F, R>(
+            zaxpby_dense_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
@@ -5728,10 +5733,10 @@ pub fn zbsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 pi.as_array_arg(),
                 c.re().as_array_arg(),
                 c.im().as_array_arg(),
-                alpha.re,
-                alpha.im,
-                beta.re,
-                beta.im,
+                InputScalar::new(alpha.re, F::elem_type_native()),
+                InputScalar::new(alpha.im, F::elem_type_native()),
+                InputScalar::new(beta.re, F::elem_type_native()),
+                InputScalar::new(beta.im, F::elem_type_native()),
                 c.nrows() as u32,
                 c.ncols() as u32,
                 pr.ld() as u32,
@@ -5770,8 +5775,8 @@ pub fn zbsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Liu, J. W. H. (1992). The multifrontal method for sparse matrix solution: Theory and
 ///   practice. *SIAM Review*, 34(1), 82–109.
 /// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 4–5. SIAM.
-pub struct ComplexSparseCholesky64<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    inner: ComplexSparseCholesky<R, F>,
+pub struct ComplexSparseCholesky64<F: Float + CubeElement + num_traits::Float> {
+    inner: ComplexSparseCholesky<F>,
     cached_row_ptr32: Handle,
     cached_col_ind32: Handle,
     pattern_id: u64,
@@ -5779,7 +5784,7 @@ pub struct ComplexSparseCholesky64<R: Runtime, F: Float + CubeElement + num_trai
     nnz: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky64<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky64<F> {
     /// Performs symbolic analysis for a square 64-bit complex Hermitian positive-definite matrix.
     ///
     /// Narrows the 64-bit sparsity pattern of `a` to 32-bit CSR indices once, caches those device
@@ -5802,8 +5807,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     /// - [`LibreSparseError::EmptyInput`] if `a` has zero dimension.
     /// - [`LibreSparseError::DeviceError`] if device transfer during narrowing or analysis fails.
     pub fn analyze_csr64(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix64<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix64<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         let a32 = a.to_complex_csr32(client)?;
@@ -5841,11 +5846,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot is encountered during
     ///   factorization.
     /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix64<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix64<F>) -> Result<()> {
         if a.pattern_id() != self.pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "ComplexSparseCholesky64: matrix pattern_id differs from analyzed pattern".into(),
@@ -5887,9 +5888,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         self.inner.solve(client, b, x)
     }
@@ -5918,9 +5919,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &ComplexDenseMatrix<R, F>,
-        x: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        b: &ComplexDenseMatrix<F>,
+        x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         self.inner.solve_mat(client, b, x)
     }
@@ -5951,8 +5952,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
 /// - Liu, J. W. H. (1992). The multifrontal method for sparse matrix solution: Theory and
 ///   practice. *SIAM Review*, 34(1), 82–109.
 /// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*. SIAM.
-pub struct ComplexSparseLdlt64<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    inner: ComplexSparseLdlt<R, F>,
+pub struct ComplexSparseLdlt64<F: Float + CubeElement + num_traits::Float> {
+    inner: ComplexSparseLdlt<F>,
     cached_row_ptr32: Handle,
     cached_col_ind32: Handle,
     pattern_id: u64,
@@ -5960,7 +5961,7 @@ pub struct ComplexSparseLdlt64<R: Runtime, F: Float + CubeElement + num_traits::
     nnz: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64<F> {
     /// Performs symbolic analysis for a square 64-bit complex Hermitian or complex-symmetric matrix.
     ///
     /// Narrows the 64-bit pattern of `a` to 32-bit CSR indices once, caches the narrowed index
@@ -5985,8 +5986,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64
     /// - [`LibreSparseError::EmptyInput`] if `a` has zero dimension.
     /// - [`LibreSparseError::DeviceError`] if device transfer during narrowing or analysis fails.
     pub fn analyze_csr64(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix64<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix64<F>,
         ordering: Ordering,
         symmetry: ComplexSymmetry,
     ) -> Result<Self> {
@@ -6030,11 +6031,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64
     /// - [`LibreSparseError::SingularMatrix`] if a numerically singular pivot is encountered and
     ///   cannot be stably pivoted.
     /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix64<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix64<F>) -> Result<()> {
         if a.pattern_id() != self.pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "ComplexSparseLdlt64: matrix pattern_id differs from analyzed pattern".into(),
@@ -6091,9 +6088,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64
     /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         self.inner.solve(client, b, x)
     }
@@ -6124,8 +6121,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64
 /// - Gilbert, J. R., & Peierls, T. (1988). Sparse partial pivoting in time proportional to
 ///   arithmetic operations. *SIAM Journal on Scientific and Statistical Computing*, 9(5), 862–874.
 /// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 6. SIAM.
-pub struct ComplexSparseLu64<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    inner: ComplexSparseLu<R, F>,
+pub struct ComplexSparseLu64<F: Float + CubeElement + num_traits::Float> {
+    inner: ComplexSparseLu<F>,
     cached_row_ptr32: Handle,
     cached_col_ind32: Handle,
     pattern_id: u64,
@@ -6133,7 +6130,7 @@ pub struct ComplexSparseLu64<R: Runtime, F: Float + CubeElement + num_traits::Fl
     nnz: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<F> {
     /// Performs symbolic analysis for a square 64-bit complex unsymmetric matrix.
     ///
     /// Narrows the 64-bit sparsity pattern of `a` to 32-bit CSR indices once, caches the narrowed
@@ -6156,8 +6153,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
     /// - [`LibreSparseError::EmptyInput`] if `a` has zero dimension.
     /// - [`LibreSparseError::DeviceError`] if device transfer during narrowing or analysis fails.
     pub fn analyze_csr64(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix64<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix64<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         let a32 = a.to_complex_csr32(client)?;
@@ -6193,11 +6190,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
     /// - [`LibreSparseError::InvalidCsr`] if `a.pattern_id()` differs from the analyzed pattern.
     /// - [`LibreSparseError::SingularMatrix`] if a zero pivot is encountered during elimination.
     /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix64<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix64<F>) -> Result<()> {
         if a.pattern_id() != self.pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "ComplexSparseLu64: matrix pattern_id differs from analyzed pattern".into(),
@@ -6237,9 +6230,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
     /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         self.inner.solve(client, b, x)
     }
@@ -6269,10 +6262,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
     /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve_op(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: ComplexOp,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         self.inner.solve_op(client, op, b, x)
     }
@@ -6302,8 +6295,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
 /// - Davis, T. A. (2011). Algorithm 915, SuiteSparseQR: Multifrontal multithreaded rank-revealing
 ///   sparse QR factorization. *ACM Transactions on Mathematical Software*, 38(1), 1–22.
 /// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 5. SIAM.
-pub struct ComplexSparseQr64<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    inner: ComplexSparseQr<R, F>,
+pub struct ComplexSparseQr64<F: Float + CubeElement + num_traits::Float> {
+    inner: ComplexSparseQr<F>,
     cached_row_ptr32: Handle,
     cached_col_ind32: Handle,
     pattern_id: u64,
@@ -6312,7 +6305,7 @@ pub struct ComplexSparseQr64<R: Runtime, F: Float + CubeElement + num_traits::Fl
     nnz: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<F> {
     /// Performs symbolic analysis for an `m × n` (`m ≥ n`) 64-bit complex sparse matrix.
     ///
     /// Narrows the 64-bit sparsity pattern of `a` to 32-bit CSR indices once, caches those device
@@ -6336,8 +6329,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<R
     /// - [`LibreSparseError::EmptyInput`] if `a` has zero rows or zero columns.
     /// - [`LibreSparseError::DeviceError`] if device transfer during narrowing or analysis fails.
     pub fn analyze_csr64(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix64<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix64<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         let a32 = a.to_complex_csr32(client)?;
@@ -6376,11 +6369,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<R
     /// - [`LibreSparseError::SingularMatrix`] if `a` is numerically rank-deficient (`R` has a zero
     ///   diagonal entry).
     /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix64<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix64<F>) -> Result<()> {
         if a.pattern_id() != self.pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "ComplexSparseQr64: matrix pattern_id differs from analyzed pattern".into(),
@@ -6424,9 +6413,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<R
     /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         self.inner.solve(client, b, x)
     }

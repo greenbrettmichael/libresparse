@@ -73,12 +73,12 @@ fn det_val(seed: u64) -> f64 {
     2.0 * u - 1.0
 }
 
-fn build_poisson_2d<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
+fn build_poisson_2d<F: TestFloat>(
+    client: &Client,
     nx: usize,
     ny: usize,
     diag_add: f64,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let n = nx * ny;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(5 * n);
@@ -111,13 +111,13 @@ fn build_poisson_2d<R: Runtime, F: TestFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_conv_diff_2d<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
+fn build_conv_diff_2d<F: TestFloat>(
+    client: &Client,
     nx: usize,
     ny: usize,
     conv: f64,
     diag_add: f64,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let n = nx * ny;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(5 * n);
@@ -150,13 +150,13 @@ fn build_conv_diff_2d<R: Runtime, F: TestFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn rel_residual<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
+fn rel_residual<F: TestFloat>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    x: &DeviceVec<F>,
+    b: &DeviceVec<F>,
 ) -> f64 {
-    let mut r = DeviceVec::<R, F>::zeros(client, b.len());
+    let mut r = DeviceVec::<F>::zeros(client, b.len());
     csr_spmv(client, F::from_f64(1.0), a, x, F::from_f64(0.0), &mut r).unwrap();
     axpy(client, F::from_f64(-1.0), b, &mut r).unwrap();
     let rn = nrm2(client, &r).unwrap().to_f64_val();
@@ -164,21 +164,17 @@ fn rel_residual<R: Runtime, F: TestFloat>(
     rn / bn
 }
 
-fn rel_residual_trans<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
+fn rel_residual_trans<F: TestFloat>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    x: &DeviceVec<F>,
+    b: &DeviceVec<F>,
 ) -> f64 {
     let at = libresparse::csr_transpose(client, a).unwrap();
     rel_residual(client, &at, x, b)
 }
 
-fn make_rhs<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    n: usize,
-    seed: u64,
-) -> DeviceVec<R, F> {
+fn make_rhs<F: TestFloat>(client: &Client, n: usize, seed: u64) -> DeviceVec<F> {
     let vals: Vec<F> = (0..n)
         .map(|i| F::from_f64(det_val(seed.wrapping_add(i as u64))))
         .collect();
@@ -189,11 +185,11 @@ fn make_rhs<R: Runtime, F: TestFloat>(
 // Pillar 1: RCM, Multicolor Ordering, and GPU CSR Permutation
 // ============================================================================
 
-fn check_rcm_and_multicolor<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_rcm_and_multicolor<F: TestFloat>(client: &Client) {
     let nx = 14;
     let ny = 14;
     let n = nx * ny;
-    let a = build_poisson_2d::<R, F>(client, nx, ny, 0.25);
+    let a = build_poisson_2d::<F>(client, nx, ny, 0.25);
 
     // Scramble A with a deterministic random permutation so its bandwidth is O(n).
     let mut scramble: Vec<usize> = (0..n).collect();
@@ -266,8 +262,8 @@ fn check_rcm_and_multicolor<R: Runtime, F: TestFloat>(client: &ComputeClient<R>)
     assert!((pvals[1].to_f64_val() - 4.0).abs() < 1e-6);
 
     // Verify Ordering::Rcm works end-to-end in SparseCholesky and SparseQr.
-    let b = make_rhs::<R, F>(client, n, 100);
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let b = make_rhs::<F>(client, n, 100);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     let mut chol = SparseCholesky::analyze_csr(client, &a_scr, Ordering::Rcm).unwrap();
     chol.factorize(client, &a_scr).unwrap();
     chol.solve(client, &b, &mut x).unwrap();
@@ -319,11 +315,11 @@ fn check_rcm_and_multicolor<R: Runtime, F: TestFloat>(client: &ComputeClient<R>)
 // Pillar 2: MC64 Bipartite Matching, GPU Equilibration & Direct Solver Integration
 // ============================================================================
 
-fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_equilibration_and_mc64<F: TestFloat>(client: &Client) {
     let n = 48;
 
     // 1. Severely ill-scaled SPD matrix (scales spanning 1e-4 .. 1e4).
-    let base_spd = build_poisson_2d::<R, F>(client, 6, 8, 0.2);
+    let base_spd = build_poisson_2d::<F>(client, 6, 8, 0.2);
     let (brp, bci, bvals) = base_spd.to_host(client).unwrap();
     let scales: Vec<f64> = (0..n)
         .map(|i| 10.0_f64.powf(-3.0 + 6.0 * (i as f64) / ((n - 1) as f64)))
@@ -380,7 +376,7 @@ fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient
     }
 
     // 2. Zero-diagonal, severely ill-scaled nonsymmetric matrix (cyclic row shift of conv-diff).
-    let cd = build_conv_diff_2d::<R, F>(client, 6, 8, 0.4, 0.5);
+    let cd = build_conv_diff_2d::<F>(client, 6, 8, 0.4, 0.5);
     let (crp, cci, cvals) = cd.to_host(client).unwrap();
     let row_shift: Vec<usize> = (0..n).map(|i| (i + 7) % n).collect();
     let mut z_rp = Vec::with_capacity(n + 1);
@@ -443,8 +439,8 @@ fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient
     }
 
     // 3. SparseLu with MC64 & MC64+Ruiz solves zero-diagonal ill-scaled matrix (NoTrans & Trans).
-    let x_true = make_rhs::<R, F>(client, n, 2026);
-    let mut b = DeviceVec::<R, F>::zeros(client, n);
+    let x_true = make_rhs::<F>(client, n, 2026);
+    let mut b = DeviceVec::<F>::zeros(client, n);
     csr_spmv(
         client,
         F::from_f64(1.0),
@@ -454,7 +450,7 @@ fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient
         &mut b,
     )
     .unwrap();
-    let mut b_t = DeviceVec::<R, F>::zeros(client, n);
+    let mut b_t = DeviceVec::<F>::zeros(client, n);
     let a_zd_t = csr_transpose(client, &a_zero_diag).unwrap();
     csr_spmv(
         client,
@@ -465,7 +461,7 @@ fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient
         &mut b_t,
     )
     .unwrap();
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     let solve_tol = if F::is_f64() { 1.0e-9 } else { 1.0e-4 };
 
     for method in [EquilibrationMethod::Mc64, EquilibrationMethod::Mc64Ruiz] {
@@ -528,8 +524,8 @@ fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient
         krp.push(kci.len() as i32);
     }
     let a_kkt = CsrMatrix::from_host(client, n_kkt, n_kkt, &krp, &kci, &kvals).unwrap();
-    let b_kkt = make_rhs::<R, F>(client, n_kkt, 9001);
-    let mut x_kkt = DeviceVec::<R, F>::zeros(client, n_kkt);
+    let b_kkt = make_rhs::<F>(client, n_kkt, 9001);
+    let mut x_kkt = DeviceVec::<F>::zeros(client, n_kkt);
 
     for method in [EquilibrationMethod::RuizInf, EquilibrationMethod::Mc64] {
         let cfg = LdltConfig {
@@ -562,12 +558,12 @@ fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient
 // Pillar 3: Chow–Patel ParIC(0) & ParILU(0)
 // ============================================================================
 
-fn check_par_ic_and_par_ilu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_par_ic_and_par_ilu<F: TestFloat>(client: &Client) {
     let nx = 16;
     let ny = 16;
     let n = nx * ny;
-    let a_spd = build_poisson_2d::<R, F>(client, nx, ny, 0.25);
-    let b = make_rhs::<R, F>(client, n, 300);
+    let a_spd = build_poisson_2d::<F>(client, nx, ny, 0.25);
+    let b = make_rhs::<F>(client, n, 300);
     let tol = if F::is_f64() { 1.0e-10 } else { 1.0e-4 };
     let iter_cfg = IterativeConfig {
         max_iters: 400,
@@ -622,25 +618,25 @@ fn check_par_ic_and_par_ilu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>)
             nl_res < 5.0e-3,
             "ParIC({label}) nonlinear residual too high: {nl_res:e}"
         );
-        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        let mut x = DeviceVec::<F>::zeros(client, n);
         let rep = pcg_solve(client, &a_spd, &pre, &b, &mut x, &iter_cfg).unwrap();
         assert!(rep.converged, "PCG+ParIC({label}) failed to converge");
         assert!(rel_residual(client, &a_spd, &x, &b) < tol * 20.0);
 
         // Zero-alloc refactorize on updated values sharing the same pattern.
-        let mut a_mod = build_poisson_2d::<R, F>(client, nx, ny, 0.25);
-        let (_, _, vals_mod) = build_poisson_2d::<R, F>(client, nx, ny, 1.5)
+        let mut a_mod = build_poisson_2d::<F>(client, nx, ny, 0.25);
+        let (_, _, vals_mod) = build_poisson_2d::<F>(client, nx, ny, 1.5)
             .to_host(client)
             .unwrap();
         a_mod.update_values(client, &vals_mod).unwrap();
-        let mut a_same_pat = build_poisson_2d::<R, F>(client, nx, ny, 0.25);
+        let mut a_same_pat = build_poisson_2d::<F>(client, nx, ny, 0.25);
         // Refactorize using the original matrix handle updated in place!
         let pre_orig =
             ParIc0Preconditioner::from_csr_with_config(client, &a_same_pat, &cfg).unwrap();
         let mut pre_ref = pre_orig;
         a_same_pat.update_values(client, &vals_mod).unwrap();
         pre_ref.refactorize(client, &a_same_pat).unwrap();
-        let mut x2 = DeviceVec::<R, F>::zeros(client, n);
+        let mut x2 = DeviceVec::<F>::zeros(client, n);
         let rep2 = pcg_solve(client, &a_same_pat, &pre_ref, &b, &mut x2, &iter_cfg).unwrap();
         assert!(
             rep2.converged,
@@ -651,7 +647,7 @@ fn check_par_ic_and_par_ilu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>)
     }
 
     // 2. ParILU(0): nonsymmetric convection-diffusion with GMRES & BiCGSTAB.
-    let mut a_ns = build_conv_diff_2d::<R, F>(client, nx, ny, 0.6, 0.3);
+    let mut a_ns = build_conv_diff_2d::<F>(client, nx, ny, 0.6, 0.3);
     let gmres_cfg = GmresConfig {
         restart: 30,
         max_iters: 300,
@@ -694,23 +690,23 @@ fn check_par_ic_and_par_ilu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>)
             nl_res < 5.0e-3,
             "ParILU({label}) nonlinear residual too high: {nl_res:e}"
         );
-        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        let mut x = DeviceVec::<F>::zeros(client, n);
         let rep = gmres_solve(client, &a_ns, &pre, &b, &mut x, &gmres_cfg).unwrap();
         assert!(rep.converged, "GMRES+ParILU({label}) failed");
         assert!(rel_residual(client, &a_ns, &x, &b) < tol * 20.0);
 
-        let mut x_bc = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_bc = DeviceVec::<F>::zeros(client, n);
         let rep_bc = bicgstab_solve(client, &a_ns, &pre, &b, &mut x_bc, &iter_cfg).unwrap();
         assert!(rep_bc.converged, "BiCGSTAB+ParILU({label}) failed");
 
         // Verify refactorize on modified values.
-        let (_, _, new_vals) = build_conv_diff_2d::<R, F>(client, nx, ny, 0.3, 1.0)
+        let (_, _, new_vals) = build_conv_diff_2d::<F>(client, nx, ny, 0.3, 1.0)
             .to_host(client)
             .unwrap();
         let (_, _, orig_vals) = a_ns.to_host(client).unwrap();
         a_ns.update_values(client, &new_vals).unwrap();
         pre.refactorize(client, &a_ns).unwrap();
-        let mut x2 = DeviceVec::<R, F>::zeros(client, n);
+        let mut x2 = DeviceVec::<F>::zeros(client, n);
         let rep2 = gmres_solve(client, &a_ns, &pre, &b, &mut x2, &gmres_cfg).unwrap();
         assert!(rep2.converged, "GMRES+ParILU({label}) refactorize failed");
         a_ns.update_values(client, &orig_vals).unwrap();
@@ -721,12 +717,12 @@ fn check_par_ic_and_par_ilu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>)
 // Pillar 4: Fill-Level IC(k), ILU(k), and Dual-Threshold ILUT(p, tau)
 // ============================================================================
 
-fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_iluk_ick_and_ilut<F: TestFloat>(client: &Client) {
     let nx = 18;
     let ny = 18;
     let n = nx * ny;
-    let mut a_spd = build_poisson_2d::<R, F>(client, nx, ny, 0.05);
-    let b = make_rhs::<R, F>(client, n, 400);
+    let mut a_spd = build_poisson_2d::<F>(client, nx, ny, 0.05);
+    let b = make_rhs::<F>(client, n, 400);
     let tol = if F::is_f64() { 1.0e-10 } else { 1.0e-4 };
     let iter_cfg = IterativeConfig {
         max_iters: 400,
@@ -757,7 +753,7 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
             ick.factor_nnz(),
             prev_nnz
         );
-        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        let mut x = DeviceVec::<F>::zeros(client, n);
         let rep = pcg_solve(client, &a_spd, &ick, &b, &mut x, &iter_cfg).unwrap();
         assert!(rep.converged, "PCG+IC({k}) failed");
         assert!(rel_residual(client, &a_spd, &x, &b) < tol * 20.0);
@@ -772,12 +768,12 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         // Verify GPU refactorize on IC(1).
         if k == 1 {
             let (_, _, orig_vals) = a_spd.to_host(client).unwrap();
-            let (_, _, mod_vals) = build_poisson_2d::<R, F>(client, nx, ny, 0.5)
+            let (_, _, mod_vals) = build_poisson_2d::<F>(client, nx, ny, 0.5)
                 .to_host(client)
                 .unwrap();
             a_spd.update_values(client, &mod_vals).unwrap();
             ick.refactorize(client, &a_spd).unwrap();
-            let mut x2 = DeviceVec::<R, F>::zeros(client, n);
+            let mut x2 = DeviceVec::<F>::zeros(client, n);
             let rep2 = pcg_solve(client, &a_spd, &ick, &b, &mut x2, &iter_cfg).unwrap();
             assert!(rep2.converged, "PCG+IC(1) refactorize failed");
             a_spd.update_values(client, &orig_vals).unwrap();
@@ -797,13 +793,13 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         },
     )
     .unwrap();
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     let rep = pcg_solve(client, &a_spd, &par_ic1, &b, &mut x, &iter_cfg).unwrap();
     assert!(rep.converged, "PCG+ParIC(1) failed");
     assert!(rel_residual(client, &a_spd, &x, &b) < tol * 20.0);
 
     // 2. ILU(0) vs ILU(1) vs ILU(2) on nonsymmetric convection-diffusion.
-    let mut a_ns = build_conv_diff_2d::<R, F>(client, nx, ny, 0.8, 0.1);
+    let mut a_ns = build_conv_diff_2d::<F>(client, nx, ny, 0.8, 0.1);
     let gmres_cfg = GmresConfig {
         restart: 40,
         max_iters: 300,
@@ -826,7 +822,7 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         )
         .unwrap();
         assert!(iluk.factor_nnz() > prev_lu_nnz);
-        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        let mut x = DeviceVec::<F>::zeros(client, n);
         let rep = gmres_solve(client, &a_ns, &iluk, &b, &mut x, &gmres_cfg).unwrap();
         assert!(rep.converged, "GMRES+ILU({k}) failed");
         assert!(rel_residual(client, &a_ns, &x, &b) < tol * 20.0);
@@ -836,12 +832,12 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
 
         if k == 1 {
             let (_, _, orig_vals) = a_ns.to_host(client).unwrap();
-            let (_, _, mod_vals) = build_conv_diff_2d::<R, F>(client, nx, ny, 0.4, 0.8)
+            let (_, _, mod_vals) = build_conv_diff_2d::<F>(client, nx, ny, 0.4, 0.8)
                 .to_host(client)
                 .unwrap();
             a_ns.update_values(client, &mod_vals).unwrap();
             iluk.refactorize(client, &a_ns).unwrap();
-            let mut x2 = DeviceVec::<R, F>::zeros(client, n);
+            let mut x2 = DeviceVec::<F>::zeros(client, n);
             let rep2 = gmres_solve(client, &a_ns, &iluk, &b, &mut x2, &gmres_cfg).unwrap();
             assert!(rep2.converged, "GMRES+ILU(1) refactorize failed");
             a_ns.update_values(client, &orig_vals).unwrap();
@@ -861,7 +857,7 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         },
     )
     .unwrap();
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     let rep = gmres_solve(client, &a_ns, &par_ilu1, &b, &mut x, &gmres_cfg).unwrap();
     assert!(rep.converged, "GMRES+ParILU(1) failed");
 
@@ -879,7 +875,7 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
     )
     .unwrap();
     assert!(ilut.fill_ratio() >= 1.0);
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     let rep = gmres_solve(client, &a_ns, &ilut, &b, &mut x, &gmres_cfg).unwrap();
     assert!(rep.converged, "GMRES+ILUT failed");
     assert!(
@@ -890,7 +886,7 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
 
     // Zero-diagonal ill-scaled system: ILUT + MC64Ruiz + RCM!
     let n_z = 64;
-    let cd_z = build_conv_diff_2d::<R, F>(client, 8, 8, 0.5, 0.4);
+    let cd_z = build_conv_diff_2d::<F>(client, 8, 8, 0.5, 0.4);
     let (zrp0, zci0, zvals0) = cd_z.to_host(client).unwrap();
     let mut zrp = Vec::with_capacity(n_z + 1);
     let mut zci = Vec::new();
@@ -909,7 +905,7 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         zrp.push(zci.len() as i32);
     }
     let a_zd = CsrMatrix::from_host(client, n_z, n_z, &zrp, &zci, &zvals).unwrap();
-    let b_zd = make_rhs::<R, F>(client, n_z, 555);
+    let b_zd = make_rhs::<F>(client, n_z, 555);
     let ilut_mc64 = IlutPreconditioner::from_csr_with_config(
         client,
         &a_zd,
@@ -922,7 +918,7 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         },
     )
     .unwrap();
-    let mut x_zd = DeviceVec::<R, F>::zeros(client, n_z);
+    let mut x_zd = DeviceVec::<F>::zeros(client, n_z);
     let rep_zd = gmres_solve(client, &a_zd, &ilut_mc64, &b_zd, &mut x_zd, &gmres_cfg).unwrap();
     assert!(
         rep_zd.converged,
@@ -935,11 +931,7 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
 // Pillar 5: SPAI & Factorized SAINV / AINV
 // ============================================================================
 
-fn approx_inv_frob_error<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    m: &CsrMatrix<R, F>,
-) -> f64 {
+fn approx_inv_frob_error<F: TestFloat>(client: &Client, a: &CsrMatrix<F>, m: &CsrMatrix<F>) -> f64 {
     let prod = libresparse::csr_spgemm(client, m, a).unwrap();
     let n = prod.nrows();
     let (rp, ci, vals) = prod.to_host(client).unwrap();
@@ -963,13 +955,13 @@ fn approx_inv_frob_error<R: Runtime, F: TestFloat>(
     err_sq.sqrt()
 }
 
-fn check_spai_and_ainv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_spai_and_ainv<F: TestFloat>(client: &Client) {
     let nx = 14;
     let ny = 14;
     let n = nx * ny;
-    let mut a_spd = build_poisson_2d::<R, F>(client, nx, ny, 0.5);
-    let a_ns = build_conv_diff_2d::<R, F>(client, nx, ny, 0.6, 0.5);
-    let b = make_rhs::<R, F>(client, n, 700);
+    let mut a_spd = build_poisson_2d::<F>(client, nx, ny, 0.5);
+    let a_ns = build_conv_diff_2d::<F>(client, nx, ny, 0.6, 0.5);
+    let b = make_rhs::<F>(client, n, 700);
     let tol = if F::is_f64() { 1.0e-10 } else { 1.0e-4 };
     let iter_cfg = IterativeConfig {
         max_iters: 400,
@@ -1029,21 +1021,21 @@ fn check_spai_and_ainv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         "Adaptive SPAI error ({err_ad:.4}) must be < SparsityOfA ({err_1:.4})"
     );
 
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     let rep1 = gmres_solve(client, &a_ns, &spai_1, &b, &mut x, &gmres_cfg).unwrap();
     assert!(rep1.converged);
-    let mut x2 = DeviceVec::<R, F>::zeros(client, n);
+    let mut x2 = DeviceVec::<F>::zeros(client, n);
     let rep2 = gmres_solve(client, &a_ns, &spai_2, &b, &mut x2, &gmres_cfg).unwrap();
     assert!(rep2.converged);
     assert!(rep2.iterations <= rep1.iterations);
-    let mut x3 = DeviceVec::<R, F>::zeros(client, n);
+    let mut x3 = DeviceVec::<F>::zeros(client, n);
     let rep3 = gmres_solve(client, &a_ns, &spai_ad, &b, &mut x3, &gmres_cfg).unwrap();
     assert!(rep3.converged);
 
     // Verify SPAI GPU refactorize matches fresh build on updated values.
-    let mut a_ref = build_conv_diff_2d::<R, F>(client, nx, ny, 0.6, 0.5);
+    let mut a_ref = build_conv_diff_2d::<F>(client, nx, ny, 0.6, 0.5);
     let mut spai_ref = SpaiPreconditioner::from_csr(client, &a_ref).unwrap();
-    let (_, _, new_vals) = build_conv_diff_2d::<R, F>(client, nx, ny, 0.2, 2.0)
+    let (_, _, new_vals) = build_conv_diff_2d::<F>(client, nx, ny, 0.2, 2.0)
         .to_host(client)
         .unwrap();
     a_ref.update_values(client, &new_vals).unwrap();
@@ -1063,10 +1055,10 @@ fn check_spai_and_ainv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         .map(|i| F::from_f64(det_val(8000 + i as u64)))
         .collect();
     let r_mat = DenseMatrix::from_col_major(client, n, k_cols, &r_host).unwrap();
-    let mut z_mat = DenseMatrix::<R, F>::zeros(client, n, k_cols);
+    let mut z_mat = DenseMatrix::<F>::zeros(client, n, k_cols);
     spai_2.apply_mat(client, &r_mat, &mut z_mat).unwrap();
     let z_mat_host = z_mat.to_col_major_vec(client).unwrap();
-    let mut z_col = DeviceVec::<R, F>::zeros(client, n);
+    let mut z_col = DeviceVec::<F>::zeros(client, n);
     for col in 0..k_cols {
         let r_col = DeviceVec::from_slice(client, &r_host[col * n..(col + 1) * n]);
         spai_2.apply(client, &r_col, &mut z_col).unwrap();
@@ -1140,7 +1132,7 @@ fn check_spai_and_ainv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         )
         .unwrap();
         assert!(sainv.is_symmetric());
-        let mut x_s = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_s = DeviceVec::<F>::zeros(client, n);
         let rep_s = pcg_solve(client, &a_spd, &sainv, &b, &mut x_s, &iter_cfg).unwrap();
         assert!(rep_s.converged, "PCG+SAINV failed");
         assert!(rel_residual(client, &a_spd, &x_s, &b) < tol * 20.0);
@@ -1179,12 +1171,12 @@ fn check_spai_and_ainv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     )
     .unwrap();
     assert!(!ainv_ns.is_symmetric());
-    let mut x_g = DeviceVec::<R, F>::zeros(client, n);
+    let mut x_g = DeviceVec::<F>::zeros(client, n);
     let rep_g = gmres_solve(client, &a_ns, &ainv_ns, &b, &mut x_g, &gmres_cfg).unwrap();
     assert!(rep_g.converged, "GMRES+AINV failed");
     assert!(rel_residual(client, &a_ns, &x_g, &b) < tol * 20.0);
 
-    let mut x_b = DeviceVec::<R, F>::zeros(client, n);
+    let mut x_b = DeviceVec::<F>::zeros(client, n);
     let rep_b = bicgstab_solve(client, &a_ns, &ainv_ns, &b, &mut x_b, &iter_cfg).unwrap();
     assert!(rep_b.converged, "BiCGSTAB+AINV failed");
 
@@ -1214,36 +1206,36 @@ macro_rules! preconditioners_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn rcm_and_multicolor_orderings() {
                 let client = <$runtime>::client(&$device);
-                check_rcm_and_multicolor::<$runtime, $float>(&client);
+                check_rcm_and_multicolor::<$float>(&client);
             }
 
             #[test]
             fn equilibration_and_mc64() {
                 let client = <$runtime>::client(&$device);
-                check_equilibration_and_mc64::<$runtime, $float>(&client);
+                check_equilibration_and_mc64::<$float>(&client);
             }
 
             #[test]
             fn par_ic_and_par_ilu() {
                 let client = <$runtime>::client(&$device);
-                check_par_ic_and_par_ilu::<$runtime, $float>(&client);
+                check_par_ic_and_par_ilu::<$float>(&client);
             }
 
             #[test]
             fn iluk_ick_and_ilut() {
                 let client = <$runtime>::client(&$device);
-                check_iluk_ick_and_ilut::<$runtime, $float>(&client);
+                check_iluk_ick_and_ilut::<$float>(&client);
             }
 
             #[test]
             fn spai_and_ainv() {
                 let client = <$runtime>::client(&$device);
-                check_spai_and_ainv::<$runtime, $float>(&client);
+                check_spai_and_ainv::<$float>(&client);
             }
         }
     };

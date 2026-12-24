@@ -14,7 +14,7 @@
 //! ```rust,no_run
 //! use libresparse::prelude::*;
 //!
-//! fn solve_spd<R: Backend>(ctx: &GpuContext<R>) -> libresparse::Result<Vec<f64>> {
+//! fn solve_spd(ctx: &GpuContext) -> libresparse::Result<Vec<f64>> {
 //!     let a = ctx.csr_from_host(2, 2, &[0, 2, 4], &[0, 1, 0, 1], &[4.0_f64, 1.0, 1.0, 3.0])?;
 //!     let b = ctx.vec_from_slice(&[1.0_f64, 2.0]);
 //!     let mut x = ctx.zeros::<f64>(2);
@@ -28,7 +28,7 @@
 //!
 //! ## Module Domains
 //! - **Context, Backends & Zero-Copy Interop**: [`GpuContext`], [`sync_device`], [`Backend`],
-//!   [`Scalar`], [`ComputeClient`], [`GpuBufferDesc`], [`GpuMemoryKind`],
+//!   [`Scalar`], [`Client`], [`GpuBufferDesc`], [`GpuMemoryKind`],
 //!   [`MatrixMarketSymmetry`], and feature-gated `CudaDevice`/`CudaRuntime` (`cuda`),
 //!   `WgpuDevice`/`WgpuRuntime` (`wgpu`).
 //! - **Dense, Batched & Tensor Cores**: [`DenseMatrix`], [`DenseView`], [`DenseViewMut`],
@@ -93,6 +93,17 @@
 // Rust 1.100+ warns on untyped float literals falling back to `f32` (rust-lang/rust#154024).
 #![allow(unknown_lints)]
 #![allow(float_literal_f32_fallback)]
+// CubeCL 0.11 switched `#[cube]` kernel parameters from `Array<T>` to `&[T]` / `&mut [T]` and
+// exposes kernel bodies to Clippy, triggering Rust std slice suggestions (`slice.swap`,
+// `copy_from_slice`, `for v in slice`, `a[i] *= x`, by-value `Slice` in `cmma::load`) that are
+// invalid or unsupported inside CubeCL GPU kernel IR.
+#![allow(
+    clippy::assign_op_pattern,
+    clippy::manual_swap,
+    clippy::manual_memcpy,
+    clippy::needless_range_loop,
+    clippy::needless_borrow
+)]
 
 mod admm_qp;
 mod amg;
@@ -175,7 +186,7 @@ mod vbsr;
 // Context, Backend & Scalar Ergonomics
 // ----------------------------------------------------------------------------
 pub use context::{Backend, GpuContext, Scalar, sync_device};
-pub use cubecl::client::ComputeClient;
+pub use cubecl::client::Client;
 #[cfg(feature = "cuda")]
 pub use cubecl::cuda::{CudaDevice, CudaRuntime};
 #[cfg(feature = "wgpu")]

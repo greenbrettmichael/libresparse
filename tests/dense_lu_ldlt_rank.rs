@@ -155,7 +155,7 @@ mod dense_lu_suite {
     // ------------------------------------------------------------------------------------------------
     // 7. Dense LU with partial pivoting (getrf / getrs / getrs_vec / lu_solve / lu_solve_mat)
     // ------------------------------------------------------------------------------------------------
-    fn test_dense_lu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_dense_lu<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 1e-3 };
 
         for &n in &[17usize, 70, 195, 577] {
@@ -271,8 +271,8 @@ mod dense_lu_suite {
         assert!(status.read_info(client).unwrap() > 0);
     }
 
-    pub fn check_dense_lu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_dense_lu::<R, F>(client);
+    pub fn check_dense_lu<F: TestFloat>(client: &Client) {
+        test_dense_lu::<F>(client);
     }
 }
 
@@ -472,19 +472,19 @@ mod geqp3_gelsd_suite {
 
     /// Variable preconditioner that intentionally perturbs its diagonal scaling every call
     /// (tests FGMRES & FCG resilience to non-stationary preconditioners).
-    struct VariableDiagPrecond<R: Runtime, F: Float + CubeElement> {
+    struct VariableDiagPrecond<F: Float + CubeElement> {
         n: usize,
-        inv_diag_a: DeviceVec<R, F>,
-        inv_diag_b: DeviceVec<R, F>,
+        inv_diag_a: DeviceVec<F>,
+        inv_diag_b: DeviceVec<F>,
         step: Cell<usize>,
     }
 
-    impl<R: Runtime, F: TestFloat> Preconditioner<R, F> for VariableDiagPrecond<R, F> {
+    impl<F: TestFloat> Preconditioner<F> for VariableDiagPrecond<F> {
         fn apply(
             &self,
-            client: &ComputeClient<R>,
-            r: &DeviceVec<R, F>,
-            z: &mut DeviceVec<R, F>,
+            client: &Client,
+            r: &DeviceVec<F>,
+            z: &mut DeviceVec<F>,
         ) -> libresparse::Result<()> {
             let s = self.step.get();
             self.step.set(s + 1);
@@ -506,7 +506,7 @@ mod geqp3_gelsd_suite {
     // 4. Rank-Revealing Dense Least Squares (`geqp3`, `qr_pivoted_solve`, `gelsd`)
     // ============================================================================
 
-    fn test_geqp3_and_gelsd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_geqp3_and_gelsd<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
         // 4A. geqp3 factorization on multi-panel tall matrix (m = 96, n = 48, spans > 1 NB=32 panel).
@@ -721,8 +721,8 @@ mod geqp3_gelsd_suite {
         );
     }
 
-    pub fn check_geqp3_and_gelsd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_geqp3_and_gelsd::<R, F>(client);
+    pub fn check_geqp3_and_gelsd<F: TestFloat>(client: &Client) {
+        test_geqp3_and_gelsd::<F>(client);
     }
 }
 
@@ -832,10 +832,7 @@ mod sytrf_rank_suite {
         err_sq.sqrt()
     }
 
-    fn dense_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        m: &DenseMatrix<R, F>,
-    ) -> Vec<f64> {
+    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
         m.to_col_major_vec(client)
             .unwrap()
             .into_iter()
@@ -843,10 +840,7 @@ mod sytrf_rank_suite {
             .collect()
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -854,12 +848,12 @@ mod sytrf_rank_suite {
             .collect()
     }
 
-    fn make_random_dense<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn make_random_dense<F: TestFloat>(
+        client: &Client,
         m: usize,
         n: usize,
         seed_base: u64,
-    ) -> (DenseMatrix<R, F>, Vec<f64>) {
+    ) -> (DenseMatrix<F>, Vec<f64>) {
         let mut data_f64 = Vec::with_capacity(m * n);
         let mut data_f = Vec::with_capacity(m * n);
         for idx in 0..(m * n) {
@@ -871,12 +865,12 @@ mod sytrf_rank_suite {
         (mat, data_f64)
     }
 
-    fn make_spd<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn make_spd<F: TestFloat>(
+        client: &Client,
         n: usize,
         seed_base: u64,
         diag_shift: f64,
-    ) -> (DenseMatrix<R, F>, Vec<f64>) {
+    ) -> (DenseMatrix<F>, Vec<f64>) {
         let mut b = vec![0.0f64; n * n];
         for (idx, v) in b.iter_mut().enumerate() {
             *v = det_val(seed_base + idx as u64 * 13 + 7) / (n as f64).sqrt();
@@ -895,7 +889,7 @@ mod sytrf_rank_suite {
     // Pillar 2: sytrf / sytrs / DenseLdlt
     // ============================================================================
 
-    fn check_sytrf_and_dense_ldlt<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_sytrf_and_dense_ldlt<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1.0e-11 } else { 5.0e-4 };
 
         // 1. Multi-panel KKT saddle-point matrix (n = 140: 90 positive, 50 negative, ZERO bottom-right block
@@ -993,7 +987,7 @@ mod sytrf_rank_suite {
 
             let mut solver = DenseLdlt::factorize_new(client, uplo, &kkt_dev).unwrap();
             assert_eq!(solver.inertia(), piv.inertia());
-            let mut x_trait = DeviceVec::<R, F>::zeros(client, n);
+            let mut x_trait = DeviceVec::<F>::zeros(client, n);
             solver.solve(client, &b0_dev, &mut x_trait).unwrap();
             let rel_t =
                 frob_diff(&vec_to_f64(client, &x_trait), &x_true[..n]) / frob_norm(&x_true[..n]);
@@ -1079,7 +1073,7 @@ mod sytrf_rank_suite {
                     zero: 5,
                 }
             );
-            let mut rhs = DeviceVec::<R, F>::from_slice(client, &vec![F::from_f64(1.0); m]);
+            let mut rhs = DeviceVec::<F>::from_slice(client, &vec![F::from_f64(1.0); m]);
             assert!(sytrs_vec(client, Uplo::Lower, &s_dev, &piv, &mut rhs).is_err());
         }
     }
@@ -1088,12 +1082,12 @@ mod sytrf_rank_suite {
     // Pillar 3: Cholesky & QR Low-Rank Updates
     // ============================================================================
 
-    fn check_rank_updates<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_rank_updates<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1.0e-11 } else { 5.0e-4 };
 
         // 1. cholupdate (Lower & Upper, Update & Downdate) + cholupdate_rank_k
         let n = 140usize;
-        let (a_dev, a_f64) = make_spd::<R, F>(client, n, 7701, 10.0);
+        let (a_dev, a_f64) = make_spd::<F>(client, n, 7701, 10.0);
         let x_f64: Vec<f64> = (0..n).map(|i| 0.15 * det_val(7800 + i as u64)).collect();
         let x_f: Vec<F> = x_f64.iter().map(|&v| F::from_f64(v)).collect();
         let x_dev = DeviceVec::from_slice(client, &x_f);
@@ -1138,7 +1132,7 @@ mod sytrf_rank_suite {
 
             // Rank-k update + downdate (k = 6)
             let k = 6usize;
-            let (v_dev, v_f64) = make_random_dense::<R, F>(client, n, k, 7900);
+            let (v_dev, v_f64) = make_random_dense::<F>(client, n, k, 7900);
             let mut fac_k = fac.clone_device(client);
             cholupdate_rank_k(client, uplo, &mut fac_k, &v_dev, UpdateSign::Update).unwrap();
             let vt = transpose_col_major(n, k, &v_f64);
@@ -1164,7 +1158,7 @@ mod sytrf_rank_suite {
         //    Test BOTH full Q (m x m) and thin Q (m x n) on rectangular m = 96, n = 48!
         let m = 96usize;
         let n_qr = 48usize;
-        let (a_qr_dev, a_qr_f64) = make_random_dense::<R, F>(client, m, n_qr, 8100);
+        let (a_qr_dev, a_qr_f64) = make_random_dense::<F>(client, m, n_qr, 8100);
         let mut qr_raw = a_qr_dev.clone_device(client);
         let tau = geqrf(client, &mut qr_raw).unwrap();
         let qr_raw_f64 = dense_to_f64(client, &qr_raw);
@@ -1364,10 +1358,10 @@ mod sytrf_rank_suite {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn verify_qr_factors<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        q_dev: &DenseMatrix<R, F>,
-        r_dev: &DenseMatrix<R, F>,
+    fn verify_qr_factors<F: TestFloat>(
+        client: &Client,
+        q_dev: &DenseMatrix<F>,
+        r_dev: &DenseMatrix<F>,
         target: &[f64],
         m: usize,
         n: usize,
@@ -1398,11 +1392,11 @@ mod sytrf_rank_suite {
         assert!(rel < tol, "{label}: Q*R reconstruction error {rel}");
     }
 
-    pub fn check_sytrf_and_ldlt<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_sytrf_and_dense_ldlt::<R, F>(client);
+    pub fn check_sytrf_and_ldlt<F: TestFloat>(client: &Client) {
+        check_sytrf_and_dense_ldlt::<F>(client);
     }
-    pub fn check_rank_upd<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_rank_updates::<R, F>(client);
+    pub fn check_rank_upd<F: TestFloat>(client: &Client) {
+        check_rank_updates::<F>(client);
     }
 }
 
@@ -1411,30 +1405,30 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn dense_lu() {
                 let client = $get_client;
-                dense_lu_suite::check_dense_lu::<$runtime, $float>(&client);
+                dense_lu_suite::check_dense_lu::<$float>(&client);
             }
 
             #[test]
             fn geqp3_and_gelsd() {
                 let client = $get_client;
-                geqp3_gelsd_suite::check_geqp3_and_gelsd::<$runtime, $float>(&client);
+                geqp3_gelsd_suite::check_geqp3_and_gelsd::<$float>(&client);
             }
 
             #[test]
             fn sytrf_and_dense_ldlt() {
                 let client = $get_client;
-                sytrf_rank_suite::check_sytrf_and_ldlt::<$runtime, $float>(&client);
+                sytrf_rank_suite::check_sytrf_and_ldlt::<$float>(&client);
             }
 
             #[test]
             fn rank_updates() {
                 let client = $get_client;
-                sytrf_rank_suite::check_rank_upd::<$runtime, $float>(&client);
+                sytrf_rank_suite::check_rank_upd::<$float>(&client);
             }
         }
     };
@@ -1444,7 +1438,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -1452,7 +1446,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

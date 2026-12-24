@@ -42,11 +42,9 @@ mod trace;
 
 use std::sync::Arc;
 
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 use libresparse::{
     AdditiveSchwarzPreconditioner, AmgConfig, AmgPreconditioner, BlockedEllMatrix, BsrMatrix,
-    CoarseSpaceKind, ComputeClient, CsrMatrix, CsrTriangularAnalysis, DenseMatrix, DeviceVec, Diag,
+    Client, CoarseSpaceKind, CsrMatrix, CsrTriangularAnalysis, DenseMatrix, DeviceVec, Diag,
     EigenTarget, GmresConfig, GpuContext, Ic0Preconditioner, IdentityPreconditioner,
     Ilu0Preconditioner, IterativeConfig, JacobiPreconditioner, LinearOperator, LobpcgConfig,
     LocalSolverKind, Ordering, Preconditioner, RsvdConfig, SchwarzConfig, SchwarzVariant,
@@ -58,8 +56,7 @@ use libresparse::{
 };
 #[cfg(feature = "cuda")]
 use libresparse::{
-    CudaRuntime, cuda_memcpy_dtoh, dense_as_cuda_view, dense_from_cuda_ptr, vec_as_cuda_view,
-    vec_from_cuda_ptr,
+    cuda_memcpy_dtoh, dense_as_cuda_view, dense_from_cuda_ptr, vec_as_cuda_view, vec_from_cuda_ptr,
 };
 
 use numpy::{
@@ -86,15 +83,9 @@ pub(crate) fn map_err(e: libresparse::LibreSparseError) -> PyErr {
 #[derive(Clone)]
 pub(crate) enum ClientHandle {
     #[cfg(feature = "cuda")]
-    Cuda {
-        client: ComputeClient<CudaRuntime>,
-        device_id: i32,
-    },
+    Cuda { client: Client, device_id: i32 },
     #[cfg(feature = "wgpu")]
-    Wgpu {
-        client: ComputeClient<WgpuRuntime>,
-        spirv: bool,
-    },
+    Wgpu { client: Client, spirv: bool },
 }
 
 impl ClientHandle {
@@ -255,7 +246,7 @@ fn parse_coarse_space(s: &str) -> PyResult<CoarseSpaceKind> {
 /// RuntimeError
 ///     If the requested backend was not enabled at compile time, or if no GPU
 ///     backend is compiled into ``libresparse``.
-#[pyclass(name = "Context")]
+#[pyclass(name = "Context", from_py_object)]
 #[derive(Clone)]
 pub struct PyContext {
     pub(crate) handle: Arc<ClientHandle>,
@@ -410,13 +401,13 @@ impl PyContext {
 
 pub(crate) enum VecInner {
     #[cfg(feature = "cuda")]
-    CudaF32(DeviceVec<CudaRuntime, f32>),
+    CudaF32(DeviceVec<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(DeviceVec<CudaRuntime, f64>),
+    CudaF64(DeviceVec<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(DeviceVec<WgpuRuntime, f32>),
+    WgpuF32(DeviceVec<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(DeviceVec<WgpuRuntime, f64>),
+    WgpuF64(DeviceVec<f64>),
 }
 
 /// GPU-resident 1D dense vector (``float32`` or ``float64``) with zero-copy DLPack v1.0 interop.
@@ -964,13 +955,13 @@ impl PyDeviceVec {
 
 pub(crate) enum DenseInner {
     #[cfg(feature = "cuda")]
-    CudaF32(DenseMatrix<CudaRuntime, f32>),
+    CudaF32(DenseMatrix<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(DenseMatrix<CudaRuntime, f64>),
+    CudaF64(DenseMatrix<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(DenseMatrix<WgpuRuntime, f32>),
+    WgpuF32(DenseMatrix<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(DenseMatrix<WgpuRuntime, f64>),
+    WgpuF64(DenseMatrix<f64>),
 }
 
 /// GPU-resident column-major 2D dense matrix (``float32`` or ``float64``) with DLPack v1.0 interop.
@@ -1633,13 +1624,13 @@ impl PyDenseMatrix {
 
 pub(crate) enum CsrInner {
     #[cfg(feature = "cuda")]
-    CudaF32(CsrMatrix<CudaRuntime, f32>),
+    CudaF32(CsrMatrix<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(CsrMatrix<CudaRuntime, f64>),
+    CudaF64(CsrMatrix<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(CsrMatrix<WgpuRuntime, f32>),
+    WgpuF32(CsrMatrix<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(CsrMatrix<WgpuRuntime, f64>),
+    WgpuF64(CsrMatrix<f64>),
 }
 
 /// GPU-resident Compressed Sparse Row (``CSR``) matrix with first-class ``scipy.sparse`` interop.
@@ -2389,13 +2380,13 @@ impl PyCsrMatrix {
 
 enum SellInner {
     #[cfg(feature = "cuda")]
-    CudaF32(SellCsMatrix<CudaRuntime, f32>),
+    CudaF32(SellCsMatrix<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(SellCsMatrix<CudaRuntime, f64>),
+    CudaF64(SellCsMatrix<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(SellCsMatrix<WgpuRuntime, f32>),
+    WgpuF32(SellCsMatrix<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(SellCsMatrix<WgpuRuntime, f64>),
+    WgpuF64(SellCsMatrix<f64>),
 }
 
 /// GPU-resident Sliced ELLPACK (``SELL-C-σ``) sparse matrix.
@@ -2727,13 +2718,13 @@ impl PySellCsMatrix {
 
 enum BlockedEllInner {
     #[cfg(feature = "cuda")]
-    CudaF32(BlockedEllMatrix<CudaRuntime, f32>),
+    CudaF32(BlockedEllMatrix<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(BlockedEllMatrix<CudaRuntime, f64>),
+    CudaF64(BlockedEllMatrix<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(BlockedEllMatrix<WgpuRuntime, f32>),
+    WgpuF32(BlockedEllMatrix<f32>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(BlockedEllMatrix<WgpuRuntime, f64>),
+    WgpuF64(BlockedEllMatrix<f64>),
 }
 
 /// GPU-resident Blocked-ELLPACK (``CUSPARSE_FORMAT_BLOCKED_ELL``) sparse matrix.
@@ -3138,13 +3129,13 @@ macro_rules! define_direct_solver {
     ($py_name:ident, $py_str:literal, $enum_name:ident, $rust_ty:ident, $analyze_expr:expr, $solve_method:ident $(, lowp = $has_lowp:tt)?) => {
         pub(crate) enum $enum_name {
             #[cfg(feature = "cuda")]
-            CudaF32($rust_ty<CudaRuntime, f32>),
+            CudaF32($rust_ty<f32>),
             #[cfg(feature = "cuda")]
-            CudaF64($rust_ty<CudaRuntime, f64>),
+            CudaF64($rust_ty<f64>),
             #[cfg(feature = "wgpu")]
-            WgpuF32($rust_ty<WgpuRuntime, f32>),
+            WgpuF32($rust_ty<f32>),
             #[cfg(feature = "wgpu-spirv")]
-            WgpuF64($rust_ty<WgpuRuntime, f64>),
+            WgpuF64($rust_ty<f64>),
         }
 
         /// GPU sparse direct solver supporting analyze-once, refactorize-many workflows.
@@ -3479,13 +3470,13 @@ define_direct_solver!(
 
 pub(crate) enum PrecondInner {
     #[cfg(feature = "cuda")]
-    CudaF32(Box<dyn Preconditioner<CudaRuntime, f32> + Send + Sync>),
+    CudaF32(Box<dyn Preconditioner<f32> + Send + Sync>),
     #[cfg(feature = "cuda")]
-    CudaF64(Box<dyn Preconditioner<CudaRuntime, f64> + Send + Sync>),
+    CudaF64(Box<dyn Preconditioner<f64> + Send + Sync>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(Box<dyn Preconditioner<WgpuRuntime, f32> + Send + Sync>),
+    WgpuF32(Box<dyn Preconditioner<f32> + Send + Sync>),
     #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(Box<dyn Preconditioner<WgpuRuntime, f64> + Send + Sync>),
+    WgpuF64(Box<dyn Preconditioner<f64> + Send + Sync>),
 }
 
 /// GPU preconditioner approximating ``M⁻¹ ≈ A⁻¹`` for Krylov solvers and eigensolvers.
@@ -4165,22 +4156,21 @@ enum KrylovKind {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_krylov_typed<R, F>(
-    client: &ComputeClient<R>,
-    op: &dyn LinearOperator<R, F>,
-    precond: Option<&dyn Preconditioner<R, F>>,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+fn run_krylov_typed<F>(
+    client: &Client,
+    op: &dyn LinearOperator<F>,
+    precond: Option<&dyn Preconditioner<F>>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     kind: KrylovKind,
     rtol: f64,
     max_iters: usize,
 ) -> PyResult<SolveReport>
 where
-    R: libresparse::Backend,
     F: libresparse::Scalar,
 {
     let id = IdentityPreconditioner;
-    let p: &dyn Preconditioner<R, F> = precond.unwrap_or(&id);
+    let p: &dyn Preconditioner<F> = precond.unwrap_or(&id);
     let icfg = IterativeConfig {
         max_iters,
         rtol,
@@ -4225,9 +4215,7 @@ fn dispatch_krylov(
         ) => {
             let p = match precond {
                 Some(pr) => match &pr.inner {
-                    PrecondInner::CudaF32(bx) => {
-                        Some(bx.as_ref() as &dyn Preconditioner<CudaRuntime, f32>)
-                    }
+                    PrecondInner::CudaF32(bx) => Some(bx.as_ref() as &dyn Preconditioner<f32>),
                     _ => {
                         return Err(PyTypeError::new_err(
                             "preconditioner backend/dtype mismatch",
@@ -4247,9 +4235,7 @@ fn dispatch_krylov(
         ) => {
             let p = match precond {
                 Some(pr) => match &pr.inner {
-                    PrecondInner::CudaF64(bx) => {
-                        Some(bx.as_ref() as &dyn Preconditioner<CudaRuntime, f64>)
-                    }
+                    PrecondInner::CudaF64(bx) => Some(bx.as_ref() as &dyn Preconditioner<f64>),
                     _ => {
                         return Err(PyTypeError::new_err(
                             "preconditioner backend/dtype mismatch",
@@ -4269,9 +4255,7 @@ fn dispatch_krylov(
         ) => {
             let p = match precond {
                 Some(pr) => match &pr.inner {
-                    PrecondInner::WgpuF32(bx) => {
-                        Some(bx.as_ref() as &dyn Preconditioner<WgpuRuntime, f32>)
-                    }
+                    PrecondInner::WgpuF32(bx) => Some(bx.as_ref() as &dyn Preconditioner<f32>),
                     _ => {
                         return Err(PyTypeError::new_err(
                             "preconditioner backend/dtype mismatch",
@@ -4291,9 +4275,7 @@ fn dispatch_krylov(
         ) => {
             let p = match precond {
                 Some(pr) => match &pr.inner {
-                    PrecondInner::WgpuF64(bx) => {
-                        Some(bx.as_ref() as &dyn Preconditioner<WgpuRuntime, f64>)
-                    }
+                    PrecondInner::WgpuF64(bx) => Some(bx.as_ref() as &dyn Preconditioner<f64>),
                     _ => {
                         return Err(PyTypeError::new_err(
                             "preconditioner backend/dtype mismatch",
@@ -4652,7 +4634,7 @@ fn lobpcg(
     match (&a.inner, a.ctx.handle.as_ref()) {
         #[cfg(feature = "cuda")]
         (CsrInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => {
-            let p: &dyn Preconditioner<CudaRuntime, f32> = match precond {
+            let p: &dyn Preconditioner<f32> = match precond {
                 Some(pr) => match &pr.inner {
                     PrecondInner::CudaF32(bx) => bx.as_ref(),
                     _ => {
@@ -4675,7 +4657,7 @@ fn lobpcg(
         }
         #[cfg(feature = "cuda")]
         (CsrInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => {
-            let p: &dyn Preconditioner<CudaRuntime, f64> = match precond {
+            let p: &dyn Preconditioner<f64> = match precond {
                 Some(pr) => match &pr.inner {
                     PrecondInner::CudaF64(bx) => bx.as_ref(),
                     _ => {
@@ -4698,7 +4680,7 @@ fn lobpcg(
         }
         #[cfg(feature = "wgpu")]
         (CsrInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => {
-            let p: &dyn Preconditioner<WgpuRuntime, f32> = match precond {
+            let p: &dyn Preconditioner<f32> = match precond {
                 Some(pr) => match &pr.inner {
                     PrecondInner::WgpuF32(bx) => bx.as_ref(),
                     _ => {
@@ -4721,7 +4703,7 @@ fn lobpcg(
         }
         #[cfg(feature = "wgpu-spirv")]
         (CsrInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => {
-            let p: &dyn Preconditioner<WgpuRuntime, f64> = match precond {
+            let p: &dyn Preconditioner<f64> = match precond {
                 Some(pr) => match &pr.inner {
                     PrecondInner::WgpuF64(bx) => bx.as_ref(),
                     _ => {

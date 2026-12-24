@@ -35,7 +35,7 @@
 //!   linear systems," *SIAM J. Sci. Comput.*, 21(2):792–797, 1999.
 
 #[cfg(feature = "cuda")]
-use core::any::{Any, TypeId};
+use core::any::TypeId;
 use core::mem::size_of;
 use std::sync::Mutex;
 
@@ -67,12 +67,7 @@ fn f_from_f64<F: num_traits::Float>(v: f64) -> F {
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn gather_pack_vec_kernel<F: Float>(
-    x: &Array<F>,
-    indices: &Array<u32>,
-    out: &mut Array<F>,
-    count: u32,
-) {
+fn gather_pack_vec_kernel<F: Float>(x: &[F], indices: &[u32], out: &mut [F], count: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = count as usize;
@@ -87,9 +82,9 @@ fn gather_pack_vec_kernel<F: Float>(
 /// contiguous buffer (`count x ncols`) so each destination rank's slice is contiguous in memory.
 #[cube(launch_unchecked)]
 fn gather_pack_dense_rm_kernel<F: Float>(
-    x: &Array<F>,
-    indices: &Array<u32>,
-    out: &mut Array<F>,
+    x: &[F],
+    indices: &[u32],
+    out: &mut [F],
     count: u32,
     x_nrows: u32,
     ncols: u32,
@@ -110,12 +105,7 @@ fn gather_pack_dense_rm_kernel<F: Float>(
 
 /// Unpack a row-major buffer (`nrows x ncols`) into a column-major `DenseMatrix` (`nrows x ncols`).
 #[cube(launch_unchecked)]
-fn unpack_rm_to_cm_kernel<F: Float>(
-    src_rm: &Array<F>,
-    dst_cm: &mut Array<F>,
-    nrows: u32,
-    ncols: u32,
-) {
+fn unpack_rm_to_cm_kernel<F: Float>(src_rm: &[F], dst_cm: &mut [F], nrows: u32, ncols: u32) {
     let mut gid = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = (nrows as usize) * (ncols as usize);
@@ -131,13 +121,7 @@ fn unpack_rm_to_cm_kernel<F: Float>(
 
 /// Concatenate `[local (n_local); halo (n_halo)]` into `ext (n_local + n_halo)`.
 #[cube(launch_unchecked)]
-fn concat_two_vecs_kernel<F: Float>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
-    n_a: u32,
-    n_b: u32,
-) {
+fn concat_two_vecs_kernel<F: Float>(a: &[F], b: &[F], out: &mut [F], n_a: u32, n_b: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let na = n_a as usize;
@@ -154,7 +138,7 @@ fn concat_two_vecs_kernel<F: Float>(
 
 /// Copy the first `n` elements of `src` into `dst`.
 #[cube(launch_unchecked)]
-fn copy_prefix_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, n: u32) {
+fn copy_prefix_kernel<F: Float>(src: &[F], dst: &mut [F], n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -190,13 +174,13 @@ fn as_bytes_mut<T: Copy>(slice: &mut [T]) -> &mut [u8] {
 /// Uses zero-host-copy CUDA NVLink / PCIe P2P (`cuMemcpyPeer`) whenever `R == CudaRuntime` and
 /// `comm.cuda_p2p_enabled()`, transparently falling back to host-staged `alltoallv_bytes` otherwise.
 #[allow(clippy::too_many_arguments)]
-fn device_alltoallv_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn device_alltoallv_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     comm: &dyn Communicator,
-    send_buf: &DeviceVec<R, F>,
+    send_buf: &DeviceVec<F>,
     send_counts: &[usize],
     send_displs: &[usize],
-    recv_buf: &mut DeviceVec<R, F>,
+    recv_buf: &mut DeviceVec<F>,
     recv_counts: &[usize],
     recv_displs: &[usize],
 ) -> Result<()> {
@@ -207,34 +191,26 @@ fn device_alltoallv_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let recv_displs_bytes: Vec<usize> = recv_displs.iter().map(|&d| d * elem_bytes).collect();
 
     #[cfg(feature = "cuda")]
-    if TypeId::of::<R>() == TypeId::of::<cubecl::cuda::CudaRuntime>() && comm.cuda_p2p_enabled() {
-        let cuda_client = (client as &dyn Any)
-            .downcast_ref::<ComputeClient<cubecl::cuda::CudaRuntime>>()
-            .unwrap();
-        let cuda_send = (send_buf as &dyn Any)
-            .downcast_ref::<DeviceVec<cubecl::cuda::CudaRuntime, F>>()
-            .unwrap();
-        let cuda_recv = (&*recv_buf as &dyn Any)
-            .downcast_ref::<DeviceVec<cubecl::cuda::CudaRuntime, F>>()
-            .unwrap();
+    if client.service_id().service
+        == TypeId::of::<<cubecl::cuda::CudaRuntime as cubecl::__private::Runtime>::Server>()
+        && comm.cuda_p2p_enabled()
+    {
         // Single GPU sync makes packed send_buf visible to peer GPUs before exchanging pointers.
         if !send_buf.is_empty() || !recv_buf.is_empty() {
-            crate::sync_device(cuda_client)?;
+            crate::sync_device(client)?;
         }
         let _send_guard = if send_buf.is_empty() {
             None
         } else {
             Some(crate::gpu_interop::vec_as_cuda_view_unsynced(
-                cuda_client,
-                cuda_send,
+                client, send_buf,
             )?)
         };
         let _recv_guard = if recv_buf.is_empty() {
             None
         } else {
             Some(crate::gpu_interop::vec_as_cuda_view_unsynced(
-                cuda_client,
-                cuda_recv,
+                client, recv_buf,
             )?)
         };
         let send_ptr = _send_guard.as_ref().map_or(0u64, |v| v.cu_device_ptr());
@@ -543,12 +519,12 @@ impl RowPartition {
 /// in [`dist_pcg_solve`], [`dist_gmres_solve`], [`dist_bicgstab_solve`], and [`dist_csr_spmv`].
 /// Each rank stores only its owned subvector `x[row_start..row_end]` in GPU memory as a
 /// [`DeviceVec`] paired with its [`RowPartition`] metadata.
-pub struct DistributedVec<R: Runtime, F: Float> {
-    local: DeviceVec<R, F>,
+pub struct DistributedVec<F: Float> {
+    local: DeviceVec<F>,
     partition: RowPartition,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistributedVec<F> {
     /// Extract and upload the calling rank's local slice from a full global host vector.
     ///
     /// Slices `global[partition.row_range()]` and transfers only those `local_nrows` entries to
@@ -556,7 +532,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `partition`: [`RowPartition`] defining global dimension and this rank's owned slice.
     /// - `global`: Complete host vector of length `partition.global_nrows()`.
     ///
@@ -568,7 +544,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `global.len() != partition.global_nrows()`.
     pub fn from_global_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         partition: RowPartition,
         global: &[F],
     ) -> Result<Self> {
@@ -595,7 +571,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `partition`: [`RowPartition`] for this rank.
     /// - `local_data`: Host slice of length `partition.local_nrows()` containing this rank's
     ///   owned entries.
@@ -608,7 +584,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `local_data.len() != partition.local_nrows()`.
     pub fn from_local_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         partition: RowPartition,
         local_data: &[F],
     ) -> Result<Self> {
@@ -641,7 +617,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     /// # Errors
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `local.len() != partition.local_nrows()`.
-    pub fn from_local_device(partition: RowPartition, local: DeviceVec<R, F>) -> Result<Self> {
+    pub fn from_local_device(partition: RowPartition, local: DeviceVec<F>) -> Result<Self> {
         if local.len() != partition.local_nrows() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DistributedVec::from_local_device",
@@ -656,13 +632,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `partition`: [`RowPartition`] determining the local buffer length.
     ///
     /// # Returns
     ///
     /// A zero-filled [`DistributedVec`] with `local_len() == partition.local_nrows()`.
-    pub fn zeros(client: &ComputeClient<R>, partition: RowPartition) -> Self {
+    pub fn zeros(client: &Client, partition: RowPartition) -> Self {
         let local = DeviceVec::zeros(client, partition.local_nrows());
         Self { local, partition }
     }
@@ -703,7 +679,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// Reference to this rank's local [`DeviceVec`].
     #[inline]
-    pub fn local(&self) -> &DeviceVec<R, F> {
+    pub fn local(&self) -> &DeviceVec<F> {
         &self.local
     }
 
@@ -713,7 +689,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// Mutable reference to this rank's local [`DeviceVec`].
     #[inline]
-    pub fn local_mut(&mut self) -> &mut DeviceVec<R, F> {
+    pub fn local_mut(&mut self) -> &mut DeviceVec<F> {
         &mut self.local
     }
 
@@ -721,7 +697,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `other`: Source [`DistributedVec`] with an identical [`RowPartition`].
     ///
     /// # Returns
@@ -732,7 +708,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// - [`LibreSparseError::InvalidConfig`] if `self.partition() != other.partition()`.
     /// - Propagates any device copy error from `DeviceVec::copy_from`.
-    pub fn copy_from(&mut self, client: &ComputeClient<R>, other: &Self) -> Result<()> {
+    pub fn copy_from(&mut self, client: &Client, other: &Self) -> Result<()> {
         if self.partition != other.partition {
             return Err(LibreSparseError::InvalidConfig(
                 "DistributedVec::copy_from: partition mismatch".into(),
@@ -751,7 +727,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all ranks in `self.partition()`.
     ///
     /// # Returns
@@ -764,11 +740,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     ///   collective fails.
     /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::DimensionMismatch`] if
     ///   `comm.size()` does not match `self.partition().size()`.
-    pub fn gather_global(
-        &self,
-        client: &ComputeClient<R>,
-        comm: &dyn Communicator,
-    ) -> Result<Vec<F>> {
+    pub fn gather_global(&self, client: &Client, comm: &dyn Communicator) -> Result<Vec<F>> {
         let local_host = if self.local.is_empty() {
             Vec::new()
         } else {
@@ -795,13 +767,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
 /// block-Krylov / eigensolver tall-skinny blocks, and graph neural network (GNN) node-feature
 /// propagation across multiple GPUs. Each rank owns `local_nrows × ncols` entries in a local
 /// column-major [`DenseMatrix`] governed by its [`RowPartition`].
-pub struct DistributedDenseMatrix<R: Runtime, F: Float> {
-    local: DenseMatrix<R, F>,
+pub struct DistributedDenseMatrix<F: Float> {
+    local: DenseMatrix<F>,
     partition: RowPartition,
     ncols: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMatrix<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistributedDenseMatrix<F> {
     /// Extract and upload the calling rank's row block from a global column-major host matrix of
     /// shape `global_nrows × ncols`.
     ///
@@ -810,7 +782,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `partition`: [`RowPartition`] defining global row count and this rank's owned range.
     /// - `ncols`: Number of columns `k` (replicated across all ranks).
     /// - `global_col_major`: Host slice of length `partition.global_nrows() * ncols` in
@@ -827,7 +799,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
     /// - Propagates any [`LibreSparseError::InvalidMatrix`] or device upload error from
     ///   `DenseMatrix::from_col_major`.
     pub fn from_global_col_major(
-        client: &ComputeClient<R>,
+        client: &Client,
         partition: RowPartition,
         ncols: usize,
         global_col_major: &[F],
@@ -865,14 +837,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `partition`: [`RowPartition`] determining `local_nrows`.
     /// - `ncols`: Number of columns `k`.
     ///
     /// # Returns
     ///
     /// A zero-filled [`DistributedDenseMatrix`] of global shape `global_nrows × ncols`.
-    pub fn zeros(client: &ComputeClient<R>, partition: RowPartition, ncols: usize) -> Self {
+    pub fn zeros(client: &Client, partition: RowPartition, ncols: usize) -> Self {
         let local = DenseMatrix::zeros(client, partition.local_nrows(), ncols);
         Self {
             local,
@@ -927,7 +899,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
     ///
     /// Reference to the local `local_nrows × ncols` [`DenseMatrix`].
     #[inline]
-    pub fn local(&self) -> &DenseMatrix<R, F> {
+    pub fn local(&self) -> &DenseMatrix<F> {
         &self.local
     }
 
@@ -937,7 +909,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
     ///
     /// Mutable reference to the local `local_nrows × ncols` [`DenseMatrix`].
     #[inline]
-    pub fn local_mut(&mut self) -> &mut DenseMatrix<R, F> {
+    pub fn local_mut(&mut self) -> &mut DenseMatrix<F> {
         &mut self.local
     }
 
@@ -950,7 +922,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all ranks in `self.partition()`.
     ///
     /// # Returns
@@ -964,7 +936,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
     ///   `comm.size()` does not match `self.partition().size()`.
     pub fn gather_global_col_major(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
     ) -> Result<Vec<F>> {
         let lm = self.local_nrows();
@@ -1020,8 +992,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
 /// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024 (`VecScatter`).
 /// - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
 ///   31(3):397–423, 2005 (Tpetra `Import`).
-pub struct HaloExchangePlan<R: Runtime> {
-    send_local_indices: DeviceVec<R, u32>,
+pub struct HaloExchangePlan {
+    send_local_indices: DeviceVec<u32>,
     send_counts: Vec<usize>,
     send_displs: Vec<usize>,
     recv_counts: Vec<usize>,
@@ -1031,7 +1003,7 @@ pub struct HaloExchangePlan<R: Runtime> {
     halo_global_cols: Vec<usize>,
 }
 
-impl<R: Runtime> HaloExchangePlan<R> {
+impl HaloExchangePlan {
     /// Return the total number of remote ghost entries received by this rank.
     ///
     /// Equal to the number of unique off-rank column indices referenced in this rank's rows of
@@ -1092,16 +1064,16 @@ impl<R: Runtime> HaloExchangePlan<R> {
     /// Launch the GPU gather/pack kernel for a vector `x_local` into `send_buf`.
     fn pack_vec<F: Float + CubeElement + num_traits::Float>(
         &self,
-        client: &ComputeClient<R>,
-        x_local: &DeviceVec<R, F>,
-    ) -> DeviceVec<R, F> {
+        client: &Client,
+        x_local: &DeviceVec<F>,
+    ) -> DeviceVec<F> {
         if self.total_send == 0 {
             return DeviceVec::uninit(client, 0);
         }
-        let out = DeviceVec::<R, F>::uninit(client, self.total_send);
+        let out = DeviceVec::<F>::uninit(client, self.total_send);
         let (cube_count, cube_dim) = launch_config_1d(self.total_send);
         unsafe {
-            gather_pack_vec_kernel::launch_unchecked::<F, R>(
+            gather_pack_vec_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1123,7 +1095,7 @@ impl<R: Runtime> HaloExchangePlan<R> {
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all ranks in the plan.
     /// - `x_local`: Calling rank's local [`DeviceVec`] slice corresponding to its column
     ///   partition.
@@ -1140,12 +1112,12 @@ impl<R: Runtime> HaloExchangePlan<R> {
     ///   size or peer metadata disagrees with the plan.
     pub fn exchange_vec<F: Float + CubeElement + num_traits::Float>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
-        x_local: &DeviceVec<R, F>,
-    ) -> Result<DeviceVec<R, F>> {
+        x_local: &DeviceVec<F>,
+    ) -> Result<DeviceVec<F>> {
         let send_buf = self.pack_vec(client, x_local);
-        let mut recv_buf = DeviceVec::<R, F>::uninit(client, self.total_recv);
+        let mut recv_buf = DeviceVec::<F>::uninit(client, self.total_recv);
         device_alltoallv_vec(
             client,
             comm,
@@ -1169,7 +1141,7 @@ impl<R: Runtime> HaloExchangePlan<R> {
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all ranks in the plan.
     /// - `x_local`: Calling rank's local column-major [`DenseMatrix`] of shape
     ///   `local_ncols × k`.
@@ -1187,18 +1159,18 @@ impl<R: Runtime> HaloExchangePlan<R> {
     ///   metadata disagrees with the plan.
     pub fn exchange_dense<F: Float + CubeElement + num_traits::Float>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
-        x_local: &DenseMatrix<R, F>,
-    ) -> Result<DenseMatrix<R, F>> {
+        x_local: &DenseMatrix<F>,
+    ) -> Result<DenseMatrix<F>> {
         let ncols = x_local.ncols();
         let send_rm = if self.total_send == 0 || ncols == 0 {
-            DeviceVec::<R, F>::uninit(client, 0)
+            DeviceVec::<F>::uninit(client, 0)
         } else {
-            let out = DeviceVec::<R, F>::uninit(client, self.total_send * ncols);
+            let out = DeviceVec::<F>::uninit(client, self.total_send * ncols);
             let (cube_count, cube_dim) = launch_config_1d(self.total_send * ncols);
             unsafe {
-                gather_pack_dense_rm_kernel::launch_unchecked::<F, R>(
+                gather_pack_dense_rm_kernel::launch_unchecked::<F>(
                     client,
                     cube_count,
                     cube_dim,
@@ -1217,15 +1189,15 @@ impl<R: Runtime> HaloExchangePlan<R> {
         let sd: Vec<usize> = self.send_displs.iter().map(|&d| d * ncols).collect();
         let rc: Vec<usize> = self.recv_counts.iter().map(|&c| c * ncols).collect();
         let rd: Vec<usize> = self.recv_displs.iter().map(|&d| d * ncols).collect();
-        let mut recv_rm = DeviceVec::<R, F>::uninit(client, self.total_recv * ncols);
+        let mut recv_rm = DeviceVec::<F>::uninit(client, self.total_recv * ncols);
 
         device_alltoallv_vec(client, comm, &send_rm, &sc, &sd, &mut recv_rm, &rc, &rd)?;
 
-        let out_cm = DenseMatrix::<R, F>::zeros(client, self.total_recv, ncols);
+        let out_cm = DenseMatrix::<F>::zeros(client, self.total_recv, ncols);
         if self.total_recv > 0 && ncols > 0 {
             let (cube_count, cube_dim) = launch_config_1d(self.total_recv * ncols);
             unsafe {
-                unpack_rm_to_cm_kernel::launch_unchecked::<F, R>(
+                unpack_rm_to_cm_kernel::launch_unchecked::<F>(
                     client,
                     cube_count,
                     cube_dim,
@@ -1265,19 +1237,19 @@ impl<R: Runtime> HaloExchangePlan<R> {
 /// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024 (`MPIAIJ`).
 /// - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
 ///   31(3):397–423, 2005 (Tpetra `CrsMatrix`).
-pub struct DistributedCsrMatrix<R: Runtime, F: Float> {
+pub struct DistributedCsrMatrix<F: Float> {
     row_partition: RowPartition,
     col_partition: RowPartition,
-    a_diag: CsrMatrix<R, F>,
-    a_off: CsrMatrix<R, F>,
-    halo: HaloExchangePlan<R>,
+    a_diag: CsrMatrix<F>,
+    a_off: CsrMatrix<F>,
+    halo: HaloExchangePlan,
     /// Retained local host CSR (global column indices) for RAS overlap construction.
     local_row_ptr: Vec<i32>,
     local_col_idx: Vec<i32>,
     local_values: Vec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatrix<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistributedCsrMatrix<F> {
     /// Partition a global host CSR matrix across `comm` using balanced uniform 1D row and column
     /// [`RowPartition`]s.
     ///
@@ -1287,7 +1259,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all `P` ranks.
     /// - `nrows`: Global number of rows `M`.
     /// - `ncols`: Global number of columns `N`.
@@ -1308,7 +1280,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     ///   column indices.
     /// - [`LibreSparseError::DeviceError`] if collective halo discovery or GPU upload fails.
     pub fn from_global_csr_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         nrows: usize,
         ncols: usize,
@@ -1331,7 +1303,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all `P` ranks.
     /// - `row_partition`: 1D partition of global rows `0..M`.
     /// - `col_partition`: 1D partition of global columns `0..N` (determines `A_diag` vs. `A_off`
@@ -1351,7 +1323,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::DeviceError`] if CSR validation,
     ///   halo discovery, or GPU upload fails.
     pub fn from_global_csr_with_partition(
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         row_partition: RowPartition,
         col_partition: RowPartition,
@@ -1397,7 +1369,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all `P` ranks.
     /// - `row_partition`: 1D partition of global rows `0..M`.
     /// - `col_partition`: 1D partition of global columns `0..N`.
@@ -1426,7 +1398,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.5).
     /// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024.
     pub fn from_local_csr_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
         row_partition: RowPartition,
         col_partition: RowPartition,
@@ -1644,7 +1616,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     ///
     /// Shared reference to `A_diag` on this rank's GPU.
     #[inline]
-    pub fn diag_matrix(&self) -> &CsrMatrix<R, F> {
+    pub fn diag_matrix(&self) -> &CsrMatrix<F> {
         &self.a_diag
     }
 
@@ -1655,7 +1627,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     ///
     /// Shared reference to `A_off` on this rank's GPU.
     #[inline]
-    pub fn off_matrix(&self) -> &CsrMatrix<R, F> {
+    pub fn off_matrix(&self) -> &CsrMatrix<F> {
         &self.a_off
     }
 
@@ -1665,7 +1637,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
     ///
     /// Shared reference to the [`HaloExchangePlan`].
     #[inline]
-    pub fn halo_plan(&self) -> &HaloExchangePlan<R> {
+    pub fn halo_plan(&self) -> &HaloExchangePlan {
         &self.halo
     }
 
@@ -1692,7 +1664,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
 ///
 /// # Parameters
 ///
-/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `client`: CubeCL [`Client`] for the calling rank's GPU.
 /// - `comm`: [`Communicator`] spanning all `P` ranks.
 /// - `x`: First distributed vector.
 /// - `y`: Second distributed vector with the same [`RowPartition`] as `x`.
@@ -1709,11 +1681,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
 /// # References
 ///
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.4).
-pub fn dist_dot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn dist_dot<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     comm: &dyn Communicator,
-    x: &DistributedVec<R, F>,
-    y: &DistributedVec<R, F>,
+    x: &DistributedVec<F>,
+    y: &DistributedVec<F>,
 ) -> Result<f64> {
     if x.partition() != y.partition() {
         return Err(LibreSparseError::InvalidConfig(
@@ -1738,7 +1710,7 @@ pub fn dist_dot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// # Parameters
 ///
-/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `client`: CubeCL [`Client`] for the calling rank's GPU.
 /// - `comm`: [`Communicator`] spanning all `P` ranks.
 /// - `x`: Distributed vector whose global Euclidean norm is computed.
 ///
@@ -1749,10 +1721,10 @@ pub fn dist_dot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # Errors
 ///
 /// - [`LibreSparseError::DeviceError`] if the local GPU reduction or `Allreduce` fails.
-pub fn dist_nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn dist_nrm2<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     comm: &dyn Communicator,
-    x: &DistributedVec<R, F>,
+    x: &DistributedVec<F>,
 ) -> Result<f64> {
     Ok(dist_dot(client, comm, x, x)?.max(0.0).sqrt())
 }
@@ -1764,7 +1736,7 @@ pub fn dist_nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// # Parameters
 ///
-/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `client`: CubeCL [`Client`] for the calling rank's GPU.
 /// - `alpha`: Scalar multiplier `α`.
 /// - `x`: Source distributed vector.
 /// - `y`: Destination distributed vector updated in place (`y ← α x + y`).
@@ -1777,11 +1749,11 @@ pub fn dist_nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// - [`LibreSparseError::InvalidConfig`] if `x.partition() != y.partition()`.
 /// - Propagates any [`LibreSparseError`] from the local [`crate::axpy`] kernel.
-pub fn dist_axpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn dist_axpy<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    x: &DistributedVec<R, F>,
-    y: &mut DistributedVec<R, F>,
+    x: &DistributedVec<F>,
+    y: &mut DistributedVec<F>,
 ) -> Result<()> {
     if x.partition() != y.partition() {
         return Err(LibreSparseError::InvalidConfig(
@@ -1800,7 +1772,7 @@ pub fn dist_axpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// # Parameters
 ///
-/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `client`: CubeCL [`Client`] for the calling rank's GPU.
 /// - `alpha`: Scalar multiplier `α`.
 /// - `x`: Distributed vector scaled in place.
 ///
@@ -1811,10 +1783,10 @@ pub fn dist_axpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # Errors
 ///
 /// - Propagates any [`LibreSparseError`] from the local [`crate::scal`] kernel.
-pub fn dist_scal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn dist_scal<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    x: &mut DistributedVec<R, F>,
+    x: &mut DistributedVec<F>,
 ) -> Result<()> {
     if !x.local().is_empty() {
         scal(client, alpha, x.local_mut())?;
@@ -1837,7 +1809,7 @@ pub fn dist_scal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// # Parameters
 ///
-/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `client`: CubeCL [`Client`] for the calling rank's GPU.
 /// - `comm`: [`Communicator`] spanning all `P` ranks.
 /// - `alpha`: Scalar multiplier `α` for `A x`.
 /// - `a`: Distributed CSR matrix (`M × N`).
@@ -1861,14 +1833,14 @@ pub fn dist_scal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.5).
 /// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024.
-pub fn dist_csr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn dist_csr_spmv<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     comm: &dyn Communicator,
     alpha: F,
-    a: &DistributedCsrMatrix<R, F>,
-    x: &DistributedVec<R, F>,
+    a: &DistributedCsrMatrix<F>,
+    x: &DistributedVec<F>,
     beta: F,
-    y: &mut DistributedVec<R, F>,
+    y: &mut DistributedVec<F>,
 ) -> Result<()> {
     if x.partition() != a.col_partition() || y.partition() != a.row_partition() {
         return Err(LibreSparseError::InvalidConfig(
@@ -1886,7 +1858,7 @@ pub fn dist_csr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // 3. Exchange halo entries across all ranks (CUDA P2P or host-staged alltoallv).
     if comm.size() > 1 {
-        let mut recv_buf = DeviceVec::<R, F>::uninit(client, a.halo.total_recv);
+        let mut recv_buf = DeviceVec::<F>::uninit(client, a.halo.total_recv);
         device_alltoallv_vec(
             client,
             comm,
@@ -1914,7 +1886,7 @@ pub fn dist_csr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// # Parameters
 ///
-/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `client`: CubeCL [`Client`] for the calling rank's GPU.
 /// - `comm`: [`Communicator`] spanning all `P` ranks.
 /// - `alpha`: Scalar multiplier `α` for `A B`.
 /// - `a`: Distributed CSR matrix (`M × N`).
@@ -1939,14 +1911,14 @@ pub fn dist_csr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11).
 /// - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
 ///   31(3):397–423, 2005.
-pub fn dist_csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn dist_csr_spmm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     comm: &dyn Communicator,
     alpha: F,
-    a: &DistributedCsrMatrix<R, F>,
-    b: &DistributedDenseMatrix<R, F>,
+    a: &DistributedCsrMatrix<F>,
+    b: &DistributedDenseMatrix<F>,
     beta: F,
-    c: &mut DistributedDenseMatrix<R, F>,
+    c: &mut DistributedDenseMatrix<F>,
 ) -> Result<()> {
     if b.partition() != a.col_partition()
         || c.partition() != a.row_partition()
@@ -2000,7 +1972,7 @@ pub fn dist_csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// Implemented automatically for [`DistributedCsrMatrix`] via [`dist_csr_spmv`], and can be
 /// implemented for matrix-free PDE stencils, block-structured operators, or Schur complements so
 /// they work directly with [`dist_pcg_solve`], [`dist_gmres_solve`], and [`dist_bicgstab_solve`].
-pub trait DistributedLinearOperator<R: Runtime, F: Float> {
+pub trait DistributedLinearOperator<F: Float> {
     /// Return the [`RowPartition`] shared by the operator's domain and codomain vectors.
     ///
     /// # Returns
@@ -2012,7 +1984,7 @@ pub trait DistributedLinearOperator<R: Runtime, F: Float> {
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all ranks in `self.partition()`.
     /// - `x`: Input distributed vector.
     /// - `y`: Output distributed vector overwritten with `A x`.
@@ -2027,15 +1999,15 @@ pub trait DistributedLinearOperator<R: Runtime, F: Float> {
     /// - [`LibreSparseError::DeviceError`] if communication or GPU execution fails.
     fn apply(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
-        x: &DistributedVec<R, F>,
-        y: &mut DistributedVec<R, F>,
+        x: &DistributedVec<F>,
+        y: &mut DistributedVec<F>,
     ) -> Result<()>;
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedLinearOperator<R, F>
-    for DistributedCsrMatrix<R, F>
+impl<F: Float + CubeElement + num_traits::Float> DistributedLinearOperator<F>
+    for DistributedCsrMatrix<F>
 {
     fn partition(&self) -> &RowPartition {
         self.row_partition()
@@ -2043,10 +2015,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedLinearOp
 
     fn apply(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
-        x: &DistributedVec<R, F>,
-        y: &mut DistributedVec<R, F>,
+        x: &DistributedVec<F>,
+        y: &mut DistributedVec<F>,
     ) -> Result<()> {
         dist_csr_spmv(client, comm, F::one(), self, x, F::zero(), y)
     }
@@ -2061,12 +2033,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedLinearOp
 ///   communication on `apply`).
 /// - [`DistRasPreconditioner`]: 1-layer overlapping Restricted Additive Schwarz (one halo exchange
 ///   on `apply`, stronger convergence across subdomain interfaces).
-pub trait DistributedPreconditioner<R: Runtime, F: Float> {
+pub trait DistributedPreconditioner<F: Float> {
     /// Apply the preconditioner `z ← M⁻¹ r` across all ranks in `comm`.
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all `P` ranks (unused by communication-free
     ///   preconditioners, used for halo exchange in [`DistRasPreconditioner`]).
     /// - `r`: Input distributed residual vector.
@@ -2082,10 +2054,10 @@ pub trait DistributedPreconditioner<R: Runtime, F: Float> {
     /// - [`LibreSparseError::DeviceError`] if local GPU solve, mutex lock, or halo transfer fails.
     fn apply(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
-        r: &DistributedVec<R, F>,
-        z: &mut DistributedVec<R, F>,
+        r: &DistributedVec<F>,
+        z: &mut DistributedVec<F>,
     ) -> Result<()>;
 
     /// Hint returning `true` when this preconditioner is the exact identity `M = I`.
@@ -2106,15 +2078,15 @@ pub trait DistributedPreconditioner<R: Runtime, F: Float> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DistIdentityPreconditioner;
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPreconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> DistributedPreconditioner<F>
     for DistIdentityPreconditioner
 {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         _comm: &dyn Communicator,
-        r: &DistributedVec<R, F>,
-        z: &mut DistributedVec<R, F>,
+        r: &DistributedVec<F>,
+        z: &mut DistributedVec<F>,
     ) -> Result<()> {
         z.copy_from(client, r)
     }
@@ -2134,11 +2106,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
 /// # References
 ///
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 10.2 & 11).
-pub struct DistJacobiPreconditioner<R: Runtime, F: Float> {
-    local: Option<JacobiPreconditioner<R, F>>,
+pub struct DistJacobiPreconditioner<F: Float> {
+    local: Option<JacobiPreconditioner<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistJacobiPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistJacobiPreconditioner<F> {
     /// Build a distributed diagonal preconditioner from each rank's local `A_diag` block.
     ///
     /// Performs zero inter-rank communication because the global diagonal entries of a square
@@ -2146,7 +2118,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistJacobiPrecondit
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `a`: Distributed CSR matrix whose local diagonal block `a.diag_matrix()` is inverted.
     ///
     /// # Returns
@@ -2157,10 +2129,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistJacobiPrecondit
     ///
     /// - Propagates any [`LibreSparseError`] returned by [`JacobiPreconditioner::from_csr`]
     ///   (e.g., invalid or non-square diagonal block).
-    pub fn from_distributed_csr(
-        client: &ComputeClient<R>,
-        a: &DistributedCsrMatrix<R, F>,
-    ) -> Result<Self> {
+    pub fn from_distributed_csr(client: &Client, a: &DistributedCsrMatrix<F>) -> Result<Self> {
         let local = if a.local_nrows() == 0 {
             None
         } else {
@@ -2170,15 +2139,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistJacobiPrecondit
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPreconditioner<R, F>
-    for DistJacobiPreconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> DistributedPreconditioner<F>
+    for DistJacobiPreconditioner<F>
 {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         _comm: &dyn Communicator,
-        r: &DistributedVec<R, F>,
-        z: &mut DistributedVec<R, F>,
+        r: &DistributedVec<F>,
+        z: &mut DistributedVec<F>,
     ) -> Result<()> {
         if let Some(p) = &self.local {
             p.apply(client, r.local(), z.local_mut())?;
@@ -2212,12 +2181,12 @@ pub enum BlockJacobiLocalSolver {
 }
 
 #[allow(clippy::large_enum_variant)]
-enum LocalSubdomainSolver<R: Runtime, F: Float + CubeElement> {
+enum LocalSubdomainSolver<F: Float + CubeElement> {
     Empty,
-    Ic0(Ic0Preconditioner<R, F>),
-    Ilu0(Ilu0Preconditioner<R, F>),
-    Cholesky(Mutex<SparseCholesky<R, F>>),
-    Lu(Mutex<SparseLu<R, F>>),
+    Ic0(Ic0Preconditioner<F>),
+    Ilu0(Ilu0Preconditioner<F>),
+    Cholesky(Mutex<SparseCholesky<F>>),
+    Lu(Mutex<SparseLu<F>>),
 }
 
 /// Communication-free distributed Block-Jacobi preconditioner (`M = block_diag(A_00, …, A_{P-1,P-1})`).
@@ -2234,17 +2203,17 @@ enum LocalSubdomainSolver<R: Runtime, F: Float + CubeElement> {
 ///
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.6 & 14).
 /// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024 (`PCBJACOBI`).
-pub struct DistBlockJacobiPreconditioner<R: Runtime, F: Float + CubeElement> {
-    solver: LocalSubdomainSolver<R, F>,
+pub struct DistBlockJacobiPreconditioner<F: Float + CubeElement> {
+    solver: LocalSubdomainSolver<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistBlockJacobiPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistBlockJacobiPreconditioner<F> {
     /// Factorize each rank's local diagonal block `a.diag_matrix()` using the requested
     /// [`BlockJacobiLocalSolver`] with zero inter-rank communication.
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `a`: Distributed CSR matrix whose local diagonal block `A_diag` is factorized.
     /// - `mode`: Choice of local GPU subdomain factorization (`Ic0`, `Ilu0`, `Cholesky`, or `Lu`).
     ///
@@ -2261,8 +2230,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistBlockJacobiPrec
     /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::DeviceError`] if local
     ///   factorization fails.
     pub fn from_distributed_csr(
-        client: &ComputeClient<R>,
-        a: &DistributedCsrMatrix<R, F>,
+        client: &Client,
+        a: &DistributedCsrMatrix<F>,
         mode: BlockJacobiLocalSolver,
     ) -> Result<Self> {
         if a.local_nrows() == 0 {
@@ -2293,15 +2262,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistBlockJacobiPrec
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPreconditioner<R, F>
-    for DistBlockJacobiPreconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> DistributedPreconditioner<F>
+    for DistBlockJacobiPreconditioner<F>
 {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         _comm: &dyn Communicator,
-        r: &DistributedVec<R, F>,
-        z: &mut DistributedVec<R, F>,
+        r: &DistributedVec<F>,
+        z: &mut DistributedVec<F>,
     ) -> Result<()> {
         match &self.solver {
             LocalSubdomainSolver::Empty => Ok(()),
@@ -2351,14 +2320,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
 ///   Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
 /// - A. Toselli and O. Widlund, *Domain Decomposition Methods — Algorithms and Theory*, Springer,
 ///   2005.
-pub struct DistRasPreconditioner<R: Runtime, F: Float> {
+pub struct DistRasPreconditioner<F: Float> {
     local_nrows: usize,
     num_halo: usize,
-    halo: HaloExchangePlan<R>,
-    lu: Option<Mutex<SparseLu<R, F>>>,
+    halo: HaloExchangePlan,
+    lu: Option<Mutex<SparseLu<F>>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistRasPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DistRasPreconditioner<F> {
     /// Construct a 1-layer overlapping Restricted Additive Schwarz preconditioner from a
     /// [`DistributedCsrMatrix`].
     ///
@@ -2368,7 +2337,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistRasPrecondition
     ///
     /// # Parameters
     ///
-    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `client`: CubeCL [`Client`] for the calling rank's GPU.
     /// - `comm`: [`Communicator`] spanning all `P` ranks.
     /// - `a`: Distributed CSR matrix whose local and 1-hop halo rows define the overlapping
     ///   subdomains.
@@ -2391,9 +2360,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistRasPrecondition
     /// - X.-C. Cai and M. Sarkis, "A restricted additive Schwarz preconditioner for general sparse
     ///   linear systems," *SIAM J. Sci. Comput.*, 21(2):792–797, 1999.
     pub fn from_distributed_csr(
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
-        a: &DistributedCsrMatrix<R, F>,
+        a: &DistributedCsrMatrix<F>,
     ) -> Result<Self> {
         let p_size = comm.size();
         let lm = a.local_nrows();
@@ -2584,15 +2553,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistRasPrecondition
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPreconditioner<R, F>
-    for DistRasPreconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> DistributedPreconditioner<F>
+    for DistRasPreconditioner<F>
 {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         comm: &dyn Communicator,
-        r: &DistributedVec<R, F>,
-        z: &mut DistributedVec<R, F>,
+        r: &DistributedVec<F>,
+        z: &mut DistributedVec<F>,
     ) -> Result<()> {
         let Some(lu_mtx) = &self.lu else {
             if comm.size() > 1 {
@@ -2608,10 +2577,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
         }
         let r_halo = self.halo.exchange_vec(client, comm, r.local())?;
         let n_ext = self.local_nrows + self.num_halo;
-        let r_ext = DeviceVec::<R, F>::zeros(client, n_ext);
+        let r_ext = DeviceVec::<F>::zeros(client, n_ext);
         let (cc, cd) = launch_config_1d(n_ext);
         unsafe {
-            concat_two_vecs_kernel::launch_unchecked::<F, R>(
+            concat_two_vecs_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -2622,12 +2591,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
                 self.num_halo as u32,
             );
         }
-        let mut z_ext = DeviceVec::<R, F>::zeros(client, n_ext);
+        let mut z_ext = DeviceVec::<F>::zeros(client, n_ext);
         lu.solve(client, &r_ext, &mut z_ext)?;
         if self.local_nrows > 0 {
             let (cc2, cd2) = launch_config_1d(self.local_nrows);
             unsafe {
-                copy_prefix_kernel::launch_unchecked::<F, R>(
+                copy_prefix_kernel::launch_unchecked::<F>(
                     client,
                     cc2,
                     cd2,
@@ -2689,20 +2658,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
 ///   Systems*, Journal of Research of the National Bureau of Standards, 49(6):409–436, 1952.
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003,
 ///   Algorithm 9.1 (Preconditioned Conjugate Gradient).
-pub fn dist_pcg_solve<R, F, A, M>(
-    client: &ComputeClient<R>,
+pub fn dist_pcg_solve<F, A, M>(
+    client: &Client,
     comm: &dyn Communicator,
     a: &A,
     precond: &M,
-    b: &DistributedVec<R, F>,
-    x: &mut DistributedVec<R, F>,
+    b: &DistributedVec<F>,
+    x: &mut DistributedVec<F>,
     config: IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: DistributedLinearOperator<R, F>,
-    M: DistributedPreconditioner<R, F>,
+    A: DistributedLinearOperator<F>,
+    M: DistributedPreconditioner<F>,
 {
     config.validate()?;
     let part = a.partition().clone();
@@ -2845,20 +2813,19 @@ where
 /// - L. Giraud, J. Langou, and M. Rozložník, *The Loss of Orthogonality in the Gram-Schmidt
 ///   Orthogonalization Process*, Computers & Mathematics with Applications, 50(7):1069–1075,
 ///   2005.
-pub fn dist_gmres_solve<R, F, A, M>(
-    client: &ComputeClient<R>,
+pub fn dist_gmres_solve<F, A, M>(
+    client: &Client,
     comm: &dyn Communicator,
     a: &A,
     precond: &M,
-    b: &DistributedVec<R, F>,
-    x: &mut DistributedVec<R, F>,
+    b: &DistributedVec<F>,
+    x: &mut DistributedVec<F>,
     config: GmresConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: DistributedLinearOperator<R, F>,
-    M: DistributedPreconditioner<R, F>,
+    A: DistributedLinearOperator<F>,
+    M: DistributedPreconditioner<F>,
 {
     let part = a.partition().clone();
     if b.partition() != &part || x.partition() != &part {
@@ -2896,7 +2863,7 @@ where
     }
 
     let m = config.restart;
-    let mut v_basis: Vec<DistributedVec<R, F>> = (0..=m)
+    let mut v_basis: Vec<DistributedVec<F>> = (0..=m)
         .map(|_| DistributedVec::zeros(client, part.clone()))
         .collect();
     let mut total_iters = 0usize;
@@ -3088,20 +3055,19 @@ where
 ///   Solution of Nonsymmetric Linear Systems*, SIAM J. Sci. Stat. Comput., 13(2):631–644, 1992.
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003,
 ///   Algorithm 7.7 (Preconditioned BiCGSTAB).
-pub fn dist_bicgstab_solve<R, F, A, M>(
-    client: &ComputeClient<R>,
+pub fn dist_bicgstab_solve<F, A, M>(
+    client: &Client,
     comm: &dyn Communicator,
     a: &A,
     precond: &M,
-    b: &DistributedVec<R, F>,
-    x: &mut DistributedVec<R, F>,
+    b: &DistributedVec<F>,
+    x: &mut DistributedVec<F>,
     config: IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    A: DistributedLinearOperator<R, F>,
-    M: DistributedPreconditioner<R, F>,
+    A: DistributedLinearOperator<F>,
+    M: DistributedPreconditioner<F>,
 {
     config.validate()?;
     let part = a.partition().clone();

@@ -97,14 +97,14 @@ impl Default for LanczosConfig {
 /// Accumulates both CGS passes on GPU (`h_buf += h_buf2`) and performs a single host readback
 /// into `h_accum[0..ncols]` in `f64` (halving GPU->CPU syncs per Krylov step).
 #[allow(clippy::too_many_arguments)]
-fn cgs2_ortho_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    v: &DenseMatrix<R, F>,
-    bv: &DenseMatrix<R, F>,
+fn cgs2_ortho_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    v: &DenseMatrix<F>,
+    bv: &DenseMatrix<F>,
     ncols: usize,
-    w: &mut DeviceVec<R, F>,
-    h_buf: &mut DeviceVec<R, F>,
-    h_buf2: &mut DeviceVec<R, F>,
+    w: &mut DeviceVec<F>,
+    h_buf: &mut DeviceVec<F>,
+    h_buf2: &mut DeviceVec<F>,
     h_accum: &mut [f64],
 ) -> Result<()> {
     if ncols == 0 {
@@ -184,11 +184,11 @@ fn cgs2_ortho_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Compute `||w||_B` (where `bw = B * w` if `b_op` is `Some`, or `||w||_2` if `None`).
-fn b_norm_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    b_op: Option<&dyn LinearOperator<R, F>>,
-    w: &DeviceVec<R, F>,
-    bw_scratch: &mut DeviceVec<R, F>,
+fn b_norm_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    b_op: Option<&dyn LinearOperator<F>>,
+    w: &DeviceVec<F>,
+    bw_scratch: &mut DeviceVec<F>,
 ) -> Result<f64> {
     if let Some(b) = b_op {
         b.apply(client, w, bw_scratch)?;
@@ -235,11 +235,11 @@ fn b_norm_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Wu, K., & Simon, H. (2000). Thick-restart Lanczos method for large symmetric eigenvalue
 ///   problems. *SIAM Journal on Matrix Analysis and Applications*, 22(2), 602–616.
 /// - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
-pub fn lanczos_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &dyn LinearOperator<R, F>,
+pub fn lanczos_eig<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &dyn LinearOperator<F>,
     config: &LanczosConfig,
-) -> Result<SparseEigenResult<R, F>> {
+) -> Result<SparseEigenResult<F>> {
     lanczos_eig_b_inner(client, a, None, config)
 }
 
@@ -287,12 +287,12 @@ pub fn lanczos_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method for the
 ///   numerical solution of large sparse generalized symmetric eigenvalue problems. *Mathematics
 ///   of Computation*, 35(152), 1251–1268.
-pub fn lanczos_eig_b_inner<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    op: &dyn LinearOperator<R, F>,
-    b_op: Option<&dyn LinearOperator<R, F>>,
+pub fn lanczos_eig_b_inner<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    op: &dyn LinearOperator<F>,
+    b_op: Option<&dyn LinearOperator<F>>,
     config: &LanczosConfig,
-) -> Result<SparseEigenResult<R, F>> {
+) -> Result<SparseEigenResult<F>> {
     let n = op.nrows();
     let k = config.num_eigenvalues;
     if n == 0 || k == 0 {
@@ -323,22 +323,22 @@ pub fn lanczos_eig_b_inner<R: Runtime, F: Float + CubeElement + num_traits::Floa
     let brk_floor = eps * 64.0;
 
     // GPU Krylov basis V (n x (m + 1)), double-buffer scratch, and optional BV = B * V.
-    let mut v = DenseMatrix::<R, F>::zeros(client, n, m + 1);
-    let mut v_scratch = DenseMatrix::<R, F>::uninit(client, n, m + 1);
-    let mut bv_opt = b_op.map(|_| DenseMatrix::<R, F>::zeros(client, n, m + 1));
-    let mut bv_scratch_opt = b_op.map(|_| DenseMatrix::<R, F>::uninit(client, n, m + 1));
+    let mut v = DenseMatrix::<F>::zeros(client, n, m + 1);
+    let mut v_scratch = DenseMatrix::<F>::uninit(client, n, m + 1);
+    let mut bv_opt = b_op.map(|_| DenseMatrix::<F>::zeros(client, n, m + 1));
+    let mut bv_scratch_opt = b_op.map(|_| DenseMatrix::<F>::uninit(client, n, m + 1));
 
-    let mut cur_v = DeviceVec::<R, F>::zeros(client, n);
-    let mut w = DeviceVec::<R, F>::zeros(client, n);
-    let mut bw_scratch = DeviceVec::<R, F>::zeros(client, n);
-    let mut h_buf = DeviceVec::<R, F>::zeros(client, m + 1);
-    let mut h_buf2 = DeviceVec::<R, F>::zeros(client, m + 1);
+    let mut cur_v = DeviceVec::<F>::zeros(client, n);
+    let mut w = DeviceVec::<F>::zeros(client, n);
+    let mut bw_scratch = DeviceVec::<F>::zeros(client, n);
+    let mut h_buf = DeviceVec::<F>::zeros(client, m + 1);
+    let mut h_buf2 = DeviceVec::<F>::zeros(client, m + 1);
     let mut h_col = vec![0.0f64; m + 1];
 
     // Initialize starting vector v_0 with unit B-norm.
     let mut seed_state = config.seed;
     {
-        let mut v0 = random_gaussian_vec::<R, F>(client, n, seed_state);
+        let mut v0 = random_gaussian_vec::<F>(client, n, seed_state);
         seed_state = seed_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let nrm = b_norm_vec(client, b_op, &v0, &mut bw_scratch)?;
         if nrm == 0.0 {
@@ -421,7 +421,7 @@ pub fn lanczos_eig_b_inner<R: Runtime, F: Float + CubeElement + num_traits::Floa
                 if j + 1 < m && j + 1 < n {
                     let mut injected = false;
                     for _ in 0..4 {
-                        let mut rvec = random_gaussian_vec::<R, F>(client, n, seed_state);
+                        let mut rvec = random_gaussian_vec::<F>(client, n, seed_state);
                         seed_state = seed_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
                         {
                             let bv_ref = bv_opt.as_ref().unwrap_or(&v);
@@ -544,7 +544,7 @@ pub fn lanczos_eig_b_inner<R: Runtime, F: Float + CubeElement + num_traits::Floa
                 q_keep_host[r + new_c * m] = evecs[r + idx * m];
             }
         }
-        let q_keep_dev = f64_col_major_to_dense::<R, F>(client, m, p, &q_keep_host)?;
+        let q_keep_dev = f64_col_major_to_dense::<F>(client, m, p, &q_keep_host)?;
 
         // Rotate V_new[:, 0..p] = V[:, 0..m] * Q_keep via BLAS-3 GEMM into pre-allocated scratch.
         {
@@ -597,9 +597,9 @@ pub fn lanczos_eig_b_inner<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
 
     // Form final eigenvectors X = V[:, 0..final_m_act] * Q_k via BLAS-3 GEMM.
-    let q_k_dev = f64_col_major_to_dense::<R, F>(client, final_m_act, k, &final_q_cols)?;
+    let q_k_dev = f64_col_major_to_dense::<F>(client, final_m_act, k, &final_q_cols)?;
     let v_act = v.prefix_cols_view(final_m_act);
-    let mut x_k = DenseMatrix::<R, F>::zeros(client, n, k);
+    let mut x_k = DenseMatrix::<F>::zeros(client, n, k);
     gemm(
         client,
         Transpose::NoTrans,
@@ -734,11 +734,11 @@ impl Default for ArnoldiConfig {
 /// - Stewart, G. W. (2001, 2002). A Krylov–Schur algorithm for large eigenproblems; Addendum.
 ///   *SIAM Journal on Matrix Analysis and Applications*, 23(3), 601–614; 24(2), 599–601.
 /// - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
-pub fn arnoldi_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &dyn LinearOperator<R, F>,
+pub fn arnoldi_eig<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &dyn LinearOperator<F>,
     config: &ArnoldiConfig,
-) -> Result<NonSymEigenResult<R, F>> {
+) -> Result<NonSymEigenResult<F>> {
     let n = a.nrows();
     let k = config.num_eigenvalues;
     if n == 0 || k == 0 {
@@ -759,18 +759,18 @@ pub fn arnoldi_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let eff_tol = config.tol.max(eps * 8.0);
     let brk_floor = eps * 64.0;
 
-    let mut v = DenseMatrix::<R, F>::zeros(client, n, m + 1);
-    let mut v_scratch = DenseMatrix::<R, F>::uninit(client, n, m + 1);
-    let mut cur_v = DeviceVec::<R, F>::zeros(client, n);
-    let mut w = DeviceVec::<R, F>::zeros(client, n);
-    let mut h_buf = DeviceVec::<R, F>::zeros(client, m + 1);
-    let mut h_buf2 = DeviceVec::<R, F>::zeros(client, m + 1);
+    let mut v = DenseMatrix::<F>::zeros(client, n, m + 1);
+    let mut v_scratch = DenseMatrix::<F>::uninit(client, n, m + 1);
+    let mut cur_v = DeviceVec::<F>::zeros(client, n);
+    let mut w = DeviceVec::<F>::zeros(client, n);
+    let mut h_buf = DeviceVec::<F>::zeros(client, m + 1);
+    let mut h_buf2 = DeviceVec::<F>::zeros(client, m + 1);
     let mut h_col = vec![0.0f64; m + 1];
 
     // Starting vector v_0 with unit Euclidean norm.
     let mut seed_state = config.seed;
     {
-        let mut v0 = random_gaussian_vec::<R, F>(client, n, seed_state);
+        let mut v0 = random_gaussian_vec::<F>(client, n, seed_state);
         seed_state = seed_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let nrm = num_traits::ToPrimitive::to_f64(&nrm2(client, &v0)?).unwrap_or(0.0);
         if nrm == 0.0 {
@@ -838,7 +838,7 @@ pub fn arnoldi_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 if j + 1 < m && j + 1 < n {
                     let mut injected = false;
                     for _ in 0..4 {
-                        let mut rvec = random_gaussian_vec::<R, F>(client, n, seed_state);
+                        let mut rvec = random_gaussian_vec::<F>(client, n, seed_state);
                         seed_state = seed_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
                         cgs2_ortho_vec(
                             client,
@@ -979,7 +979,7 @@ pub fn arnoldi_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 q_keep_host[r + c * m] = q[r + c * m];
             }
         }
-        let q_keep_dev = f64_col_major_to_dense::<R, F>(client, m, p, &q_keep_host)?;
+        let q_keep_dev = f64_col_major_to_dense::<F>(client, m, p, &q_keep_host)?;
         {
             let v_prefix = v.prefix_cols_view(m);
             let mut v_dst = v_scratch.prefix_cols_view(p);
@@ -1010,9 +1010,9 @@ pub fn arnoldi_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Form final eigenvectors X = V[:, 0..final_m_act] * Z (n x final_k_ret) via BLAS-3 GEMM.
-    let z_dev = f64_col_major_to_dense::<R, F>(client, final_m_act, final_k_ret, &final_z_mat)?;
+    let z_dev = f64_col_major_to_dense::<F>(client, final_m_act, final_k_ret, &final_z_mat)?;
     let v_act = v.prefix_cols_view(final_m_act);
-    let mut x_ret = DenseMatrix::<R, F>::zeros(client, n, final_k_ret);
+    let mut x_ret = DenseMatrix::<F>::zeros(client, n, final_k_ret);
     gemm(
         client,
         Transpose::NoTrans,
@@ -1063,8 +1063,8 @@ pub fn arnoldi_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Exact residual evaluation (handles both real and complex conjugate pairs).
     let mut residual_norms = vec![0.0f64; final_k_ret];
-    let mut cur_vi = DeviceVec::<R, F>::zeros(client, n);
-    let mut wi = DeviceVec::<R, F>::zeros(client, n);
+    let mut cur_vi = DeviceVec::<F>::zeros(client, n);
+    let mut wi = DeviceVec::<F>::zeros(client, n);
     let mut final_conv = 0usize;
     let mut idx = 0usize;
     while idx < final_k_ret {

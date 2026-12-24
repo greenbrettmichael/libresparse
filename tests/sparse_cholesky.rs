@@ -171,7 +171,7 @@ fn relative_residual_host<F: TestFloat>(
 // 1. Portable GPU Radix Sort Tests
 // ============================================================================
 
-fn test_radix_sort<R: Runtime>(client: &ComputeClient<R>) {
+fn test_radix_sort(client: &Client) {
     // Edge sizes including multi-level scan (> 256 blocks = 65,536 elements).
     for &n in &[0usize, 1, 7, 255, 256, 257, 4099, 70_000] {
         let mut keys = Vec::with_capacity(n);
@@ -218,9 +218,9 @@ fn test_radix_sort<R: Runtime>(client: &ComputeClient<R>) {
 // 2. Deterministic GPU COO-to-CSR Assembly Tests
 // ============================================================================
 
-fn test_coo_to_csr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_coo_to_csr<F: TestFloat>(client: &Client) {
     // Empty COO.
-    let empty_csr: CsrMatrix<R, F> = coo_to_csr(client, 5, 5, &[], &[], &[]).unwrap();
+    let empty_csr: CsrMatrix<F> = coo_to_csr(client, 5, 5, &[], &[], &[]).unwrap();
     let (rp, ci, vals) = empty_csr.to_host(client).unwrap();
     assert_eq!(rp, vec![0, 0, 0, 0, 0, 0]);
     assert!(ci.is_empty());
@@ -298,15 +298,15 @@ fn test_coo_to_csr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     assert_eq!(flat, cpu_ref.len());
 
     // Error handling: out-of-bounds row/col.
-    assert!(coo_to_csr::<R, F>(client, 3, 3, &[3], &[0], &[F::from_f64_lossy(1.0)]).is_err());
-    assert!(coo_to_csr::<R, F>(client, 3, 3, &[0], &[-1], &[F::from_f64_lossy(1.0)]).is_err());
+    assert!(coo_to_csr::<F>(client, 3, 3, &[3], &[0], &[F::from_f64_lossy(1.0)]).is_err());
+    assert!(coo_to_csr::<F>(client, 3, 3, &[0], &[-1], &[F::from_f64_lossy(1.0)]).is_err());
 }
 
 // ============================================================================
 // 3. Level-Scheduled GPU CSR SpTRSV Tests
 // ============================================================================
 
-fn test_csr_sptrsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_csr_sptrsv<F: TestFloat>(client: &Client) {
     // Use 2D 5-point Poisson full CSR matrix scaled by 0.25 so both NonUnit and Unit triangular
     // solves are strictly diagonally dominant and well-conditioned in f32 and f64, while still
     // exercising inactive-triangle ignoring.
@@ -379,17 +379,16 @@ fn test_csr_sptrsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 // 4. Sparse Direct SPD Cholesky Tests
 // ============================================================================
 
-fn test_sparse_cholesky_edge_cases<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_sparse_cholesky_edge_cases<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
 
     // n = 0
     {
-        let a = CsrMatrix::<R, F>::from_host(client, 0, 0, &[0], &[], &[]).unwrap();
-        let mut solver =
-            SparseCholesky::<R, F>::analyze(client, 0, &[0], &[], Ordering::Amd).unwrap();
+        let a = CsrMatrix::<F>::from_host(client, 0, 0, &[0], &[], &[]).unwrap();
+        let mut solver = SparseCholesky::<F>::analyze(client, 0, &[0], &[], Ordering::Amd).unwrap();
         solver.factorize(client, &a).unwrap();
-        let b = DeviceVec::<R, F>::zeros(client, 0);
-        let mut x = DeviceVec::<R, F>::zeros(client, 0);
+        let b = DeviceVec::<F>::zeros(client, 0);
+        let mut x = DeviceVec::<F>::zeros(client, 0);
         solver.solve(client, &b, &mut x).unwrap();
     }
 
@@ -510,7 +509,7 @@ fn test_sparse_cholesky_edge_cases<R: Runtime, F: TestFloat>(client: &ComputeCli
     }
 }
 
-fn test_sparse_cholesky_2d_poisson_and_arrow<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_sparse_cholesky_2d_poisson_and_arrow<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
     // 40x40 2D Poisson (n = 1600): exercises both batched small-supernode kernels AND large fronts
@@ -604,7 +603,7 @@ fn test_sparse_cholesky_2d_poisson_and_arrow<R: Runtime, F: TestFloat>(client: &
     }
 }
 
-fn test_sparse_cholesky_multi_rhs<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_sparse_cholesky_multi_rhs<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
     // 25x25 Poisson (n = 625) with custom amalgamation so both small and large supernodes appear.
@@ -646,14 +645,12 @@ fn test_sparse_cholesky_multi_rhs<R: Runtime, F: TestFloat>(client: &ComputeClie
     }
 }
 
-fn test_sparse_cholesky_refactorize_and_non_spd<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-) {
+fn test_sparse_cholesky_refactorize_and_non_spd<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
     let (n, rp, ci, mut av) = build_poisson_2d_csr::<F>(14, 14, 0.2, 0);
     let mut a = CsrMatrix::from_host(client, n, n, &rp, &ci, &av).unwrap();
 
-    let mut solver = SparseCholesky::<R, F>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
+    let mut solver = SparseCholesky::<F>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
 
     // Solving before factorizing must error cleanly.
     let b_host: Vec<F> = (0..n)
@@ -724,14 +721,14 @@ fn test_sparse_cholesky_refactorize_and_non_spd<R: Runtime, F: TestFloat>(
     ));
 }
 
-fn run_sparse_cholesky_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    test_radix_sort::<R>(client);
-    test_coo_to_csr::<R, F>(client);
-    test_csr_sptrsv::<R, F>(client);
-    test_sparse_cholesky_edge_cases::<R, F>(client);
-    test_sparse_cholesky_2d_poisson_and_arrow::<R, F>(client);
-    test_sparse_cholesky_multi_rhs::<R, F>(client);
-    test_sparse_cholesky_refactorize_and_non_spd::<R, F>(client);
+fn run_sparse_cholesky_suite<F: TestFloat>(client: &Client) {
+    test_radix_sort(client);
+    test_coo_to_csr::<F>(client);
+    test_csr_sptrsv::<F>(client);
+    test_sparse_cholesky_edge_cases::<F>(client);
+    test_sparse_cholesky_2d_poisson_and_arrow::<F>(client);
+    test_sparse_cholesky_multi_rhs::<F>(client);
+    test_sparse_cholesky_refactorize_and_non_spd::<F>(client);
 }
 
 mod common;
@@ -883,7 +880,7 @@ mod nested_dissection_suite {
     // ------------------------------------------------------------------------------------------------
     // 5. Multilevel Nested Dissection ordering
     // ------------------------------------------------------------------------------------------------
-    fn test_nested_dissection<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_nested_dissection<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 1e-3 };
 
         // 5a. Permutation validity on disconnected graph
@@ -919,8 +916,7 @@ mod nested_dissection_suite {
         let (n, rp, ci, vals) = build_poisson_2d::<F>(20, 20, 0.1);
         let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let mut chol =
-            SparseCholesky::<R, F>::analyze(client, n, &rp, &ci, Ordering::NestedDissection)
-                .unwrap();
+            SparseCholesky::<F>::analyze(client, n, &rp, &ci, Ordering::NestedDissection).unwrap();
         chol.factorize(client, &a).unwrap();
         let x_true: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(det_val(i as u64 + 600)))
@@ -941,8 +937,8 @@ mod nested_dissection_suite {
         assert!(rel_err(&x_sol.to_vec(client).unwrap(), &x_true) < tol);
     }
 
-    pub fn check_nested_dissection<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_nested_dissection::<R, F>(client);
+    pub fn check_nested_dissection<F: TestFloat>(client: &Client) {
+        test_nested_dissection::<F>(client);
     }
 }
 
@@ -951,18 +947,18 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn sparse_cholesky_and_assembly() {
                 let client = $get_client;
-                run_sparse_cholesky_suite::<$runtime, $float>(&client);
+                run_sparse_cholesky_suite::<$float>(&client);
             }
 
             #[test]
             fn nested_dissection_ordering() {
                 let client = $get_client;
-                nested_dissection_suite::check_nested_dissection::<$runtime, $float>(&client);
+                nested_dissection_suite::check_nested_dissection::<$float>(&client);
             }
         }
     };
@@ -972,7 +968,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -980,7 +976,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

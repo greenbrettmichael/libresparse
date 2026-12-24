@@ -593,15 +593,15 @@ pub struct TraceResult {
 /// `diag(H⁻¹)` in Bayesian inverse problems, Jacobi diagonal preconditioners for implicit
 /// operators, or node self-return probabilities—simultaneously with the global trace and
 /// per-entry uncertainty estimates.
-pub struct XTraceDiagResult<R: Runtime, F: Float> {
+pub struct XTraceDiagResult<F: Float> {
     /// Exchangeable `XTrace` estimate of `tr(A)`.
     pub trace: f64,
     /// Empirical standard error of `trace`.
     pub trace_std_error: f64,
     /// GPU-resident `XDiag` estimate of `diag(A)` of length `n`.
-    pub diag: DeviceVec<R, F>,
+    pub diag: DeviceVec<F>,
     /// GPU-resident per-entry empirical standard error of `diag` of length `n`.
-    pub diag_std_error: DeviceVec<R, F>,
+    pub diag_std_error: DeviceVec<F>,
     /// Total number of operator matvecs performed (`<= 2s`).
     pub matvecs: usize,
     /// Effective numerical rank `r` of the sketch `Y = A Ω`.
@@ -625,7 +625,7 @@ fn hash_u32(mut x: u32) -> u32 {
 /// Deterministic GPU Rademacher `{-1, +1}` fill for a column-major matrix (`nrows x ncols`, `ld`).
 #[cube(launch_unchecked)]
 fn fill_rademacher_mat_kernel<F: Float>(
-    out: &mut Array<F>,
+    out: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
     ld_u32: u32,
@@ -656,14 +656,15 @@ fn fill_rademacher_mat_kernel<F: Float>(
 /// 1 CTA per column (`CubeCount::Static(k, 1, 1)`).
 #[cube(launch_unchecked)]
 fn normalize_cols_radius_kernel<F: Float + CubeElement>(
-    mat: &mut Array<F>,
+    mat: &mut [F],
     n_u32: u32,
     ld_u32: u32,
-    radius: F,
+    radius: InputScalar,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
+    let radius = radius.get::<F>();
     let col = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
     let n = n_u32 as usize;
@@ -679,7 +680,7 @@ fn normalize_cols_radius_kernel<F: Float + CubeElement>(
     }
 
     let sum_sq = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
-    let mut shared_scale = SharedMemory::<F>::new(1usize);
+    let mut shared_scale = Shared::<[F]>::new_slice(1usize);
     if tid == 0 {
         let nrm = F::sqrt(sum_sq);
         shared_scale[0] = if nrm > F::new(0.0) {
@@ -700,7 +701,7 @@ fn normalize_cols_radius_kernel<F: Float + CubeElement>(
 
 /// Fill an `n x n` column-major identity matrix on GPU.
 #[cube(launch_unchecked)]
-fn fill_identity_mat_kernel<F: Float>(out: &mut Array<F>, n_u32: u32, ld_u32: u32) {
+fn fill_identity_mat_kernel<F: Float>(out: &mut [F], n_u32: u32, ld_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -719,7 +720,7 @@ fn fill_identity_mat_kernel<F: Float>(out: &mut Array<F>, n_u32: u32, ld_u32: u3
 
 /// Extract diagonal entries `out[i] = mat[i + i * ld]` from a square `n x n` matrix.
 #[cube(launch_unchecked)]
-fn extract_diag_kernel<F: Float>(mat: &Array<F>, out: &mut Array<F>, n_u32: u32, ld_u32: u32) {
+fn extract_diag_kernel<F: Float>(mat: &[F], out: &mut [F], n_u32: u32, ld_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -735,9 +736,9 @@ fn extract_diag_kernel<F: Float>(mat: &Array<F>, out: &mut Array<F>, n_u32: u32,
 /// 1 CTA per column (`CubeCount::Static(k, 1, 1)`).
 #[cube(launch_unchecked)]
 fn col_dots_kernel<F: Float>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
+    a: &[F],
+    b: &[F],
+    out: &mut [F],
     n_u32: u32,
     ld_a_u32: u32,
     ld_b_u32: u32,
@@ -767,8 +768,8 @@ fn col_dots_kernel<F: Float>(
 /// Compute per-column squared norms `out[c] = sum_{i=0..n-1} a[i, c]^2`.
 #[cube(launch_unchecked)]
 fn col_norm_sq_kernel<F: Float>(
-    a: &Array<F>,
-    out: &mut Array<F>,
+    a: &[F],
+    out: &mut [F],
     n_u32: u32,
     ld_a_u32: u32,
     #[comptime] block_size: usize,
@@ -797,9 +798,9 @@ fn col_norm_sq_kernel<F: Float>(
 /// Compute row-wise inner product `out[row] = sum_{j=0..r-1} q[row, j] * z[row, j]`.
 #[cube(launch_unchecked)]
 fn rowwise_dot_kernel<F: Float>(
-    q: &Array<F>,
-    z: &Array<F>,
-    out: &mut Array<F>,
+    q: &[F],
+    z: &[F],
+    out: &mut [F],
     n_u32: u32,
     r_u32: u32,
     ld_q_u32: u32,
@@ -835,12 +836,12 @@ fn rowwise_dot_kernel<F: Float>(
 /// Uses 6 storage buffers (strictly WebGPU/WGSL-safe).
 #[cube(launch_unchecked)]
 fn xdiag_stats_kernel<F: Float>(
-    u: &Array<F>,
-    v: &Array<F>,
-    omega: &Array<F>,
-    c_vec: &Array<F>,
-    diag_out: &mut Array<F>,
-    se_out: &mut Array<F>,
+    u: &[F],
+    v: &[F],
+    omega: &[F],
+    c_vec: &[F],
+    diag_out: &mut [F],
+    se_out: &mut [F],
     n_u32: u32,
     s_u32: u32,
     ld_u_u32: u32,
@@ -898,9 +899,9 @@ fn xdiag_stats_kernel<F: Float>(
 /// Concatenate `[a, b]` column-wise into `out` (`n x (ka + kb)`).
 #[cube(launch_unchecked)]
 fn concat_cols_kernel<F: Float>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
+    a: &[F],
+    b: &[F],
+    out: &mut [F],
     n_u32: u32,
     ka_u32: u32,
     kb_u32: u32,
@@ -936,9 +937,9 @@ fn concat_cols_kernel<F: Float>(
 /// 1 CTA per column (`CubeCount::Static(b, 1, 1)`).
 #[cube(launch_unchecked)]
 fn lanczos_init_normalize_kernel<F: Float>(
-    b_in: &Array<F>,
-    v_cur: &mut Array<F>,
-    init_norms: &mut Array<F>,
+    b_in: &[F],
+    v_cur: &mut [F],
+    init_norms: &mut [F],
     n_u32: u32,
     ld_b_u32: u32,
     ld_v_u32: u32,
@@ -960,7 +961,7 @@ fn lanczos_init_normalize_kernel<F: Float>(
         row += block_size;
     }
     let sum_sq = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
-    let mut shared_inv = SharedMemory::<F>::new(1usize);
+    let mut shared_inv = Shared::<[F]>::new_slice(1usize);
     if tid == 0 {
         let nrm = F::sqrt(sum_sq);
         init_norms[col] = nrm;
@@ -983,9 +984,9 @@ fn lanczos_init_normalize_kernel<F: Float>(
 /// Batched Lanczos step: compute `alphas[step * b + col] = <v_cur[:, col], w[:, col]>`.
 #[cube(launch_unchecked)]
 fn lanczos_alpha_store_kernel<F: Float>(
-    v_cur: &Array<F>,
-    w: &Array<F>,
-    alphas: &mut Array<F>,
+    v_cur: &[F],
+    w: &[F],
+    alphas: &mut [F],
     step_u32: u32,
     b_u32: u32,
     n_u32: u32,
@@ -1021,11 +1022,11 @@ fn lanczos_alpha_store_kernel<F: Float>(
 /// Uses 5 storage buffers (strictly WebGPU/WGSL-safe).
 #[cube(launch_unchecked)]
 fn lanczos_orth_norm_kernel<F: Float>(
-    w: &mut Array<F>,
-    v_cur: &Array<F>,
-    v_prev: &Array<F>,
-    alphas: &Array<F>,
-    betas: &mut Array<F>,
+    w: &mut [F],
+    v_cur: &[F],
+    v_prev: &[F],
+    alphas: &[F],
+    betas: &mut [F],
     step_u32: u32,
     b_u32: u32,
     n_u32: u32,
@@ -1070,16 +1071,17 @@ fn lanczos_orth_norm_kernel<F: Float>(
 /// (zeroing columns with `beta <= floor`).
 #[cube(launch_unchecked)]
 fn lanczos_normalize_next_kernel<F: Float + CubeElement>(
-    w: &Array<F>,
-    v_next: &mut Array<F>,
-    betas: &Array<F>,
+    w: &[F],
+    v_next: &mut [F],
+    betas: &[F],
     step_u32: u32,
     b_u32: u32,
     n_u32: u32,
     ld_w_u32: u32,
     ld_vn_u32: u32,
-    floor: F,
+    floor: InputScalar,
 ) {
+    let floor = floor.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -1106,9 +1108,9 @@ fn lanczos_normalize_next_kernel<F: Float + CubeElement>(
 /// Batched Lanczos Pass-2 accumulation: `y[:, c] += coeffs[step * b + c] * v_cur[:, c]`.
 #[cube(launch_unchecked)]
 fn lanczos_accum_col_scaled_kernel<F: Float>(
-    y: &mut Array<F>,
-    v_cur: &Array<F>,
-    coeffs: &Array<F>,
+    y: &mut [F],
+    v_cur: &[F],
+    coeffs: &[F],
     step_u32: u32,
     b_u32: u32,
     n_u32: u32,
@@ -1137,24 +1139,24 @@ fn lanczos_accum_col_scaled_kernel<F: Float>(
 // GPU Helper Wrappers
 // ============================================================================
 
-fn generate_probe_matrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn generate_probe_matrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     nrows: usize,
     ncols: usize,
     dist: ProbeDistribution,
     seed: u64,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     if nrows == 0 || ncols == 0 {
-        return Ok(DenseMatrix::<R, F>::zeros(client, nrows, ncols));
+        return Ok(DenseMatrix::<F>::zeros(client, nrows, ncols));
     }
     match dist {
         ProbeDistribution::Gaussian => Ok(random_gaussian_matrix(client, nrows, ncols, seed)),
         ProbeDistribution::Rademacher => {
-            let out = DenseMatrix::<R, F>::uninit(client, nrows, ncols);
+            let out = DenseMatrix::<F>::uninit(client, nrows, ncols);
             let total = nrows * ncols;
             let (cc, cd) = launch_config_1d(total);
             unsafe {
-                fill_rademacher_mat_kernel::launch_unchecked::<F, R>(
+                fill_rademacher_mat_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1169,19 +1171,19 @@ fn generate_probe_matrix<R: Runtime, F: Float + CubeElement + num_traits::Float>
             Ok(out)
         }
         ProbeDistribution::Sphere => {
-            let out = random_gaussian_matrix::<R, F>(client, nrows, ncols, seed);
+            let out = random_gaussian_matrix::<F>(client, nrows, ncols, seed);
             let radius = f64_to_scalar::<F>((nrows as f64).sqrt());
             if ncols <= MAX_GRID_BLOCKS as usize {
                 let (use_plane, num_warps) = plane_reduce_params(client);
                 unsafe {
-                    normalize_cols_radius_kernel::launch_unchecked::<F, R>(
+                    normalize_cols_radius_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(ncols as u32, 1, 1),
                         CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                         out.as_array_arg(),
                         nrows as u32,
                         out.ld() as u32,
-                        radius,
+                        InputScalar::new(radius, F::elem_type_native()),
                         REDUCE_BLOCK_SIZE as usize,
                         use_plane,
                         num_warps,
@@ -1208,10 +1210,10 @@ fn generate_probe_matrix<R: Runtime, F: Float + CubeElement + num_traits::Float>
     }
 }
 
-fn col_dots_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+fn col_dots_host<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
 ) -> Result<Vec<f64>> {
     let n = a.nrows();
     let k = a.ncols();
@@ -1224,10 +1226,10 @@ fn col_dots_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return Ok(vec![0.0; k]);
     }
     if k <= MAX_GRID_BLOCKS as usize {
-        let out = DeviceVec::<R, F>::uninit(client, k);
+        let out = DeviceVec::<F>::uninit(client, k);
         let (use_plane, num_warps) = plane_reduce_params(client);
         unsafe {
-            col_dots_kernel::launch_unchecked::<F, R>(
+            col_dots_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(k as u32, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1249,8 +1251,8 @@ fn col_dots_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             .collect())
     } else {
         let mut res = Vec::with_capacity(k);
-        let mut ca = DeviceVec::<R, F>::uninit(client, n);
-        let mut cb = DeviceVec::<R, F>::uninit(client, n);
+        let mut ca = DeviceVec::<F>::uninit(client, n);
+        let mut cb = DeviceVec::<F>::uninit(client, n);
         for j in 0..k {
             a.copy_col_to_vec(client, j, &mut ca)?;
             b.copy_col_to_vec(client, j, &mut cb)?;
@@ -1261,9 +1263,9 @@ fn col_dots_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-fn col_norm_sq_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn col_norm_sq_host<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
 ) -> Result<Vec<f64>> {
     let n = a.nrows();
     let k = a.ncols();
@@ -1274,10 +1276,10 @@ fn col_norm_sq_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return Ok(vec![0.0; k]);
     }
     if k <= MAX_GRID_BLOCKS as usize {
-        let out = DeviceVec::<R, F>::uninit(client, k);
+        let out = DeviceVec::<F>::uninit(client, k);
         let (use_plane, num_warps) = plane_reduce_params(client);
         unsafe {
-            col_norm_sq_kernel::launch_unchecked::<F, R>(
+            col_norm_sq_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(k as u32, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1300,20 +1302,16 @@ fn col_norm_sq_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-fn exact_trace_and_diag<R, F, Op>(
-    client: &ComputeClient<R>,
-    op: &Op,
-) -> Result<(f64, DeviceVec<R, F>)>
+fn exact_trace_and_diag<F, Op>(client: &Client, op: &Op) -> Result<(f64, DeviceVec<F>)>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     let n = op.nrows();
-    let eye = DenseMatrix::<R, F>::uninit(client, n, n);
+    let eye = DenseMatrix::<F>::uninit(client, n, n);
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        fill_identity_mat_kernel::launch_unchecked::<F, R>(
+        fill_identity_mat_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1322,13 +1320,13 @@ where
             eye.ld() as u32,
         );
     }
-    let mut a_dense = DenseMatrix::<R, F>::uninit(client, n, n);
+    let mut a_dense = DenseMatrix::<F>::uninit(client, n, n);
     op.apply_mat(client, &eye, &mut a_dense)?;
 
-    let diag = DeviceVec::<R, F>::uninit(client, n);
+    let diag = DeviceVec::<F>::uninit(client, n);
     let (cc_d, cd_d) = launch_config_1d(n);
     unsafe {
-        extract_diag_kernel::launch_unchecked::<F, R>(
+        extract_diag_kernel::launch_unchecked::<F>(
             client,
             cc_d,
             cd_d,
@@ -1346,20 +1344,16 @@ where
     Ok((trace, diag))
 }
 
-fn exact_trace_and_diag_rect<R, F, Op>(
-    client: &ComputeClient<R>,
-    op: &Op,
-) -> Result<(f64, DeviceVec<R, F>)>
+fn exact_trace_and_diag_rect<F, Op>(client: &Client, op: &Op) -> Result<(f64, DeviceVec<F>)>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: RectangularOperator<R, F> + ?Sized,
+    Op: RectangularOperator<F> + ?Sized,
 {
     let n = op.nrows();
-    let eye = DenseMatrix::<R, F>::uninit(client, n, n);
+    let eye = DenseMatrix::<F>::uninit(client, n, n);
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        fill_identity_mat_kernel::launch_unchecked::<F, R>(
+        fill_identity_mat_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1368,13 +1362,13 @@ where
             eye.ld() as u32,
         );
     }
-    let mut a_dense = DenseMatrix::<R, F>::uninit(client, n, n);
+    let mut a_dense = DenseMatrix::<F>::uninit(client, n, n);
     op.apply_mat(client, &eye, &mut a_dense)?;
 
-    let diag = DeviceVec::<R, F>::uninit(client, n);
+    let diag = DeviceVec::<F>::uninit(client, n);
     let (cc_d, cd_d) = launch_config_1d(n);
     unsafe {
-        extract_diag_kernel::launch_unchecked::<F, R>(
+        extract_diag_kernel::launch_unchecked::<F>(
             client,
             cc_d,
             cd_d,
@@ -1422,16 +1416,15 @@ struct BatchedLanczosHost {
 
 /// Run `steps` iterations of batched 3-term Lanczos simultaneously across all `b` columns of `b_in`
 /// using BLAS-3 `op.apply_mat`, with zero host synchronization inside the iteration loop.
-fn run_batched_lanczos_tridiag<R, F, Op>(
-    client: &ComputeClient<R>,
+fn run_batched_lanczos_tridiag<F, Op>(
+    client: &Client,
     op: &Op,
-    b_in: &DenseMatrix<R, F>,
+    b_in: &DenseMatrix<F>,
     steps: usize,
 ) -> Result<BatchedLanczosHost>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     let n = b_in.nrows();
     let b = b_in.ncols();
@@ -1451,18 +1444,18 @@ where
     }
 
     let (use_plane, num_warps) = plane_reduce_params(client);
-    let init_norms_dev = DeviceVec::<R, F>::uninit(client, b);
-    let mut v_prev = DenseMatrix::<R, F>::zeros(client, n, b);
-    let mut v_cur = DenseMatrix::<R, F>::uninit(client, n, b);
-    let mut v_next = DenseMatrix::<R, F>::uninit(client, n, b);
-    let mut w = DenseMatrix::<R, F>::uninit(client, n, b);
+    let init_norms_dev = DeviceVec::<F>::uninit(client, b);
+    let mut v_prev = DenseMatrix::<F>::zeros(client, n, b);
+    let mut v_cur = DenseMatrix::<F>::uninit(client, n, b);
+    let mut v_next = DenseMatrix::<F>::uninit(client, n, b);
+    let mut w = DenseMatrix::<F>::uninit(client, n, b);
 
-    let alphas_dev = DeviceVec::<R, F>::zeros(client, steps * b);
-    let betas_dev = DeviceVec::<R, F>::zeros(client, steps * b);
+    let alphas_dev = DeviceVec::<F>::zeros(client, steps * b);
+    let betas_dev = DeviceVec::<F>::zeros(client, steps * b);
 
     // Step 0: normalize starting columns on GPU.
     unsafe {
-        lanczos_init_normalize_kernel::launch_unchecked::<F, R>(
+        lanczos_init_normalize_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(b as u32, 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1489,7 +1482,7 @@ where
         op.apply_mat(client, &v_cur, &mut w)?;
 
         unsafe {
-            lanczos_alpha_store_kernel::launch_unchecked::<F, R>(
+            lanczos_alpha_store_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(b as u32, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1506,7 +1499,7 @@ where
                 num_warps,
             );
 
-            lanczos_orth_norm_kernel::launch_unchecked::<F, R>(
+            lanczos_orth_norm_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(b as u32, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1529,7 +1522,7 @@ where
 
         if step + 1 < steps {
             unsafe {
-                lanczos_normalize_next_kernel::launch_unchecked::<F, R>(
+                lanczos_normalize_next_kernel::launch_unchecked::<F>(
                     client,
                     cc_1d.clone(),
                     cd_1d,
@@ -1541,7 +1534,7 @@ where
                     n as u32,
                     w.ld() as u32,
                     v_next.ld() as u32,
-                    norm_floor,
+                    InputScalar::new(norm_floor, F::elem_type_native()),
                 );
             }
             core::mem::swap(&mut v_prev, &mut v_cur);
@@ -1661,23 +1654,22 @@ where
 
 /// 2-pass batched GPU Lanczos action `Y = f(A) * S` using only `O(n k)` device memory
 /// (replays the deterministic 3-term recurrence while accumulating `Y[:, c] += c_{j, c} V_j[:, c]`).
-fn apply_func_sketch_lanczos<R, F, Op, FnF>(
-    client: &ComputeClient<R>,
+fn apply_func_sketch_lanczos<F, Op, FnF>(
+    client: &Client,
     op: &Op,
-    s_mat: &DenseMatrix<R, F>,
+    s_mat: &DenseMatrix<F>,
     func: &FnF,
     steps: usize,
-) -> Result<(DenseMatrix<R, F>, usize)>
+) -> Result<(DenseMatrix<F>, usize)>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
     FnF: Fn(f64) -> f64,
 {
     let n = s_mat.nrows();
     let b = s_mat.ncols();
     if n == 0 || b == 0 || steps == 0 {
-        return Ok((DenseMatrix::<R, F>::zeros(client, n, b), 0));
+        return Ok((DenseMatrix::<F>::zeros(client, n, b), 0));
     }
     let rel_tol = if size_of::<F>() <= 4 { 1.0e-6 } else { 1.0e-12 };
 
@@ -1686,21 +1678,21 @@ where
     let (_, coeffs_opt) = eval_lanczos_quadrature(&tri, func, rel_tol, true)?;
     let coeffs_host = coeffs_opt.expect("need_coeffs = true");
     let coeffs_f: Vec<F> = coeffs_host.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
-    let coeffs_dev = DeviceVec::<R, F>::from_slice(client, &coeffs_f);
+    let coeffs_dev = DeviceVec::<F>::from_slice(client, &coeffs_f);
 
     // Pass 2: replay deterministic 3-term Lanczos and accumulate Y[:, c] += c_{step, c} * V_cur[:, c].
     let (use_plane, num_warps) = plane_reduce_params(client);
-    let init_norms_dev = DeviceVec::<R, F>::uninit(client, b);
-    let mut v_prev = DenseMatrix::<R, F>::zeros(client, n, b);
-    let mut v_cur = DenseMatrix::<R, F>::uninit(client, n, b);
-    let mut v_next = DenseMatrix::<R, F>::uninit(client, n, b);
-    let mut w = DenseMatrix::<R, F>::uninit(client, n, b);
-    let y = DenseMatrix::<R, F>::zeros(client, n, b);
-    let alphas_dev = DeviceVec::<R, F>::zeros(client, steps * b);
-    let betas_dev = DeviceVec::<R, F>::zeros(client, steps * b);
+    let init_norms_dev = DeviceVec::<F>::uninit(client, b);
+    let mut v_prev = DenseMatrix::<F>::zeros(client, n, b);
+    let mut v_cur = DenseMatrix::<F>::uninit(client, n, b);
+    let mut v_next = DenseMatrix::<F>::uninit(client, n, b);
+    let mut w = DenseMatrix::<F>::uninit(client, n, b);
+    let y = DenseMatrix::<F>::zeros(client, n, b);
+    let alphas_dev = DeviceVec::<F>::zeros(client, steps * b);
+    let betas_dev = DeviceVec::<F>::zeros(client, steps * b);
 
     unsafe {
-        lanczos_init_normalize_kernel::launch_unchecked::<F, R>(
+        lanczos_init_normalize_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(b as u32, 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1725,7 +1717,7 @@ where
 
     for step in 0..steps {
         unsafe {
-            lanczos_accum_col_scaled_kernel::launch_unchecked::<F, R>(
+            lanczos_accum_col_scaled_kernel::launch_unchecked::<F>(
                 client,
                 cc_1d.clone(),
                 cd_1d,
@@ -1743,7 +1735,7 @@ where
         if step + 1 < steps {
             op.apply_mat(client, &v_cur, &mut w)?;
             unsafe {
-                lanczos_alpha_store_kernel::launch_unchecked::<F, R>(
+                lanczos_alpha_store_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(b as u32, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1759,7 +1751,7 @@ where
                     use_plane,
                     num_warps,
                 );
-                lanczos_orth_norm_kernel::launch_unchecked::<F, R>(
+                lanczos_orth_norm_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(b as u32, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1778,7 +1770,7 @@ where
                     use_plane,
                     num_warps,
                 );
-                lanczos_normalize_next_kernel::launch_unchecked::<F, R>(
+                lanczos_normalize_next_kernel::launch_unchecked::<F>(
                     client,
                     cc_1d.clone(),
                     cd_1d,
@@ -1790,7 +1782,7 @@ where
                     n as u32,
                     w.ld() as u32,
                     v_next.ld() as u32,
-                    norm_floor,
+                    InputScalar::new(norm_floor, F::elem_type_native()),
                 );
             }
             core::mem::swap(&mut v_prev, &mut v_cur);
@@ -1844,15 +1836,10 @@ where
 /// - Hutchinson, M. F. (1990). "A Stochastic Estimator of the Trace of the Influence Matrix for
 ///   Laplacian Smoothing Splines." *Communications in Statistics – Simulation and Computation*,
 ///   19(2), 433–450.
-pub fn hutchpp_trace<R, F, Op>(
-    client: &ComputeClient<R>,
-    op: &Op,
-    config: &HutchppConfig,
-) -> Result<TraceResult>
+pub fn hutchpp_trace<F, Op>(client: &Client, op: &Op, config: &HutchppConfig) -> Result<TraceResult>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     let n = op.nrows();
     config.validate(n, "hutchpp_trace")?;
@@ -1876,8 +1863,8 @@ where
 
     // 1. Randomized range finder Q = orth(A * S) and exact low-rank trace tr(Q^T A Q).
     let (q_opt, low_rank_trace) = if k > 0 {
-        let s_mat = generate_probe_matrix::<R, F>(client, n, k, config.distribution, config.seed)?;
-        let mut y = DenseMatrix::<R, F>::uninit(client, n, k);
+        let s_mat = generate_probe_matrix::<F>(client, n, k, config.distribution, config.seed)?;
+        let mut y = DenseMatrix::<F>::uninit(client, n, k);
         op.apply_mat(client, &s_mat, &mut y)?;
         matvecs += k;
 
@@ -1888,7 +1875,7 @@ where
             q = thin_qr_orthonormalize(client, &mut y, false)?.0;
         }
 
-        let mut aq = DenseMatrix::<R, F>::uninit(client, n, k);
+        let mut aq = DenseMatrix::<F>::uninit(client, n, k);
         op.apply_mat(client, &q, &mut aq)?;
         matvecs += k;
 
@@ -1902,12 +1889,11 @@ where
     // 2. Deflated Hutchinson residual probes: Delta = (I - Q Q^T) G, Z = A * Delta.
     let (residual_trace, std_error) = if g > 0 {
         let probe_seed = config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut delta =
-            generate_probe_matrix::<R, F>(client, n, g, config.distribution, probe_seed)?;
+        let mut delta = generate_probe_matrix::<F>(client, n, g, config.distribution, probe_seed)?;
 
         if let Some(ref q) = q_opt {
             // QtG = Q^T * G (k x g), Delta <- G - Q * QtG
-            let mut qtg = DenseMatrix::<R, F>::uninit(client, k, g);
+            let mut qtg = DenseMatrix::<F>::uninit(client, k, g);
             gemm(
                 client,
                 Transpose::Trans,
@@ -1930,7 +1916,7 @@ where
             )?;
         }
 
-        let mut z = DenseMatrix::<R, F>::uninit(client, n, g);
+        let mut z = DenseMatrix::<F>::uninit(client, n, g);
         op.apply_mat(client, &delta, &mut z)?;
         matvecs += g;
 
@@ -1987,16 +1973,15 @@ where
 ///   Lanczos Quadrature." *SIAM Journal on Matrix Analysis and Applications*, 38(4), 1075–1099.
 /// - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
 ///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
-pub fn hutchpp_trace_fun<R, F, Op>(
-    client: &ComputeClient<R>,
+pub fn hutchpp_trace_fun<F, Op>(
+    client: &Client,
     op: &Op,
     func: MatrixFunction,
     config: &MatrixFunTraceConfig,
 ) -> Result<TraceResult>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     let mut cfg = *config;
     if cfg.sketch_function.is_none() {
@@ -2041,16 +2026,15 @@ where
 ///   Lanczos Quadrature." *SIAM Journal on Matrix Analysis and Applications*, 38(4), 1075–1099.
 /// - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
 ///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
-pub fn hutchpp_trace_fun_with<R, F, Op, FnF>(
-    client: &ComputeClient<R>,
+pub fn hutchpp_trace_fun_with<F, Op, FnF>(
+    client: &Client,
     op: &Op,
     func: FnF,
     config: &MatrixFunTraceConfig,
 ) -> Result<TraceResult>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
     FnF: Fn(f64) -> f64,
 {
     let n = op.nrows();
@@ -2065,10 +2049,10 @@ where
 
     // 1. Build orthonormal deflation basis Q (n x k).
     let q_opt = if k >= n {
-        let eye = DenseMatrix::<R, F>::uninit(client, n, n);
+        let eye = DenseMatrix::<F>::uninit(client, n, n);
         let (cc, cd) = launch_config_1d(n * n);
         unsafe {
-            fill_identity_mat_kernel::launch_unchecked::<F, R>(
+            fill_identity_mat_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -2079,7 +2063,7 @@ where
         }
         Some(eye)
     } else if k > 0 {
-        let s_mat = generate_probe_matrix::<R, F>(
+        let s_mat = generate_probe_matrix::<F>(
             client,
             n,
             k,
@@ -2091,14 +2075,14 @@ where
             matvecs += mv;
             yf
         } else {
-            let mut ya = DenseMatrix::<R, F>::uninit(client, n, k);
+            let mut ya = DenseMatrix::<F>::uninit(client, n, k);
             op.apply_mat(client, &s_mat, &mut ya)?;
             matvecs += k;
             ya
         };
         let mut q = thin_qr_orthonormalize(client, &mut y, false)?.0;
         for _ in 0..config.hutchpp.power_iters {
-            let mut yp = DenseMatrix::<R, F>::uninit(client, n, k);
+            let mut yp = DenseMatrix::<F>::uninit(client, n, k);
             op.apply_mat(client, &q, &mut yp)?;
             matvecs += k;
             q = thin_qr_orthonormalize(client, &mut yp, false)?.0;
@@ -2112,9 +2096,9 @@ where
     let delta_opt = if g > 0 {
         let probe_seed = config.hutchpp.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut delta =
-            generate_probe_matrix::<R, F>(client, n, g, config.hutchpp.distribution, probe_seed)?;
+            generate_probe_matrix::<F>(client, n, g, config.hutchpp.distribution, probe_seed)?;
         if let Some(ref q) = q_opt {
-            let mut qtg = DenseMatrix::<R, F>::uninit(client, k, g);
+            let mut qtg = DenseMatrix::<F>::uninit(client, k, g);
             gemm(
                 client,
                 Transpose::Trans,
@@ -2144,10 +2128,10 @@ where
     // 3. Concatenate [Q, Delta] and evaluate all (k + g) quadratic forms in ONE batched Lanczos pass!
     let batch = match (&q_opt, &delta_opt) {
         (Some(q), Some(d)) => {
-            let out = DenseMatrix::<R, F>::uninit(client, n, k + g);
+            let out = DenseMatrix::<F>::uninit(client, n, k + g);
             let (cc, cd) = launch_config_1d(n * (k + g));
             unsafe {
-                concat_cols_kernel::launch_unchecked::<F, R>(
+                concat_cols_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -2197,22 +2181,16 @@ struct ExpmvTraceOperator<'a, Op: ?Sized> {
     inner_matvecs: AtomicUsize,
 }
 
-impl<R, F, Op> LinearOperator<R, F> for ExpmvTraceOperator<'_, Op>
+impl<F, Op> LinearOperator<F> for ExpmvTraceOperator<'_, Op>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     fn nrows(&self) -> usize {
         self.op.nrows()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         let res = if self.symmetric {
             expmv_symmetric(client, self.op, self.t, x, &self.config)?
         } else {
@@ -2259,8 +2237,8 @@ where
 ///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
 /// - Sidje, R. B. (1998). "Expokit: A Software Package for Computing Matrix Exponentials."
 ///   *ACM Transactions on Mathematical Software*, 24(1), 130–156.
-pub fn hutchpp_trace_expmv<R, F, Op>(
-    client: &ComputeClient<R>,
+pub fn hutchpp_trace_expmv<F, Op>(
+    client: &Client,
     op: &Op,
     t: f64,
     symmetric: bool,
@@ -2268,9 +2246,8 @@ pub fn hutchpp_trace_expmv<R, F, Op>(
     hutchpp_config: &HutchppConfig,
 ) -> Result<TraceResult>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     let n = op.nrows();
     hutchpp_config.validate(n, "hutchpp_trace_expmv")?;
@@ -2295,9 +2272,9 @@ where
 // XTrace & XDiag Core Helpers (Epperly, Tropp, Webber 2024)
 // ============================================================================
 
-struct LeaveOneOutBasis<R: Runtime, F: Float> {
+struct LeaveOneOutBasis<F: Float> {
     /// Orthonormal range basis `Q_r` (`n x r`).
-    q: DenseMatrix<R, F>,
+    q: DenseMatrix<F>,
     /// Effective numerical rank `r <= s`.
     r: usize,
     /// `r x s` column-major `R_red = Q_r^T * Y`.
@@ -2313,10 +2290,10 @@ struct LeaveOneOutBasis<R: Runtime, F: Float> {
 
 /// Build orthonormal range basis `Q_r` and leave-one-out downdate vectors `S` from `Y = A * Omega`
 /// (`n x s`), handling both full-rank and rank-deficient sketches smoothly.
-fn build_leave_one_out_basis<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    y: &mut DenseMatrix<R, F>,
-) -> Result<LeaveOneOutBasis<R, F>> {
+fn build_leave_one_out_basis<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    y: &mut DenseMatrix<F>,
+) -> Result<LeaveOneOutBasis<F>> {
     let n = y.nrows();
     let s = y.ncols();
     let (q_full, r_opt) = thin_qr_orthonormalize_host_r(client, y, true, true)?;
@@ -2326,7 +2303,7 @@ fn build_leave_one_out_basis<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let sigma0 = sigma.first().copied().unwrap_or(0.0);
     if sigma0 == 0.0 || !sigma0.is_finite() {
         return Ok(LeaveOneOutBasis {
-            q: DenseMatrix::<R, F>::zeros(client, n, 0),
+            q: DenseMatrix::<F>::zeros(client, n, 0),
             r: 0,
             r_red: Vec::new(),
             s_mat: Vec::new(),
@@ -2395,8 +2372,8 @@ fn build_leave_one_out_basis<R: Runtime, F: Float + CubeElement + num_traits::Fl
             u_trunc[row + col * s] = u_r[row + col * s];
         }
     }
-    let u_trunc_dev = f64_col_major_to_dense::<R, F>(client, s, r, &u_trunc)?;
-    let mut q_r = DenseMatrix::<R, F>::uninit(client, n, r);
+    let u_trunc_dev = f64_col_major_to_dense::<F>(client, s, r, &u_trunc)?;
+    let mut q_r = DenseMatrix::<F>::uninit(client, n, r);
     gemm(
         client,
         Transpose::NoTrans,
@@ -2461,7 +2438,7 @@ fn evaluate_xtrace_two_sided(
     n: usize,
     s: usize,
     dist: ProbeDistribution,
-    basis: &LeaveOneOutBasis<impl Runtime, impl Float>,
+    basis: &LeaveOneOutBasis<impl Float>,
     h_mat: &[f64],
     w_mat: &[f64],
     b_mat: &[f64],
@@ -2562,20 +2539,20 @@ fn evaluate_xtrace_two_sided(
 }
 
 /// Compute `XDiag` diagonal vector and per-entry standard error on GPU from `(Q_r, Z, Omega, S, c)`.
-fn compute_xdiag_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    q: &DenseMatrix<R, F>,
-    z: &DenseMatrix<R, F>,
-    omega: &DenseMatrix<R, F>,
+fn compute_xdiag_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    q: &DenseMatrix<F>,
+    z: &DenseMatrix<F>,
+    omega: &DenseMatrix<F>,
     s_host: &[f64],
     c_host: &[f64],
-) -> Result<(DeviceVec<R, F>, DeviceVec<R, F>)> {
+) -> Result<(DeviceVec<F>, DeviceVec<F>)> {
     let n = omega.nrows();
     let s = omega.ncols();
     let r = q.ncols();
 
-    let diag = DeviceVec::<R, F>::zeros(client, n);
-    let diag_se = DeviceVec::<R, F>::zeros(client, n);
+    let diag = DeviceVec::<F>::zeros(client, n);
+    let diag_se = DeviceVec::<F>::zeros(client, n);
     if n == 0 || r == 0 {
         return Ok((diag, diag_se));
     }
@@ -2583,7 +2560,7 @@ fn compute_xdiag_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // 1. diag[k] = sum_{j=0..r-1} Q[k, j] * Z[k, j]
     let (cc_n, cd_n) = launch_config_1d(n);
     unsafe {
-        rowwise_dot_kernel::launch_unchecked::<F, R>(
+        rowwise_dot_kernel::launch_unchecked::<F>(
             client,
             cc_n.clone(),
             cd_n,
@@ -2598,8 +2575,8 @@ fn compute_xdiag_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // 2. U = Q * S (n x s), V = Z * S (n x s).
-    let s_dev = f64_col_major_to_dense::<R, F>(client, r, s, s_host)?;
-    let mut u = DenseMatrix::<R, F>::uninit(client, n, s);
+    let s_dev = f64_col_major_to_dense::<F>(client, r, s, s_host)?;
+    let mut u = DenseMatrix::<F>::uninit(client, n, s);
     gemm(
         client,
         Transpose::NoTrans,
@@ -2610,7 +2587,7 @@ fn compute_xdiag_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         F::new(0.0),
         &mut u,
     )?;
-    let mut v = DenseMatrix::<R, F>::uninit(client, n, s);
+    let mut v = DenseMatrix::<F>::uninit(client, n, s);
     gemm(
         client,
         Transpose::NoTrans,
@@ -2623,11 +2600,11 @@ fn compute_xdiag_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     )?;
 
     let c_f: Vec<F> = c_host.iter().map(|&val| f64_to_scalar::<F>(val)).collect();
-    let c_dev = DeviceVec::<R, F>::from_slice(client, &c_f);
+    let c_dev = DeviceVec::<F>::from_slice(client, &c_f);
 
     // 3. Fused mean + empirical standard error per entry on GPU.
     unsafe {
-        xdiag_stats_kernel::launch_unchecked::<F, R>(
+        xdiag_stats_kernel::launch_unchecked::<F>(
             client,
             cc_n,
             cd_n,
@@ -2687,15 +2664,10 @@ fn compute_xdiag_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Epperly, E. N., Tropp, J. A., & Webber, R. J. (2024). "XTrace: Making the Most of Every
 ///   Sample in Stochastic Trace Estimation." *SIAM Journal on Matrix Analysis and Applications*,
 ///   45(1), 1–23 (Algorithm 2.1).
-pub fn xtrace<R, F, Op>(
-    client: &ComputeClient<R>,
-    op: &Op,
-    config: &XTraceConfig,
-) -> Result<TraceResult>
+pub fn xtrace<F, Op>(client: &Client, op: &Op, config: &XTraceConfig) -> Result<TraceResult>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     let n = op.nrows();
     config.validate(n, "xtrace")?;
@@ -2713,8 +2685,8 @@ where
     }
 
     let s = config.num_samples;
-    let omega = generate_probe_matrix::<R, F>(client, n, s, config.distribution, config.seed)?;
-    let mut y = DenseMatrix::<R, F>::uninit(client, n, s);
+    let omega = generate_probe_matrix::<F>(client, n, s, config.distribution, config.seed)?;
+    let mut y = DenseMatrix::<F>::uninit(client, n, s);
     op.apply_mat(client, &omega, &mut y)?;
     let mut matvecs = s;
 
@@ -2736,12 +2708,12 @@ where
         });
     }
 
-    let mut z = DenseMatrix::<R, F>::uninit(client, n, r);
+    let mut z = DenseMatrix::<F>::uninit(client, n, r);
     op.apply_mat(client, &basis.q, &mut z)?;
     matvecs += r;
 
     // Small r x r and r x s projections on GPU: H = Q^T Z, W = Q^T Omega, B = Z^T Omega.
-    let mut h_dev = DenseMatrix::<R, F>::uninit(client, r, r);
+    let mut h_dev = DenseMatrix::<F>::uninit(client, r, r);
     gemm(
         client,
         Transpose::Trans,
@@ -2752,7 +2724,7 @@ where
         F::new(0.0),
         &mut h_dev,
     )?;
-    let mut w_dev = DenseMatrix::<R, F>::uninit(client, r, s);
+    let mut w_dev = DenseMatrix::<F>::uninit(client, r, s);
     gemm(
         client,
         Transpose::Trans,
@@ -2763,7 +2735,7 @@ where
         F::new(0.0),
         &mut w_dev,
     )?;
-    let mut b_dev = DenseMatrix::<R, F>::uninit(client, r, s);
+    let mut b_dev = DenseMatrix::<F>::uninit(client, r, s);
     gemm(
         client,
         Transpose::Trans,
@@ -2839,22 +2811,21 @@ where
 ///   45(1), 1–23 (Algorithm 3.1).
 /// - Baston, R. A., & Nakatsukasa, Y. (2022). "Stochastic Diagonal Estimation: Probabilistic
 ///   Bounds and an Improved Algorithm." *arXiv:2201.10684*.
-pub fn xtrace_diag<R, F, Op>(
-    client: &ComputeClient<R>,
+pub fn xtrace_diag<F, Op>(
+    client: &Client,
     op: &Op,
     config: &XTraceConfig,
-) -> Result<XTraceDiagResult<R, F>>
+) -> Result<XTraceDiagResult<F>>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
 {
     let n = op.nrows();
     config.validate(n, "xtrace_diag")?;
 
     if config.num_samples >= n {
         let (trace, diag) = exact_trace_and_diag(client, op)?;
-        let diag_std_error = DeviceVec::<R, F>::zeros(client, n);
+        let diag_std_error = DeviceVec::<F>::zeros(client, n);
         return Ok(XTraceDiagResult {
             trace,
             trace_std_error: 0.0,
@@ -2866,8 +2837,8 @@ where
     }
 
     let s = config.num_samples;
-    let omega = generate_probe_matrix::<R, F>(client, n, s, config.distribution, config.seed)?;
-    let mut y = DenseMatrix::<R, F>::uninit(client, n, s);
+    let omega = generate_probe_matrix::<F>(client, n, s, config.distribution, config.seed)?;
+    let mut y = DenseMatrix::<F>::uninit(client, n, s);
     op.apply_mat(client, &omega, &mut y)?;
     let mut matvecs = s;
 
@@ -2882,19 +2853,19 @@ where
         return Ok(XTraceDiagResult {
             trace,
             trace_std_error,
-            diag: DeviceVec::<R, F>::zeros(client, n),
-            diag_std_error: DeviceVec::<R, F>::zeros(client, n),
+            diag: DeviceVec::<F>::zeros(client, n),
+            diag_std_error: DeviceVec::<F>::zeros(client, n),
             matvecs,
             sketch_rank: 0,
         });
     }
 
-    let mut z = DenseMatrix::<R, F>::uninit(client, n, r);
+    let mut z = DenseMatrix::<F>::uninit(client, n, r);
     op.apply_mat(client, &basis.q, &mut z)?;
     matvecs += r;
 
     // 1. Two-sided XTrace estimate from (Q, Z, Omega, R).
-    let mut h_dev = DenseMatrix::<R, F>::uninit(client, r, r);
+    let mut h_dev = DenseMatrix::<F>::uninit(client, r, r);
     gemm(
         client,
         Transpose::Trans,
@@ -2905,7 +2876,7 @@ where
         F::new(0.0),
         &mut h_dev,
     )?;
-    let mut w_dev = DenseMatrix::<R, F>::uninit(client, r, s);
+    let mut w_dev = DenseMatrix::<F>::uninit(client, r, s);
     gemm(
         client,
         Transpose::Trans,
@@ -2985,15 +2956,14 @@ where
 ///   45(1), 1–23 (Algorithm 3.1).
 /// - Baston, R. A., & Nakatsukasa, Y. (2022). "Stochastic Diagonal Estimation: Probabilistic
 ///   Bounds and an Improved Algorithm." *arXiv:2201.10684*.
-pub fn xtrace_diag_nonsym<R, F, Op>(
-    client: &ComputeClient<R>,
+pub fn xtrace_diag_nonsym<F, Op>(
+    client: &Client,
     op: &Op,
     config: &XTraceConfig,
-) -> Result<XTraceDiagResult<R, F>>
+) -> Result<XTraceDiagResult<F>>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: RectangularOperator<R, F> + ?Sized,
+    Op: RectangularOperator<F> + ?Sized,
 {
     let n = op.nrows();
     if op.ncols() != n {
@@ -3007,7 +2977,7 @@ where
 
     if config.num_samples >= n {
         let (trace, diag) = exact_trace_and_diag_rect(client, op)?;
-        let diag_std_error = DeviceVec::<R, F>::zeros(client, n);
+        let diag_std_error = DeviceVec::<F>::zeros(client, n);
         return Ok(XTraceDiagResult {
             trace,
             trace_std_error: 0.0,
@@ -3019,8 +2989,8 @@ where
     }
 
     let s = config.num_samples;
-    let omega = generate_probe_matrix::<R, F>(client, n, s, config.distribution, config.seed)?;
-    let mut y = DenseMatrix::<R, F>::uninit(client, n, s);
+    let omega = generate_probe_matrix::<F>(client, n, s, config.distribution, config.seed)?;
+    let mut y = DenseMatrix::<F>::uninit(client, n, s);
     op.apply_mat(client, &omega, &mut y)?;
     let mut matvecs = s;
 
@@ -3033,15 +3003,15 @@ where
         return Ok(XTraceDiagResult {
             trace,
             trace_std_error,
-            diag: DeviceVec::<R, F>::zeros(client, n),
-            diag_std_error: DeviceVec::<R, F>::zeros(client, n),
+            diag: DeviceVec::<F>::zeros(client, n),
+            diag_std_error: DeviceVec::<F>::zeros(client, n),
             matvecs,
             sketch_rank: 0,
         });
     }
 
     // Z = A^T * Q_r (n x r)
-    let mut z = DenseMatrix::<R, F>::uninit(client, n, r);
+    let mut z = DenseMatrix::<F>::uninit(client, n, r);
     op.apply_transpose_mat(client, &basis.q, &mut z)?;
     matvecs += r;
 
@@ -3052,7 +3022,7 @@ where
     // Consistent one-sided exchangeable trace samples from Z = A^T Q:
     //   t_i = tr(Z^T Q) - s_i^T (Z^T Q) s_i + c_i * (s_i^T Q^T omega_i)
     //       = tr(P_{-i} A) + omega_i^T (I - P_{-i}) A omega_i = sum_k (d_i)_k.
-    let mut h_dev = DenseMatrix::<R, F>::uninit(client, r, r);
+    let mut h_dev = DenseMatrix::<F>::uninit(client, r, r);
     gemm(
         client,
         Transpose::Trans,
@@ -3063,7 +3033,7 @@ where
         F::new(0.0),
         &mut h_dev,
     )?;
-    let mut w_dev = DenseMatrix::<R, F>::uninit(client, r, s);
+    let mut w_dev = DenseMatrix::<F>::uninit(client, r, s);
     gemm(
         client,
         Transpose::Trans,

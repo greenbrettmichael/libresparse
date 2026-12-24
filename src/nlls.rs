@@ -85,13 +85,13 @@ fn ln_ge_one<F: Float + CubeElement>(x: F, ln2: F) -> F {
     let inv16 = F::new(0.0625);
     let mut t = x;
     let mut k = F::new(0.0);
-    let mut guard: u32 = 0u32;
+    let mut guard = 0u32;
     while t >= sixteen && guard < 260u32 {
         t *= inv16;
         k += F::new(4.0);
         guard += 1u32;
     }
-    let mut guard2: u32 = 0u32;
+    let mut guard2 = 0u32;
     while t >= two && guard2 < 8u32 {
         t *= half;
         k += one;
@@ -149,17 +149,20 @@ fn atan_nonneg<F: Float + CubeElement>(u: F, half_pi: F) -> F {
 /// arithmetic+`sqrt` polynomials on `f64`).
 #[cube(launch_unchecked)]
 fn irls_robust_loss_kernel<F: Float + CubeElement>(
-    r: &Array<F>,
-    out_partial_costs: &mut Array<F>,
-    out_sqrt_w: &mut Array<F>,
+    r: &[F],
+    out_partial_costs: &mut [F],
+    out_sqrt_w: &mut [F],
     num_blocks: u32,
     block_size: u32,
-    delta_sq: F,
-    ln2: F,
-    half_pi: F,
+    delta_sq: InputScalar,
+    ln2: InputScalar,
+    half_pi: InputScalar,
     #[comptime] loss_kind: u32,
     #[comptime] use_native_transcendentals: bool,
 ) {
+    let delta_sq = delta_sq.get::<F>();
+    let ln2 = ln2.get::<F>();
+    let half_pi = half_pi.get::<F>();
     let tid = UNIT_POS_X as usize;
     let wg_dim = CUBE_DIM_X as usize;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -239,7 +242,7 @@ fn irls_robust_loss_kernel<F: Float + CubeElement>(
         b += stride;
     }
 
-    let mut smem = SharedMemory::<F>::new(256usize);
+    let mut smem = Shared::<[F]>::new_slice(256usize);
     smem[tid] = local_cost;
     sync_cube();
 
@@ -260,9 +263,9 @@ fn irls_robust_loss_kernel<F: Float + CubeElement>(
 /// Writes `1u32` into `missing_flag[0]` if any row lacks its diagonal (idempotent, atomic-free).
 #[cube(launch_unchecked)]
 fn check_csr_full_diag_kernel(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    missing_flag: &mut Array<u32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    missing_flag: &mut [u32],
     nrows: u32,
 ) {
     let mut r = ABSOLUTE_POS;
@@ -272,7 +275,7 @@ fn check_csr_full_diag_kernel(
         let start = row_ptr[r] as usize;
         let end = row_ptr[r + 1] as usize;
         let target = r as i32;
-        let mut found: u32 = 0u32;
+        let mut found = 0u32;
         for k in start..end {
             if col_ind[k] == target {
                 found = 1u32;
@@ -287,12 +290,7 @@ fn check_csr_full_diag_kernel(
 
 /// Elementwise multiply: `dst[i] = a[i] * b[i]`.
 #[cube(launch_unchecked)]
-fn elem_mul_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    dst: &mut Array<F>,
-    len: u32,
-) {
+fn elem_mul_kernel<F: Float + CubeElement>(a: &[F], b: &[F], dst: &mut [F], len: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = len as usize;
@@ -305,9 +303,9 @@ fn elem_mul_kernel<F: Float + CubeElement>(
 /// Scale rows of a column-major dense matrix `src` (`m x n`): `dst[r + c*m] = w[r] * src[r + c*m]`.
 #[cube(launch_unchecked)]
 fn scale_dense_rows_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    row_w: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    row_w: &[F],
+    dst: &mut [F],
     nrows: u32,
     ncols: u32,
 ) {
@@ -325,10 +323,10 @@ fn scale_dense_rows_kernel<F: Float + CubeElement>(
 /// Scale rows of a CSR matrix (`nrows` rows): `dst_vals[k] = row_w[row] * src_vals[k]`.
 #[cube(launch_unchecked)]
 fn scale_csr_rows_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    src_vals: &Array<F>,
-    row_w: &Array<F>,
-    dst_vals: &mut Array<F>,
+    row_ptr: &[i32],
+    src_vals: &[F],
+    row_w: &[F],
+    dst_vals: &mut [F],
     nrows: u32,
 ) {
     let mut r = ABSOLUTE_POS;
@@ -348,13 +346,15 @@ fn scale_csr_rows_kernel<F: Float + CubeElement>(
 /// Compute column 2-norms squared (clamped to `[min_diag, max_diag]`) of column-major `m x n` dense matrix.
 #[cube(launch_unchecked)]
 fn dense_col_norms_sq_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    out_d2: &mut Array<F>,
+    a: &[F],
+    out_d2: &mut [F],
     nrows: u32,
     ncols: u32,
-    min_d2: F,
-    max_d2: F,
+    min_d2: InputScalar,
+    max_d2: InputScalar,
 ) {
+    let min_d2 = min_d2.get::<F>();
+    let max_d2 = max_d2.get::<F>();
     let mut c = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m = nrows as usize;
@@ -380,13 +380,15 @@ fn dense_col_norms_sq_kernel<F: Float + CubeElement>(
 /// Compute row 2-norms squared of a CSR matrix (pass `J^T` to obtain column norms of `J` with zero atomics!).
 #[cube(launch_unchecked)]
 fn csr_row_norms_sq_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    vals: &Array<F>,
-    out_d2: &mut Array<F>,
+    row_ptr: &[i32],
+    vals: &[F],
+    out_d2: &mut [F],
     nrows: u32,
-    min_d2: F,
-    max_d2: F,
+    min_d2: InputScalar,
+    max_d2: InputScalar,
 ) {
+    let min_d2 = min_d2.get::<F>();
+    let max_d2 = max_d2.get::<F>();
     let mut r = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m = nrows as usize;
@@ -412,11 +414,12 @@ fn csr_row_norms_sq_kernel<F: Float + CubeElement>(
 /// Add diagonal damping to column-major dense matrix: `a[i + i*n] += lambda * d2[i]`.
 #[cube(launch_unchecked)]
 fn add_dense_diag_scaled_kernel<F: Float + CubeElement>(
-    a: &mut Array<F>,
-    d2: &Array<F>,
-    lambda: F,
+    a: &mut [F],
+    d2: &[F],
+    lambda: InputScalar,
     n_u32: u32,
 ) {
+    let lambda = lambda.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -429,11 +432,12 @@ fn add_dense_diag_scaled_kernel<F: Float + CubeElement>(
 /// Compute `out[i] = sqrt(lambda * d2[i])` for QR/LSQR/LSMR diagonal damping.
 #[cube(launch_unchecked)]
 fn sqrt_scaled_vec_kernel<F: Float + CubeElement>(
-    d2: &Array<F>,
-    out: &mut Array<F>,
-    lambda: F,
+    d2: &[F],
+    out: &mut [F],
+    lambda: InputScalar,
     len: u32,
 ) {
+    let lambda = lambda.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = len as usize;
@@ -451,9 +455,9 @@ fn sqrt_scaled_vec_kernel<F: Float + CubeElement>(
 /// Build augmented `(m + n) x n` column-major dense matrix `[J_w; diag(damp)]` and RHS `[-r_w; 0]`.
 #[cube(launch_unchecked)]
 fn build_augmented_dense_kernel<F: Float + CubeElement>(
-    jw: &Array<F>,
-    damp: &Array<F>,
-    aug: &mut Array<F>,
+    jw: &[F],
+    damp: &[F],
+    aug: &mut [F],
     m_u32: u32,
     n_u32: u32,
 ) {
@@ -480,8 +484,8 @@ fn build_augmented_dense_kernel<F: Float + CubeElement>(
 /// Build augmented `(m + n)` RHS `[-r_w; 0]`.
 #[cube(launch_unchecked)]
 fn build_augmented_rhs_kernel<F: Float + CubeElement>(
-    rw: &Array<F>,
-    rhs: &mut Array<F>,
+    rw: &[F],
+    rhs: &mut [F],
     m_u32: u32,
     n_u32: u32,
 ) {
@@ -502,13 +506,14 @@ fn build_augmented_rhs_kernel<F: Float + CubeElement>(
 /// Add diagonal damping to packed symmetric `C_k` diagonal blocks (`c_meta`: `[val_off, vec_off, dim]`).
 #[cube(launch_unchecked)]
 fn add_packed_c_diag_kernel<F: Float + CubeElement>(
-    src_c: &Array<F>,
-    diag_c: &Array<F>,
-    c_meta: &Array<u32>,
-    dst_c: &mut Array<F>,
-    lambda: F,
+    src_c: &[F],
+    diag_c: &[F],
+    c_meta: &[u32],
+    dst_c: &mut [F],
+    lambda: InputScalar,
     num_c_blocks: u32,
 ) {
+    let lambda = lambda.get::<F>();
     let blk = ABSOLUTE_POS;
     if blk >= num_c_blocks as usize {
         terminate!();
@@ -528,9 +533,9 @@ fn add_packed_c_diag_kernel<F: Float + CubeElement>(
 /// Split a concatenated `[n_b + n_c]` vector into `(x_b, x_c)` or combine `(dx_b, dx_c)` into `dx`.
 #[cube(launch_unchecked)]
 fn concat_two_vecs_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    dst: &mut Array<F>,
+    a: &[F],
+    b: &[F],
+    dst: &mut [F],
     na_u32: u32,
     nb_u32: u32,
 ) {
@@ -650,15 +655,14 @@ fn validate_delta(name: &str, delta: f64) -> Result<f64> {
 ///   *Bundle Adjustment — A Modern Synthesis*, Vision Algorithms: Theory and Practice,
 ///   LNCS 1883, 298–372.
 /// - S. Agarwal, K. Mierle, et al., *Ceres Solver* (IRLS robust loss formulation).
-pub fn eval_robust_loss_and_weights<R, F>(
-    client: &ComputeClient<R>,
-    residual: &DeviceVec<R, F>,
+pub fn eval_robust_loss_and_weights<F>(
+    client: &Client,
+    residual: &DeviceVec<F>,
     block_size: usize,
     loss: RobustLoss,
-    out_sqrt_weights: &mut DeviceVec<R, F>,
+    out_sqrt_weights: &mut DeviceVec<F>,
 ) -> Result<f64>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
 {
     let m = residual.len();
@@ -681,12 +685,12 @@ where
     let num_blocks = m / block_size;
     let wg_size: usize = 256;
     let num_wg = num_blocks.div_ceil(wg_size).clamp(1, 1024);
-    let partial_costs = DeviceVec::<R, F>::uninit(client, num_wg);
+    let partial_costs = DeviceVec::<F>::uninit(client, num_wg);
     let use_native_transcendentals = std::mem::size_of::<F>() == 4;
     let cc = CubeCount::Static(num_wg as u32, 1, 1);
     let cd = CubeDim::new_1d(wg_size as u32);
     unsafe {
-        irls_robust_loss_kernel::launch_unchecked::<F, R>(
+        irls_robust_loss_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -695,10 +699,19 @@ where
             out_sqrt_weights.as_array_arg(),
             num_blocks as u32,
             block_size as u32,
-            F::from(delta_sq).unwrap_or_else(|| F::new(1.0)),
-            F::from(std::f64::consts::LN_2).unwrap_or_else(|| F::new(std::f32::consts::LN_2)),
-            F::from(std::f64::consts::FRAC_PI_2)
-                .unwrap_or_else(|| F::new(std::f32::consts::FRAC_PI_2)),
+            InputScalar::new(
+                F::from(delta_sq).unwrap_or_else(|| F::new(1.0)),
+                F::elem_type_native(),
+            ),
+            InputScalar::new(
+                F::from(std::f64::consts::LN_2).unwrap_or_else(|| F::new(std::f32::consts::LN_2)),
+                F::elem_type_native(),
+            ),
+            InputScalar::new(
+                F::from(std::f64::consts::FRAC_PI_2)
+                    .unwrap_or_else(|| F::new(std::f32::consts::FRAC_PI_2)),
+                F::elem_type_native(),
+            ),
             kind,
             use_native_transcendentals,
         );
@@ -999,13 +1012,13 @@ pub struct NllsReport {
 ///
 /// Allows a single [`LevenbergMarquardtSolver`] or [`DoglegSolver`] interface to operate
 /// seamlessly across dense, sparse CSR, and matrix-free operator Jacobians.
-pub enum NllsJacobian<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub enum NllsJacobian<F: Float + CubeElement + num_traits::Float> {
     /// Dense `m × n` column-major Jacobian matrix on GPU.
-    Dense(DenseMatrix<R, F>),
+    Dense(DenseMatrix<F>),
     /// Sparse `m × n` CSR Jacobian matrix on GPU.
-    Sparse(CsrMatrix<R, F>),
+    Sparse(CsrMatrix<F>),
     /// Matrix-free `m × n` rectangular operator supporting `J v` and `Jᵀ u` on GPU.
-    Operator(Box<dyn RectangularOperator<R, F>>),
+    Operator(Box<dyn RectangularOperator<F>>),
 }
 
 /// User-supplied GPU nonlinear least-squares problem for [`LevenbergMarquardtSolver`] and
@@ -1019,7 +1032,7 @@ pub enum NllsJacobian<R: Runtime, F: Float + CubeElement + num_traits::Float> {
 /// - Nonlinear curve fitting, parameter identification, and model calibration.
 /// - Image registration, point-cloud alignment, and pose-graph optimization.
 /// - Large-scale PDE-constrained inverse problems using matrix-free operators.
-pub trait NllsProblem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub trait NllsProblem<F: Float + CubeElement + num_traits::Float> {
     /// Return the total number of scalar residuals `m`.
     fn num_residuals(&self) -> usize;
 
@@ -1052,9 +1065,9 @@ pub trait NllsProblem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     /// Returns any user-defined or GPU error encountered while evaluating `r(x)`.
     fn eval_residual(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        r: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        r: &mut DeviceVec<F>,
     ) -> Result<()>;
 
     /// Evaluate the Jacobian `J(x) = ∂r/∂x ∈ ℝ^(m × n)` on GPU at parameter vector `x`.
@@ -1071,11 +1084,7 @@ pub trait NllsProblem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     /// # Errors
     ///
     /// Returns any user-defined or GPU error encountered while assembling `J(x)`.
-    fn eval_jacobian(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-    ) -> Result<NllsJacobian<R, F>>;
+    fn eval_jacobian(&mut self, client: &Client, x: &DeviceVec<F>) -> Result<NllsJacobian<F>>;
 }
 
 /// Partitioned normal-equations block structure for Ceres-style Bundle Adjustment and
@@ -1097,28 +1106,28 @@ pub trait NllsProblem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
 /// - Visual Structure-from-Motion (SfM) and Bundle Adjustment (6- or 9-DOF cameras coupled
 ///   to 3-DOF 3D landmarks).
 /// - Visual-inertial and LiDAR SLAM with landmark marginalization.
-pub struct BlockSchurNormalEquations<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub struct BlockSchurNormalEquations<F: Float + CubeElement + num_traits::Float> {
     /// Upper-left primary (camera/pose) block `B ∈ ℝ^(n_b × n_b)` in CSR format with an
     /// explicit diagonal entry in every row (required for LM damping `B + λ diag(d_B)`).
-    pub b_csr: CsrMatrix<R, F>,
+    pub b_csr: CsrMatrix<F>,
     /// Off-diagonal coupling block `E ∈ ℝ^(n_b × n_c)` in variable block sparse row
     /// (`VbsrMatrix`) format.
-    pub e: VbsrMatrix<R, F>,
+    pub e: VbsrMatrix<F>,
     /// Packed symmetric diagonal secondary (landmark) blocks `C_k` concatenated in
     /// column-major order (matching [`BlockSchurEliminator::factorize_c`]).
-    pub c_diag_blocks: DeviceVec<R, F>,
+    pub c_diag_blocks: DeviceVec<F>,
     /// Primary block gradient `g_B = J_Bᵀ W r ∈ ℝ^(n_b)` (the solver negates this to form
     /// the right-hand side `−g_B`).
-    pub g_b: DeviceVec<R, F>,
+    pub g_b: DeviceVec<F>,
     /// Secondary block gradient `g_C = J_Cᵀ W r ∈ ℝ^(n_c)` (the solver negates this to form
     /// the right-hand side `−g_C`).
-    pub g_c: DeviceVec<R, F>,
+    pub g_c: DeviceVec<F>,
     /// Diagonal scaling `d_B ∈ ℝ^(n_b)` for Levenberg–Marquardt damping
     /// `B_λ = B + λ diag(d_B)`.
-    pub diag_b: DeviceVec<R, F>,
+    pub diag_b: DeviceVec<F>,
     /// Diagonal scaling `d_C ∈ ℝ^(n_c)` for Levenberg–Marquardt damping
     /// `C_λ = C + λ diag(d_C)`.
-    pub diag_c: DeviceVec<R, F>,
+    pub diag_c: DeviceVec<F>,
     /// Per-block dimensions `[d_0, d_1, ...]` of each diagonal block `C_k` (summing to
     /// `n_c`), used to pack GPU metadata for diagonal damping of `C_k`.
     pub c_block_dims: Vec<usize>,
@@ -1135,7 +1144,7 @@ pub struct BlockSchurNormalEquations<R: Runtime, F: Float + CubeElement + num_tr
 ///
 /// - Large-scale Bundle Adjustment (BAL datasets, photogrammetry, SfM).
 /// - Landmark-based SLAM and sensor-network localization.
-pub trait BlockSchurProblem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub trait BlockSchurProblem<F: Float + CubeElement + num_traits::Float> {
     /// Return the total number of primary (camera/pose) degrees of freedom `n_b`.
     fn n_b(&self) -> usize;
 
@@ -1157,7 +1166,7 @@ pub trait BlockSchurProblem<R: Runtime, F: Float + CubeElement + num_traits::Flo
     /// # Errors
     ///
     /// Returns any user-defined or GPU error encountered during cost evaluation.
-    fn eval_cost(&mut self, client: &ComputeClient<R>, x: &DeviceVec<R, F>) -> Result<f64>;
+    fn eval_cost(&mut self, client: &Client, x: &DeviceVec<F>) -> Result<f64>;
 
     /// Assemble the partitioned normal equations `(B, E, C, g_B, g_C, d_B, d_C)` on GPU at
     /// `x = [x_B; x_C]`.
@@ -1176,36 +1185,29 @@ pub trait BlockSchurProblem<R: Runtime, F: Float + CubeElement + num_traits::Flo
     /// Returns any user-defined or GPU error encountered during normal-equation assembly.
     fn eval_normal_equations(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-    ) -> Result<BlockSchurNormalEquations<R, F>>;
+        client: &Client,
+        x: &DeviceVec<F>,
+    ) -> Result<BlockSchurNormalEquations<F>>;
 }
 
 // ============================================================================
 // Internal Helper Operators & Cached Sparse Normal-Equations Plan
 // ============================================================================
 
-struct WeightedRectOp<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    inner: &'a dyn RectangularOperator<R, F>,
-    sqrt_w: &'a DeviceVec<R, F>,
-    tmp_m: std::cell::RefCell<DeviceVec<R, F>>,
+struct WeightedRectOp<'a, F: Float + CubeElement + num_traits::Float> {
+    inner: &'a dyn RectangularOperator<F>,
+    sqrt_w: &'a DeviceVec<F>,
+    tmp_m: std::cell::RefCell<DeviceVec<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
-    for WeightedRectOp<'_, R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for WeightedRectOp<'_, F> {
     fn nrows(&self) -> usize {
         self.inner.nrows()
     }
     fn ncols(&self) -> usize {
         self.inner.ncols()
     }
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         let mut tmp = self.tmp_m.borrow_mut();
         self.inner.apply(client, x, &mut tmp)?;
         elem_mul_gpu(client, &tmp, self.sqrt_w, y);
@@ -1213,9 +1215,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
     }
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         let mut tmp = self.tmp_m.borrow_mut();
         elem_mul_gpu(client, x, self.sqrt_w, &mut tmp);
@@ -1223,57 +1225,43 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
     }
 }
 
-struct WeightedCsrOp<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    a: &'a CsrMatrix<R, F>,
-    at: &'a CsrMatrix<R, F>,
+struct WeightedCsrOp<'a, F: Float + CubeElement + num_traits::Float> {
+    a: &'a CsrMatrix<F>,
+    at: &'a CsrMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
-    for WeightedCsrOp<'_, R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for WeightedCsrOp<'_, F> {
     fn nrows(&self) -> usize {
         self.a.nrows()
     }
     fn ncols(&self) -> usize {
         self.a.ncols()
     }
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         csr_spmv(client, F::new(1.0), self.a, x, F::new(0.0), y)
     }
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         csr_spmv(client, F::new(1.0), self.at, x, F::new(0.0), y)
     }
 }
 
-struct DenseRectOp<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    a: &'a DenseMatrix<R, F>,
+struct DenseRectOp<'a, F: Float + CubeElement + num_traits::Float> {
+    a: &'a DenseMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
-    for DenseRectOp<'_, R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for DenseRectOp<'_, F> {
     fn nrows(&self) -> usize {
         self.a.nrows()
     }
     fn ncols(&self) -> usize {
         self.a.ncols()
     }
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         gemv(
             client,
             Transpose::NoTrans,
@@ -1286,9 +1274,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
     }
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         gemv(
             client,
@@ -1303,15 +1291,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
 }
 
 /// Cached GPU symbolic plans for fixed-sparsity sparse normal equations `H = J_wᵀ J_w + λ D`.
-struct CachedSparseNormalPlan<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+struct CachedSparseNormalPlan<F: Float + CubeElement + num_traits::Float> {
     j_nnz: usize,
-    t_plan: CsrTransposePlan<R>,
-    gram_plan: CsrSpgemmPlan<R>,
-    jt: CsrMatrix<R, F>,
-    h: CsrMatrix<R, F>,
+    t_plan: CsrTransposePlan,
+    gram_plan: CsrSpgemmPlan,
+    jt: CsrMatrix<F>,
+    h: CsrMatrix<F>,
     /// True if every diagonal entry `(i, i)` is present in `h` so `factorize_shifted_diag` is exact.
     has_full_diag: bool,
-    chol: SparseCholesky<R, F>,
+    chol: SparseCholesky<F>,
 }
 
 fn f_to_f64<F: num_traits::Float>(v: F) -> f64 {
@@ -1322,11 +1310,11 @@ fn f64_to_f<F: Float + num_traits::Float>(v: f64) -> F {
     F::from(v).unwrap_or_else(|| F::new(0.0))
 }
 
-fn elem_mul_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    dst: &mut DeviceVec<R, F>,
+fn elem_mul_gpu<F: Float + CubeElement>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    dst: &mut DeviceVec<F>,
 ) {
     let n = a.len();
     if n == 0 {
@@ -1334,7 +1322,7 @@ fn elem_mul_gpu<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        elem_mul_kernel::launch_unchecked::<F, R>(
+        elem_mul_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1346,19 +1334,19 @@ fn elem_mul_gpu<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn scale_dense_rows<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
-    row_w: &DeviceVec<R, F>,
-) -> DenseMatrix<R, F> {
+fn scale_dense_rows<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
+    row_w: &DeviceVec<F>,
+) -> DenseMatrix<F> {
     let m = src.nrows();
     let n = src.ncols();
-    let dst = DenseMatrix::<R, F>::uninit(client, m, n);
+    let dst = DenseMatrix::<F>::uninit(client, m, n);
     let total = m * n;
     if total > 0 {
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            scale_dense_rows_kernel::launch_unchecked::<F, R>(
+            scale_dense_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1373,18 +1361,18 @@ fn scale_dense_rows<R: Runtime, F: Float + CubeElement>(
     dst
 }
 
-fn scale_csr_rows<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &CsrMatrix<R, F>,
-    row_w: &DeviceVec<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+fn scale_csr_rows<F: Float + CubeElement>(
+    client: &Client,
+    src: &CsrMatrix<F>,
+    row_w: &DeviceVec<F>,
+) -> Result<CsrMatrix<F>> {
     let m = src.nrows();
     let nnz = src.nnz();
-    let dst_vals = DeviceVec::<R, F>::uninit(client, nnz.max(1));
+    let dst_vals = DeviceVec::<F>::uninit(client, nnz.max(1));
     if m > 0 && nnz > 0 {
         let (cc, cd) = launch_config_1d(m);
         unsafe {
-            scale_csr_rows_kernel::launch_unchecked::<F, R>(
+            scale_csr_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1409,11 +1397,11 @@ fn scale_csr_rows<R: Runtime, F: Float + CubeElement>(
 }
 
 /// Fast GPU row-scaling of a CSR matrix directly into a reusable `CsrMatrix` whose sparsity matches `src`.
-fn scale_csr_rows_into<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &CsrMatrix<R, F>,
-    row_w: &DeviceVec<R, F>,
-    dst: &mut CsrMatrix<R, F>,
+fn scale_csr_rows_into<F: Float + CubeElement>(
+    client: &Client,
+    src: &CsrMatrix<F>,
+    row_w: &DeviceVec<F>,
+    dst: &mut CsrMatrix<F>,
 ) {
     let m = src.nrows();
     if m == 0 || src.nnz() == 0 {
@@ -1421,7 +1409,7 @@ fn scale_csr_rows_into<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(m);
     unsafe {
-        scale_csr_rows_kernel::launch_unchecked::<F, R>(
+        scale_csr_rows_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1436,18 +1424,18 @@ fn scale_csr_rows_into<R: Runtime, F: Float + CubeElement>(
 
 /// Ensure a square CSR matrix has explicit diagonal entries in every row (inserting `0.0` where absent)
 /// so `factorize_shifted_diag` can add arbitrary diagonal damping on GPU with zero reanalysis.
-fn ensure_csr_full_diagonal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: CsrMatrix<R, F>,
-) -> Result<(CsrMatrix<R, F>, bool)> {
+fn ensure_csr_full_diagonal<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: CsrMatrix<F>,
+) -> Result<(CsrMatrix<F>, bool)> {
     let n = a.nrows();
     if n == 0 {
         return Ok((a, true));
     }
-    let missing_flag = DeviceVec::<R, u32>::zeros(client, 1);
+    let missing_flag = DeviceVec::<u32>::zeros(client, 1);
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        check_csr_full_diag_kernel::launch_unchecked::<R>(
+        check_csr_full_diag_kernel::launch_unchecked(
             client,
             cc,
             cd,
@@ -1495,11 +1483,11 @@ fn ensure_csr_full_diagonal<R: Runtime, F: Float + CubeElement + num_traits::Flo
 }
 
 /// Build augmented `(m + n) x n` sparse CSR matrix `[J_w; diag(damp)]` for `SparseQr`.
-fn build_augmented_sparse_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    jw: &CsrMatrix<R, F>,
-    damp: &DeviceVec<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+fn build_augmented_sparse_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    jw: &CsrMatrix<F>,
+    damp: &DeviceVec<F>,
+) -> Result<CsrMatrix<F>> {
     let m = jw.nrows();
     let n = jw.ncols();
     let (mut rp, mut ci, mut vals) = jw.to_host(client)?;
@@ -1515,22 +1503,22 @@ fn build_augmented_sparse_csr<R: Runtime, F: Float + CubeElement + num_traits::F
     CsrMatrix::from_host(client, m + n, n, &rp, &ci, &vals)
 }
 
-fn compute_diag_scaling_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    jw: &DenseMatrix<R, F>,
+fn compute_diag_scaling_dense<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    jw: &DenseMatrix<F>,
     jacobi: bool,
     min_d: f64,
     max_d: f64,
-) -> DeviceVec<R, F> {
+) -> DeviceVec<F> {
     let n = jw.ncols();
     if !jacobi {
         return DeviceVec::from_slice(client, &vec![F::new(1.0); n]);
     }
-    let out = DeviceVec::<R, F>::uninit(client, n);
+    let out = DeviceVec::<F>::uninit(client, n);
     if n > 0 {
         let (cc, cd) = launch_config_1d(n);
         unsafe {
-            dense_col_norms_sq_kernel::launch_unchecked::<F, R>(
+            dense_col_norms_sq_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1538,30 +1526,30 @@ fn compute_diag_scaling_dense<R: Runtime, F: Float + CubeElement + num_traits::F
                 out.as_array_arg(),
                 jw.nrows() as u32,
                 n as u32,
-                f64_to_f(min_d),
-                f64_to_f(max_d),
+                InputScalar::new(f64_to_f::<F>(min_d), F::elem_type_native()),
+                InputScalar::new(f64_to_f::<F>(max_d), F::elem_type_native()),
             );
         }
     }
     out
 }
 
-fn compute_diag_scaling_csr_transpose<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    jwt: &CsrMatrix<R, F>,
+fn compute_diag_scaling_csr_transpose<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    jwt: &CsrMatrix<F>,
     jacobi: bool,
     min_d: f64,
     max_d: f64,
-) -> DeviceVec<R, F> {
+) -> DeviceVec<F> {
     let n = jwt.nrows();
     if !jacobi {
         return DeviceVec::from_slice(client, &vec![F::new(1.0); n]);
     }
-    let out = DeviceVec::<R, F>::uninit(client, n);
+    let out = DeviceVec::<F>::uninit(client, n);
     if n > 0 {
         let (cc, cd) = launch_config_1d(n);
         unsafe {
-            csr_row_norms_sq_kernel::launch_unchecked::<F, R>(
+            csr_row_norms_sq_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1569,31 +1557,31 @@ fn compute_diag_scaling_csr_transpose<R: Runtime, F: Float + CubeElement + num_t
                 jwt.values_arg(),
                 out.as_array_arg(),
                 n as u32,
-                f64_to_f(min_d),
-                f64_to_f(max_d),
+                InputScalar::new(f64_to_f::<F>(min_d), F::elem_type_native()),
+                InputScalar::new(f64_to_f::<F>(max_d), F::elem_type_native()),
             );
         }
     }
     out
 }
 
-fn sqrt_scaled_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    d2: &DeviceVec<R, F>,
+fn sqrt_scaled_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    d2: &DeviceVec<F>,
     lambda: f64,
-) -> DeviceVec<R, F> {
+) -> DeviceVec<F> {
     let n = d2.len();
-    let out = DeviceVec::<R, F>::uninit(client, n);
+    let out = DeviceVec::<F>::uninit(client, n);
     if n > 0 {
         let (cc, cd) = launch_config_1d(n);
         unsafe {
-            sqrt_scaled_vec_kernel::launch_unchecked::<F, R>(
+            sqrt_scaled_vec_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 d2.as_array_arg(),
                 out.as_array_arg(),
-                f64_to_f(lambda),
+                InputScalar::new(f64_to_f::<F>(lambda), F::elem_type_native()),
                 n as u32,
             );
         }
@@ -1601,25 +1589,25 @@ fn sqrt_scaled_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     out
 }
 
-fn weighted_inner_product<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    w: &DeviceVec<R, F>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
+fn weighted_inner_product<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    w: &DeviceVec<F>,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
 ) -> Result<f64> {
     let n = a.len();
     if n == 0 {
         return Ok(0.0);
     }
-    let mut tmp = DeviceVec::<R, F>::uninit(client, n);
+    let mut tmp = DeviceVec::<F>::uninit(client, n);
     elem_mul_gpu(client, w, a, &mut tmp);
     let s = dot(client, &tmp, b)?.to_host(client)?;
     Ok(f_to_f64(s))
 }
 
-fn resolve_linear_solver<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+fn resolve_linear_solver<F: Float + CubeElement + num_traits::Float>(
     requested: NllsLinearSolver,
-    jac: &NllsJacobian<R, F>,
+    jac: &NllsJacobian<F>,
 ) -> Result<NllsLinearSolver> {
     let resolved = match requested {
         NllsLinearSolver::Auto => match jac {
@@ -1647,43 +1635,42 @@ fn resolve_linear_solver<R: Runtime, F: Float + CubeElement + num_traits::Float>
 /// Prepared weighted Jacobian state at the current accepted iterate `x_k`, allowing multiple
 /// damping trials (`λ₁, λ₂, …`) without recomputing `J_w`, `J_wᵀ J_w`, or `g`.
 #[allow(clippy::large_enum_variant)]
-enum PreparedIteration<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+enum PreparedIteration<F: Float + CubeElement + num_traits::Float> {
     Dense {
-        jw: DenseMatrix<R, F>,
+        jw: DenseMatrix<F>,
         /// Optional precomputed normal matrix `H = J_wᵀ J_w` (formed once for `DenseCholesky`).
-        h: Option<DenseMatrix<R, F>>,
-        d2: DeviceVec<R, F>,
-        g: DeviceVec<R, F>,
+        h: Option<DenseMatrix<F>>,
+        d2: DeviceVec<F>,
+        g: DeviceVec<F>,
     },
     Sparse {
-        jw: CsrMatrix<R, F>,
-        jwt: Option<CsrMatrix<R, F>>,
-        d2: DeviceVec<R, F>,
-        g: DeviceVec<R, F>,
+        jw: CsrMatrix<F>,
+        jwt: Option<CsrMatrix<F>>,
+        d2: DeviceVec<F>,
+        g: DeviceVec<F>,
         /// True when `cached_sparse` holds the current `H = J_wᵀ J_w`.
         uses_cached_h: bool,
     },
     Operator {
-        d2: DeviceVec<R, F>,
-        g: DeviceVec<R, F>,
+        d2: DeviceVec<F>,
+        g: DeviceVec<F>,
     },
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_iteration<R, F>(
-    client: &ComputeClient<R>,
-    jac: &NllsJacobian<R, F>,
-    sqrt_w: &DeviceVec<R, F>,
-    rw: &DeviceVec<R, F>,
+fn prepare_iteration<F>(
+    client: &Client,
+    jac: &NllsJacobian<F>,
+    sqrt_w: &DeviceVec<F>,
+    rw: &DeviceVec<F>,
     solver_kind: NllsLinearSolver,
     jacobi_scaling: bool,
     min_diag: f64,
     max_diag: f64,
     ordering: Ordering,
-    cached_sparse: &mut Option<CachedSparseNormalPlan<R, F>>,
-) -> Result<PreparedIteration<R, F>>
+    cached_sparse: &mut Option<CachedSparseNormalPlan<F>>,
+) -> Result<PreparedIteration<F>>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
 {
     match jac {
@@ -1691,7 +1678,7 @@ where
             let n = j_mat.ncols();
             let jw = scale_dense_rows(client, j_mat, sqrt_w);
             let d2 = compute_diag_scaling_dense(client, &jw, jacobi_scaling, min_diag, max_diag);
-            let mut g = DeviceVec::<R, F>::zeros(client, n);
+            let mut g = DeviceVec::<F>::zeros(client, n);
             gemv(
                 client,
                 Transpose::Trans,
@@ -1702,7 +1689,7 @@ where
                 &mut g,
             )?;
             let h = if solver_kind == NllsLinearSolver::DenseCholesky {
-                let mut h_mat = DenseMatrix::<R, F>::zeros(client, n, n);
+                let mut h_mat = DenseMatrix::<F>::zeros(client, n, n);
                 gemm(
                     client,
                     Transpose::Trans,
@@ -1756,7 +1743,7 @@ where
                     min_diag,
                     max_diag,
                 );
-                let mut g = DeviceVec::<R, F>::zeros(client, n);
+                let mut g = DeviceVec::<F>::zeros(client, n);
                 csr_spmv(client, F::new(1.0), &c.jt, rw, F::new(0.0), &mut g)?;
                 Ok(PreparedIteration::Sparse {
                     jw,
@@ -1775,7 +1762,7 @@ where
                     min_diag,
                     max_diag,
                 );
-                let mut g = DeviceVec::<R, F>::zeros(client, n);
+                let mut g = DeviceVec::<F>::zeros(client, n);
                 csr_spmv(client, F::new(1.0), &jwt, rw, F::new(0.0), &mut g)?;
                 Ok(PreparedIteration::Sparse {
                     jw,
@@ -1788,8 +1775,8 @@ where
         }
         NllsJacobian::Operator(op) => {
             let n = op.ncols();
-            let mut g = DeviceVec::<R, F>::zeros(client, n);
-            let mut wrw = DeviceVec::<R, F>::uninit(client, rw.len());
+            let mut g = DeviceVec::<F>::zeros(client, n);
+            let mut wrw = DeviceVec::<F>::uninit(client, rw.len());
             elem_mul_gpu(client, rw, sqrt_w, &mut wrw);
             op.apply_transpose(client, &wrw, &mut g)?;
             // Matrix-free operator: use identity scaling (column norms aren't explicitly exposed).
@@ -1800,16 +1787,15 @@ where
 }
 
 /// Apply `y = J_w p` using the prepared iteration data.
-fn apply_jw<R, F>(
-    client: &ComputeClient<R>,
-    jac: &NllsJacobian<R, F>,
-    prep: &PreparedIteration<R, F>,
-    sqrt_w: &DeviceVec<R, F>,
-    p: &DeviceVec<R, F>,
-    out_m: &mut DeviceVec<R, F>,
+fn apply_jw<F>(
+    client: &Client,
+    jac: &NllsJacobian<F>,
+    prep: &PreparedIteration<F>,
+    sqrt_w: &DeviceVec<F>,
+    p: &DeviceVec<F>,
+    out_m: &mut DeviceVec<F>,
 ) -> Result<()>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
 {
     match (prep, jac) {
@@ -1826,7 +1812,7 @@ where
             csr_spmv(client, F::new(1.0), jw, p, F::new(0.0), out_m)
         }
         (PreparedIteration::Operator { .. }, NllsJacobian::Operator(op)) => {
-            let mut tmp = DeviceVec::<R, F>::uninit(client, out_m.len());
+            let mut tmp = DeviceVec::<F>::uninit(client, out_m.len());
             op.apply(client, p, &mut tmp)?;
             elem_mul_gpu(client, &tmp, sqrt_w, out_m);
             Ok(())
@@ -1838,40 +1824,39 @@ where
 /// Solve the damped normal / augmented least-squares step:
 /// `min_{Δx} ‖J_w Δx + r_w‖₂² + λ ‖diag(d_2)^(1/2) Δx‖₂²`.
 #[allow(clippy::too_many_arguments)]
-fn solve_damped_step<R, F>(
-    client: &ComputeClient<R>,
-    jac: &NllsJacobian<R, F>,
-    prep: &PreparedIteration<R, F>,
-    sqrt_w: &DeviceVec<R, F>,
-    rw: &DeviceVec<R, F>,
+fn solve_damped_step<F>(
+    client: &Client,
+    jac: &NllsJacobian<F>,
+    prep: &PreparedIteration<F>,
+    sqrt_w: &DeviceVec<F>,
+    rw: &DeviceVec<F>,
     lambda: f64,
     solver_kind: NllsLinearSolver,
     ordering: Ordering,
     linear_rtol: f64,
     linear_max_iters: usize,
-    cached_sparse: &mut Option<CachedSparseNormalPlan<R, F>>,
-    dx: &mut DeviceVec<R, F>,
+    cached_sparse: &mut Option<CachedSparseNormalPlan<F>>,
+    dx: &mut DeviceVec<F>,
 ) -> Result<()>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
 {
     match (solver_kind, prep) {
         (NllsLinearSolver::DenseCholesky, PreparedIteration::Dense { h, d2, g, .. }) => {
             let n = g.len();
             let h_src = h.as_ref().expect("DenseCholesky requires precomputed H");
-            let mut h_damp = DenseMatrix::<R, F>::uninit(client, n, n);
+            let mut h_damp = DenseMatrix::<F>::uninit(client, n, n);
             h_damp.copy_from(client, h_src)?;
             if lambda > 0.0 {
                 let (cc, cd) = launch_config_1d(n);
                 unsafe {
-                    add_dense_diag_scaled_kernel::launch_unchecked::<F, R>(
+                    add_dense_diag_scaled_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         h_damp.as_array_arg(),
                         d2.as_array_arg(),
-                        f64_to_f(lambda),
+                        InputScalar::new(f64_to_f::<F>(lambda), F::elem_type_native()),
                         n as u32,
                     );
                 }
@@ -1886,10 +1871,10 @@ where
             let m = jw.nrows();
             let n = jw.ncols();
             let damp = sqrt_scaled_vec(client, d2, lambda);
-            let aug = DenseMatrix::<R, F>::uninit(client, m + n, n);
+            let aug = DenseMatrix::<F>::uninit(client, m + n, n);
             let (cc, cd) = launch_config_1d((m + n) * n);
             unsafe {
-                build_augmented_dense_kernel::launch_unchecked::<F, R>(
+                build_augmented_dense_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1900,10 +1885,10 @@ where
                     n as u32,
                 );
             }
-            let rhs = DeviceVec::<R, F>::uninit(client, m + n);
+            let rhs = DeviceVec::<F>::uninit(client, m + n);
             let (cc_r, cd_r) = launch_config_1d(m + n);
             unsafe {
-                build_augmented_rhs_kernel::launch_unchecked::<F, R>(
+                build_augmented_rhs_kernel::launch_unchecked::<F>(
                     client,
                     cc_r,
                     cd_r,
@@ -1929,11 +1914,11 @@ where
             let c = cached_sparse
                 .as_mut()
                 .expect("SparseCholesky plan must be cached");
-            let mut diag_shift = DeviceVec::<R, F>::uninit(client, d2.len());
+            let mut diag_shift = DeviceVec::<F>::uninit(client, d2.len());
             diag_shift.copy_from(client, d2)?;
             scal(client, f64_to_f(lambda), &mut diag_shift)?;
             c.chol.factorize_shifted_diag(client, &c.h, &diag_shift)?;
-            let mut neg_g = DeviceVec::<R, F>::uninit(client, g.len());
+            let mut neg_g = DeviceVec::<F>::uninit(client, g.len());
             neg_g.copy_from(client, g)?;
             scal(client, F::new(-1.0), &mut neg_g)?;
             c.chol.solve(client, &neg_g, dx)?;
@@ -1944,10 +1929,10 @@ where
             let n = jw.ncols();
             let damp = sqrt_scaled_vec(client, d2, lambda);
             let aug = build_augmented_sparse_csr(client, jw, &damp)?;
-            let rhs = DeviceVec::<R, F>::uninit(client, m + n);
+            let rhs = DeviceVec::<F>::uninit(client, m + n);
             let (cc_r, cd_r) = launch_config_1d(m + n);
             unsafe {
-                build_augmented_rhs_kernel::launch_unchecked::<F, R>(
+                build_augmented_rhs_kernel::launch_unchecked::<F>(
                     client,
                     cc_r,
                     cd_r,
@@ -1975,11 +1960,11 @@ where
             } else {
                 None
             };
-            let mut neg_rw = DeviceVec::<R, F>::uninit(client, m);
+            let mut neg_rw = DeviceVec::<F>::uninit(client, m);
             neg_rw.copy_from(client, rw)?;
             scal(client, F::new(-1.0), &mut neg_rw)?;
             // Zero initial guess for damped step.
-            let zeros = DeviceVec::<R, F>::zeros(client, n);
+            let zeros = DeviceVec::<F>::zeros(client, n);
             dx.copy_from(client, &zeros)?;
             let kcfg = IterativeConfig {
                 max_iters: linear_max_iters,
@@ -1992,10 +1977,10 @@ where
                 (PreparedIteration::Dense { jw, .. }, _) => {
                     let op = DenseRectOp { a: jw };
                     if solver_kind == NllsLinearSolver::Lsqr {
-                        let mut s = LsqrSolver::<R, F>::new(client, m, n);
+                        let mut s = LsqrSolver::<F>::new(client, m, n);
                         let _ = s.solve(client, &op, &id, damp.as_ref(), &neg_rw, dx, &kcfg)?;
                     } else {
-                        let mut s = LsmrSolver::<R, F>::new(client, m, n);
+                        let mut s = LsmrSolver::<F>::new(client, m, n);
                         let _ = s.solve(client, &op, &id, damp.as_ref(), &neg_rw, dx, &kcfg)?;
                     }
                 }
@@ -2007,10 +1992,10 @@ where
                 ) => {
                     let op = WeightedCsrOp { a: jw, at: jwt };
                     if solver_kind == NllsLinearSolver::Lsqr {
-                        let mut s = LsqrSolver::<R, F>::new(client, m, n);
+                        let mut s = LsqrSolver::<F>::new(client, m, n);
                         let _ = s.solve(client, &op, &id, damp.as_ref(), &neg_rw, dx, &kcfg)?;
                     } else {
-                        let mut s = LsmrSolver::<R, F>::new(client, m, n);
+                        let mut s = LsmrSolver::<F>::new(client, m, n);
                         let _ = s.solve(client, &op, &id, damp.as_ref(), &neg_rw, dx, &kcfg)?;
                     }
                 }
@@ -2021,10 +2006,10 @@ where
                         tmp_m: std::cell::RefCell::new(DeviceVec::zeros(client, m)),
                     };
                     if solver_kind == NllsLinearSolver::Lsqr {
-                        let mut s = LsqrSolver::<R, F>::new(client, m, n);
+                        let mut s = LsqrSolver::<F>::new(client, m, n);
                         let _ = s.solve(client, &op, &id, damp.as_ref(), &neg_rw, dx, &kcfg)?;
                     } else {
-                        let mut s = LsmrSolver::<R, F>::new(client, m, n);
+                        let mut s = LsmrSolver::<F>::new(client, m, n);
                         let _ = s.solve(client, &op, &id, damp.as_ref(), &neg_rw, dx, &kcfg)?;
                     }
                 }
@@ -2132,16 +2117,15 @@ impl LevenbergMarquardtSolver {
     ///   Squares Problems* (2nd ed.), DTU Informatics.
     /// - J. Nocedal and S. J. Wright (2006), *Numerical Optimization* (2nd ed.), Chapter 10,
     ///   Springer.
-    pub fn solve<R, F, P>(
+    pub fn solve<F, P>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         problem: &mut P,
-        x: &mut DeviceVec<R, F>,
+        x: &mut DeviceVec<F>,
     ) -> Result<NllsReport>
     where
-        R: Runtime,
         F: Float + CubeElement + num_traits::Float,
-        P: NllsProblem<R, F> + ?Sized,
+        P: NllsProblem<F> + ?Sized,
     {
         let m = problem.num_residuals();
         let n = problem.num_params();
@@ -2160,14 +2144,14 @@ impl LevenbergMarquardtSolver {
         }
 
         let cfg = &self.config;
-        let mut r = DeviceVec::<R, F>::zeros(client, m);
-        let mut r_trial = DeviceVec::<R, F>::zeros(client, m);
-        let mut sqrt_w = DeviceVec::<R, F>::zeros(client, m);
-        let mut sqrt_w_trial = DeviceVec::<R, F>::zeros(client, m);
-        let mut rw = DeviceVec::<R, F>::zeros(client, m);
-        let mut jp = DeviceVec::<R, F>::zeros(client, m);
-        let mut dx = DeviceVec::<R, F>::zeros(client, n);
-        let mut x_trial = DeviceVec::<R, F>::zeros(client, n);
+        let mut r = DeviceVec::<F>::zeros(client, m);
+        let mut r_trial = DeviceVec::<F>::zeros(client, m);
+        let mut sqrt_w = DeviceVec::<F>::zeros(client, m);
+        let mut sqrt_w_trial = DeviceVec::<F>::zeros(client, m);
+        let mut rw = DeviceVec::<F>::zeros(client, m);
+        let mut jp = DeviceVec::<F>::zeros(client, m);
+        let mut dx = DeviceVec::<F>::zeros(client, n);
+        let mut x_trial = DeviceVec::<F>::zeros(client, n);
 
         problem.eval_residual(client, x, &mut r)?;
         let mut residual_evals = 1usize;
@@ -2178,7 +2162,7 @@ impl LevenbergMarquardtSolver {
         let initial_cost = cost;
         let mut lambda = cfg.initial_lambda.clamp(cfg.min_lambda, cfg.max_lambda);
         let mut nu = 2.0f64; // Nielsen smooth damping growth factor
-        let mut cached_sparse: Option<CachedSparseNormalPlan<R, F>> = None;
+        let mut cached_sparse: Option<CachedSparseNormalPlan<F>> = None;
         let mut grad_norm = f64::INFINITY;
 
         for iter in 0..cfg.max_iters {
@@ -2407,17 +2391,16 @@ impl LevenbergMarquardtSolver {
     ///   *Bundle Adjustment — A Modern Synthesis*, LNCS 1883, 298–372.
     /// - S. Agarwal, N. Snavely, S. M. Seitz, and R. Szeliski (2010), *Bundle Adjustment
     ///   in the Large*, ECCV 2010, LNCS 6312, 29–42.
-    pub fn solve_block_schur<R, F, P>(
+    pub fn solve_block_schur<F, P>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         problem: &mut P,
-        x: &mut DeviceVec<R, F>,
+        x: &mut DeviceVec<F>,
         method: BlockSchurMethod,
     ) -> Result<NllsReport>
     where
-        R: Runtime,
         F: Float + CubeElement + num_traits::Float,
-        P: BlockSchurProblem<R, F> + ?Sized,
+        P: BlockSchurProblem<F> + ?Sized,
     {
         let n_b = problem.n_b();
         let n_c = problem.n_c();
@@ -2445,19 +2428,19 @@ impl LevenbergMarquardtSolver {
         let mut nu = 2.0f64;
         let mut grad_norm = f64::INFINITY;
 
-        let mut eliminator: Option<BlockSchurEliminator<R, F>> = None;
-        let mut schur_csr_plan: Option<SchurCsrPlan<R>> = None;
-        let mut schur_csr: Option<CsrMatrix<R, F>> = None;
-        let mut sparse_schur_chol: Option<SparseCholesky<R, F>> = None;
+        let mut eliminator: Option<BlockSchurEliminator<F>> = None;
+        let mut schur_csr_plan: Option<SchurCsrPlan> = None;
+        let mut schur_csr: Option<CsrMatrix<F>> = None;
+        let mut sparse_schur_chol: Option<SparseCholesky<F>> = None;
         let mut c_meta_gpu: Option<Handle> = None;
 
-        let mut g_s = DeviceVec::<R, F>::zeros(client, n_b);
-        let mut dx_b = DeviceVec::<R, F>::zeros(client, n_b);
-        let mut dx_c = DeviceVec::<R, F>::zeros(client, n_c);
-        let dx = DeviceVec::<R, F>::zeros(client, n);
-        let mut x_trial = DeviceVec::<R, F>::zeros(client, n);
-        let mut neg_gb = DeviceVec::<R, F>::zeros(client, n_b);
-        let mut neg_gc = DeviceVec::<R, F>::zeros(client, n_c);
+        let mut g_s = DeviceVec::<F>::zeros(client, n_b);
+        let mut dx_b = DeviceVec::<F>::zeros(client, n_b);
+        let mut dx_c = DeviceVec::<F>::zeros(client, n_c);
+        let dx = DeviceVec::<F>::zeros(client, n);
+        let mut x_trial = DeviceVec::<F>::zeros(client, n);
+        let mut neg_gb = DeviceVec::<F>::zeros(client, n_b);
+        let mut neg_gc = DeviceVec::<F>::zeros(client, n_c);
 
         for iter in 0..cfg.max_iters {
             let neq = problem.eval_normal_equations(client, x)?;
@@ -2504,7 +2487,7 @@ impl LevenbergMarquardtSolver {
             neg_gc.copy_from(client, &neq.g_c)?;
             scal(client, F::new(-1.0), &mut neg_gc)?;
 
-            let c_damped = DeviceVec::<R, F>::uninit(client, neq.c_diag_blocks.len());
+            let c_damped = DeviceVec::<F>::uninit(client, neq.c_diag_blocks.len());
             let mut accepted = false;
 
             for _reject in 0..cfg.max_inner_rejections {
@@ -2513,9 +2496,9 @@ impl LevenbergMarquardtSolver {
                 // 1. Damp C blocks on GPU: C_damped = C + lambda * diag(diag_c)
                 let (cc_c, cd_c) = launch_config_1d(num_c_blocks);
                 let c_meta_arg =
-                    unsafe { ArrayArg::from_raw_parts(c_meta_h.clone(), num_c_blocks * 3) };
+                    unsafe { BufferArg::from_raw_parts(c_meta_h.clone(), num_c_blocks * 3) };
                 unsafe {
-                    add_packed_c_diag_kernel::launch_unchecked::<F, R>(
+                    add_packed_c_diag_kernel::launch_unchecked::<F>(
                         client,
                         cc_c,
                         cd_c,
@@ -2523,7 +2506,7 @@ impl LevenbergMarquardtSolver {
                         neq.diag_c.as_array_arg(),
                         c_meta_arg,
                         c_damped.as_array_arg(),
-                        f64_to_f(lambda),
+                        InputScalar::new(f64_to_f::<F>(lambda), F::elem_type_native()),
                         num_c_blocks as u32,
                     );
                 }
@@ -2551,7 +2534,7 @@ impl LevenbergMarquardtSolver {
                     match method {
                         BlockSchurMethod::DenseSchur => {
                             let b_dense = crate::sparse_ops::csr_to_dense(client, &b_damped)?;
-                            let mut s_dense = DenseMatrix::<R, F>::zeros(client, n_b, n_b);
+                            let mut s_dense = DenseMatrix::<F>::zeros(client, n_b, n_b);
                             elim.eliminate_dense(client, Some(&b_dense), &mut s_dense)?;
                             potrf(client, &mut s_dense)?;
                             dx_b.copy_from(client, &g_s)?;
@@ -2579,7 +2562,7 @@ impl LevenbergMarquardtSolver {
                         BlockSchurMethod::IterativeSchur => {
                             let schur_op = elim.as_linear_operator(client, &b_damped, &neq.e);
                             let precond = JacobiPreconditioner::from_csr(client, &b_damped)?;
-                            let zeros_b = DeviceVec::<R, F>::zeros(client, n_b);
+                            let zeros_b = DeviceVec::<F>::zeros(client, n_b);
                             dx_b.copy_from(client, &zeros_b)?;
                             let kcfg = IterativeConfig {
                                 max_iters: cfg.linear_max_iters,
@@ -2606,7 +2589,7 @@ impl LevenbergMarquardtSolver {
                 // Concatenate dx = [dx_b; dx_c] on GPU
                 let (cc_cat, cd_cat) = launch_config_1d(n);
                 unsafe {
-                    concat_two_vecs_kernel::launch_unchecked::<F, R>(
+                    concat_two_vecs_kernel::launch_unchecked::<F>(
                         client,
                         cc_cat,
                         cd_cat,
@@ -2802,16 +2785,15 @@ impl DoglegSolver {
     ///   Methods for Nonlinear Algebraic Equations, Gordon and Breach, 87–114.
     /// - J. Nocedal and S. J. Wright (2006), *Numerical Optimization* (2nd ed.), Chapter 4
     ///   and Chapter 10, Springer.
-    pub fn solve<R, F, P>(
+    pub fn solve<F, P>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         problem: &mut P,
-        x: &mut DeviceVec<R, F>,
+        x: &mut DeviceVec<F>,
     ) -> Result<NllsReport>
     where
-        R: Runtime,
         F: Float + CubeElement + num_traits::Float,
-        P: NllsProblem<R, F> + ?Sized,
+        P: NllsProblem<F> + ?Sized,
     {
         let m = problem.num_residuals();
         let n = problem.num_params();
@@ -2828,19 +2810,19 @@ impl DoglegSolver {
         }
 
         let cfg = &self.config;
-        let mut r = DeviceVec::<R, F>::zeros(client, m);
-        let mut r_trial = DeviceVec::<R, F>::zeros(client, m);
-        let mut sqrt_w = DeviceVec::<R, F>::zeros(client, m);
-        let mut sqrt_w_trial = DeviceVec::<R, F>::zeros(client, m);
-        let mut rw = DeviceVec::<R, F>::zeros(client, m);
-        let mut jg = DeviceVec::<R, F>::zeros(client, m);
-        let mut jp = DeviceVec::<R, F>::zeros(client, m);
+        let mut r = DeviceVec::<F>::zeros(client, m);
+        let mut r_trial = DeviceVec::<F>::zeros(client, m);
+        let mut sqrt_w = DeviceVec::<F>::zeros(client, m);
+        let mut sqrt_w_trial = DeviceVec::<F>::zeros(client, m);
+        let mut rw = DeviceVec::<F>::zeros(client, m);
+        let mut jg = DeviceVec::<F>::zeros(client, m);
+        let mut jp = DeviceVec::<F>::zeros(client, m);
 
-        let mut p_gn = DeviceVec::<R, F>::zeros(client, n);
-        let mut p_u = DeviceVec::<R, F>::zeros(client, n);
-        let mut diff = DeviceVec::<R, F>::zeros(client, n);
-        let mut p = DeviceVec::<R, F>::zeros(client, n);
-        let mut x_trial = DeviceVec::<R, F>::zeros(client, n);
+        let mut p_gn = DeviceVec::<F>::zeros(client, n);
+        let mut p_u = DeviceVec::<F>::zeros(client, n);
+        let mut diff = DeviceVec::<F>::zeros(client, n);
+        let mut p = DeviceVec::<F>::zeros(client, n);
+        let mut x_trial = DeviceVec::<F>::zeros(client, n);
 
         problem.eval_residual(client, x, &mut r)?;
         let mut residual_evals = 1usize;
@@ -2850,7 +2832,7 @@ impl DoglegSolver {
         let mut cost = eval_robust_loss_and_weights(client, &r, bs, cfg.loss, &mut sqrt_w)?;
         let initial_cost = cost;
         let mut radius = cfg.initial_radius.clamp(cfg.min_radius, cfg.max_radius);
-        let mut cached_sparse: Option<CachedSparseNormalPlan<R, F>> = None;
+        let mut cached_sparse: Option<CachedSparseNormalPlan<F>> = None;
         let mut grad_norm = f64::INFINITY;
 
         for iter in 0..cfg.max_iters {
@@ -3093,13 +3075,13 @@ impl DoglegSolver {
 
 // Keep `scale_csr_rows_into` and `csr_spmv_op` available for future zero-alloc Jacobian updates.
 #[allow(dead_code)]
-fn _keep_helpers_wired<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    w: &DeviceVec<R, F>,
-    dst: &mut CsrMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
+fn _keep_helpers_wired<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    w: &DeviceVec<F>,
+    dst: &mut CsrMatrix<F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     scale_csr_rows_into(client, a, w, dst);
     csr_spmv_op(

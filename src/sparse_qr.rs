@@ -67,7 +67,7 @@ fn grid_2d_for_blocks(num_blocks: usize, z: usize) -> CubeCount {
 }
 
 #[inline]
-fn upload_u32_slice<R: Runtime>(client: &ComputeClient<R>, data: &[u32]) -> Handle {
+fn upload_u32_slice(client: &Client, data: &[u32]) -> Handle {
     if data.is_empty() {
         client.create_from_slice(u32::as_bytes(&[0u32]))
     } else {
@@ -685,7 +685,7 @@ impl SymColsHelper for SymbolicCholesky {
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn zero_f_buf_kernel<F: Float>(buf: &mut Array<F>, len: u32) {
+fn zero_f_buf_kernel<F: Float>(buf: &mut [F], len: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = len as usize;
@@ -696,7 +696,7 @@ fn zero_f_buf_kernel<F: Float>(buf: &mut Array<F>, len: u32) {
 }
 
 #[cube(launch_unchecked)]
-fn zero_i32_scalar_kernel(buf: &mut Array<i32>) {
+fn zero_i32_scalar_kernel(buf: &mut [i32]) {
     if ABSOLUTE_POS == 0 {
         buf[0] = 0i32;
     }
@@ -704,10 +704,10 @@ fn zero_i32_scalar_kernel(buf: &mut Array<i32>) {
 
 #[cube(launch_unchecked)]
 fn scatter_indexed_kernel<F: Float>(
-    src: &Array<F>,
-    src_idx: &Array<u32>,
-    dst_idx: &Array<u32>,
-    dst: &mut Array<F>,
+    src: &[F],
+    src_idx: &[u32],
+    dst_idx: &[u32],
+    dst: &mut [F],
     count: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -722,13 +722,7 @@ fn scatter_indexed_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn copy_range_kernel<F: Float>(
-    src: &Array<F>,
-    src_off: u32,
-    dst: &mut Array<F>,
-    dst_off: u32,
-    len: u32,
-) {
+fn copy_range_kernel<F: Float>(src: &[F], src_off: u32, dst: &mut [F], dst_off: u32, len: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = len as usize;
@@ -749,10 +743,10 @@ fn copy_range_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn qr_assemble_children_kernel<F: Float>(
-    front_values: &mut Array<F>,
-    front_meta: &Array<u32>,
-    rel_maps: &Array<u32>,
-    child_pairs: &Array<u32>,
+    front_values: &mut [F],
+    front_meta: &[u32],
+    rel_maps: &[u32],
+    child_pairs: &[u32],
     num_children: u32,
 ) {
     let pidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -793,10 +787,10 @@ fn qr_assemble_children_kernel<F: Float>(
 /// one elimination-tree level (1 CTA of `32` threads per front).
 #[cube(launch_unchecked)]
 fn batched_qr_small_fronts_kernel<F: Float>(
-    front_values: &mut Array<F>,
-    tau_values: &mut Array<F>,
-    front_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    front_values: &mut [F],
+    tau_values: &mut [F],
+    front_meta: &[u32],
+    snode_ids: &[u32],
     num_fronts: u32,
 ) {
     let idx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -817,9 +811,9 @@ fn batched_qr_small_fronts_kernel<F: Float>(
         t_off = front_meta[s * 12 + 8] as usize;
     }
 
-    let mut s_a = SharedMemory::<F>::new(comptime!(QR_SMALL_FRONT_DIM * QR_SMALL_SMEM_STRIDE));
-    let mut s_tau = SharedMemory::<F>::new(1usize);
-    let mut s_scale = SharedMemory::<F>::new(1usize);
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(QR_SMALL_FRONT_DIM * QR_SMALL_SMEM_STRIDE));
+    let mut s_tau = Shared::<[F]>::new_slice(1usize);
+    let mut s_scale = Shared::<[F]>::new_slice(1usize);
 
     if valid && tid < h_s {
         let mut c = 0usize;
@@ -906,10 +900,10 @@ fn batched_qr_small_fronts_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn qr_gather_orig_rhs_kernel<F: Float>(
-    b: &Array<F>,
-    rhs_front: &mut Array<F>,
-    front_meta: &Array<u32>,
-    orig_gather: &Array<u32>,
+    b: &[F],
+    rhs_front: &mut [F],
+    front_meta: &[u32],
+    orig_gather: &[u32],
     num_entries_u32: u32,
     ldb_u32: u32,
     nrhs_u32: u32,
@@ -938,10 +932,10 @@ fn qr_gather_orig_rhs_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn qr_scatter_orig_sol_kernel<F: Float>(
-    rhs_front: &Array<F>,
-    x: &mut Array<F>,
-    front_meta: &Array<u32>,
-    orig_gather: &Array<u32>,
+    rhs_front: &[F],
+    x: &mut [F],
+    front_meta: &[u32],
+    orig_gather: &[u32],
     num_entries_u32: u32,
     ldx_u32: u32,
     nrhs_u32: u32,
@@ -971,9 +965,9 @@ fn qr_scatter_orig_sol_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn qr_transfer_child_rhs_kernel<F: Float>(
-    rhs_front: &mut Array<F>,
-    front_meta: &Array<u32>,
-    child_pairs: &Array<u32>,
+    rhs_front: &mut [F],
+    front_meta: &[u32],
+    child_pairs: &[u32],
     num_children: u32,
     nrhs_u32: u32,
     #[comptime] to_parent: bool,
@@ -1017,11 +1011,11 @@ fn qr_transfer_child_rhs_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_qr_apply_q_kernel<F: Float>(
-    front_values: &Array<F>,
-    tau_values: &Array<F>,
-    rhs_front: &mut Array<F>,
-    front_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    front_values: &[F],
+    tau_values: &[F],
+    rhs_front: &mut [F],
+    front_meta: &[u32],
+    snode_ids: &[u32],
     num_fronts: u32,
     nrhs_u32: u32,
     #[comptime] forward: bool,
@@ -1075,10 +1069,10 @@ fn batched_qr_apply_q_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn qr_copy_top_rows_kernel<F: Float>(
-    rhs_front: &mut Array<F>,
-    c_global: &mut Array<F>,
-    front_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    rhs_front: &mut [F],
+    c_global: &mut [F],
+    front_meta: &[u32],
+    snode_ids: &[u32],
     num_fronts: u32,
     ldc_u32: u32,
     nrhs_u32: u32,
@@ -1120,11 +1114,11 @@ fn qr_copy_top_rows_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn qr_bwd_off_kernel<F: Float>(
-    front_values: &Array<F>,
-    snode_cols: &Array<u32>,
-    y: &mut Array<F>,
-    front_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    front_values: &[F],
+    snode_cols: &[u32],
+    y: &mut [F],
+    front_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
     n_u32: u32,
     nrhs_u32: u32,
@@ -1169,11 +1163,11 @@ fn qr_bwd_off_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn qr_bwd_diag_kernel<F: Float>(
-    front_values: &Array<F>,
-    y: &mut Array<F>,
-    status: &mut Array<i32>,
-    front_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    front_values: &[F],
+    y: &mut [F],
+    status: &mut [i32],
+    front_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
     n_u32: u32,
     nrhs_u32: u32,
@@ -1221,8 +1215,8 @@ fn qr_bwd_diag_kernel<F: Float>(
 /// Copy `src` (`n x nrhs`, `ld = lds`) into contiguous `dst` (`n x nrhs`, `ld = n`).
 #[cube(launch_unchecked)]
 fn copy_mat_to_contig_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     n_u32: u32,
     lds_u32: u32,
     nrhs_u32: u32,
@@ -1244,9 +1238,9 @@ fn copy_mat_to_contig_kernel<F: Float>(
 /// Unpermute solution: `x[col_perm[i] + col * ldx] = y[i + col * n]`.
 #[cube(launch_unchecked)]
 fn unpermute_col_mat_kernel<F: Float>(
-    y: &Array<F>,
-    col_perm: &Array<u32>,
-    x: &mut Array<F>,
+    y: &[F],
+    col_perm: &[u32],
+    x: &mut [F],
     n_u32: u32,
     ldx_u32: u32,
     nrhs_u32: u32,
@@ -1303,7 +1297,7 @@ struct QrLevelDev {
 ///    orthogonal factors ([`Self::apply_qt`], [`Self::apply_qt_mat`], [`Self::apply_q`],
 ///    [`Self::apply_q_mat`]), or back-substitute with `R` ([`Self::solve_r`],
 ///    [`Self::solve_r_mat`]).
-pub struct SparseQr<R: Runtime, F: Float> {
+pub struct SparseQr<F: Float> {
     symbolic: SymbolicQr,
     pattern_id: Option<u64>,
     factorized: bool,
@@ -1325,10 +1319,10 @@ pub struct SparseQr<R: Runtime, F: Float> {
     a_to_front_src_dev: Handle,
     a_to_front_dst_dev: Handle,
     levels: Vec<QrLevelDev>,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
     /// Runs symbolic QR analysis on a host CSR sparsity pattern (`nrows ≥ ncols`) using default
     /// [`SupernodeConfig`] settings and allocates persistent GPU workspaces.
     ///
@@ -1360,7 +1354,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     ///   0-based CSR pattern.
     /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i32],
@@ -1400,7 +1394,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     ///   0-based CSR pattern.
     /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
     pub fn analyze_with_config(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i32],
@@ -1441,11 +1435,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     /// - [`LibreSparseError::InvalidCsr`] if `a`'s CSR index arrays are invalid.
     /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
     /// - [`LibreSparseError::DeviceError`] if reading `a`'s CSR pattern from the GPU fails.
-    pub fn analyze_csr(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        ordering: Ordering,
-    ) -> Result<Self> {
+    pub fn analyze_csr(client: &Client, a: &CsrMatrix<F>, ordering: Ordering) -> Result<Self> {
         let (row_ptr, col_ind) = a.pattern_to_host(client)?;
         let mut solver = Self::analyze(client, a.nrows(), a.ncols(), &row_ptr, &col_ind, ordering)?;
         solver.pattern_id = Some(a.pattern_id());
@@ -1467,7 +1457,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     /// # Returns
     ///
     /// An unfactorized [`SparseQr`] solver ready for [`Self::factorize`].
-    pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicQr) -> Self {
+    pub fn from_symbolic(client: &Client, symbolic: SymbolicQr) -> Self {
         let num_snodes = symbolic.fronts.len();
         let front_bytes = symbolic.total_front_elems.max(1) * size_of::<F>();
         let tau_bytes = symbolic.total_tau_elems.max(1) * size_of::<F>();
@@ -1691,7 +1681,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     ///   not match the analyzed symbolic plan.
     /// - [`LibreSparseError::InvalidCsr`] if `self` was created via [`Self::analyze_csr`] and
     ///   `a.pattern_id()` differs from the analyzed CSR pattern.
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.symbolic.nrows || a.ncols() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::factorize matrix dimensions",
@@ -1730,11 +1720,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         if f_len > 0 {
             let (cc, cd) = launch_config_1d(f_len);
             unsafe {
-                zero_f_buf_kernel::launch_unchecked::<F, R>(
+                zero_f_buf_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(self.front_values.clone(), f_len),
+                    BufferArg::from_raw_parts(self.front_values.clone(), f_len),
                     f_len as u32,
                 );
             }
@@ -1742,11 +1732,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         if t_len > 0 {
             let (cc, cd) = launch_config_1d(t_len);
             unsafe {
-                zero_f_buf_kernel::launch_unchecked::<F, R>(
+                zero_f_buf_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(self.tau_values.clone(), t_len),
+                    BufferArg::from_raw_parts(self.tau_values.clone(), t_len),
                     t_len as u32,
                 );
             }
@@ -1757,14 +1747,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         if n_nz > 0 {
             let (cc, cd) = launch_config_1d(n_nz);
             unsafe {
-                scatter_indexed_kernel::launch_unchecked::<F, R>(
+                scatter_indexed_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(self.a_to_front_src_dev.clone(), n_nz),
-                    ArrayArg::from_raw_parts(self.a_to_front_dst_dev.clone(), n_nz),
-                    ArrayArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
+                    BufferArg::from_raw_parts(self.a_to_front_src_dev.clone(), n_nz),
+                    BufferArg::from_raw_parts(self.a_to_front_dst_dev.clone(), n_nz),
+                    BufferArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
                     n_nz as u32,
                 );
             }
@@ -1776,17 +1766,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_children > 0 {
                 let cc = grid_2d_for_blocks(lvl.num_children, 1);
                 unsafe {
-                    qr_assemble_children_kernel::launch_unchecked::<F, R>(
+                    qr_assemble_children_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(
                             self.rel_maps_dev.clone(),
                             self.symbolic.child_rel_maps_flat.len().max(1),
                         ),
-                        ArrayArg::from_raw_parts(lvl.child_pairs.clone(), lvl.num_children * 3),
+                        BufferArg::from_raw_parts(lvl.child_pairs.clone(), lvl.num_children * 3),
                         lvl.num_children as u32,
                     );
                 }
@@ -1796,14 +1786,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_small_factor_snodes > 0 {
                 let cc = grid_2d_for_blocks(lvl.num_small_factor_snodes, 1);
                 unsafe {
-                    batched_qr_small_fronts_kernel::launch_unchecked::<F, R>(
+                    batched_qr_small_fronts_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_1d(QR_SMALL_FRONT_DIM as u32),
-                        ArrayArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
-                        ArrayArg::from_raw_parts(self.tau_values.clone(), t_len.max(1)),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
+                        BufferArg::from_raw_parts(self.tau_values.clone(), t_len.max(1)),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(
                             lvl.small_factor_snodes.clone(),
                             lvl.num_small_factor_snodes,
                         ),
@@ -1816,15 +1806,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             for &s in &lvl.large_factor_snodes {
                 let f = &self.symbolic.fronts[s];
                 let elems = f.front_height * f.front_width;
-                let mut front_mat =
-                    DenseMatrix::<R, F>::uninit(client, f.front_height, f.front_width);
+                let mut front_mat = DenseMatrix::<F>::uninit(client, f.front_height, f.front_width);
                 let (cc, cd) = launch_config_1d(elems);
                 unsafe {
-                    copy_range_kernel::launch_unchecked::<F, R>(
+                    copy_range_kernel::launch_unchecked::<F>(
                         client,
                         cc.clone(),
                         cd,
-                        ArrayArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
+                        BufferArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
                         f.front_offset as u32,
                         front_mat.as_array_arg(),
                         0u32,
@@ -1833,26 +1822,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
                 }
                 let tau_s = geqrf(client, &mut front_mat)?;
                 unsafe {
-                    copy_range_kernel::launch_unchecked::<F, R>(
+                    copy_range_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         front_mat.as_array_arg(),
                         0u32,
-                        ArrayArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
+                        BufferArg::from_raw_parts(self.front_values.clone(), f_len.max(1)),
                         f.front_offset as u32,
                         elems as u32,
                     );
                 }
                 let (tc, td) = launch_config_1d(f.num_reflectors);
                 unsafe {
-                    copy_range_kernel::launch_unchecked::<F, R>(
+                    copy_range_kernel::launch_unchecked::<F>(
                         client,
                         tc,
                         td,
                         tau_s.as_array_arg(),
                         0u32,
-                        ArrayArg::from_raw_parts(self.tau_values.clone(), t_len.max(1)),
+                        BufferArg::from_raw_parts(self.tau_values.clone(), t_len.max(1)),
                         f.tau_offset as u32,
                         f.num_reflectors as u32,
                     );
@@ -1864,7 +1853,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(())
     }
 
-    fn ensure_rhs_workspace(&mut self, client: &ComputeClient<R>, nrhs: usize) {
+    fn ensure_rhs_workspace(&mut self, client: &Client, nrhs: usize) {
         if nrhs > self.rhs_nrhs_cap {
             self.rhs_front =
                 client.empty((self.symbolic.total_rhs_rows * nrhs).max(1) * size_of::<F>());
@@ -1872,7 +1861,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         }
     }
 
-    fn ensure_y_workspace(&mut self, client: &ComputeClient<R>, nrhs: usize) {
+    fn ensure_y_workspace(&mut self, client: &Client, nrhs: usize) {
         if nrhs > self.y_nrhs_cap {
             self.y_work = client.empty((self.symbolic.ncols * nrhs).max(1) * size_of::<F>());
             self.y_nrhs_cap = nrhs;
@@ -1881,7 +1870,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
 
     fn apply_qt_raw(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         b_handle: &Handle,
         ldb: usize,
         c_handle: &Handle,
@@ -1909,14 +1898,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_orig_entries > 0 {
                 let (cc, cd) = launch_config_1d(lvl.num_orig_entries * nrhs);
                 unsafe {
-                    qr_gather_orig_rhs_kernel::launch_unchecked::<F, R>(
+                    qr_gather_orig_rhs_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
-                        ArrayArg::from_raw_parts(b_handle.clone(), (ldb * nrhs).max(1)),
-                        ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(lvl.orig_gather.clone(), lvl.num_orig_entries * 3),
+                        BufferArg::from_raw_parts(b_handle.clone(), (ldb * nrhs).max(1)),
+                        BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(
+                            lvl.orig_gather.clone(),
+                            lvl.num_orig_entries * 3,
+                        ),
                         lvl.num_orig_entries as u32,
                         ldb as u32,
                         nrhs as u32,
@@ -1928,13 +1920,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_children > 0 {
                 let cc = grid_2d_for_blocks(lvl.num_children, 1);
                 unsafe {
-                    qr_transfer_child_rhs_kernel::launch_unchecked::<F, R>(
+                    qr_transfer_child_rhs_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(lvl.child_pairs.clone(), lvl.num_children * 3),
+                        BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(lvl.child_pairs.clone(), lvl.num_children * 3),
                         lvl.num_children as u32,
                         nrhs as u32,
                         true,
@@ -1946,15 +1938,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_batched_ormqr_snodes > 0 {
                 let (cc, cd) = launch_config_1d(lvl.num_batched_ormqr_snodes * nrhs);
                 unsafe {
-                    batched_qr_apply_q_kernel::launch_unchecked::<F, R>(
+                    batched_qr_apply_q_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
-                        ArrayArg::from_raw_parts(self.front_values.clone(), f_len),
-                        ArrayArg::from_raw_parts(self.tau_values.clone(), t_len),
-                        ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.front_values.clone(), f_len),
+                        BufferArg::from_raw_parts(self.tau_values.clone(), t_len),
+                        BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(
                             lvl.batched_ormqr_snodes.clone(),
                             lvl.num_batched_ormqr_snodes,
                         ),
@@ -1968,14 +1960,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             // 4. Apply Q_s^T to large fronts via Tier-2 `ormqr_submatrix`.
             for &s in &lvl.large_ormqr_snodes {
                 let f = &self.symbolic.fronts[s];
-                let tau_s = DeviceVec::<R, F>::uninit(client, f.num_reflectors);
+                let tau_s = DeviceVec::<F>::uninit(client, f.num_reflectors);
                 let (tc, td) = launch_config_1d(f.num_reflectors);
                 unsafe {
-                    copy_range_kernel::launch_unchecked::<F, R>(
+                    copy_range_kernel::launch_unchecked::<F>(
                         client,
                         tc,
                         td,
-                        ArrayArg::from_raw_parts(self.tau_values.clone(), t_len),
+                        BufferArg::from_raw_parts(self.tau_values.clone(), t_len),
                         f.tau_offset as u32,
                         tau_s.as_array_arg(),
                         0u32,
@@ -1983,7 +1975,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
                     );
                 }
                 let tau_buf = RawBuf::new(tau_s.handle(), tau_s.len());
-                ormqr_submatrix::<R, F>(
+                ormqr_submatrix::<F>(
                     client,
                     Transpose::Trans,
                     f.front_height,
@@ -2003,14 +1995,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_all_snodes > 0 {
                 let cc = grid_2d_for_blocks(lvl.num_all_snodes, 1);
                 unsafe {
-                    qr_copy_top_rows_kernel::launch_unchecked::<F, R>(
+                    qr_copy_top_rows_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
-                        ArrayArg::from_raw_parts(c_handle.clone(), (ldc * nrhs).max(1)),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(lvl.all_snodes.clone(), lvl.num_all_snodes),
+                        BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                        BufferArg::from_raw_parts(c_handle.clone(), (ldc * nrhs).max(1)),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(lvl.all_snodes.clone(), lvl.num_all_snodes),
                         lvl.num_all_snodes as u32,
                         ldc as u32,
                         nrhs as u32,
@@ -2025,7 +2017,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
 
     fn apply_q_raw(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         y_handle: &Handle,
         ldy: usize,
         x_handle: &Handle,
@@ -2054,11 +2046,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             let x_total = ldx * nrhs;
             let (cc, cd) = launch_config_1d(x_total);
             unsafe {
-                zero_f_buf_kernel::launch_unchecked::<F, R>(
+                zero_f_buf_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(x_handle.clone(), x_total.max(1)),
+                    BufferArg::from_raw_parts(x_handle.clone(), x_total.max(1)),
                     x_total as u32,
                 );
             }
@@ -2066,11 +2058,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         {
             let (cc, cd) = launch_config_1d(rhs_len);
             unsafe {
-                zero_f_buf_kernel::launch_unchecked::<F, R>(
+                zero_f_buf_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                    BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
                     rhs_len as u32,
                 );
             }
@@ -2085,14 +2077,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_all_snodes > 0 {
                 let cc = grid_2d_for_blocks(lvl.num_all_snodes, 1);
                 unsafe {
-                    qr_copy_top_rows_kernel::launch_unchecked::<F, R>(
+                    qr_copy_top_rows_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
-                        ArrayArg::from_raw_parts(y_handle.clone(), (ldy * nrhs).max(1)),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(lvl.all_snodes.clone(), lvl.num_all_snodes),
+                        BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                        BufferArg::from_raw_parts(y_handle.clone(), (ldy * nrhs).max(1)),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(lvl.all_snodes.clone(), lvl.num_all_snodes),
                         lvl.num_all_snodes as u32,
                         ldy as u32,
                         nrhs as u32,
@@ -2105,15 +2097,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_batched_ormqr_snodes > 0 {
                 let (cc, cd) = launch_config_1d(lvl.num_batched_ormqr_snodes * nrhs);
                 unsafe {
-                    batched_qr_apply_q_kernel::launch_unchecked::<F, R>(
+                    batched_qr_apply_q_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
-                        ArrayArg::from_raw_parts(self.front_values.clone(), f_len),
-                        ArrayArg::from_raw_parts(self.tau_values.clone(), t_len),
-                        ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.front_values.clone(), f_len),
+                        BufferArg::from_raw_parts(self.tau_values.clone(), t_len),
+                        BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(
                             lvl.batched_ormqr_snodes.clone(),
                             lvl.num_batched_ormqr_snodes,
                         ),
@@ -2127,14 +2119,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             // 3. Apply Q_s to large fronts via Tier-2 `ormqr_submatrix`.
             for &s in &lvl.large_ormqr_snodes {
                 let f = &self.symbolic.fronts[s];
-                let tau_s = DeviceVec::<R, F>::uninit(client, f.num_reflectors);
+                let tau_s = DeviceVec::<F>::uninit(client, f.num_reflectors);
                 let (tc, td) = launch_config_1d(f.num_reflectors);
                 unsafe {
-                    copy_range_kernel::launch_unchecked::<F, R>(
+                    copy_range_kernel::launch_unchecked::<F>(
                         client,
                         tc,
                         td,
-                        ArrayArg::from_raw_parts(self.tau_values.clone(), t_len),
+                        BufferArg::from_raw_parts(self.tau_values.clone(), t_len),
                         f.tau_offset as u32,
                         tau_s.as_array_arg(),
                         0u32,
@@ -2142,7 +2134,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
                     );
                 }
                 let tau_buf = RawBuf::new(tau_s.handle(), tau_s.len());
-                ormqr_submatrix::<R, F>(
+                ormqr_submatrix::<F>(
                     client,
                     Transpose::NoTrans,
                     f.front_height,
@@ -2162,14 +2154,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_orig_entries > 0 {
                 let (cc, cd) = launch_config_1d(lvl.num_orig_entries * nrhs);
                 unsafe {
-                    qr_scatter_orig_sol_kernel::launch_unchecked::<F, R>(
+                    qr_scatter_orig_sol_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
-                        ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
-                        ArrayArg::from_raw_parts(x_handle.clone(), (ldx * nrhs).max(1)),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(lvl.orig_gather.clone(), lvl.num_orig_entries * 3),
+                        BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                        BufferArg::from_raw_parts(x_handle.clone(), (ldx * nrhs).max(1)),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(
+                            lvl.orig_gather.clone(),
+                            lvl.num_orig_entries * 3,
+                        ),
                         lvl.num_orig_entries as u32,
                         ldx as u32,
                         nrhs as u32,
@@ -2181,13 +2176,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_children > 0 {
                 let cc = grid_2d_for_blocks(lvl.num_children, 1);
                 unsafe {
-                    qr_transfer_child_rhs_kernel::launch_unchecked::<F, R>(
+                    qr_transfer_child_rhs_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(lvl.child_pairs.clone(), lvl.num_children * 3),
+                        BufferArg::from_raw_parts(self.rhs_front.clone(), rhs_len),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(lvl.child_pairs.clone(), lvl.num_children * 3),
                         lvl.num_children as u32,
                         nrhs as u32,
                         false,
@@ -2201,7 +2196,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
 
     fn solve_r_raw(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         rhs_handle: &Handle,
         ldrhs: usize,
         x_handle: &Handle,
@@ -2222,11 +2217,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         let y_len = n * nrhs;
 
         unsafe {
-            zero_i32_scalar_kernel::launch_unchecked::<R>(
+            zero_i32_scalar_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
-                ArrayArg::from_raw_parts(self.status_buf.clone(), 1),
+                BufferArg::from_raw_parts(self.status_buf.clone(), 1),
             );
         }
 
@@ -2234,12 +2229,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         {
             let (cc, cd) = launch_config_1d(y_len);
             unsafe {
-                copy_mat_to_contig_kernel::launch_unchecked::<F, R>(
+                copy_mat_to_contig_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(rhs_handle.clone(), (ldrhs * nrhs).max(1)),
-                    ArrayArg::from_raw_parts(self.y_work.clone(), y_len),
+                    BufferArg::from_raw_parts(rhs_handle.clone(), (ldrhs * nrhs).max(1)),
+                    BufferArg::from_raw_parts(self.y_work.clone(), y_len),
                     n as u32,
                     ldrhs as u32,
                     nrhs as u32,
@@ -2252,18 +2247,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_off_snodes > 0 {
                 let cc = grid_2d_for_blocks(lvl.num_off_snodes * nrhs, 1);
                 unsafe {
-                    qr_bwd_off_kernel::launch_unchecked::<F, R>(
+                    qr_bwd_off_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.front_values.clone(), f_len),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.front_values.clone(), f_len),
+                        BufferArg::from_raw_parts(
                             self.snode_cols_dev.clone(),
                             self.symbolic.snode_cols_flat.len().max(1),
                         ),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), y_len),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(lvl.off_snodes.clone(), lvl.num_off_snodes),
+                        BufferArg::from_raw_parts(self.y_work.clone(), y_len),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(lvl.off_snodes.clone(), lvl.num_off_snodes),
                         lvl.num_off_snodes as u32,
                         n as u32,
                         nrhs as u32,
@@ -2273,15 +2268,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
             if lvl.num_all_snodes > 0 {
                 let (cc, cd) = launch_config_1d(lvl.num_all_snodes * nrhs);
                 unsafe {
-                    qr_bwd_diag_kernel::launch_unchecked::<F, R>(
+                    qr_bwd_diag_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
-                        ArrayArg::from_raw_parts(self.front_values.clone(), f_len),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), y_len),
-                        ArrayArg::from_raw_parts(self.status_buf.clone(), 1),
-                        ArrayArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
-                        ArrayArg::from_raw_parts(lvl.all_snodes.clone(), lvl.num_all_snodes),
+                        BufferArg::from_raw_parts(self.front_values.clone(), f_len),
+                        BufferArg::from_raw_parts(self.y_work.clone(), y_len),
+                        BufferArg::from_raw_parts(self.status_buf.clone(), 1),
+                        BufferArg::from_raw_parts(self.front_meta_dev.clone(), num_snodes * 12),
+                        BufferArg::from_raw_parts(lvl.all_snodes.clone(), lvl.num_all_snodes),
                         lvl.num_all_snodes as u32,
                         n as u32,
                         nrhs as u32,
@@ -2294,13 +2289,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         {
             let (cc, cd) = launch_config_1d(y_len);
             unsafe {
-                unpermute_col_mat_kernel::launch_unchecked::<F, R>(
+                unpermute_col_mat_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(self.y_work.clone(), y_len),
-                    ArrayArg::from_raw_parts(self.col_perm_dev.clone(), n),
-                    ArrayArg::from_raw_parts(x_handle.clone(), (ldx * nrhs).max(1)),
+                    BufferArg::from_raw_parts(self.y_work.clone(), y_len),
+                    BufferArg::from_raw_parts(self.col_perm_dev.clone(), n),
+                    BufferArg::from_raw_parts(x_handle.clone(), (ldx * nrhs).max(1)),
                     n as u32,
                     ldx as u32,
                     nrhs as u32,
@@ -2346,11 +2341,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     ///
     /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.nrows()`.
-    pub fn apply_qt(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-    ) -> Result<DeviceVec<R, F>> {
+    pub fn apply_qt(&mut self, client: &Client, b: &DeviceVec<F>) -> Result<DeviceVec<F>> {
         if b.len() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::apply_qt vector length",
@@ -2358,7 +2349,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
                 actual: b.len(),
             });
         }
-        let c = DeviceVec::<R, F>::zeros(client, self.symbolic.ncols);
+        let c = DeviceVec::<F>::zeros(client, self.symbolic.ncols);
         self.apply_qt_raw(
             client,
             b.handle(),
@@ -2397,11 +2388,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     ///
     /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.nrows()`.
-    pub fn apply_qt_mat(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-    ) -> Result<DenseMatrix<R, F>> {
+    pub fn apply_qt_mat(&mut self, client: &Client, b: &DenseMatrix<F>) -> Result<DenseMatrix<F>> {
         if b.nrows() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::apply_qt_mat row count",
@@ -2409,7 +2396,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
                 actual: b.nrows(),
             });
         }
-        let c = DenseMatrix::<R, F>::zeros(client, self.symbolic.ncols, b.ncols());
+        let c = DenseMatrix::<F>::zeros(client, self.symbolic.ncols, b.ncols());
         self.apply_qt_raw(client, b.handle(), b.ld(), c.handle(), c.ld(), b.ncols())?;
         Ok(c)
     }
@@ -2438,11 +2425,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     ///
     /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `y.len() != self.ncols()`.
-    pub fn apply_q(
-        &mut self,
-        client: &ComputeClient<R>,
-        y: &DeviceVec<R, F>,
-    ) -> Result<DeviceVec<R, F>> {
+    pub fn apply_q(&mut self, client: &Client, y: &DeviceVec<F>) -> Result<DeviceVec<F>> {
         if y.len() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::apply_q vector length",
@@ -2450,7 +2433,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
                 actual: y.len(),
             });
         }
-        let x = DeviceVec::<R, F>::zeros(client, self.symbolic.nrows);
+        let x = DeviceVec::<F>::zeros(client, self.symbolic.nrows);
         self.apply_q_raw(
             client,
             y.handle(),
@@ -2489,11 +2472,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     ///
     /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `y.nrows() != self.ncols()`.
-    pub fn apply_q_mat(
-        &mut self,
-        client: &ComputeClient<R>,
-        y: &DenseMatrix<R, F>,
-    ) -> Result<DenseMatrix<R, F>> {
+    pub fn apply_q_mat(&mut self, client: &Client, y: &DenseMatrix<F>) -> Result<DenseMatrix<F>> {
         if y.nrows() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::apply_q_mat row count",
@@ -2501,7 +2480,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
                 actual: y.nrows(),
             });
         }
-        let x = DenseMatrix::<R, F>::zeros(client, self.symbolic.nrows, y.ncols());
+        let x = DenseMatrix::<F>::zeros(client, self.symbolic.nrows, y.ncols());
         self.apply_q_raw(client, y.handle(), y.ld(), x.handle(), x.ld(), y.ncols())?;
         Ok(x)
     }
@@ -2540,9 +2519,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     /// - [`LibreSparseError::DeviceError`] if reading back the device singularity flag fails.
     pub fn solve_r(
         &mut self,
-        client: &ComputeClient<R>,
-        c: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        c: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
     ) -> Result<()> {
         let n = self.symbolic.ncols;
         if c.len() != n || x.len() != n {
@@ -2589,9 +2568,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     /// - [`LibreSparseError::DeviceError`] if reading back the device singularity flag fails.
     pub fn solve_r_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        c: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        c: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         let n = self.symbolic.ncols;
         if c.nrows() != n || x.nrows() != n || c.ncols() != x.ncols() {
@@ -2644,9 +2623,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     /// - [`LibreSparseError::DeviceError`] if checking the device singularity flag fails.
     pub fn solve_ls(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
     ) -> Result<()> {
         if b.len() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2700,9 +2679,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     /// - [`LibreSparseError::DeviceError`] if checking the device singularity flag fails.
     pub fn solve_ls_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         if b.nrows() != self.symbolic.nrows
             || x.nrows() != self.symbolic.ncols
@@ -2719,7 +2698,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DirectSolver<R, F> for SparseQr<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseQr<F> {
     fn dim(&self) -> usize {
         self.ncols()
     }
@@ -2728,12 +2707,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DirectSolver<R, F> 
         self.is_factorized()
     }
 
-    fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::InvalidMatrix(format!(
                 "DirectSolver::solve on SparseQr requires a square matrix, got {}x{} (use solve_ls)",
@@ -2746,9 +2720,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DirectSolver<R, F> 
 
     fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::InvalidMatrix(format!(

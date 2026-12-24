@@ -68,12 +68,12 @@ const POTRF_SINGLE_CTA_MAX_F64: usize = 64;
 /// - `0`: factorization succeeded (`A` is symmetric positive definite).
 /// - `k > 0`: the leading principal minor of order `k` (1-based) is not positive definite
 ///   (a non-positive or `NaN` diagonal pivot was encountered at 0-based index `k - 1`).
-pub struct CholeskyStatus<R: Runtime> {
+pub struct CholeskyStatus {
     handle: Handle,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> CholeskyStatus<R> {
+impl CholeskyStatus {
     /// Allocate a zero-initialized (`info = 0`) device status buffer.
     ///
     /// # Parameters
@@ -82,7 +82,7 @@ impl<R: Runtime> CholeskyStatus<R> {
     ///
     /// # Returns
     /// A [`CholeskyStatus`] handle initialized to `0` (success).
-    pub fn zero(client: &ComputeClient<R>) -> Self {
+    pub fn zero(client: &Client) -> Self {
         let handle = client.create_from_slice(i32::as_bytes(&[0i32]));
         Self {
             handle,
@@ -117,7 +117,7 @@ impl<R: Runtime> CholeskyStatus<R> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if the device read fails or returns fewer than 4
     ///   bytes.
-    pub fn read_info(&self, client: &ComputeClient<R>) -> Result<i32> {
+    pub fn read_info(&self, client: &Client) -> Result<i32> {
         let bytes = client
             .read_one(self.handle.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -141,7 +141,7 @@ impl<R: Runtime> CholeskyStatus<R> {
     /// - [`LibreSparseError::NotPositiveDefinite`] with `pivot = info as usize` (1-based) if
     ///   the matrix failed positive definiteness.
     /// - [`LibreSparseError::DeviceError`] if reading from the device fails.
-    pub fn check(&self, client: &ComputeClient<R>) -> Result<()> {
+    pub fn check(&self, client: &Client) -> Result<()> {
         let info = self.read_info(client)?;
         if info == 0 {
             Ok(())
@@ -162,8 +162,8 @@ impl<R: Runtime> CholeskyStatus<R> {
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 pub(crate) fn potrf_cta_impl<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     info_off: usize,
     a_off: usize,
     global_col_base: usize,
@@ -176,7 +176,7 @@ pub(crate) fn potrf_cta_impl<F: Float>(
     let warp = UNIT_POS_Y as usize;
     let tid = warp * POTRF_BLOCK_SIZE + lane;
 
-    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
     if tid == 0 {
         s_flag[0] = info[info_off];
     }
@@ -185,8 +185,8 @@ pub(crate) fn potrf_cta_impl<F: Float>(
         terminate!();
     }
 
-    let mut s = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(16 * POTRF_SMEM_STRIDE);
+    let mut s = Shared::<[F]>::new_slice(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(16 * POTRF_SMEM_STRIDE);
 
     let r_load = tid & 15;
     let c_load = tid >> 4; // 0..16
@@ -480,14 +480,14 @@ pub(crate) fn potrf_cta_impl<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn potrf_32_cta_lower_in_smem<F: Float>(
-    s_blk: &mut SharedMemory<F>,
+    s_blk: &mut Shared<[F]>,
     base: usize,
-    a: &mut Array<F>,
+    a: &mut [F],
     a_blk_off: usize,
     lda: usize,
-    info: &mut Array<i32>,
+    info: &mut [i32],
     info_off: usize,
-    s_flag: &mut SharedMemory<i32>,
+    s_flag: &mut Shared<[i32]>,
     g_col_base: usize,
     nb: usize,
     #[comptime] store_inv_diag: bool,
@@ -595,8 +595,8 @@ fn potrf_32_cta_lower_in_smem<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 pub(crate) fn potrf_64_smem_impl<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     a_off: usize,
     g_base: usize,
     n: usize,
@@ -608,7 +608,7 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
     let warp = UNIT_POS_Y as usize;
     let tid = warp * POTRF_BLOCK_SIZE + lane;
 
-    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
     if tid == 0 {
         s_flag[0] = info[0];
     }
@@ -625,7 +625,7 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
 
     if comptime!(use_plane) {
         let blk_elems = comptime!(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-        let mut s = SharedMemory::<F>::new(3usize * blk_elems);
+        let mut s = Shared::<[F]>::new_slice(3usize * blk_elems);
         let n_blks = n.div_ceil(POTRF_BLOCK_SIZE);
 
         // 1. Coalesced load of A_00, A_10, A_11 into s[0..], s[blk_elems..], s[2*blk_elems..].
@@ -793,9 +793,9 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
             }
         }
     } else {
-        let mut s00 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-        let mut s10 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-        let mut s11 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+        let mut s00 = Shared::<[F]>::new_slice(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+        let mut s10 = Shared::<[F]>::new_slice(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+        let mut s11 = Shared::<[F]>::new_slice(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
 
         // 1. Load A_00, A_10, A_11 from global memory once.
         if lane < n0 {
@@ -972,8 +972,8 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn potrf_64_smem_kernel<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     a_offset: u32,
     global_col_base: u32,
     n_u32: u32,
@@ -1007,11 +1007,11 @@ fn potrf_64_smem_kernel<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn potrf_32_warp0_lower_reg<F: Float>(
-    s_blk: &mut SharedMemory<F>,
+    s_blk: &mut Shared<[F]>,
     base: usize,
-    info: &mut Array<i32>,
+    info: &mut [i32],
     info_off: usize,
-    s_flag: &mut SharedMemory<i32>,
+    s_flag: &mut Shared<[i32]>,
     g_col_base: usize,
     nb: usize,
     #[comptime] is_f32: bool,
@@ -1081,8 +1081,8 @@ fn potrf_32_warp0_lower_reg<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trtri_128_tail_epilogue<F: Float + CubeElement>(
-    s: &mut SharedMemory<F>,
-    inv_out: &mut Array<Vector<F, Const<4>>>,
+    s: &mut Shared<[F]>,
+    inv_out: &mut [Vector<F, Const<4>>],
     #[comptime] diag_is_row_major: bool,
 ) {
     let lane = UNIT_POS_X as usize;
@@ -1558,10 +1558,10 @@ fn trtri_128_tail_epilogue<F: Float + CubeElement>(
         if sc <= sr {
             let base = (sr_base + sc) * blk_elems + lc_out;
             let mut v = Vector::<F, Const<4>>::empty();
-            v[0usize] = s[base + lr_s0];
-            v[1usize] = s[base + lr_s1];
-            v[2usize] = s[base + lr_s2];
-            v[3usize] = s[base + lr_s3];
+            v.insert(0usize, s[base + lr_s0]);
+            v.insert(1usize, s[base + lr_s1]);
+            v.insert(2usize, s[base + lr_s2]);
+            v.insert(3usize, s[base + lr_s3]);
             inv_out[c * 32 + lane] = v;
         } else {
             inv_out[c * 32 + lane] = zero4;
@@ -1578,8 +1578,8 @@ fn trtri_128_tail_epilogue<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trmm_right_128_vec4_kernel<F: Float + CubeElement>(
-    inv_l: &Array<Vector<F, Const<4>>>,
-    b: &mut Array<Vector<F, Const<4>>>,
+    inv_l: &[Vector<F, Const<4>>],
+    b: &mut [Vector<F, Const<4>>],
     b_off4_u32: u32,
     ldb4_u32: u32,
     m4_u32: u32,
@@ -1594,8 +1594,8 @@ fn trmm_right_128_vec4_kernel<F: Float + CubeElement>(
     }
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
-    let mut sb = SharedMemory::<Vector<F, Const<4>>>::new(1024usize); // 128 cols x 8 vec4 rows (16 KB)
-    let mut s_inv = SharedMemory::<Vector<F, Const<4>>>::new(512usize); // 16 k-cols x 32 vec4 rows (8 KB)
+    let mut sb = Shared::<[Vector<F, Const<4>>]>::new_slice(1024usize); // 128 cols x 8 vec4 rows (16 KB)
+    let mut s_inv = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize); // 16 k-cols x 32 vec4 rows (8 KB)
 
     // Coalesced vec4 load of B[row0..row0+32, 0..128] into sb[c * 8 + r4].
     let r4 = tid & 7;
@@ -1637,10 +1637,10 @@ fn trmm_right_128_vec4_kernel<F: Float + CubeElement>(
             for kk in 0..16usize {
                 let b_vec = sb[(k0 + kk) * 8 + tx];
                 let iv = s_inv[kk * 32 + ty];
-                acc0 += b_vec * Vector::<F, Const<4>>::new(iv[0usize]);
-                acc1 += b_vec * Vector::<F, Const<4>>::new(iv[1usize]);
-                acc2 += b_vec * Vector::<F, Const<4>>::new(iv[2usize]);
-                acc3 += b_vec * Vector::<F, Const<4>>::new(iv[3usize]);
+                acc0 += b_vec * Vector::<F, Const<4>>::new(iv.extract(0usize));
+                acc1 += b_vec * Vector::<F, Const<4>>::new(iv.extract(1usize));
+                acc2 += b_vec * Vector::<F, Const<4>>::new(iv.extract(2usize));
+                acc3 += b_vec * Vector::<F, Const<4>>::new(iv.extract(3usize));
             }
         }
         sync_cube();
@@ -1665,8 +1665,8 @@ fn trmm_right_128_vec4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trmm_left_128_vec4_kernel<F: Float + CubeElement>(
-    inv_ut: &Array<Vector<F, Const<4>>>,
-    b: &mut Array<Vector<F, Const<4>>>,
+    inv_ut: &[Vector<F, Const<4>>],
+    b: &mut [Vector<F, Const<4>>],
     b_off4_u32: u32,
     ldb4_u32: u32,
     n_u32: u32,
@@ -1681,8 +1681,8 @@ fn trmm_left_128_vec4_kernel<F: Float + CubeElement>(
     }
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
-    let mut sb = SharedMemory::<Vector<F, Const<4>>>::new(1024usize); // 32 cols x 32 vec4 rows (16 KB)
-    let mut s_inv = SharedMemory::<Vector<F, Const<4>>>::new(512usize); // 16 k-cols x 32 vec4 rows (8 KB)
+    let mut sb = Shared::<[Vector<F, Const<4>>]>::new_slice(1024usize); // 32 cols x 32 vec4 rows (16 KB)
+    let mut s_inv = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize); // 16 k-cols x 32 vec4 rows (8 KB)
 
     // Coalesced vec4 load of B[0..128, col0..col0+32] into sb[c * 32 + r4].
     let r4 = tid & 31;
@@ -1725,25 +1725,25 @@ fn trmm_left_128_vec4_kernel<F: Float + CubeElement>(
                 let a1 = s_inv[(kk4 * 4 + 1) * 32 + tx];
                 let a2 = s_inv[(kk4 * 4 + 2) * 32 + tx];
                 let a3 = s_inv[(kk4 * 4 + 3) * 32 + tx];
-                acc0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-                acc0 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-                acc0 += a2 * Vector::<F, Const<4>>::new(b0[2usize]);
-                acc0 += a3 * Vector::<F, Const<4>>::new(b0[3usize]);
+                acc0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+                acc0 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+                acc0 += a2 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+                acc0 += a3 * Vector::<F, Const<4>>::new(b0.extract(3usize));
 
-                acc1 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-                acc1 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-                acc1 += a2 * Vector::<F, Const<4>>::new(b1[2usize]);
-                acc1 += a3 * Vector::<F, Const<4>>::new(b1[3usize]);
+                acc1 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+                acc1 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+                acc1 += a2 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+                acc1 += a3 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-                acc2 += a0 * Vector::<F, Const<4>>::new(b2[0usize]);
-                acc2 += a1 * Vector::<F, Const<4>>::new(b2[1usize]);
-                acc2 += a2 * Vector::<F, Const<4>>::new(b2[2usize]);
-                acc2 += a3 * Vector::<F, Const<4>>::new(b2[3usize]);
+                acc2 += a0 * Vector::<F, Const<4>>::new(b2.extract(0usize));
+                acc2 += a1 * Vector::<F, Const<4>>::new(b2.extract(1usize));
+                acc2 += a2 * Vector::<F, Const<4>>::new(b2.extract(2usize));
+                acc2 += a3 * Vector::<F, Const<4>>::new(b2.extract(3usize));
 
-                acc3 += a0 * Vector::<F, Const<4>>::new(b3[0usize]);
-                acc3 += a1 * Vector::<F, Const<4>>::new(b3[1usize]);
-                acc3 += a2 * Vector::<F, Const<4>>::new(b3[2usize]);
-                acc3 += a3 * Vector::<F, Const<4>>::new(b3[3usize]);
+                acc3 += a0 * Vector::<F, Const<4>>::new(b3.extract(0usize));
+                acc3 += a1 * Vector::<F, Const<4>>::new(b3.extract(1usize));
+                acc3 += a2 * Vector::<F, Const<4>>::new(b3.extract(2usize));
+                acc3 += a3 * Vector::<F, Const<4>>::new(b3.extract(3usize));
             }
         }
         sync_cube();
@@ -1780,9 +1780,9 @@ fn trmm_left_128_vec4_kernel<F: Float + CubeElement>(
     clippy::manual_range_contains
 )]
 fn potrf_128_smem_kernel<F: Float + CubeElement>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
-    inv_out: &mut Array<Vector<F, Const<4>>>,
+    a: &mut [F],
+    info: &mut [i32],
+    inv_out: &mut [Vector<F, Const<4>>],
     a_offset: u32,
     global_col_base: u32,
     n_u32: u32,
@@ -1797,7 +1797,7 @@ fn potrf_128_smem_kernel<F: Float + CubeElement>(
     let n = n_u32 as usize;
     let lda = lda_u32 as usize;
 
-    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
     if tid == 0 {
         s_flag[0] = info[0];
     }
@@ -1807,7 +1807,7 @@ fn potrf_128_smem_kernel<F: Float + CubeElement>(
     }
 
     let blk_elems = comptime!(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-    let mut s = SharedMemory::<F>::new(10usize * blk_elems);
+    let mut s = Shared::<[F]>::new_slice(10usize * blk_elems);
 
     let n_blks = n.div_ceil(POTRF_BLOCK_SIZE);
 
@@ -2211,7 +2211,7 @@ fn potrf_128_smem_kernel<F: Float + CubeElement>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn potrf_128_smem_trsm_syrk_step<F: Float>(
-    s: &mut SharedMemory<F>,
+    s: &mut Shared<[F]>,
     b: usize,
     n_blks: usize,
     diag_base: usize,
@@ -2660,8 +2660,8 @@ fn potrf_128_smem_trsm_syrk_step<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 pub(crate) fn potrf_128_smem_noinv_impl<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     a_off: usize,
     g_base: usize,
     n: usize,
@@ -2671,7 +2671,7 @@ pub(crate) fn potrf_128_smem_noinv_impl<F: Float>(
     let warp = UNIT_POS_Y as usize;
     let tid = warp * POTRF_BLOCK_SIZE + lane;
 
-    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
     if tid == 0 {
         s_flag[0] = info[0];
     }
@@ -2681,7 +2681,7 @@ pub(crate) fn potrf_128_smem_noinv_impl<F: Float>(
     }
 
     let blk_elems = comptime!(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-    let mut s = SharedMemory::<F>::new(10usize * blk_elems);
+    let mut s = Shared::<[F]>::new_slice(10usize * blk_elems);
     let n_blks = n.div_ceil(POTRF_BLOCK_SIZE);
 
     let mut br = 0usize;
@@ -2803,8 +2803,8 @@ pub(crate) fn potrf_128_smem_noinv_impl<F: Float>(
 
 #[cube(launch_unchecked)]
 fn potrf_128_smem_noinv_kernel<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     a_offset: u32,
     global_col_base: u32,
     n_u32: u32,
@@ -2822,8 +2822,8 @@ fn potrf_128_smem_noinv_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn potrf_single_cta_kernel<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     a_offset: u32,
     global_col_base: u32,
     n_u32: u32,
@@ -2872,8 +2872,8 @@ fn choose_potrf_jb(
 /// submatrix `(a_buf, a_offset, lda)` with global pivot base `global_col_base` and device status
 /// buffer `info_buf` (`1 x i32`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn potrf_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     a_buf: RawBuf<'_>,
     a_offset: usize,
@@ -2881,7 +2881,7 @@ pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     global_col_base: usize,
     info_buf: RawBuf<'_>,
 ) {
-    potrf_submatrix_with_lowp::<R, F>(
+    potrf_submatrix_with_lowp::<F>(
         client,
         n,
         a_buf,
@@ -2896,8 +2896,8 @@ pub(crate) fn potrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 /// Same as [`potrf_submatrix`], optionally accelerating `f32` trailing SYRK / GEMM Schur updates
 /// via low-precision Tensor Cores (`f16` / `bf16` / `tf32` inputs, `f32` accumulation).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn potrf_submatrix_with_lowp<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     a_buf: RawBuf<'_>,
     a_offset: usize,
@@ -2962,7 +2962,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
 
             // Stage 1: L00 = chol(A00) + inv(L00), then [L10; L20] = [A10; A20] * inv(L00)^T.
             unsafe {
-                potrf_128_smem_kernel::launch_unchecked::<F, R>(
+                potrf_128_smem_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -2975,7 +2975,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
                     lda as u32,
                     true,
                 );
-                trmm_right_128_vec4_kernel::launch_unchecked::<F, R>(
+                trmm_right_128_vec4_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(rem1.div_ceil(32) as u32, 1, 1),
                     CubeDim::new_1d(256),
@@ -3069,7 +3069,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
 
             // Stage 3: L11 = chol(A11) + inv(L11), then L21 = A21 * inv(L11)^T.
             unsafe {
-                potrf_128_smem_kernel::launch_unchecked::<F, R>(
+                potrf_128_smem_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -3085,7 +3085,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
             }
             if rem > 0 {
                 unsafe {
-                    trmm_right_128_vec4_kernel::launch_unchecked::<F, R>(
+                    trmm_right_128_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(rem.div_ceil(32) as u32, 1, 1),
                         CubeDim::new_1d(256),
@@ -3147,7 +3147,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
 
         // 1. Factor diagonal block L11 = chol(A11), optionally fusing `inv(L11)` in SMEM.
         if jb > single_cta_max {
-            potrf_submatrix_with_lowp::<R, F>(
+            potrf_submatrix_with_lowp::<F>(
                 client,
                 jb,
                 a_buf,
@@ -3159,7 +3159,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
             );
         } else if use_smem64 && jb <= 64 {
             unsafe {
-                potrf_64_smem_kernel::launch_unchecked::<F, R>(
+                potrf_64_smem_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -3176,7 +3176,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
         } else if use_smem128 && jb <= 128 && use_trmm128 {
             let inv_raw = RawBuf::new(inv_buf.as_ref().unwrap(), inv_len);
             unsafe {
-                potrf_128_smem_kernel::launch_unchecked::<F, R>(
+                potrf_128_smem_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -3192,7 +3192,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
             }
         } else if use_smem128 && jb <= 128 {
             unsafe {
-                potrf_128_smem_noinv_kernel::launch_unchecked::<F, R>(
+                potrf_128_smem_noinv_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -3206,7 +3206,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
             }
         } else {
             unsafe {
-                potrf_single_cta_kernel::launch_unchecked::<F, R>(
+                potrf_single_cta_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -3230,7 +3230,7 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
             if use_trmm128 {
                 let inv_raw = RawBuf::new(inv_buf.as_ref().unwrap(), inv_len);
                 unsafe {
-                    trmm_right_128_vec4_kernel::launch_unchecked::<F, R>(
+                    trmm_right_128_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(rem.div_ceil(32) as u32, 1, 1),
                         CubeDim::new_1d(256),
@@ -3331,10 +3331,10 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
 ///   Hopkins University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xPOTRF`. SIAM.
-pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-) -> Result<CholeskyStatus<R>> {
+pub fn potrf_device_status<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
+) -> Result<CholeskyStatus> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrf (matrix A must be square)",
@@ -3349,7 +3349,7 @@ pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
         return Ok(status);
     }
 
-    potrf_submatrix::<R, F>(
+    potrf_submatrix::<F>(
         client,
         n,
         a.raw_buf(),
@@ -3363,11 +3363,11 @@ pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Floa
 }
 
 /// Internal `f32` Cholesky factorization with optional low-precision Tensor Core Schur updates.
-pub(crate) fn potrf_f32_with_lowp<R: Runtime>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, f32>,
+pub(crate) fn potrf_f32_with_lowp(
+    client: &Client,
+    a: &mut DenseMatrix<f32>,
     lowp: Option<LowPrecision>,
-) -> Result<CholeskyStatus<R>> {
+) -> Result<CholeskyStatus> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrf (matrix A must be square)",
@@ -3382,7 +3382,7 @@ pub(crate) fn potrf_f32_with_lowp<R: Runtime>(
         return Ok(status);
     }
 
-    potrf_submatrix_with_lowp::<R, f32>(
+    potrf_submatrix_with_lowp::<f32>(
         client,
         n,
         a.raw_buf(),
@@ -3422,9 +3422,9 @@ pub(crate) fn potrf_f32_with_lowp<R: Runtime>(
 ///   Hopkins University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xPOTRF`. SIAM.
-pub fn potrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
+pub fn potrf<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let status = potrf_device_status(client, a)?;
     status.check(client)
@@ -3436,8 +3436,8 @@ pub fn potrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 pub(crate) fn potrf_upper_cta_impl<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     info_off: usize,
     a_off: usize,
     global_col_base: usize,
@@ -3449,7 +3449,7 @@ pub(crate) fn potrf_upper_cta_impl<F: Float>(
     let warp = UNIT_POS_Y as usize;
     let tid = warp * POTRF_BLOCK_SIZE + lane;
 
-    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
     if tid == 0 {
         s_flag[0] = info[info_off];
     }
@@ -3458,9 +3458,9 @@ pub(crate) fn potrf_upper_cta_impl<F: Float>(
         terminate!();
     }
 
-    let mut s = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(16 * POTRF_SMEM_STRIDE);
-    let mut s_inv = SharedMemory::<F>::new(1usize);
+    let mut s = Shared::<[F]>::new_slice(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(16 * POTRF_SMEM_STRIDE);
+    let mut s_inv = Shared::<[F]>::new_slice(1usize);
 
     let tx = tid & 15;
     let ty = tid >> 4; // 0..16
@@ -3722,8 +3722,8 @@ pub(crate) fn potrf_upper_cta_impl<F: Float>(
 
 #[cube(launch_unchecked)]
 fn potrf_upper_single_cta_kernel<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     a_offset: u32,
     global_col_base: u32,
     n_u32: u32,
@@ -3749,13 +3749,13 @@ fn potrf_upper_single_cta_kernel<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn potrf_32_cta_upper_in_smem<F: Float>(
-    s_blk: &mut SharedMemory<F>,
+    s_blk: &mut Shared<[F]>,
     base: usize,
-    a: &mut Array<F>,
+    a: &mut [F],
     a_blk_off: usize,
     lda: usize,
-    info: &mut Array<i32>,
-    s_flag: &mut SharedMemory<i32>,
+    info: &mut [i32],
+    s_flag: &mut Shared<[i32]>,
     g_col_base: usize,
     nb: usize,
     #[comptime] store_inv_diag: bool,
@@ -3867,8 +3867,8 @@ fn potrf_32_cta_upper_in_smem<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn potrf_64_upper_smem_kernel<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     a_offset: u32,
     global_col_base: u32,
     n_u32: u32,
@@ -3883,7 +3883,7 @@ fn potrf_64_upper_smem_kernel<F: Float>(
     let n = n_u32 as usize;
     let lda = lda_u32 as usize;
 
-    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
     if tid == 0 {
         s_flag[0] = info[0];
     }
@@ -3900,7 +3900,7 @@ fn potrf_64_upper_smem_kernel<F: Float>(
 
     if comptime!(use_plane) {
         let blk_elems = comptime!(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-        let mut s = SharedMemory::<F>::new(3usize * blk_elems);
+        let mut s = Shared::<[F]>::new_slice(3usize * blk_elems);
         let n_blks = n.div_ceil(POTRF_BLOCK_SIZE);
 
         // 1. Coalesced load of A_00, A_01, A_11 into s[0..], s[blk_elems..], s[2*blk_elems..].
@@ -4061,9 +4061,9 @@ fn potrf_64_upper_smem_kernel<F: Float>(
             }
         }
     } else {
-        let mut s00 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-        let mut s01 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-        let mut s11 = SharedMemory::<F>::new(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+        let mut s00 = Shared::<[F]>::new_slice(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+        let mut s01 = Shared::<[F]>::new_slice(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+        let mut s11 = Shared::<[F]>::new_slice(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
 
         // 1. Load A_00, A_01, A_11 from global memory once (coalesced along lane = row).
         if lane < n0 {
@@ -4200,10 +4200,10 @@ fn potrf_64_upper_smem_kernel<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn potrf_32_warp0_upper_reg<F: Float>(
-    s_blk: &mut SharedMemory<F>,
+    s_blk: &mut Shared<[F]>,
     base: usize,
-    info: &mut Array<i32>,
-    s_flag: &mut SharedMemory<i32>,
+    info: &mut [i32],
+    s_flag: &mut Shared<[i32]>,
     g_col_base: usize,
     nb: usize,
 ) {
@@ -4270,9 +4270,9 @@ fn potrf_32_warp0_upper_reg<F: Float>(
     clippy::manual_range_contains
 )]
 fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
-    inv_out: &mut Array<Vector<F, Const<4>>>,
+    a: &mut [F],
+    info: &mut [i32],
+    inv_out: &mut [Vector<F, Const<4>>],
     a_offset: u32,
     global_col_base: u32,
     n_u32: u32,
@@ -4287,7 +4287,7 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
     let n = n_u32 as usize;
     let lda = lda_u32 as usize;
 
-    let mut s_flag = SharedMemory::<i32>::new(1usize);
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
     if tid == 0 {
         s_flag[0] = info[0];
     }
@@ -4297,7 +4297,7 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
     }
 
     let blk_elems = comptime!(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-    let mut s = SharedMemory::<F>::new(10usize * blk_elems);
+    let mut s = Shared::<[F]>::new_slice(10usize * blk_elems);
     let n_blks = n.div_ceil(POTRF_BLOCK_SIZE);
 
     // 1. Coalesced load of all upper-triangle 32x32 blocks column-major: s[base + c*33 + r].
@@ -5117,8 +5117,8 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
 /// Blocked upper-triangular Cholesky factorization ($A = U^T U$) on an arbitrary column-major
 /// submatrix `(a_buf, a_offset, lda)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn potrf_upper_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     a_buf: RawBuf<'_>,
     a_offset: usize,
@@ -5176,7 +5176,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
 
             // Stage 1: U00 = chol_upper(A00) + inv(U00)^T, then [U01 U02] = inv(U00)^T * [A01 A02].
             unsafe {
-                potrf_128_upper_smem_kernel::launch_unchecked::<F, R>(
+                potrf_128_upper_smem_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -5189,7 +5189,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
                     lda as u32,
                     true,
                 );
-                trmm_left_128_vec4_kernel::launch_unchecked::<F, R>(
+                trmm_left_128_vec4_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(rem1.div_ceil(32) as u32, 1, 1),
                     CubeDim::new_1d(256),
@@ -5241,7 +5241,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
 
             // Stage 3: U11 = chol_upper(A11) + inv(U11)^T, then U12 = inv(U11)^T * A12.
             unsafe {
-                potrf_128_upper_smem_kernel::launch_unchecked::<F, R>(
+                potrf_128_upper_smem_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -5257,7 +5257,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
             }
             if rem > 0 {
                 unsafe {
-                    trmm_left_128_vec4_kernel::launch_unchecked::<F, R>(
+                    trmm_left_128_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(rem.div_ceil(32) as u32, 1, 1),
                         CubeDim::new_1d(256),
@@ -5296,7 +5296,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
 
         // 1. Factor diagonal block U11 = chol_upper(A11), optionally fusing `inv(U11)^T` in SMEM.
         if jb > single_cta_max {
-            potrf_upper_submatrix::<R, F>(
+            potrf_upper_submatrix::<F>(
                 client,
                 jb,
                 a_buf,
@@ -5307,7 +5307,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
             );
         } else if is_f32 && jb <= 64 {
             unsafe {
-                potrf_64_upper_smem_kernel::launch_unchecked::<F, R>(
+                potrf_64_upper_smem_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -5323,7 +5323,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
         } else if use_smem128 && jb <= 128 {
             let inv_raw = RawBuf::new(inv_buf.as_ref().unwrap(), inv_len);
             unsafe {
-                potrf_128_upper_smem_kernel::launch_unchecked::<F, R>(
+                potrf_128_upper_smem_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -5339,7 +5339,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
             }
         } else {
             unsafe {
-                potrf_upper_single_cta_kernel::launch_unchecked::<F, R>(
+                potrf_upper_single_cta_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
@@ -5362,7 +5362,7 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
             if use_trmm128 {
                 let inv_raw = RawBuf::new(inv_buf.as_ref().unwrap(), inv_len);
                 unsafe {
-                    trmm_left_128_vec4_kernel::launch_unchecked::<F, R>(
+                    trmm_left_128_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(rem.div_ceil(32) as u32, 1, 1),
                         CubeDim::new_1d(256),
@@ -5443,11 +5443,11 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
 ///   Hopkins University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xPOTRF`. SIAM.
-pub fn potrf_uplo_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn potrf_uplo_device_status<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    a: &mut DenseMatrix<R, F>,
-) -> Result<CholeskyStatus<R>> {
+    a: &mut DenseMatrix<F>,
+) -> Result<CholeskyStatus> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrf_uplo (matrix A must be square)",
@@ -5463,7 +5463,7 @@ pub fn potrf_uplo_device_status<R: Runtime, F: Float + CubeElement + num_traits:
     }
 
     match uplo {
-        Uplo::Lower => potrf_submatrix::<R, F>(
+        Uplo::Lower => potrf_submatrix::<F>(
             client,
             n,
             a.raw_buf(),
@@ -5472,7 +5472,7 @@ pub fn potrf_uplo_device_status<R: Runtime, F: Float + CubeElement + num_traits:
             0,
             RawBuf::new(status.handle(), 1),
         ),
-        Uplo::Upper => potrf_upper_submatrix::<R, F>(
+        Uplo::Upper => potrf_upper_submatrix::<F>(
             client,
             n,
             a.raw_buf(),
@@ -5512,10 +5512,10 @@ pub fn potrf_uplo_device_status<R: Runtime, F: Float + CubeElement + num_traits:
 ///   Hopkins University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xPOTRF`. SIAM.
-pub fn potrf_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn potrf_uplo<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    a: &mut DenseMatrix<R, F>,
+    a: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let status = potrf_uplo_device_status(client, uplo, a)?;
     status.check(client)
@@ -5548,11 +5548,11 @@ pub fn potrf_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xPOTRS`. SIAM.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
-pub fn potrs_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn potrs_uplo<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    factor: &DenseMatrix<R, F>,
-    b: &mut DenseMatrix<R, F>,
+    factor: &DenseMatrix<F>,
+    b: &mut DenseMatrix<F>,
 ) -> Result<()> {
     if factor.nrows() != factor.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -5634,11 +5634,11 @@ pub fn potrs_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xPOTRS`. SIAM.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
-pub fn potrs_vec_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn potrs_vec_uplo<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    factor: &DenseMatrix<R, F>,
-    x: &mut DeviceVec<R, F>,
+    factor: &DenseMatrix<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     if factor.nrows() != factor.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -5684,10 +5684,10 @@ pub fn potrs_vec_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xPOTRS`. SIAM.
-pub fn potrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    l: &DenseMatrix<R, F>,
-    b: &mut DenseMatrix<R, F>,
+pub fn potrs<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    l: &DenseMatrix<F>,
+    b: &mut DenseMatrix<F>,
 ) -> Result<()> {
     potrs_uplo(client, Uplo::Lower, l, b)
 }
@@ -5711,10 +5711,10 @@ pub fn potrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xPOTRS`. SIAM.
-pub fn potrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    l: &DenseMatrix<R, F>,
-    x: &mut DeviceVec<R, F>,
+pub fn potrs_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    l: &DenseMatrix<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     potrs_vec_uplo(client, Uplo::Lower, l, x)
 }
@@ -5729,14 +5729,14 @@ pub fn potrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// same-dimension [`factorize`](DenseCholesky::factorize) calls), provides out-of-place
 /// [`solve`](DenseCholesky::solve) / [`solve_mat`](DenseCholesky::solve_mat), and guards
 /// against uninitialized or failed factorizations via [`LibreSparseError::NotFactorized`].
-pub struct DenseCholesky<R: Runtime, F: Float> {
+pub struct DenseCholesky<F: Float> {
     uplo: Uplo,
     dim: usize,
-    factor: Option<DenseMatrix<R, F>>,
+    factor: Option<DenseMatrix<F>>,
     factorized: bool,
 }
 
-impl<R: Runtime, F: Float> DenseCholesky<R, F> {
+impl<F: Float> DenseCholesky<F> {
     /// Create an empty, unfactorized dense Cholesky solver targeting triangle `uplo`.
     ///
     /// # Parameters
@@ -5790,7 +5790,7 @@ impl<R: Runtime, F: Float> DenseCholesky<R, F> {
     /// `Some(&DenseMatrix)` when [`is_factorized`](DenseCholesky::is_factorized) is `true`,
     /// or `None` otherwise.
     #[inline]
-    pub fn factor(&self) -> Option<&DenseMatrix<R, F>> {
+    pub fn factor(&self) -> Option<&DenseMatrix<F>> {
         if self.factorized {
             self.factor.as_ref()
         } else {
@@ -5799,7 +5799,7 @@ impl<R: Runtime, F: Float> DenseCholesky<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DenseCholesky<F> {
     /// Convenience constructor that clones `a` on the device and immediately computes its
     /// Cholesky factorization (`A = L Lᵀ` or `A = Uᵀ U`).
     ///
@@ -5819,11 +5819,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
     ///
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
-    pub fn factorize_new(
-        client: &ComputeClient<R>,
-        uplo: Uplo,
-        a: &DenseMatrix<R, F>,
-    ) -> Result<Self> {
+    pub fn factorize_new(client: &Client, uplo: Uplo, a: &DenseMatrix<F>) -> Result<Self> {
         let mut solver = Self::new(uplo);
         solver.factorize(client, a)?;
         Ok(solver)
@@ -5849,7 +5845,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
     ///
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &DenseMatrix<F>) -> Result<()> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseCholesky::factorize (matrix must be square)",
@@ -5898,11 +5894,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
     ///
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
-    pub fn factorize_in_place(
-        &mut self,
-        client: &ComputeClient<R>,
-        mut a: DenseMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn factorize_in_place(&mut self, client: &Client, mut a: DenseMatrix<F>) -> Result<()> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseCholesky::factorize_in_place (matrix must be square)",
@@ -5939,12 +5931,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
     /// # References
     /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
     ///   `xPOTRS`. SIAM.
-    pub fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DenseCholesky"));
         }
@@ -5997,9 +5984,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
     ///   `xPOTRS`. SIAM.
     pub fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DenseCholesky"));
@@ -6038,8 +6025,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<R, F>
-    for DenseCholesky<R, F>
+impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F>
+    for DenseCholesky<F>
 {
     #[inline]
     fn dim(&self) -> usize {
@@ -6051,20 +6038,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::Dire
         self.is_factorized()
     }
 
-    fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         DenseCholesky::solve(self, client, b, x)
     }
 
     fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         DenseCholesky::solve_mat(self, client, b, x)
     }

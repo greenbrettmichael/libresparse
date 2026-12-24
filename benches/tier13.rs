@@ -68,7 +68,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -204,12 +204,7 @@ fn make_laplacian_2d<F: BenchFloat>(
     )
 }
 
-fn bench_op<R: Runtime, G: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: G,
-) -> f64 {
+fn bench_op<G: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: G) -> f64 {
     for _ in 0..warmup {
         f();
         sync_device(client);
@@ -225,7 +220,7 @@ fn bench_op<R: Runtime, G: FnMut()>(
     median_ms(times)
 }
 
-fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label: &str) {
+fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
     println!(
         "\n========================================================================\n\
          Tier 13 Benchmark — {backend_label} ({})\n\
@@ -239,7 +234,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     println!("\n[Pillar 1A] Dense Matrix Functions (expm, sqrtm, polar)");
     for &n in &[128usize, 256, 512] {
         let a_h = make_expm_matrix::<F>(n, 100 + n as u64);
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_h).unwrap();
         let ms = bench_op(client, 1, 5, || {
             let _e = expm(client, &a).unwrap();
         });
@@ -253,7 +248,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     };
     for &n in &[128usize, 256] {
         let a_h = make_sqrtm_matrix::<F>(n, 200 + n as u64);
-        let a = DenseMatrix::<R, F>::from_col_major(client, n, n, &a_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, n, n, &a_h).unwrap();
         let mut last_iters = 0usize;
         let ms = bench_op(client, 1, 5, || {
             let res = sqrtm(client, &a, &scfg).unwrap();
@@ -269,7 +264,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     };
     for &(m, n) in &[(256usize, 256usize), (512, 256)] {
         let a_h = make_polar_matrix::<F>(m, n, 300 + m as u64);
-        let a = DenseMatrix::<R, F>::from_col_major(client, m, n, &a_h).unwrap();
+        let a = DenseMatrix::<F>::from_col_major(client, m, n, &a_h).unwrap();
         let mut last_iters = 0usize;
         let ms = bench_op(client, 1, 5, || {
             let res = polar(client, &a, &pcfg).unwrap();
@@ -290,11 +285,11 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     };
     for &(gx, gy) in &[(100usize, 100usize), (256, 256)] {
         let (n, rp64, ci64, rp32, ci32, vals, _, _, _, _, _) = make_laplacian_2d::<F>(gx, gy);
-        let csr64 = CsrMatrix64::<R, F>::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
+        let csr64 = CsrMatrix64::<F>::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
         let v_h: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(((i as f64) * 0.17).sin()))
             .collect();
-        let v = DeviceVec::<R, F>::from_slice(client, &v_h);
+        let v = DeviceVec::<F>::from_slice(client, &v_h);
 
         let mut mv_arn = 0usize;
         let ms_arn = bench_op(client, 1, 3, || {
@@ -315,14 +310,13 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         let im_zeros = vec![F::from_f64_lossy(0.0); vals.len()];
-        let zcsr = ComplexCsrMatrix::<R, F>::from_csr_real_imag(
-            client, n, n, &rp32, &ci32, &vals, &im_zeros,
-        )
-        .unwrap();
+        let zcsr =
+            ComplexCsrMatrix::<F>::from_csr_real_imag(client, n, n, &rp32, &ci32, &vals, &im_zeros)
+                .unwrap();
         let psi_im: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(((i as f64) * 0.29).cos()))
             .collect();
-        let psi = ComplexDeviceVec::<R, F>::from_real_imag(client, &v_h, &psi_im).unwrap();
+        let psi = ComplexDeviceVec::<F>::from_real_imag(client, &v_h, &psi_im).unwrap();
         let mut mv_z = 0usize;
         let ms_z = bench_op(client, 1, 3, || {
             let res = zexpmv(client, &zcsr, Complex::new(0.0, -0.05), &psi, &ecfg).unwrap();
@@ -339,16 +333,16 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let (n, rp64, ci64, rp32, ci32, vals, l_rp64, l_ci64, l_rp32, l_ci32, l_vals) =
             make_laplacian_2d::<F>(gx, gy);
         let nnz = vals.len();
-        let a64 = CsrMatrix64::<R, F>::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
-        let a32 = CsrMatrix::<R, F>::from_host(client, n, n, &rp32, &ci32, &vals).unwrap();
-        let l64 = CsrMatrix64::<R, F>::from_host(client, n, n, &l_rp64, &l_ci64, &l_vals).unwrap();
-        let l32 = CsrMatrix::<R, F>::from_host(client, n, n, &l_rp32, &l_ci32, &l_vals).unwrap();
+        let a64 = CsrMatrix64::<F>::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
+        let a32 = CsrMatrix::<F>::from_host(client, n, n, &rp32, &ci32, &vals).unwrap();
+        let l64 = CsrMatrix64::<F>::from_host(client, n, n, &l_rp64, &l_ci64, &l_vals).unwrap();
+        let l32 = CsrMatrix::<F>::from_host(client, n, n, &l_rp32, &l_ci32, &l_vals).unwrap();
 
         let x_h: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(1.0 + 0.001 * (i % 97) as f64))
             .collect();
-        let x = DeviceVec::<R, F>::from_slice(client, &x_h);
-        let mut y = DeviceVec::<R, F>::zeros(client, n);
+        let x = DeviceVec::<F>::from_slice(client, &x_h);
+        let mut y = DeviceVec::<F>::zeros(client, n);
 
         let one = F::from_f64_lossy(1.0);
         let zero = F::from_f64_lossy(0.0);
@@ -370,8 +364,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let b_h: Vec<F> = (0..(n * k_rhs))
             .map(|i| F::from_f64_lossy(((i % 101) as f64) * 0.01))
             .collect();
-        let b_mat = DenseMatrix::<R, F>::from_col_major(client, n, k_rhs, &b_h).unwrap();
-        let mut c_mat = DenseMatrix::<R, F>::zeros(client, n, k_rhs);
+        let b_mat = DenseMatrix::<F>::from_col_major(client, n, k_rhs, &b_h).unwrap();
+        let mut c_mat = DenseMatrix::<F>::zeros(client, n, k_rhs);
 
         let spmm64_ms = bench_op(client, 3, 7, || {
             csr_spmm_i64(
@@ -433,10 +427,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         let mut chol64 =
-            SparseCholesky64::<R, F>::analyze_csr64(client, &a64, Ordering::NestedDissection)
-                .unwrap();
+            SparseCholesky64::<F>::analyze_csr64(client, &a64, Ordering::NestedDissection).unwrap();
         let mut chol32 =
-            SparseCholesky::<R, F>::analyze_csr(client, &a32, Ordering::NestedDissection).unwrap();
+            SparseCholesky::<F>::analyze_csr(client, &a32, Ordering::NestedDissection).unwrap();
         let cf64_ms = bench_op(client, 1, 5, || {
             chol64.factorize(client, &a64).unwrap();
         });
@@ -465,7 +458,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 }
 
 #[cfg(feature = "cuda")]
-fn run_cuda_interop_bench<F: BenchFloat>(client: &ComputeClient<cubecl::cuda::CudaRuntime>) {
+fn run_cuda_interop_bench<F: BenchFloat>(client: &Client) {
     use libresparse::{
         cuda_ctx_synchronize, cuda_device_alloc, cuda_device_free, vec_as_cuda_view,
         vec_copy_to_cuda_ptr, vec_from_cuda_ptr,
@@ -478,7 +471,7 @@ fn run_cuda_interop_bench<F: BenchFloat>(client: &ComputeClient<cubecl::cuda::Cu
     for &n in &[1_000_000usize, 16_000_000usize] {
         let bytes = n * core::mem::size_of::<F>();
         let mb = bytes as f64 / (1024.0 * 1024.0);
-        let v = DeviceVec::<cubecl::cuda::CudaRuntime, F>::zeros(client, n);
+        let v = DeviceVec::<F>::zeros(client, n);
         let ext_ptr = cuda_device_alloc(bytes).unwrap();
         sync_device(client);
 
@@ -504,7 +497,7 @@ fn run_cuda_interop_bench<F: BenchFloat>(client: &ComputeClient<cubecl::cuda::Cu
         // Baseline PCIe host round-trip (to_vec + from_slice)
         let host_rt_ms = bench_op(client, 1, 5, || {
             let h = v.to_vec(client).unwrap();
-            let v2 = DeviceVec::<cubecl::cuda::CudaRuntime, F>::from_slice(client, &h);
+            let v2 = DeviceVec::<F>::from_slice(client, &h);
             std::hint::black_box(v2.len());
         });
 
@@ -523,7 +516,7 @@ fn run_cuda_interop_bench<F: BenchFloat>(client: &ComputeClient<cubecl::cuda::Cu
 
 #[cfg(all(feature = "wgpu", not(feature = "cuda")))]
 fn run_wgpu_interop_bench<F: BenchFloat>(
-    client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
+    client: &Client,
     setup: &cubecl::wgpu::WgpuSetup,
     label: &str,
 ) {
@@ -536,7 +529,7 @@ fn run_wgpu_interop_bench<F: BenchFloat>(
     for &n in &[1_000_000usize, 16_000_000usize] {
         let bytes = (n * core::mem::size_of::<F>()) as u64;
         let mb = bytes as f64 / (1024.0 * 1024.0);
-        let v = DeviceVec::<cubecl::wgpu::WgpuRuntime, F>::zeros(client, n);
+        let v = DeviceVec::<F>::zeros(client, n);
         let ext_buf = setup.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tier13_bench_ext_buf"),
             size: bytes,
@@ -566,7 +559,7 @@ fn run_wgpu_interop_bench<F: BenchFloat>(
 
         let host_rt_ms = bench_op(client, 1, 5, || {
             let h = v.to_vec(client).unwrap();
-            let v2 = DeviceVec::<cubecl::wgpu::WgpuRuntime, F>::from_slice(client, &h);
+            let v2 = DeviceVec::<F>::from_slice(client, &h);
             std::hint::black_box(v2.len());
         });
 
@@ -584,28 +577,28 @@ fn run_wgpu_interop_bench<F: BenchFloat>(
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let client = cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
-        run_suite::<cubecl::cuda::CudaRuntime, f64>(&client, "CUDA");
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        run_suite::<f64>(&client, "CUDA");
         run_cuda_interop_bench::<f64>(&client);
-        run_suite::<cubecl::cuda::CudaRuntime, f32>(&client, "CUDA");
+        run_suite::<f32>(&client, "CUDA");
         run_cuda_interop_bench::<f32>(&client);
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let (ctx, setup) = libresparse::GpuContext::<cubecl::wgpu::WgpuRuntime>::wgpu_with_setup();
+        let (ctx, setup) = libresparse::GpuContext::wgpu_with_setup();
         let client = ctx.client();
-        run_suite::<cubecl::wgpu::WgpuRuntime, f64>(client, "WGPU-SPIRV");
+        run_suite::<f64>(client, "WGPU-SPIRV");
         run_wgpu_interop_bench::<f64>(client, &setup, "WGPU-SPIRV");
-        run_suite::<cubecl::wgpu::WgpuRuntime, f32>(client, "WGPU-SPIRV");
+        run_suite::<f32>(client, "WGPU-SPIRV");
         run_wgpu_interop_bench::<f32>(client, &setup, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let (ctx, setup) = libresparse::GpuContext::<cubecl::wgpu::WgpuRuntime>::wgpu_with_setup();
+        let (ctx, setup) = libresparse::GpuContext::wgpu_with_setup();
         let client = ctx.client();
-        run_suite::<cubecl::wgpu::WgpuRuntime, f32>(client, "WGPU (WGSL)");
+        run_suite::<f32>(client, "WGPU (WGSL)");
         run_wgpu_interop_bench::<f32>(client, &setup, "WGPU (WGSL)");
     }
 }

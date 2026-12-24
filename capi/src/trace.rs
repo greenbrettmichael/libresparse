@@ -4,10 +4,10 @@
 use core::ffi::{c_int, c_void};
 
 use libresparse_core::{
-    Backend, ComputeClient, CsrMatrix, CsrTransposePair, DenseMatrix, DeviceVec, ExpmvConfig,
-    GpuContext, HutchppConfig, LibreSparseError, LinearOperator, MatrixFunTraceConfig,
-    MatrixFunction, Result as CoreResult, XTraceConfig, hutchpp_trace, hutchpp_trace_expmv,
-    hutchpp_trace_fun, xtrace, xtrace_diag, xtrace_diag_nonsym,
+    Backend, Client, CsrMatrix, CsrTransposePair, DenseMatrix, DeviceVec, ExpmvConfig, GpuContext,
+    HutchppConfig, LibreSparseError, LinearOperator, MatrixFunTraceConfig, MatrixFunction,
+    Result as CoreResult, XTraceConfig, hutchpp_trace, hutchpp_trace_expmv, hutchpp_trace_fun,
+    xtrace, xtrace_diag, xtrace_diag_nonsym,
 };
 
 use crate::error::{
@@ -23,13 +23,14 @@ use crate::types::{
 // Matrix-Free Callback Operator Adapter
 // ============================================================================
 
-struct TraceCallbackOp {
+struct TraceCallbackOp<R> {
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
+    _marker: core::marker::PhantomData<R>,
 }
 
-impl<R, F> LinearOperator<R, F> for TraceCallbackOp
+impl<R, F> LinearOperator<F> for TraceCallbackOp<R>
 where
     R: Backend,
     F: FfiScalar,
@@ -40,12 +41,7 @@ where
         self.dim
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> CoreResult<()> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
         let mut y_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_mut(y);
@@ -70,31 +66,31 @@ where
 // ============================================================================
 
 fn hutchpp_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &HutchppConfig,
 ) -> FfiResult<LsTraceResult>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_hutchpp_trace_csr")?;
     Ok(hutchpp_trace(ctx, am, cfg)?.into())
 }
 
 fn hutchpp_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &HutchppConfig,
 ) -> FfiResult<LsTraceResult>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_hutchpp_trace_dense")?;
     Ok(hutchpp_trace(ctx, am, cfg)?.into())
 }
 
 fn hutchpp_op_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     n: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -108,38 +104,39 @@ where
         dim: n,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     Ok(hutchpp_trace(ctx, &op, cfg)?.into())
 }
 
 fn hutchpp_fun_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     func: MatrixFunction,
     cfg: &MatrixFunTraceConfig,
 ) -> FfiResult<LsTraceResult>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_hutchpp_trace_fun_csr")?;
     Ok(hutchpp_trace_fun(ctx, am, func, cfg)?.into())
 }
 
 fn hutchpp_fun_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     func: MatrixFunction,
     cfg: &MatrixFunTraceConfig,
 ) -> FfiResult<LsTraceResult>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_hutchpp_trace_fun_dense")?;
     Ok(hutchpp_trace_fun(ctx, am, func, cfg)?.into())
 }
 
 fn hutchpp_expmv_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     t: f64,
     symmetric: bool,
@@ -147,14 +144,14 @@ fn hutchpp_expmv_csr_impl<R: Backend, F: FfiScalar>(
     hpp_cfg: &HutchppConfig,
 ) -> FfiResult<LsTraceResult>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_hutchpp_trace_expmv_csr")?;
     Ok(hutchpp_trace_expmv(ctx, am, t, symmetric, expmv_cfg, hpp_cfg)?.into())
 }
 
 fn hutchpp_expmv_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     t: f64,
     symmetric: bool,
@@ -162,38 +159,38 @@ fn hutchpp_expmv_dense_impl<R: Backend, F: FfiScalar>(
     hpp_cfg: &HutchppConfig,
 ) -> FfiResult<LsTraceResult>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_hutchpp_trace_expmv_dense")?;
     Ok(hutchpp_trace_expmv(ctx, am, t, symmetric, expmv_cfg, hpp_cfg)?.into())
 }
 
 fn xtrace_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &XTraceConfig,
 ) -> FfiResult<LsTraceResult>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_xtrace_csr")?;
     Ok(xtrace(ctx, am, cfg)?.into())
 }
 
 fn xtrace_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &XTraceConfig,
 ) -> FfiResult<LsTraceResult>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_xtrace_dense")?;
     Ok(xtrace(ctx, am, cfg)?.into())
 }
 
 fn xtrace_op_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     n: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -207,18 +204,19 @@ where
         dim: n,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     Ok(xtrace(ctx, &op, cfg)?.into())
 }
 
 fn xtrace_diag_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &XTraceConfig,
 ) -> FfiResult<(LsTraceResult, LsVec, LsVec)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_xtrace_diag_csr")?;
     let res = xtrace_diag(ctx, am, cfg)?;
@@ -238,13 +236,13 @@ where
 }
 
 fn xtrace_diag_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &XTraceConfig,
 ) -> FfiResult<(LsTraceResult, LsVec, LsVec)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_xtrace_diag_dense")?;
     let res = xtrace_diag(ctx, am, cfg)?;
@@ -264,7 +262,7 @@ where
 }
 
 fn xtrace_diag_op_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     n: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -272,12 +270,13 @@ fn xtrace_diag_op_impl<R: Backend, F: FfiScalar>(
 ) -> FfiResult<(LsTraceResult, LsVec, LsVec)>
 where
     LsContext: ContextBuild<R>,
-    LsVec: VecBorrowWrap<R, F> + TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: VecBorrowWrap<R, F> + TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let op = TraceCallbackOp {
         dim: n,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let res = xtrace_diag(ctx, &op, cfg)?;
     let tr = LsTraceResult {
@@ -296,13 +295,13 @@ where
 }
 
 fn xtrace_diag_nonsym_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &XTraceConfig,
 ) -> FfiResult<(LsTraceResult, LsVec, LsVec)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_xtrace_diag_nonsym_dense")?;
     let res = xtrace_diag_nonsym(ctx, am, cfg)?;
@@ -322,13 +321,13 @@ where
 }
 
 fn xtrace_diag_nonsym_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &XTraceConfig,
 ) -> FfiResult<(LsTraceResult, LsVec, LsVec)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_xtrace_diag_nonsym_csr")?;
     let pair = CsrTransposePair::new(ctx, am.clone_device(ctx))?;

@@ -34,11 +34,11 @@ Designed for bundle adjustment, finite-element assembly, and batched control:
 ```rust
 use libresparse::prelude::*;
 
-fn tensor_core_example<R: Backend>(
-    ctx: &GpuContext<R>,
-    a: &DenseMatrix<R, f32>,
-    b: &DenseMatrix<R, f32>,
-    c: &mut DenseMatrix<R, f32>,
+fn tensor_core_example(
+    ctx: &GpuContext,
+    a: &DenseMatrix<f32>,
+    b: &DenseMatrix<f32>,
+    c: &mut DenseMatrix<f32>,
 ) -> libresparse::Result<()> {
     let caps = tensor_core_capabilities(ctx);
     println!("Tensor Core CMMA: {caps:?}");

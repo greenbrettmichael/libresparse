@@ -17,6 +17,8 @@
 //! - `cargo bench --bench tier5 --features wgpu-spirv`
 //! - `cargo bench --bench tier5 --features wgpu`
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -56,7 +58,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -244,7 +246,7 @@ fn make_nonsym_dense<F: BenchFloat>(m: usize, n: usize, seed_off: u64) -> Vec<F>
     a
 }
 
-fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn run_tier5_benchmarks<F: BenchFloat>(client: &Client, backend: &str) {
     let fbytes = core::mem::size_of::<F>();
     println!("\n======================================================================");
     println!(" Tier 5 Benchmarks — backend={backend}, dtype={}", F::NAME);
@@ -562,7 +564,7 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
             ("NestedDissection", Ordering::NestedDissection),
         ] {
             let t_an = Instant::now();
-            let mut chol = SparseCholesky::<R, F>::analyze(client, n, &rp, &ci, ord).unwrap();
+            let mut chol = SparseCholesky::<F>::analyze(client, n, &rp, &ci, ord).unwrap();
             let an_ms = t_an.elapsed().as_secs_f64() * 1e3;
 
             // Warmup
@@ -615,7 +617,7 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
         let mut x = DeviceVec::zeros(client, n);
 
         let t_an = Instant::now();
-        let mut ldlt = SparseLdlt::<R, F>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
+        let mut ldlt = SparseLdlt::<F>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
         let an_ms = t_an.elapsed().as_secs_f64() * 1e3;
 
         let inertia = ldlt.factorize(client, &a).unwrap();
@@ -753,22 +755,22 @@ fn main() {
     {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
         let client = CudaRuntime::client(&CudaDevice::default());
-        run_tier5_benchmarks::<CudaRuntime, f64>(&client, "cuda");
-        run_tier5_benchmarks::<CudaRuntime, f32>(&client, "cuda");
+        run_tier5_benchmarks::<f64>(&client, "cuda");
+        run_tier5_benchmarks::<f32>(&client, "cuda");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        run_tier5_benchmarks::<WgpuRuntime, f64>(&client, "wgpu-spirv");
-        run_tier5_benchmarks::<WgpuRuntime, f32>(&client, "wgpu-spirv");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_tier5_benchmarks::<f64>(&client, "wgpu-spirv");
+        run_tier5_benchmarks::<f32>(&client, "wgpu-spirv");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        run_tier5_benchmarks::<WgpuRuntime, f32>(&client, "wgpu");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_tier5_benchmarks::<f32>(&client, "wgpu");
     }
 }

@@ -2,18 +2,18 @@
 
 use core::ffi::{c_int, c_void};
 
+#[cfg(feature = "wgpu")]
+use libresparse_core::WgpuDevice;
+#[cfg(feature = "cuda")]
+use libresparse_core::cuda_device_count;
 use libresparse_core::{
-    Backend, BlockJacobiLocalSolver, DistBlockJacobiPreconditioner, DistIdentityPreconditioner,
+    BlockJacobiLocalSolver, DistBlockJacobiPreconditioner, DistIdentityPreconditioner,
     DistJacobiPreconditioner, DistRasPreconditioner, DistributedCsrMatrix, DistributedDenseMatrix,
     DistributedVec, GmresConfig, IterativeConfig, LdltConfig, MpiComm, MultiGpuContext,
     MultiGpuSparseCholesky, MultiGpuSparseLdlt, MultiGpuSparseLu, Ordering, RowPartition, Scalar,
     SolveReport, SparseLuConfig, Transpose, dist_bicgstab_solve, dist_csr_spmm, dist_csr_spmv,
     dist_gmres_solve, dist_pcg_solve,
 };
-#[cfg(feature = "cuda")]
-use libresparse_core::{CudaRuntime, cuda_device_count};
-#[cfg(feature = "wgpu")]
-use libresparse_core::{WgpuDevice, WgpuRuntime};
 
 use crate::error::{FfiError, FfiResult, LsStatus, ffi_exec, mut_or_err, ref_or_err};
 use crate::types::{
@@ -40,9 +40,9 @@ pub const LS_DIST_PRECOND_RAS: LsDistPrecond = 6;
 
 enum MgContextInner {
     #[cfg(feature = "cuda")]
-    Cuda(MultiGpuContext<CudaRuntime>),
+    Cuda(MultiGpuContext),
     #[cfg(feature = "wgpu")]
-    Wgpu(MultiGpuContext<WgpuRuntime>),
+    Wgpu(MultiGpuContext),
 }
 
 /// Opaque single-process multi-GPU execution context (`ls_mg_context_t`).
@@ -52,13 +52,13 @@ pub struct LsMgContext {
 
 enum MgCholInner {
     #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseCholesky<CudaRuntime, f32>),
+    CudaF32(MultiGpuSparseCholesky<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseCholesky<CudaRuntime, f64>),
+    CudaF64(MultiGpuSparseCholesky<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseCholesky<WgpuRuntime, f32>),
+    WgpuF32(MultiGpuSparseCholesky<f32>),
     #[cfg(feature = "wgpu")]
-    WgpuF64(MultiGpuSparseCholesky<WgpuRuntime, f64>),
+    WgpuF64(MultiGpuSparseCholesky<f64>),
 }
 
 /// Opaque multi-GPU multifrontal sparse Cholesky handle (`ls_mg_sparse_cholesky_t`).
@@ -68,13 +68,13 @@ pub struct LsMgSparseCholesky {
 
 enum MgLdltInner {
     #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseLdlt<CudaRuntime, f32>),
+    CudaF32(MultiGpuSparseLdlt<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseLdlt<CudaRuntime, f64>),
+    CudaF64(MultiGpuSparseLdlt<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseLdlt<WgpuRuntime, f32>),
+    WgpuF32(MultiGpuSparseLdlt<f32>),
     #[cfg(feature = "wgpu")]
-    WgpuF64(MultiGpuSparseLdlt<WgpuRuntime, f64>),
+    WgpuF64(MultiGpuSparseLdlt<f64>),
 }
 
 /// Opaque multi-GPU symmetric indefinite sparse LDL^T handle (`ls_mg_sparse_ldlt_t`).
@@ -84,13 +84,13 @@ pub struct LsMgSparseLdlt {
 
 enum MgLuInner {
     #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseLu<CudaRuntime, f32>),
+    CudaF32(MultiGpuSparseLu<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseLu<CudaRuntime, f64>),
+    CudaF64(MultiGpuSparseLu<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseLu<WgpuRuntime, f32>),
+    WgpuF32(MultiGpuSparseLu<f32>),
     #[cfg(feature = "wgpu")]
-    WgpuF64(MultiGpuSparseLu<WgpuRuntime, f64>),
+    WgpuF64(MultiGpuSparseLu<f64>),
 }
 
 /// Opaque multi-GPU general non-symmetric sparse LU handle (`ls_mg_sparse_lu_t`).
@@ -202,7 +202,7 @@ pub unsafe extern "C" fn ls_mg_context_create_wgpu(
         }
         #[cfg(feature = "wgpu")]
         {
-            let devs = vec![WgpuDevice::DefaultDevice; num_devices];
+            let devs = vec![WgpuDevice::default(); num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devs)?;
             *out = Box::into_raw(Box::new(LsMgContext {
                 inner: MgContextInner::Wgpu(ctx),
@@ -245,7 +245,7 @@ pub unsafe extern "C" fn ls_mg_context_create_auto(
         }
         #[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
         {
-            let devs = vec![WgpuDevice::DefaultDevice; num_devices];
+            let devs = vec![WgpuDevice::default(); num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devs)?;
             *out = Box::into_raw(Box::new(LsMgContext {
                 inner: MgContextInner::Wgpu(ctx),
@@ -863,8 +863,8 @@ pub unsafe extern "C" fn ls_mg_sparse_lu_destroy(solver: *mut LsMgSparseLu) {
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn mg_spmv_typed<R: Backend, F: Scalar>(
-    mg: &MultiGpuContext<R>,
+fn mg_spmv_typed<F: Scalar>(
+    mg: &MultiGpuContext,
     n: usize,
     rp: &[i32],
     ci: &[i32],
@@ -888,8 +888,8 @@ fn mg_spmv_typed<R: Backend, F: Scalar>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mg_spmm_typed<R: Backend, F: Scalar>(
-    mg: &MultiGpuContext<R>,
+fn mg_spmm_typed<F: Scalar>(
+    mg: &MultiGpuContext,
     n: usize,
     nrhs: usize,
     rp: &[i32],
@@ -914,8 +914,8 @@ fn mg_spmm_typed<R: Backend, F: Scalar>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mg_krylov_typed<R: Backend, F: Scalar>(
-    mg: &MultiGpuContext<R>,
+fn mg_krylov_typed<F: Scalar>(
+    mg: &MultiGpuContext,
     method: u8, // 0 = PCG, 1 = GMRES, 2 = BiCGSTAB
     precond_kind: LsDistPrecond,
     n: usize,

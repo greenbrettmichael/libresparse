@@ -31,13 +31,13 @@
 ```rust
 use libresparse::prelude::*;
 
-fn solve_lqr<R: Backend>(
-    ctx: &GpuContext<R>,
-    a: &DenseMatrix<R, f64>,
-    b: &DenseMatrix<R, f64>,
-    q: &DenseMatrix<R, f64>,
-    r: &DenseMatrix<R, f64>,
-) -> libresparse::Result<RiccatiResult<R, f64>> {
+fn solve_lqr(
+    ctx: &GpuContext,
+    a: &DenseMatrix<f64>,
+    b: &DenseMatrix<f64>,
+    q: &DenseMatrix<f64>,
+    r: &DenseMatrix<f64>,
+) -> libresparse::Result<RiccatiResult<f64>> {
     care(ctx, a, b, q, r, &RiccatiConfig::default())
 }
 ```

@@ -200,7 +200,7 @@ fn make_convdiff_2d_csr(nx: usize, ny: usize) -> (Vec<i32>, Vec<i32>, Vec<f64>) 
     (row_ptr, col_ind, vals)
 }
 
-fn check_capabilities<R: Runtime>(client: &ComputeClient<R>, expect_cuda_tc: bool) {
+fn check_capabilities(client: &Client, expect_cuda_tc: bool) {
     let caps = tensor_core_capabilities(client);
     assert_eq!(
         caps.f16_f32,
@@ -231,7 +231,7 @@ fn check_capabilities<R: Runtime>(client: &ComputeClient<R>, expect_cuda_tc: boo
     }
 }
 
-fn check_gemm_mixed<R: Runtime>(client: &ComputeClient<R>) {
+fn check_gemm_mixed(client: &Client) {
     let mut rng = Lcg::new(0xDEAD_BEEF_1234_5678);
 
     // Test both non-multiple-of-16 (64x64 WMMA kernel) and >=128 (128x128 WMMA kernel).
@@ -305,7 +305,7 @@ fn check_gemm_mixed<R: Runtime>(client: &ComputeClient<R>) {
     }
 }
 
-fn check_gemm_native_f16_bf16<R: Runtime>(client: &ComputeClient<R>, test_bf16: bool) {
+fn check_gemm_native_f16_bf16(client: &Client, test_bf16: bool) {
     let mut rng = Lcg::new(0x1122_3344_5566_7788);
     let shapes = [(45usize, 59usize, 37usize), (144usize, 136usize, 80usize)];
 
@@ -409,7 +409,7 @@ fn check_gemm_native_f16_bf16<R: Runtime>(client: &ComputeClient<R>, test_bf16: 
     }
 }
 
-fn check_csr_spmm_mixed_and_native<R: Runtime>(client: &ComputeClient<R>, test_bf16: bool) {
+fn check_csr_spmm_mixed_and_native(client: &Client, test_bf16: bool) {
     let mut rng = Lcg::new(0xCAFE_BABE_9988_7766);
     let m = 75usize;
     let k = 61usize;
@@ -509,7 +509,7 @@ fn check_csr_spmm_mixed_and_native<R: Runtime>(client: &ComputeClient<R>, test_b
     }
 }
 
-fn check_csr_sddmm_mixed_and_native<R: Runtime>(client: &ComputeClient<R>, test_bf16: bool) {
+fn check_csr_sddmm_mixed_and_native(client: &Client, test_bf16: bool) {
     let mut rng = Lcg::new(0x55AA_33CC_1122_9900);
     let shapes = [(37usize, 45usize, 53usize), (80usize, 96usize, 64usize)];
 
@@ -610,7 +610,7 @@ fn check_csr_sddmm_mixed_and_native<R: Runtime>(client: &ComputeClient<R>, test_
     }
 }
 
-fn check_dense_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_dense_lowp_refinement<F: TestFloat>(client: &Client) {
     let n = 192usize;
     let mut rng = Lcg::new(0x9988_7766_5544_3322);
 
@@ -667,7 +667,7 @@ fn check_dense_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient<
             };
             cfg.strategy = strat;
 
-            let mut x_dev = DeviceVec::<R, F>::zeros(client, n);
+            let mut x_dev = DeviceVec::<F>::zeros(client, n);
             let report = mixed_precision_dense_cholesky_lowp_solve(
                 client, &a_spd_dev, &b_spd_dev, &mut x_dev, &cfg,
             )
@@ -733,7 +733,7 @@ fn check_dense_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient<
         } else {
             LowPrecisionRefinementConfig::for_f32(prec)
         };
-        let mut x_dev = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_dev = DeviceVec::<F>::zeros(client, n);
         let report =
             mixed_precision_dense_lu_lowp_solve(client, &a_lu_dev, &b_lu_dev, &mut x_dev, &cfg)
                 .unwrap();
@@ -745,7 +745,7 @@ fn check_dense_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient<
     }
 }
 
-fn check_sparse_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_sparse_lowp_refinement<F: TestFloat>(client: &Client) {
     let nx = 16usize;
     let ny = 16usize;
     let n = nx * ny;
@@ -777,8 +777,7 @@ fn check_sparse_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient
         client,
         &b_spd.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
     );
-    let mut solver_f32 =
-        SparseCholesky::<R, f32>::analyze_csr(client, &a_dev, Ordering::Amd).unwrap();
+    let mut solver_f32 = SparseCholesky::<f32>::analyze_csr(client, &a_dev, Ordering::Amd).unwrap();
 
     let tol_check = if F::is_f64() { 1e-11f64 } else { 5e-5f64 };
     for &prec in &[LowPrecision::F16, LowPrecision::Bf16, LowPrecision::Tf32] {
@@ -787,7 +786,7 @@ fn check_sparse_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient
         } else {
             LowPrecisionRefinementConfig::for_f32(prec)
         };
-        let mut x_dev = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_dev = DeviceVec::<F>::zeros(client, n);
         let report = mixed_precision_sparse_cholesky_lowp_solve(
             client,
             &a_dev,
@@ -827,7 +826,7 @@ fn check_sparse_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient
         &b_lu.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
     );
     let mut lu_solver_f32 =
-        SparseLu::<R, f32>::analyze(client, n, &rp_lu, &ci_lu, Ordering::Amd).unwrap();
+        SparseLu::<f32>::analyze(client, n, &rp_lu, &ci_lu, Ordering::Amd).unwrap();
 
     for &prec in &[LowPrecision::F16, LowPrecision::Bf16, LowPrecision::Tf32] {
         let cfg = if F::is_f64() {
@@ -835,7 +834,7 @@ fn check_sparse_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient
         } else {
             LowPrecisionRefinementConfig::for_f32(prec)
         };
-        let mut x_dev = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_dev = DeviceVec::<F>::zeros(client, n);
         let report = mixed_precision_sparse_lu_lowp_solve(
             client,
             &a_lu_dev,
@@ -854,10 +853,10 @@ fn check_sparse_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient
     }
 }
 
-fn check_validation_errors<R: Runtime>(client: &ComputeClient<R>) {
-    let a = DenseMatrix::<R, f32>::zeros(client, 8, 6);
-    let b = DenseMatrix::<R, f32>::zeros(client, 5, 4);
-    let mut c = DenseMatrix::<R, f32>::zeros(client, 8, 4);
+fn check_validation_errors(client: &Client) {
+    let a = DenseMatrix::<f32>::zeros(client, 8, 6);
+    let b = DenseMatrix::<f32>::zeros(client, 5, 4);
+    let mut c = DenseMatrix::<f32>::zeros(client, 8, 4);
     assert!(matches!(
         gemm_mixed(
             client,
@@ -884,7 +883,7 @@ fn check_validation_errors<R: Runtime>(client: &ComputeClient<R>) {
     )
     .unwrap();
     let rhs = DeviceVec::from_slice(client, &[1.0f32; 4]);
-    let mut sol = DeviceVec::<R, f32>::zeros(client, 4);
+    let mut sol = DeviceVec::<f32>::zeros(client, 4);
     let cfg = LowPrecisionRefinementConfig::for_f32(LowPrecision::F16);
     assert!(matches!(
         mixed_precision_dense_cholesky_lowp_solve(client, &neg_eye, &rhs, &mut sol, &cfg),
@@ -895,10 +894,9 @@ fn check_validation_errors<R: Runtime>(client: &ComputeClient<R>) {
 #[cfg(feature = "cuda")]
 mod cuda {
     use super::*;
-    use cubecl::cuda::{CudaDevice, CudaRuntime};
 
-    fn client() -> ComputeClient<CudaRuntime> {
-        CudaRuntime::client(&CudaDevice::new(0))
+    fn client() -> Client {
+        libresparse::GpuContext::cuda_default().into_client()
     }
 
     #[test]

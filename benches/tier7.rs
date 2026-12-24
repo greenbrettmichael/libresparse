@@ -19,6 +19,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -72,7 +74,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -456,7 +458,7 @@ fn make_dense_mat<F: BenchFloat>(m: usize, n: usize, seed_off: u64) -> Vec<F> {
     a
 }
 
-fn run_tier7_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn run_tier7_benchmarks<F: BenchFloat>(client: &Client, backend: &str) {
     println!("\n======================================================================");
     println!(" Tier 7 Scaled Benchmarks — {backend} ({})", F::NAME);
     println!("======================================================================");
@@ -979,7 +981,7 @@ fn run_tier7_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
 }
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend: &str) {
+fn run_mixed_precision_benchmarks(client: &Client, backend: &str) {
     println!("\n[4] Scaled Mixed-Precision Iterative Refinement (f32 -> f64) — {backend}");
     let rcfg = RefinementConfig {
         max_iters: 15,
@@ -994,8 +996,8 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
         let a_f64 = DenseMatrix::from_col_major(client, n, n, &a_host).unwrap();
         let b_f64 = DeviceVec::from_slice(client, &b_host);
 
-        let mut lu64 = DenseLu::<R, f64>::new();
-        let mut lu32 = DenseLu::<R, f32>::new();
+        let mut lu64 = DenseLu::<f64>::new();
+        let mut lu32 = DenseLu::<f32>::new();
         let mut x64 = DeviceVec::zeros(client, n);
         let mut x_mp = DeviceVec::zeros(client, n);
         let mut x_gir = DeviceVec::zeros(client, n);
@@ -1005,7 +1007,7 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
         lu64.solve(client, &b_f64, &mut x64).unwrap();
         let _ = mixed_precision_dense_lu_solve(client, &a_f64, &b_f64, &mut x_mp, &rcfg).unwrap();
         {
-            let a_f32 = cast_dense::<R, f64, f32>(client, &a_f64);
+            let a_f32 = cast_dense::<f64, f32>(client, &a_f64);
             lu32.factorize(client, &a_f32).unwrap();
             let _ = mixed_precision_gmres_ir_refine(
                 client, &a_f64, &mut lu32, &b_f64, &mut x_gir, &rcfg,
@@ -1034,7 +1036,7 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
             mp_it = r1.iterations;
 
             let t2 = Instant::now();
-            let a_f32 = cast_dense::<R, f64, f32>(client, &a_f64);
+            let a_f32 = cast_dense::<f64, f32>(client, &a_f64);
             lu32.factorize(client, &a_f32).unwrap();
             let r2 = mixed_precision_gmres_ir_refine(
                 client, &a_f64, &mut lu32, &b_f64, &mut x_gir, &rcfg,
@@ -1074,7 +1076,7 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
         } else {
             Ordering::Amd
         };
-        let mut ldlt64 = SparseLdlt::<R, f64>::analyze_with_config(
+        let mut ldlt64 = SparseLdlt::<f64>::analyze_with_config(
             client,
             ni,
             &rp,
@@ -1083,7 +1085,7 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
             LdltConfig::default(),
         )
         .unwrap();
-        let mut ldlt32 = SparseLdlt::<R, f32>::analyze_with_config(
+        let mut ldlt32 = SparseLdlt::<f32>::analyze_with_config(
             client,
             ni,
             &rp,
@@ -1151,9 +1153,9 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
             ..Default::default()
         };
         let mut slu64 =
-            SparseLu::<R, f64>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
+            SparseLu::<f64>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
         let mut slu32 =
-            SparseLu::<R, f32>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
+            SparseLu::<f32>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
         let mut x64 = DeviceVec::zeros(client, nu);
         let mut xmp = DeviceVec::zeros(client, nu);
         let mut xgir = DeviceVec::zeros(client, nu);
@@ -1205,30 +1207,30 @@ fn main() {
     #[cfg(feature = "cuda")]
     {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
-        let client = CudaRuntime::client(&CudaDevice::new(0));
-        run_tier7_benchmarks::<CudaRuntime, f64>(&client, "CUDA");
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        run_tier7_benchmarks::<f64>(&client, "CUDA");
         client.memory_cleanup();
-        run_tier7_benchmarks::<CudaRuntime, f32>(&client, "CUDA");
+        run_tier7_benchmarks::<f32>(&client, "CUDA");
         client.memory_cleanup();
-        run_mixed_precision_benchmarks::<CudaRuntime>(&client, "CUDA");
+        run_mixed_precision_benchmarks(&client, "CUDA");
     }
 
     #[cfg(feature = "wgpu-spirv")]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-        run_tier7_benchmarks::<WgpuRuntime, f64>(&client, "WGPU-SPIRV");
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        run_tier7_benchmarks::<f64>(&client, "WGPU-SPIRV");
         client.memory_cleanup();
-        run_tier7_benchmarks::<WgpuRuntime, f32>(&client, "WGPU-SPIRV");
+        run_tier7_benchmarks::<f32>(&client, "WGPU-SPIRV");
         client.memory_cleanup();
-        run_mixed_precision_benchmarks::<WgpuRuntime>(&client, "WGPU-SPIRV");
+        run_mixed_precision_benchmarks(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-        run_tier7_benchmarks::<WgpuRuntime, f32>(&client, "WGPU-WGSL");
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        run_tier7_benchmarks::<f32>(&client, "WGPU-WGSL");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

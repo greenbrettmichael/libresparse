@@ -7,12 +7,12 @@ use libresparse_core::{
     AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod, AmgPreconditioner, AmgSmootherKind,
     AndersonAccelerator, AndersonConfig, AndersonReport, ArnoldiConfig, Backend,
     BatchedDenseMatrix, BatchedLuPivots, BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu,
-    BlockJacobiPreconditioner, BlockedEllMatrix, BsrMatrix, CareMethod, CoarseSpaceKind, Complex,
-    ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix, ComplexCsrMatrix64, ComplexDenseMatrix,
-    ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
+    BlockJacobiPreconditioner, BlockedEllMatrix, BsrMatrix, CareMethod, Client, CoarseSpaceKind,
+    Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix, ComplexCsrMatrix64,
+    ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
     ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexPreconditioner,
     ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry,
-    ComputeClient, CooMatrix, CpConfig, CpDecomposition, CpInit, CscMatrix, CsrMatrix, CsrMatrix64,
+    CooMatrix, CpConfig, CpDecomposition, CpInit, CscMatrix, CsrMatrix, CsrMatrix64,
     CsrTransposePair, CsrTriangularAnalysis64, CurConfig, CurCoreMethod, CurDecomposition,
     DenseLdlt, DenseLu, DenseMatrix, DenseTensor, DeviceVec, Diag, DoglegConfig, EigJob,
     EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod, ExpmvConfig, FcgConfig,
@@ -378,6 +378,8 @@ pub fn parse_complex_symmetry(v: LsComplexSymmetry) -> FfiResult<ComplexSymmetry
 pub trait FfiScalar: Scalar {
     fn from_f64_val(v: f64) -> Self;
     fn to_f64_val(self) -> f64;
+    fn wrap_const_vec(v: &DeviceVec<Self>, is_cuda: bool) -> LsVec;
+    fn wrap_mut_vec(v: &mut DeviceVec<Self>, is_cuda: bool) -> LsVec;
 }
 
 impl FfiScalar for f32 {
@@ -389,6 +391,48 @@ impl FfiScalar for f32 {
     fn to_f64_val(self) -> f64 {
         self as f64
     }
+    #[inline]
+    fn wrap_const_vec(v: &DeviceVec<Self>, is_cuda: bool) -> LsVec {
+        #[cfg(feature = "cuda")]
+        if is_cuda {
+            return LsVec {
+                inner: VecInner::CudaF32(VecStorage::BorrowConst(v as *const _)),
+            };
+        }
+        #[cfg(feature = "wgpu")]
+        {
+            let _ = is_cuda;
+            LsVec {
+                inner: VecInner::WgpuF32(VecStorage::BorrowConst(v as *const _)),
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = (v, is_cuda);
+            unreachable!("no GPU backend enabled")
+        }
+    }
+    #[inline]
+    fn wrap_mut_vec(v: &mut DeviceVec<Self>, is_cuda: bool) -> LsVec {
+        #[cfg(feature = "cuda")]
+        if is_cuda {
+            return LsVec {
+                inner: VecInner::CudaF32(VecStorage::BorrowMut(v as *mut _)),
+            };
+        }
+        #[cfg(feature = "wgpu")]
+        {
+            let _ = is_cuda;
+            LsVec {
+                inner: VecInner::WgpuF32(VecStorage::BorrowMut(v as *mut _)),
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = (v, is_cuda);
+            unreachable!("no GPU backend enabled")
+        }
+    }
 }
 
 impl FfiScalar for f64 {
@@ -399,6 +443,48 @@ impl FfiScalar for f64 {
     #[inline]
     fn to_f64_val(self) -> f64 {
         self
+    }
+    #[inline]
+    fn wrap_const_vec(v: &DeviceVec<Self>, is_cuda: bool) -> LsVec {
+        #[cfg(feature = "cuda")]
+        if is_cuda {
+            return LsVec {
+                inner: VecInner::CudaF64(VecStorage::BorrowConst(v as *const _)),
+            };
+        }
+        #[cfg(feature = "wgpu")]
+        {
+            let _ = is_cuda;
+            LsVec {
+                inner: VecInner::WgpuF64(VecStorage::BorrowConst(v as *const _)),
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = (v, is_cuda);
+            unreachable!("no GPU backend enabled")
+        }
+    }
+    #[inline]
+    fn wrap_mut_vec(v: &mut DeviceVec<Self>, is_cuda: bool) -> LsVec {
+        #[cfg(feature = "cuda")]
+        if is_cuda {
+            return LsVec {
+                inner: VecInner::CudaF64(VecStorage::BorrowMut(v as *mut _)),
+            };
+        }
+        #[cfg(feature = "wgpu")]
+        {
+            let _ = is_cuda;
+            LsVec {
+                inner: VecInner::WgpuF64(VecStorage::BorrowMut(v as *mut _)),
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = (v, is_cuda);
+            unreachable!("no GPU backend enabled")
+        }
     }
 }
 
@@ -2439,12 +2525,12 @@ pub trait BackendRef<R: Backend>: Sized {
 }
 
 pub trait ContextBuild<R: Backend> {
-    fn make_context(client: &ComputeClient<R>) -> LsContext;
+    fn make_context(client: &Client) -> LsContext;
 }
 
 pub trait VecBorrowWrap<R: Backend, F: Scalar> {
-    fn wrap_const(v: &DeviceVec<R, F>) -> LsVec;
-    fn wrap_mut(v: &mut DeviceVec<R, F>) -> LsVec;
+    fn wrap_const(v: &DeviceVec<F>) -> LsVec;
+    fn wrap_mut(v: &mut DeviceVec<F>) -> LsVec;
 }
 
 // ============================================================================
@@ -2453,9 +2539,9 @@ pub trait VecBorrowWrap<R: Backend, F: Scalar> {
 
 pub enum ContextInner {
     #[cfg(feature = "cuda")]
-    Cuda(GpuContext<CudaRuntime>),
+    Cuda(GpuContext),
     #[cfg(feature = "wgpu")]
-    Wgpu(GpuContext<WgpuRuntime>),
+    Wgpu(GpuContext),
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
     _None,
 }
@@ -2465,6 +2551,18 @@ pub struct LsContext {
     pub(crate) inner: ContextInner,
     pub(crate) backend: LsBackend,
     pub(crate) supports_f64: bool,
+}
+
+#[inline]
+pub fn is_cuda_backend<R: Backend>() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        core::any::TypeId::of::<R>() == core::any::TypeId::of::<CudaRuntime>()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
 }
 
 impl LsContext {
@@ -2478,11 +2576,56 @@ impl LsContext {
         }
         Ok(dt)
     }
+
+    pub fn gpu_context(&self) -> FfiResult<&GpuContext> {
+        match &self.inner {
+            #[cfg(feature = "cuda")]
+            ContextInner::Cuda(c) => Ok(c),
+            #[cfg(feature = "wgpu")]
+            ContextInner::Wgpu(c) => Ok(c),
+            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
+            ContextInner::_None => Err(FfiError::new(
+                LS_ERR_BACKEND_UNAVAILABLE,
+                "libresparse-capi was compiled without any GPU backend feature (`cuda` or `wgpu`)",
+            )),
+        }
+    }
+
+    #[inline]
+    pub fn from_client_for_backend(client: &Client, is_cuda: bool) -> LsContext {
+        #[cfg(feature = "cuda")]
+        if is_cuda {
+            return LsContext {
+                inner: ContextInner::Cuda(GpuContext::from_client(client.clone())),
+                backend: LS_BACKEND_CUDA,
+                supports_f64: true,
+            };
+        }
+        #[cfg(feature = "wgpu")]
+        {
+            let _ = is_cuda;
+            let supports_f64 = cfg!(feature = "wgpu-spirv");
+            LsContext {
+                inner: ContextInner::Wgpu(GpuContext::from_client(client.clone())),
+                backend: if supports_f64 {
+                    LS_BACKEND_WGPU_SPIRV
+                } else {
+                    LS_BACKEND_WGPU
+                },
+                supports_f64,
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = (client, is_cuda);
+            unreachable!("no GPU backend enabled")
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
 impl ContextBuild<CudaRuntime> for LsContext {
-    fn make_context(client: &ComputeClient<CudaRuntime>) -> LsContext {
+    fn make_context(client: &Client) -> LsContext {
         LsContext {
             inner: ContextInner::Cuda(GpuContext::from_client(client.clone())),
             backend: LS_BACKEND_CUDA,
@@ -2493,7 +2636,7 @@ impl ContextBuild<CudaRuntime> for LsContext {
 
 #[cfg(feature = "wgpu")]
 impl ContextBuild<WgpuRuntime> for LsContext {
-    fn make_context(client: &ComputeClient<WgpuRuntime>) -> LsContext {
+    fn make_context(client: &Client) -> LsContext {
         let supports_f64 = cfg!(feature = "wgpu-spirv");
         LsContext {
             inner: ContextInner::Wgpu(GpuContext::from_client(client.clone())),
@@ -2511,15 +2654,15 @@ impl ContextBuild<WgpuRuntime> for LsContext {
 // Scoped / Owned Device Vector Handle (`LsVec`)
 // ============================================================================
 
-pub enum VecStorage<R: Backend, F: Scalar> {
-    Owned(DeviceVec<R, F>),
-    BorrowConst(*const DeviceVec<R, F>),
-    BorrowMut(*mut DeviceVec<R, F>),
+pub enum VecStorage<F: Scalar> {
+    Owned(DeviceVec<F>),
+    BorrowConst(*const DeviceVec<F>),
+    BorrowMut(*mut DeviceVec<F>),
 }
 
-impl<R: Backend, F: Scalar> VecStorage<R, F> {
+impl<F: Scalar> VecStorage<F> {
     #[inline]
-    pub fn get_ref(&self) -> &DeviceVec<R, F> {
+    pub fn get_ref(&self) -> &DeviceVec<F> {
         match self {
             Self::Owned(v) => v,
             Self::BorrowConst(p) => unsafe { &**p },
@@ -2528,7 +2671,7 @@ impl<R: Backend, F: Scalar> VecStorage<R, F> {
     }
 
     #[inline]
-    pub fn get_mut(&mut self) -> FfiResult<&mut DeviceVec<R, F>> {
+    pub fn get_mut(&mut self) -> FfiResult<&mut DeviceVec<F>> {
         match self {
             Self::Owned(v) => Ok(v),
             Self::BorrowMut(p) => Ok(unsafe { &mut **p }),
@@ -2542,13 +2685,13 @@ impl<R: Backend, F: Scalar> VecStorage<R, F> {
 
 pub enum VecInner {
     #[cfg(feature = "cuda")]
-    CudaF32(VecStorage<CudaRuntime, f32>),
+    CudaF32(VecStorage<f32>),
     #[cfg(feature = "cuda")]
-    CudaF64(VecStorage<CudaRuntime, f64>),
+    CudaF64(VecStorage<f64>),
     #[cfg(feature = "wgpu")]
-    WgpuF32(VecStorage<WgpuRuntime, f32>),
+    WgpuF32(VecStorage<f32>),
     #[cfg(feature = "wgpu")]
-    WgpuF64(VecStorage<WgpuRuntime, f64>),
+    WgpuF64(VecStorage<f64>),
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
     _None,
 }
@@ -2596,7 +2739,7 @@ impl LsVec {
 
 #[cfg(feature = "cuda")]
 impl TypedRef<CudaRuntime, f32> for LsVec {
-    type Target = DeviceVec<CudaRuntime, f32>;
+    type Target = DeviceVec<f32>;
     fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         match &self.inner {
             VecInner::CudaF32(v) => Ok(v.get_ref()),
@@ -2622,7 +2765,7 @@ impl TypedRef<CudaRuntime, f32> for LsVec {
 
 #[cfg(feature = "cuda")]
 impl TypedRef<CudaRuntime, f64> for LsVec {
-    type Target = DeviceVec<CudaRuntime, f64>;
+    type Target = DeviceVec<f64>;
     fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         match &self.inner {
             VecInner::CudaF64(v) => Ok(v.get_ref()),
@@ -2648,7 +2791,7 @@ impl TypedRef<CudaRuntime, f64> for LsVec {
 
 #[cfg(feature = "wgpu")]
 impl TypedRef<WgpuRuntime, f32> for LsVec {
-    type Target = DeviceVec<WgpuRuntime, f32>;
+    type Target = DeviceVec<f32>;
     fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         match &self.inner {
             VecInner::WgpuF32(v) => Ok(v.get_ref()),
@@ -2674,7 +2817,7 @@ impl TypedRef<WgpuRuntime, f32> for LsVec {
 
 #[cfg(feature = "wgpu")]
 impl TypedRef<WgpuRuntime, f64> for LsVec {
-    type Target = DeviceVec<WgpuRuntime, f64>;
+    type Target = DeviceVec<f64>;
     fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         match &self.inner {
             VecInner::WgpuF64(v) => Ok(v.get_ref()),
@@ -2700,12 +2843,12 @@ impl TypedRef<WgpuRuntime, f64> for LsVec {
 
 #[cfg(feature = "cuda")]
 impl VecBorrowWrap<CudaRuntime, f32> for LsVec {
-    fn wrap_const(v: &DeviceVec<CudaRuntime, f32>) -> LsVec {
+    fn wrap_const(v: &DeviceVec<f32>) -> LsVec {
         LsVec {
             inner: VecInner::CudaF32(VecStorage::BorrowConst(v as *const _)),
         }
     }
-    fn wrap_mut(v: &mut DeviceVec<CudaRuntime, f32>) -> LsVec {
+    fn wrap_mut(v: &mut DeviceVec<f32>) -> LsVec {
         LsVec {
             inner: VecInner::CudaF32(VecStorage::BorrowMut(v as *mut _)),
         }
@@ -2714,12 +2857,12 @@ impl VecBorrowWrap<CudaRuntime, f32> for LsVec {
 
 #[cfg(feature = "cuda")]
 impl VecBorrowWrap<CudaRuntime, f64> for LsVec {
-    fn wrap_const(v: &DeviceVec<CudaRuntime, f64>) -> LsVec {
+    fn wrap_const(v: &DeviceVec<f64>) -> LsVec {
         LsVec {
             inner: VecInner::CudaF64(VecStorage::BorrowConst(v as *const _)),
         }
     }
-    fn wrap_mut(v: &mut DeviceVec<CudaRuntime, f64>) -> LsVec {
+    fn wrap_mut(v: &mut DeviceVec<f64>) -> LsVec {
         LsVec {
             inner: VecInner::CudaF64(VecStorage::BorrowMut(v as *mut _)),
         }
@@ -2728,12 +2871,12 @@ impl VecBorrowWrap<CudaRuntime, f64> for LsVec {
 
 #[cfg(feature = "wgpu")]
 impl VecBorrowWrap<WgpuRuntime, f32> for LsVec {
-    fn wrap_const(v: &DeviceVec<WgpuRuntime, f32>) -> LsVec {
+    fn wrap_const(v: &DeviceVec<f32>) -> LsVec {
         LsVec {
             inner: VecInner::WgpuF32(VecStorage::BorrowConst(v as *const _)),
         }
     }
-    fn wrap_mut(v: &mut DeviceVec<WgpuRuntime, f32>) -> LsVec {
+    fn wrap_mut(v: &mut DeviceVec<f32>) -> LsVec {
         LsVec {
             inner: VecInner::WgpuF32(VecStorage::BorrowMut(v as *mut _)),
         }
@@ -2742,12 +2885,12 @@ impl VecBorrowWrap<WgpuRuntime, f32> for LsVec {
 
 #[cfg(feature = "wgpu")]
 impl VecBorrowWrap<WgpuRuntime, f64> for LsVec {
-    fn wrap_const(v: &DeviceVec<WgpuRuntime, f64>) -> LsVec {
+    fn wrap_const(v: &DeviceVec<f64>) -> LsVec {
         LsVec {
             inner: VecInner::WgpuF64(VecStorage::BorrowConst(v as *const _)),
         }
     }
-    fn wrap_mut(v: &mut DeviceVec<WgpuRuntime, f64>) -> LsVec {
+    fn wrap_mut(v: &mut DeviceVec<f64>) -> LsVec {
         LsVec {
             inner: VecInner::WgpuF64(VecStorage::BorrowMut(v as *mut _)),
         }
@@ -2761,6 +2904,7 @@ impl VecBorrowWrap<WgpuRuntime, f64> for LsVec {
 pub struct CallbackOp {
     pub apply_fn: LsApplyFn,
     pub user_data: *mut c_void,
+    pub is_cuda: bool,
 }
 
 pub type LsNystromSketch = i32;
@@ -3299,38 +3443,30 @@ impl From<TraceResult> for LsTraceResult {
     }
 }
 
-pub enum PrecondInner<R: Backend, F: Scalar> {
+pub enum PrecondInner<F: Scalar> {
     Identity(IdentityPreconditioner),
-    Jacobi(JacobiPreconditioner<R, F>),
-    Ic0(Box<Ic0Preconditioner<R, F>>),
-    Ilu0(Box<Ilu0Preconditioner<R, F>>),
-    BlockJacobi(BlockJacobiPreconditioner<R, F>),
-    Amg(Box<AmgPreconditioner<R, F>>),
-    Iluk(Box<IlukPreconditioner<R, F>>),
-    Ick(Box<IckPreconditioner<R, F>>),
-    Ilut(Box<IlutPreconditioner<R, F>>),
-    ParIlu0(Box<ParIlu0Preconditioner<R, F>>),
-    ParIc0(Box<ParIc0Preconditioner<R, F>>),
-    Spai(Box<SpaiPreconditioner<R, F>>),
-    Ainv(Box<AinvPreconditioner<R, F>>),
-    Schwarz(Box<AdditiveSchwarzPreconditioner<R, F>>),
-    Nystrom(Box<NystromPreconditioner<R, F>>),
+    Jacobi(JacobiPreconditioner<F>),
+    Ic0(Box<Ic0Preconditioner<F>>),
+    Ilu0(Box<Ilu0Preconditioner<F>>),
+    BlockJacobi(BlockJacobiPreconditioner<F>),
+    Amg(Box<AmgPreconditioner<F>>),
+    Iluk(Box<IlukPreconditioner<F>>),
+    Ick(Box<IckPreconditioner<F>>),
+    Ilut(Box<IlutPreconditioner<F>>),
+    ParIlu0(Box<ParIlu0Preconditioner<F>>),
+    ParIc0(Box<ParIc0Preconditioner<F>>),
+    Spai(Box<SpaiPreconditioner<F>>),
+    Ainv(Box<AinvPreconditioner<F>>),
+    Schwarz(Box<AdditiveSchwarzPreconditioner<F>>),
+    Nystrom(Box<NystromPreconditioner<F>>),
     Callback(CallbackOp),
 }
 
-impl<R, F> Preconditioner<R, F> for PrecondInner<R, F>
+impl<F> Preconditioner<F> for PrecondInner<F>
 where
-    R: Backend,
     F: FfiScalar,
-    LsContext: ContextBuild<R>,
-    LsVec: VecBorrowWrap<R, F>,
 {
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> CoreResult<()> {
         match self {
             Self::Identity(p) => p.apply(client, r, z),
             Self::Jacobi(p) => p.apply(client, r, z),
@@ -3348,9 +3484,9 @@ where
             Self::Schwarz(p) => p.apply(client, r, z),
             Self::Nystrom(p) => p.apply(client, r, z),
             Self::Callback(cb) => {
-                let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
-                let r_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(r);
-                let mut z_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_mut(z);
+                let ctx_wrap = LsContext::from_client_for_backend(client, cb.is_cuda);
+                let r_wrap = F::wrap_const_vec(r, cb.is_cuda);
+                let mut z_wrap = F::wrap_mut_vec(z, cb.is_cuda);
                 let status = (cb.apply_fn)(
                     &ctx_wrap as *const LsContext,
                     &r_wrap as *const LsVec,
@@ -3372,7 +3508,7 @@ where
         matches!(self, Self::Identity(_))
     }
 
-    fn jacobi_inv_diag(&self) -> Option<&DeviceVec<R, F>> {
+    fn jacobi_inv_diag(&self) -> Option<&DeviceVec<F>> {
         match self {
             Self::Jacobi(p) => Some(p.inv_diagonal()),
             _ => None,
@@ -3380,19 +3516,19 @@ where
     }
 }
 
-pub enum ComplexPrecondInner<R: Backend, F: Scalar> {
+pub enum ComplexPrecondInner<F: Scalar> {
     Identity(ComplexIdentityPreconditioner),
-    Jacobi(ComplexJacobiPreconditioner<R, F>),
-    Ic0(Box<ComplexIc0Preconditioner<R, F>>),
-    Ilu0(Box<ComplexIlu0Preconditioner<R, F>>),
+    Jacobi(ComplexJacobiPreconditioner<F>),
+    Ic0(Box<ComplexIc0Preconditioner<F>>),
+    Ilu0(Box<ComplexIlu0Preconditioner<F>>),
 }
 
-impl<R: Backend, F: FfiScalar> ComplexPreconditioner<R, F> for ComplexPrecondInner<R, F> {
+impl<F: FfiScalar> ComplexPreconditioner<F> for ComplexPrecondInner<F> {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        r: &ComplexDeviceVec<R, F>,
-        z: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        r: &ComplexDeviceVec<F>,
+        z: &mut ComplexDeviceVec<F>,
     ) -> CoreResult<()> {
         match self {
             Self::Identity(p) => p.apply(client, r, z),
@@ -3411,13 +3547,13 @@ macro_rules! define_typed_handle {
     ($(#[$meta:meta])* pub struct $Name:ident / $EnumName:ident ($Inner:ident);) => {
         pub enum $EnumName {
             #[cfg(feature = "cuda")]
-            CudaF32($Inner<CudaRuntime, f32>),
+            CudaF32($Inner<f32>),
             #[cfg(feature = "cuda")]
-            CudaF64($Inner<CudaRuntime, f64>),
+            CudaF64($Inner<f64>),
             #[cfg(feature = "wgpu")]
-            WgpuF32($Inner<WgpuRuntime, f32>),
+            WgpuF32($Inner<f32>),
             #[cfg(feature = "wgpu")]
-            WgpuF64($Inner<WgpuRuntime, f64>),
+            WgpuF64($Inner<f64>),
             #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
             _None,
         }
@@ -3447,7 +3583,7 @@ macro_rules! define_typed_handle {
 
         #[cfg(feature = "cuda")]
         impl TypedRef<CudaRuntime, f32> for $Name {
-            type Target = $Inner<CudaRuntime, f32>;
+            type Target = $Inner<f32>;
             fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
                 match &self.inner {
                     $EnumName::CudaF32(v) => Ok(v),
@@ -3471,7 +3607,7 @@ macro_rules! define_typed_handle {
 
         #[cfg(feature = "cuda")]
         impl TypedRef<CudaRuntime, f64> for $Name {
-            type Target = $Inner<CudaRuntime, f64>;
+            type Target = $Inner<f64>;
             fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
                 match &self.inner {
                     $EnumName::CudaF64(v) => Ok(v),
@@ -3495,7 +3631,7 @@ macro_rules! define_typed_handle {
 
         #[cfg(feature = "wgpu")]
         impl TypedRef<WgpuRuntime, f32> for $Name {
-            type Target = $Inner<WgpuRuntime, f32>;
+            type Target = $Inner<f32>;
             fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
                 match &self.inner {
                     $EnumName::WgpuF32(v) => Ok(v),
@@ -3519,7 +3655,7 @@ macro_rules! define_typed_handle {
 
         #[cfg(feature = "wgpu")]
         impl TypedRef<WgpuRuntime, f64> for $Name {
-            type Target = $Inner<WgpuRuntime, f64>;
+            type Target = $Inner<f64>;
             fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
                 match &self.inner {
                     $EnumName::WgpuF64(v) => Ok(v),
@@ -3542,7 +3678,7 @@ macro_rules! define_typed_handle {
         }
         #[cfg(feature = "cuda")]
         impl TypedInto<CudaRuntime, f32> for $Name {
-            type Target = $Inner<CudaRuntime, f32>;
+            type Target = $Inner<f32>;
             fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
                 match self.inner {
                     $EnumName::CudaF32(v) => Ok(v),
@@ -3555,7 +3691,7 @@ macro_rules! define_typed_handle {
 
         #[cfg(feature = "cuda")]
         impl TypedInto<CudaRuntime, f64> for $Name {
-            type Target = $Inner<CudaRuntime, f64>;
+            type Target = $Inner<f64>;
             fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
                 match self.inner {
                     $EnumName::CudaF64(v) => Ok(v),
@@ -3568,7 +3704,7 @@ macro_rules! define_typed_handle {
 
         #[cfg(feature = "wgpu")]
         impl TypedInto<WgpuRuntime, f32> for $Name {
-            type Target = $Inner<WgpuRuntime, f32>;
+            type Target = $Inner<f32>;
             fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
                 match self.inner {
                     $EnumName::WgpuF32(v) => Ok(v),
@@ -3581,7 +3717,7 @@ macro_rules! define_typed_handle {
 
         #[cfg(feature = "wgpu")]
         impl TypedInto<WgpuRuntime, f64> for $Name {
-            type Target = $Inner<WgpuRuntime, f64>;
+            type Target = $Inner<f64>;
             fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
                 match self.inner {
                     $EnumName::WgpuF64(v) => Ok(v),
@@ -3680,9 +3816,9 @@ define_typed_handle!(
 );
 pub enum TriAnalysis64Inner {
     #[cfg(feature = "cuda")]
-    Cuda(CsrTriangularAnalysis64<CudaRuntime>),
+    Cuda(CsrTriangularAnalysis64),
     #[cfg(feature = "wgpu")]
-    Wgpu(CsrTriangularAnalysis64<WgpuRuntime>),
+    Wgpu(CsrTriangularAnalysis64),
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
     _None,
 }
@@ -3694,7 +3830,7 @@ pub struct LsTriAnalysis64 {
 
 #[cfg(feature = "cuda")]
 impl BackendRef<CudaRuntime> for LsTriAnalysis64 {
-    type Target = CsrTriangularAnalysis64<CudaRuntime>;
+    type Target = CsrTriangularAnalysis64;
     fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         let _ = ctx_name;
         match &self.inner {
@@ -3712,7 +3848,7 @@ impl BackendRef<CudaRuntime> for LsTriAnalysis64 {
 
 #[cfg(feature = "wgpu")]
 impl BackendRef<WgpuRuntime> for LsTriAnalysis64 {
-    type Target = CsrTriangularAnalysis64<WgpuRuntime>;
+    type Target = CsrTriangularAnalysis64;
     fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         let _ = ctx_name;
         match &self.inner {
@@ -3847,9 +3983,9 @@ pub struct LsGpuBufView {
 
 pub enum BatchedLuPivotsInner {
     #[cfg(feature = "cuda")]
-    Cuda(BatchedLuPivots<CudaRuntime>),
+    Cuda(BatchedLuPivots),
     #[cfg(feature = "wgpu")]
-    Wgpu(BatchedLuPivots<WgpuRuntime>),
+    Wgpu(BatchedLuPivots),
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
     _None,
 }
@@ -3861,7 +3997,7 @@ pub struct LsBatchedLuPivots {
 
 #[cfg(feature = "cuda")]
 impl BackendRef<CudaRuntime> for LsBatchedLuPivots {
-    type Target = BatchedLuPivots<CudaRuntime>;
+    type Target = BatchedLuPivots;
     fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         let _ = ctx_name;
         match &self.inner {
@@ -3879,7 +4015,7 @@ impl BackendRef<CudaRuntime> for LsBatchedLuPivots {
 
 #[cfg(feature = "wgpu")]
 impl BackendRef<WgpuRuntime> for LsBatchedLuPivots {
-    type Target = BatchedLuPivots<WgpuRuntime>;
+    type Target = BatchedLuPivots;
     fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         let _ = ctx_name;
         match &self.inner {

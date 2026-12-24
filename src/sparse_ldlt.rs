@@ -137,12 +137,12 @@ impl Default for LdltConfig {
 ///
 /// Allows callers to enqueue numeric factorization without blocking the host and inspect the
 /// resulting Sylvester [`Inertia`] lazily via [`Self::read_inertia`].
-pub struct LdltInertiaStatus<R: Runtime> {
+pub struct LdltInertiaStatus {
     handle: Handle,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> LdltInertiaStatus<R> {
+impl LdltInertiaStatus {
     /// Allocate a zero-initialized `[0, 0, 0]` device inertia status buffer.
     ///
     /// # Parameters
@@ -150,7 +150,7 @@ impl<R: Runtime> LdltInertiaStatus<R> {
     ///
     /// # Returns
     /// A new [`LdltInertiaStatus`] initialized to zero counts on the device.
-    pub fn zero(client: &ComputeClient<R>) -> Self {
+    pub fn zero(client: &Client) -> Self {
         let handle = client.create_from_slice(u32::as_bytes(&[0u32, 0u32, 0u32]));
         Self {
             handle,
@@ -184,7 +184,7 @@ impl<R: Runtime> LdltInertiaStatus<R> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading the 3-element status buffer from the GPU
     ///   fails or returns fewer than 3 `u32` values.
-    pub fn read_inertia(&self, client: &ComputeClient<R>) -> Result<Inertia> {
+    pub fn read_inertia(&self, client: &Client) -> Result<Inertia> {
         let bytes = client
             .read_one(self.handle.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -210,7 +210,7 @@ fn grid_2d_for_blocks(num_blocks: usize, z: usize) -> CubeCount {
 }
 
 #[inline]
-fn upload_u32_slice<R: Runtime>(client: &ComputeClient<R>, data: &[u32]) -> Handle {
+fn upload_u32_slice(client: &Client, data: &[u32]) -> Handle {
     if data.is_empty() {
         client.create_from_slice(u32::as_bytes(&[0u32]))
     } else {
@@ -223,14 +223,14 @@ fn upload_u32_slice<R: Runtime>(client: &ComputeClient<R>, data: &[u32]) -> Hand
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn zero_u32_3_kernel(buf: &mut Array<u32>) {
+fn zero_u32_3_kernel(buf: &mut [u32]) {
     if ABSOLUTE_POS < 3 {
         buf[ABSOLUTE_POS] = 0u32;
     }
 }
 
 #[cube(launch_unchecked)]
-fn zero_f_range_kernel<F: Float>(buf: &mut Array<F>, offset: u32, len: u32) {
+fn zero_f_range_kernel<F: Float>(buf: &mut [F], offset: u32, len: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let base = offset as usize;
@@ -243,10 +243,10 @@ fn zero_f_range_kernel<F: Float>(buf: &mut Array<F>, offset: u32, len: u32) {
 
 #[cube(launch_unchecked)]
 fn scatter_a_to_l_kernel<F: Float>(
-    a_values: &Array<F>,
-    src_idx: &Array<u32>,
-    dst_idx: &Array<u32>,
-    l_values: &mut Array<F>,
+    a_values: &[F],
+    src_idx: &[u32],
+    dst_idx: &[u32],
+    l_values: &mut [F],
     count: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -261,7 +261,7 @@ fn scatter_a_to_l_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn batched_zero_chunks_kernel<F: Float>(cb: &mut Array<F>, chunks: &Array<u32>, num_chunks: u32) {
+fn batched_zero_chunks_kernel<F: Float>(cb: &mut [F], chunks: &[u32], num_chunks: u32) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_chunks as usize {
         terminate!();
@@ -280,12 +280,12 @@ fn batched_zero_chunks_kernel<F: Float>(cb: &mut Array<F>, chunks: &Array<u32>, 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ldlt_parent_extend_add_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    child_rel_maps: &Array<u32>,
-    parent_meta: &Array<u32>,
-    child_ids: &Array<u32>,
+    l_values: &mut [F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    child_rel_maps: &[u32],
+    parent_meta: &[u32],
+    child_ids: &[u32],
     num_parents: u32,
 ) {
     let pidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -346,11 +346,11 @@ fn ldlt_parent_extend_add_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ldlt_large_extend_add_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    child_rel_maps: &Array<u32>,
-    tiles: &Array<u32>,
+    l_values: &mut [F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    child_rel_maps: &[u32],
+    tiles: &[u32],
     num_tiles: u32,
 ) {
     let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -398,8 +398,8 @@ fn ldlt_large_extend_add_kernel<F: Float>(
 /// including already-factored unit-lower columns `0..a` and `s_perm[a] <-> s_perm[b]`.
 #[cube]
 fn smem_sym_swap<F: Float>(
-    s: &mut SharedMemory<F>,
-    s_perm: &mut SharedMemory<u32>,
+    s: &mut Shared<[F]>,
+    s_perm: &mut Shared<[u32]>,
     a: usize,
     b: usize,
     k: usize,
@@ -449,17 +449,20 @@ fn smem_sym_swap<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
-    l_values: &mut Array<F>,
-    d_data: &mut Array<F>,   // [2*col] = d_diag, [2*col + 1] = d_sub
-    p_meta: &mut Array<u32>, // [2*col] = d_type (0=zero, 1=1x1, 2=2x2_first, 3=2x2_second), [2*col+1] = local_perm
-    inertia: &mut Array<Atomic<u32>>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
-    alpha: F,
-    zero_tol: F,
-    static_reg: F,
+    l_values: &mut [F],
+    d_data: &mut [F],   // [2*col] = d_diag, [2*col + 1] = d_sub
+    p_meta: &mut [u32], // [2*col] = d_type (0=zero, 1=1x1, 2=2x2_first, 3=2x2_second), [2*col+1] = local_perm
+    inertia: &mut [Atomic<u32>],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    alpha: InputScalar,
+    zero_tol: InputScalar,
+    static_reg: InputScalar,
     count: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let zero_tol = zero_tol.get::<F>();
+    let static_reg = static_reg.get::<F>();
     let idx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if idx >= count as usize {
         terminate!();
@@ -472,14 +475,14 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
     let val_off = snode_meta[base + 3] as usize;
 
     let tid = UNIT_POS_X as usize;
-    let mut sm = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_perm = SharedMemory::<u32>::new(SMALL_SNODE_COLS);
-    let mut s_d_diag = SharedMemory::<F>::new(SMALL_SNODE_COLS);
-    let mut s_d_sub = SharedMemory::<F>::new(SMALL_SNODE_COLS);
-    let mut s_d_type = SharedMemory::<u32>::new(SMALL_SNODE_COLS);
+    let mut sm = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    let mut s_perm = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_d_diag = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_d_sub = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_d_type = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
     // Scratch scalars for pivot decision: [0]=step_mode (1=1x1, 2=2x2, 0=zero), [1]=swap_a, [2]=swap_b, [3]=pos, [4]=neg, [5]=zero
-    let mut s_ctrl = SharedMemory::<u32>::new(6usize);
-    let mut s_inv_d = SharedMemory::<F>::new(1usize);
+    let mut s_ctrl = Shared::<[u32]>::new_slice(6usize);
+    let mut s_inv_d = Shared::<[F]>::new_slice(1usize);
 
     if tid < k {
         s_perm[tid] = tid as u32;
@@ -742,8 +745,8 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
 /// Global-memory helper: symmetric swap of `(a, b)` in a large `k x k` diagonal block of `l_values`.
 #[cube]
 fn global_sym_swap<F: Float>(
-    l_values: &mut Array<F>,
-    p_meta: &mut Array<u32>,
+    l_values: &mut [F],
+    p_meta: &mut [u32],
     val_off: usize,
     nrows: usize,
     col_start: usize,
@@ -808,19 +811,22 @@ fn global_sym_swap<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
-    l_values: &mut Array<F>,
-    d_data: &mut Array<F>,
-    p_meta: &mut Array<u32>,
-    inertia: &mut Array<Atomic<u32>>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
-    alpha: F,
-    zero_tol: F,
-    static_reg: F,
+    l_values: &mut [F],
+    d_data: &mut [F],
+    p_meta: &mut [u32],
+    inertia: &mut [Atomic<u32>],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    alpha: InputScalar,
+    zero_tol: InputScalar,
+    static_reg: InputScalar,
     count: u32,
     #[comptime] use_plane: bool,
     #[comptime] red_len: usize,
 ) {
+    let alpha = alpha.get::<F>();
+    let zero_tol = zero_tol.get::<F>();
+    let static_reg = static_reg.get::<F>();
     let idx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if idx >= count as usize {
         terminate!();
@@ -837,19 +843,19 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
     let lane = tid & 31usize;
     let warp = tid >> 5usize;
 
-    let mut s_l = SharedMemory::<F>::new(BK_MEDIUM_PANEL_COLS * BK_MEDIUM_MAX_COLS);
-    let mut s_wcur = SharedMemory::<F>::new(BK_MEDIUM_MAX_COLS);
-    let mut s_walt = SharedMemory::<F>::new(BK_MEDIUM_MAX_COLS);
-    let mut s_wrow = SharedMemory::<F>::new(BK_MEDIUM_PANEL_COLS);
-    let mut s_da = SharedMemory::<F>::new(BK_MEDIUM_PANEL_COLS);
-    let mut s_db = SharedMemory::<F>::new(BK_MEDIUM_PANEL_COLS);
-    let mut s_dt = SharedMemory::<u32>::new(BK_MEDIUM_PANEL_COLS);
-    let mut s_max_val = SharedMemory::<F>::new(red_len);
-    let mut s_max_idx = SharedMemory::<u32>::new(red_len);
+    let mut s_l = Shared::<[F]>::new_slice(BK_MEDIUM_PANEL_COLS * BK_MEDIUM_MAX_COLS);
+    let mut s_wcur = Shared::<[F]>::new_slice(BK_MEDIUM_MAX_COLS);
+    let mut s_walt = Shared::<[F]>::new_slice(BK_MEDIUM_MAX_COLS);
+    let mut s_wrow = Shared::<[F]>::new_slice(BK_MEDIUM_PANEL_COLS);
+    let mut s_da = Shared::<[F]>::new_slice(BK_MEDIUM_PANEL_COLS);
+    let mut s_db = Shared::<[F]>::new_slice(BK_MEDIUM_PANEL_COLS);
+    let mut s_dt = Shared::<[u32]>::new_slice(BK_MEDIUM_PANEL_COLS);
+    let mut s_max_val = Shared::<[F]>::new_slice(red_len);
+    let mut s_max_idx = Shared::<[u32]>::new_slice(red_len);
     // [0]=mode, [1]=sw_a, [2]=sw_b, [3]=pos, [4]=neg, [5]=zero, [6]=need_r
-    let mut s_ctrl = SharedMemory::<u32>::new(7usize);
-    let mut s_diag = SharedMemory::<F>::new(1usize);
-    let mut s_inv_d = SharedMemory::<F>::new(1usize);
+    let mut s_ctrl = Shared::<[u32]>::new_slice(7usize);
+    let mut s_diag = Shared::<[F]>::new_slice(1usize);
+    let mut s_inv_d = Shared::<[F]>::new_slice(1usize);
 
     if tid < k {
         p_meta[(col_start + tid) * 2 + 1] = tid as u32;
@@ -1444,23 +1450,26 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
-    l_values: &mut Array<F>,
-    w_panel: &mut Array<F>,
-    d_data: &mut Array<F>,
-    p_meta: &mut Array<u32>,
-    inertia: &mut Array<Atomic<u32>>,
-    bk_state: &mut Array<u32>,
-    snode_meta: &Array<u32>,
-    panel_meta: &Array<u32>, // [s, w_base]
+    l_values: &mut [F],
+    w_panel: &mut [F],
+    d_data: &mut [F],
+    p_meta: &mut [u32],
+    inertia: &mut [Atomic<u32>],
+    bk_state: &mut [u32],
+    snode_meta: &[u32],
+    panel_meta: &[u32], // [s, w_base]
     j0_u32: u32,
     num_panels: u32,
-    alpha: F,
-    zero_tol: F,
-    static_reg: F,
+    alpha: InputScalar,
+    zero_tol: InputScalar,
+    static_reg: InputScalar,
     #[comptime] use_plane: bool,
     #[comptime] red_len: usize,
     #[comptime] nb: usize,
 ) {
+    let alpha = alpha.get::<F>();
+    let zero_tol = zero_tol.get::<F>();
+    let static_reg = static_reg.get::<F>();
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_panels as usize {
         terminate!();
@@ -1489,13 +1498,13 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
     let warp = tid >> 5usize;
     let scratch_col = nb + 1;
 
-    let mut s_max_val = SharedMemory::<F>::new(red_len);
-    let mut s_max_idx = SharedMemory::<u32>::new(red_len);
-    let mut s_wrow = SharedMemory::<F>::new(comptime!(nb + 2));
-    let mut s_ctrl = SharedMemory::<u32>::new(8usize); // [mode, sw_a, sw_b, pos, neg, zero, need_r, c_start]
-    let mut s_diag = SharedMemory::<F>::new(1usize);
-    let mut s_inv_d = SharedMemory::<F>::new(1usize);
-    let mut s_wnext = SharedMemory::<F>::new(1usize);
+    let mut s_max_val = Shared::<[F]>::new_slice(red_len);
+    let mut s_max_idx = Shared::<[u32]>::new_slice(red_len);
+    let mut s_wrow = Shared::<[F]>::new_slice(comptime!(nb + 2));
+    let mut s_ctrl = Shared::<[u32]>::new_slice(8usize); // [mode, sw_a, sw_b, pos, neg, zero, need_r, c_start]
+    let mut s_diag = Shared::<[F]>::new_slice(1usize);
+    let mut s_inv_d = Shared::<[F]>::new_slice(1usize);
+    let mut s_wnext = Shared::<[F]>::new_slice(1usize);
 
     // Initialize local permutation on first panel; otherwise read straddle skip flag.
     if j0 == 0 {
@@ -2019,12 +2028,12 @@ fn batched_bk_lasyf_panel_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_bk_trailing_32_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    w_panel: &Array<F>,
-    bk_state: &Array<u32>,
-    snode_meta: &Array<u32>,
-    panel_meta: &Array<u32>, // [s, w_base]
-    tiles: &Array<u32>,      // [bidx, bi, bj]
+    l_values: &mut [F],
+    w_panel: &[F],
+    bk_state: &[u32],
+    snode_meta: &[u32],
+    panel_meta: &[u32], // [s, w_base]
+    tiles: &[u32],      // [bidx, bi, bj]
     j0_u32: u32,
     num_tiles: u32,
     #[comptime] nb: usize,
@@ -2054,8 +2063,8 @@ fn batched_bk_trailing_32_kernel<F: Float>(
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
 
-    let mut sa = SharedMemory::<F>::new(SCHUR_HALF_SMEM);
-    let mut sb = SharedMemory::<F>::new(SCHUR_HALF_SMEM);
+    let mut sa = Shared::<[F]>::new_slice(SCHUR_HALF_SMEM);
+    let mut sb = Shared::<[F]>::new_slice(SCHUR_HALF_SMEM);
 
     let mut c00 = F::new(0.0);
     let mut c10 = F::new(0.0);
@@ -2143,13 +2152,13 @@ fn batched_bk_trailing_32_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_snode_offdiag_small_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    w_values: &mut Array<F>,
-    d_data: &Array<F>,
-    p_meta: &Array<u32>,
-    snode_meta: &Array<u32>,
-    snode_w_off: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &mut [F],
+    w_values: &mut [F],
+    d_data: &[F],
+    p_meta: &[u32],
+    snode_meta: &[u32],
+    snode_w_off: &[u32],
+    snode_ids: &[u32],
     count: u32,
 ) {
     let idx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -2170,13 +2179,13 @@ fn batched_snode_offdiag_small_kernel<F: Float>(
 
     let tid = UNIT_POS_X as usize;
     // Packed strictly-lower L_s (32*31/2 = 496 elems) + 32-row W tile (32*33 = 1056 elems) = 13.7 KB < 16 KB in f64.
-    let mut s_l = SharedMemory::<F>::new(496usize);
-    let mut s_w = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_perm = SharedMemory::<u32>::new(SMALL_SNODE_COLS);
-    let mut s_dtype = SharedMemory::<u32>::new(SMALL_SNODE_COLS);
-    let mut s_da = SharedMemory::<F>::new(SMALL_SNODE_COLS);
-    let mut s_db = SharedMemory::<F>::new(SMALL_SNODE_COLS);
-    let mut s_inv_d = SharedMemory::<F>::new(SMALL_SNODE_COLS);
+    let mut s_l = Shared::<[F]>::new_slice(496usize);
+    let mut s_w = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    let mut s_perm = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_dtype = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_da = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_db = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_inv_d = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
 
     if tid < k {
         let gcol = col_start + tid;
@@ -2261,13 +2270,13 @@ fn batched_snode_offdiag_small_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_snode_offdiag_tiled_kernel<F: Float>(
-    l_values: &mut Array<F>,
-    w_values: &mut Array<F>,
-    d_data: &Array<F>,
-    p_meta: &Array<u32>,
-    snode_meta: &Array<u32>,
-    snode_w_off: &Array<u32>,
-    tiles: &Array<u32>, // [s, r0]
+    l_values: &mut [F],
+    w_values: &mut [F],
+    d_data: &[F],
+    p_meta: &[u32],
+    snode_meta: &[u32],
+    snode_w_off: &[u32],
+    tiles: &[u32], // [s, r0]
     num_tiles: u32,
     #[comptime] use_plane: bool,
 ) {
@@ -2302,9 +2311,9 @@ fn batched_snode_offdiag_tiled_kernel<F: Float>(
     let load_k0 = tid >> 5usize; // 0..8
     let load_k1 = load_k0 + 8; // 8..16
 
-    let mut s_l = SharedMemory::<F>::new(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_x = SharedMemory::<F>::new(16usize * SMALL_SMEM_STRIDE);
-    let mut s_perm = SharedMemory::<u32>::new(SMALL_SNODE_COLS);
+    let mut s_l = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
+    let mut s_x = Shared::<[F]>::new_slice(16usize * SMALL_SMEM_STRIDE);
+    let mut s_perm = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
 
     let mut j0 = 0usize;
     while j0 < ncols {
@@ -2555,12 +2564,12 @@ fn batched_snode_offdiag_tiled_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_ldlt_schur_32_kernel<F: Float>(
-    l_values: &Array<F>,
-    w_values: &Array<F>,
-    cb: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_w_off: &Array<u32>,
-    tiles: &Array<u32>, // [s, bi, bj]
+    l_values: &[F],
+    w_values: &[F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    snode_w_off: &[u32],
+    tiles: &[u32], // [s, bi, bj]
     num_tiles: u32,
 ) {
     let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -2583,8 +2592,8 @@ fn batched_ldlt_schur_32_kernel<F: Float>(
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
 
-    let mut sa = SharedMemory::<F>::new(SCHUR_HALF_SMEM);
-    let mut sb = SharedMemory::<F>::new(SCHUR_HALF_SMEM);
+    let mut sa = Shared::<[F]>::new_slice(SCHUR_HALF_SMEM);
+    let mut sb = Shared::<[F]>::new_slice(SCHUR_HALF_SMEM);
 
     let mut c00 = F::new(0.0);
     let mut c10 = F::new(0.0);
@@ -2689,9 +2698,9 @@ fn decode_tri_block_lower(bid: usize) -> (usize, usize) {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ldlt_schur_64_kernel<F: Float>(
-    l_values: &Array<F>,
-    w_values: &Array<F>,
-    cb: &mut Array<F>,
+    l_values: &[F],
+    w_values: &[F],
+    cb: &mut [F],
     l_off_u32: u32,
     l_ld_u32: u32,
     w_off_u32: u32,
@@ -2719,8 +2728,8 @@ fn ldlt_schur_64_kernel<F: Float>(
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
 
-    let mut sa = SharedMemory::<F>::new(SCHUR64_SMEM);
-    let mut sb = SharedMemory::<F>::new(SCHUR64_SMEM);
+    let mut sa = Shared::<[F]>::new_slice(SCHUR64_SMEM);
+    let mut sb = Shared::<[F]>::new_slice(SCHUR64_SMEM);
 
     let mut c00 = F::new(0.0);
     let mut c10 = F::new(0.0);
@@ -2867,7 +2876,7 @@ fn ldlt_schur_64_kernel<F: Float>(
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn permute_vec_kernel<F: Float>(src: &Array<F>, perm: &Array<u32>, dst: &mut Array<F>, n: u32) {
+fn permute_vec_kernel<F: Float>(src: &[F], perm: &[u32], dst: &mut [F], n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -2878,12 +2887,7 @@ fn permute_vec_kernel<F: Float>(src: &Array<F>, perm: &Array<u32>, dst: &mut Arr
 }
 
 #[cube(launch_unchecked)]
-fn unpermute_vec_kernel<F: Float>(
-    src: &Array<F>,
-    inv_perm: &Array<u32>,
-    dst: &mut Array<F>,
-    n: u32,
-) {
+fn unpermute_vec_kernel<F: Float>(src: &[F], inv_perm: &[u32], dst: &mut [F], n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -2900,13 +2904,13 @@ fn unpermute_vec_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn ldlt_fwd_snode_small_kernel<F: Float>(
-    l_values: &Array<F>,
-    p_meta: &Array<u32>,
-    y_work: &Array<F>,
-    z_buf: &mut Array<F>,
-    fwd_work: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    level_snodes: &Array<u32>,
+    l_values: &[F],
+    p_meta: &[u32],
+    y_work: &[F],
+    z_buf: &mut [F],
+    fwd_work: &mut [F],
+    snode_meta: &[u32],
+    level_snodes: &[u32],
     num_snodes: u32,
     #[comptime] use_plane: bool,
 ) {
@@ -2924,7 +2928,7 @@ fn ldlt_fwd_snode_small_kernel<F: Float>(
     let m_off = nrows - k;
 
     let tid = UNIT_POS_X as usize;
-    let mut s_z = SharedMemory::<F>::new(SMALL_SNODE_COLS);
+    let mut s_z = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
 
     if comptime!(use_plane) {
         let mut zi = if tid < k {
@@ -2983,9 +2987,9 @@ fn ldlt_fwd_snode_small_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn ldlt_permute_sub_kernel<F: Float>(
-    y_work: &Array<F>,
-    p_meta: &Array<u32>,
-    z_buf: &mut Array<F>,
+    y_work: &[F],
+    p_meta: &[u32],
+    z_buf: &mut [F],
     col_start_u32: u32,
     k_u32: u32,
 ) {
@@ -3002,9 +3006,9 @@ fn ldlt_permute_sub_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn ldlt_unpermute_sub_kernel<F: Float>(
-    w_buf: &Array<F>,
-    p_meta: &Array<u32>,
-    x_perm: &mut Array<F>,
+    w_buf: &[F],
+    p_meta: &[u32],
+    x_perm: &mut [F],
     col_start_u32: u32,
     k_u32: u32,
 ) {
@@ -3021,11 +3025,11 @@ fn ldlt_unpermute_sub_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn ldlt_fwd_gather_sub_kernel<F: Float>(
-    fwd_work: &Array<F>,
-    target_rows: &Array<u32>,
-    row_ptr: &Array<u32>,
-    src_indices: &Array<u32>,
-    y_work: &mut Array<F>,
+    fwd_work: &[F],
+    target_rows: &[u32],
+    row_ptr: &[u32],
+    src_indices: &[u32],
+    y_work: &mut [F],
     num_targets: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -3049,10 +3053,10 @@ fn ldlt_fwd_gather_sub_kernel<F: Float>(
 /// Block-diagonal solve `D * w = z` in one parallel launch over all `n` entries.
 #[cube(launch_unchecked)]
 fn ldlt_diag_solve_kernel<F: Float>(
-    d_data: &Array<F>,
-    p_meta: &Array<u32>,
-    z_buf: &Array<F>,
-    w_buf: &mut Array<F>,
+    d_data: &[F],
+    p_meta: &[u32],
+    z_buf: &[F],
+    w_buf: &mut [F],
     n: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -3086,13 +3090,13 @@ fn ldlt_diag_solve_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn ldlt_bwd_snode_small_kernel<F: Float>(
-    l_values: &Array<F>,
-    p_meta: &Array<u32>,
-    snode_rows: &Array<u32>,
-    w_buf: &Array<F>,
-    x_perm: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    level_snodes: &Array<u32>,
+    l_values: &[F],
+    p_meta: &[u32],
+    snode_rows: &[u32],
+    w_buf: &[F],
+    x_perm: &mut [F],
+    snode_meta: &[u32],
+    level_snodes: &[u32],
     num_snodes: u32,
     #[comptime] use_plane: bool,
 ) {
@@ -3110,7 +3114,7 @@ fn ldlt_bwd_snode_small_kernel<F: Float>(
     let m_off = nrows - k;
 
     let tid = UNIT_POS_X as usize;
-    let mut s_x = SharedMemory::<F>::new(SMALL_SNODE_COLS);
+    let mut s_x = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
 
     let mut acc = if tid < k {
         w_buf[col_start + tid]
@@ -3157,7 +3161,7 @@ fn ldlt_bwd_snode_small_kernel<F: Float>(
             x_perm[col_start + orig] = acc;
         }
     } else {
-        let mut s_w = SharedMemory::<F>::new(SMALL_SNODE_COLS);
+        let mut s_w = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
         if tid < k {
             s_w[tid] = acc;
         }
@@ -3195,12 +3199,12 @@ fn ldlt_bwd_snode_small_kernel<F: Float>(
     clippy::manual_div_ceil
 )]
 fn batched_ldlt_trsv_kernel<F: Float>(
-    l_values: &Array<F>,
-    p_meta: &Array<u32>,
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_values: &[F],
+    p_meta: &[u32],
+    src: &[F],
+    dst: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     num_snodes: u32,
     #[comptime] is_trans: bool,
     #[comptime] use_plane: bool,
@@ -3221,9 +3225,9 @@ fn batched_ldlt_trsv_kernel<F: Float>(
     let lane = tid & 31usize;
     let warp = tid >> 5usize;
 
-    let mut sx = SharedMemory::<F>::new(SOLVE_TRSV_MAX_COLS);
-    let mut sa = SharedMemory::<F>::new(SOLVE_TRSV_PANEL * SOLVE_TRSV_SMEM_STRIDE);
-    let mut sred = SharedMemory::<F>::new(sred_len);
+    let mut sx = Shared::<[F]>::new_slice(SOLVE_TRSV_MAX_COLS);
+    let mut sa = Shared::<[F]>::new_slice(SOLVE_TRSV_PANEL * SOLVE_TRSV_SMEM_STRIDE);
+    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
     if comptime!(!is_trans) {
         let mut idx = tid;
@@ -3450,11 +3454,11 @@ fn batched_ldlt_trsv_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_ldlt_fwd_gemv_kernel<F: Float>(
-    l_values: &Array<F>,
-    z_buf: &Array<F>,
-    fwd_work: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    tiles: &Array<u32>, // [s, r0]
+    l_values: &[F],
+    z_buf: &[F],
+    fwd_work: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32], // [s, r0]
     num_tiles: u32,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -3476,7 +3480,7 @@ fn batched_ldlt_fwd_gemv_kernel<F: Float>(
     let row = r0 + tid;
     let valid_row = row < m_off;
 
-    let mut s_z = SharedMemory::<F>::new(SOLVE_FWD_GEMV_KSTEP);
+    let mut s_z = Shared::<[F]>::new_slice(SOLVE_FWD_GEMV_KSTEP);
     let mut acc = F::new(0.0);
 
     let mut k0 = 0usize;
@@ -3522,12 +3526,12 @@ fn batched_ldlt_fwd_gemv_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_ldlt_bwd_gemv_kernel<F: Float>(
-    l_values: &Array<F>,
-    x_perm: &Array<F>,
-    w_buf: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_rows: &Array<u32>,
-    tiles: &Array<u32>, // [s, c0]
+    l_values: &[F],
+    x_perm: &[F],
+    w_buf: &mut [F],
+    snode_meta: &[u32],
+    snode_rows: &[u32],
+    tiles: &[u32], // [s, c0]
     num_tiles: u32,
     #[comptime] use_plane: bool,
 ) {
@@ -3555,7 +3559,7 @@ fn batched_ldlt_bwd_gemv_kernel<F: Float>(
     let col0_base = val_off + ncols + col0 * nrows;
     let col1_base = val_off + ncols + col1 * nrows;
 
-    let mut s_xu = SharedMemory::<F>::new(256usize);
+    let mut s_xu = Shared::<[F]>::new_slice(256usize);
     let mut acc0 = F::new(0.0);
     let mut acc1 = F::new(0.0);
 
@@ -3707,7 +3711,7 @@ struct LdltLevelPlan {
 ///   counts) on every factorization.
 ///
 /// For strictly symmetric positive definite (SPD) systems, prefer [`crate::SparseCholesky`].
-pub struct SparseLdlt<R: Runtime, F: Float + CubeElement> {
+pub struct SparseLdlt<F: Float + CubeElement> {
     pub(crate) symbolic: SymbolicCholesky,
     pub(crate) expected_pattern_id: Option<u64>,
     pub(crate) config: LdltConfig,
@@ -3737,15 +3741,15 @@ pub struct SparseLdlt<R: Runtime, F: Float + CubeElement> {
     z_buf: Handle,
     w_buf: Handle,
     fwd_work: Handle,
-    status: LdltInertiaStatus<R>,
+    status: LdltInertiaStatus,
     last_inertia: Inertia,
     pub(crate) factorized: bool,
-    pub(crate) eq_scale: Option<DeviceVec<R, F>>,
+    pub(crate) eq_scale: Option<DeviceVec<F>>,
     eq_scaled_vals: Option<Handle>,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     /// Run CPU symbolic analysis on a square 0-based CSR pattern with default [`LdltConfig`] and
     /// pre-allocate all GPU factor, pivot, and workspace buffers.
     ///
@@ -3776,7 +3780,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidConfig`] if
     ///   `ordering` is an invalid [`Ordering::Custom`] permutation.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -3815,7 +3819,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidConfig`] if
     ///   `ordering` is an invalid [`Ordering::Custom`] permutation.
     pub fn analyze_with_config(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -3856,8 +3860,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///   custom permutation is invalid.
     /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern to the host fails.
     pub fn analyze_csr<Src: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, Src>,
+        client: &Client,
+        a: &CsrMatrix<Src>,
         ordering: Ordering,
     ) -> Result<Self> {
         Self::analyze_csr_with_config(client, a, ordering, LdltConfig::default())
@@ -3889,8 +3893,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///   custom permutation is invalid.
     /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern to the host fails.
     pub fn analyze_csr_with_config<Src: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, Src>,
+        client: &Client,
+        a: &CsrMatrix<Src>,
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
@@ -3918,7 +3922,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// # Returns
     /// An unfactorized [`SparseLdlt`] solver ready for [`Self::factorize`] or
     /// [`Self::factorize_device_status`].
-    pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicCholesky) -> Self {
+    pub fn from_symbolic(client: &Client, symbolic: SymbolicCholesky) -> Self {
         Self::from_symbolic_with_config(client, symbolic, LdltConfig::default())
     }
 
@@ -3939,7 +3943,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// An unfactorized [`SparseLdlt`] solver ready for [`Self::factorize`] or
     /// [`Self::factorize_device_status`].
     pub fn from_symbolic_with_config(
-        client: &ComputeClient<R>,
+        client: &Client,
         symbolic: SymbolicCholesky,
         config: LdltConfig,
     ) -> Self {
@@ -4424,9 +4428,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     /// - [`LibreSparseError::DeviceError`] if optional symmetric equilibration fails on the device.
     pub fn factorize_device_status(
         &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<LdltInertiaStatus<R>> {
+        client: &Client,
+        a: &CsrMatrix<F>,
+    ) -> Result<LdltInertiaStatus> {
         let n = self.symbolic.n;
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4479,17 +4483,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
 
         // 0. Reset inertia and zero L panel buffer, then scatter A values into L.
         unsafe {
-            zero_u32_3_kernel::launch_unchecked::<R>(
+            zero_u32_3_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(32),
-                ArrayArg::from_raw_parts(status.handle().clone(), 3),
+                BufferArg::from_raw_parts(status.handle().clone(), 3),
             );
         }
         if self.symbolic.l_total_elems > 0 {
             let (cc, cd) = launch_config_1d(self.symbolic.l_total_elems);
             unsafe {
-                zero_f_range_kernel::launch_unchecked::<F, R>(
+                zero_f_range_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -4525,13 +4529,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         if self.a_to_l_count > 0 {
             let (cc, cd) = launch_config_1d(self.a_to_l_count);
             unsafe {
-                scatter_a_to_l_kernel::launch_unchecked::<F, R>(
+                scatter_a_to_l_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
-                    ArrayArg::from_raw_parts(scatter_vals, a.nnz().max(1)),
-                    ArrayArg::from_raw_parts(self.a_to_l_src.clone(), self.a_to_l_count),
-                    ArrayArg::from_raw_parts(self.a_to_l_dst.clone(), self.a_to_l_count),
+                    BufferArg::from_raw_parts(scatter_vals, a.nnz().max(1)),
+                    BufferArg::from_raw_parts(self.a_to_l_src.clone(), self.a_to_l_count),
+                    BufferArg::from_raw_parts(self.a_to_l_dst.clone(), self.a_to_l_count),
                     l_buf.as_arg(),
                     self.a_to_l_count as u32,
                 );
@@ -4559,12 +4563,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         for lvl in &self.levels {
             if let Some((ref chunks, num_chunks)) = lvl.zero_chunks {
                 unsafe {
-                    batched_zero_chunks_kernel::launch_unchecked::<F, R>(
+                    batched_zero_chunks_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(num_chunks, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(chunks.clone(), num_chunks * 2),
+                        BufferArg::from_raw_parts(chunks.clone(), num_chunks * 2),
                         num_chunks as u32,
                     );
                 }
@@ -4572,31 +4576,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
 
             if let Some(ref ext) = lvl.extend_small {
                 unsafe {
-                    ldlt_parent_extend_add_kernel::launch_unchecked::<F, R>(
+                    ldlt_parent_extend_add_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(ext.num_parents, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         l_buf.as_arg(),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                        ArrayArg::from_raw_parts(ext.parent_meta.clone(), ext.num_parents * 3),
-                        ArrayArg::from_raw_parts(ext.child_ids.clone(), ext.num_children.max(1)),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                        BufferArg::from_raw_parts(ext.parent_meta.clone(), ext.num_parents * 3),
+                        BufferArg::from_raw_parts(ext.child_ids.clone(), ext.num_children.max(1)),
                         ext.num_parents as u32,
                     );
                 }
             }
             for &(ref tiles, num_tiles) in &lvl.extend_large_batches {
                 unsafe {
-                    ldlt_large_extend_add_kernel::launch_unchecked::<F, R>(
+                    ldlt_large_extend_add_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_2d(16, 16),
                         l_buf.as_arg(),
                         cb_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 4),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 4),
                         num_tiles as u32,
                     );
                 }
@@ -4614,23 +4618,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                     let panel_meta_len = bkl.num_panels * 2;
                     for &(j0, ref trailing) in &bkl.steps {
                         unsafe {
-                            batched_bk_lasyf_panel_kernel::launch_unchecked::<F, R>(
+                            batched_bk_lasyf_panel_kernel::launch_unchecked::<F>(
                                 bk_large_client,
                                 panel_cc.clone(),
                                 CubeDim::new_1d(WORKGROUP_SIZE),
                                 l_buf.as_arg(),
                                 bk_w_raw.as_arg(),
-                                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                                ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                                ArrayArg::from_raw_parts(self.bk_state.clone(), self.bk_state_len),
-                                ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                                ArrayArg::from_raw_parts(bkl.panel_meta.clone(), panel_meta_len),
+                                BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                                BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                                BufferArg::from_raw_parts(status.handle().clone(), 3),
+                                BufferArg::from_raw_parts(self.bk_state.clone(), self.bk_state_len),
+                                BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                BufferArg::from_raw_parts(bkl.panel_meta.clone(), panel_meta_len),
                                 j0 as u32,
                                 bkl.num_panels as u32,
-                                alpha,
-                                zero_tol,
-                                static_reg,
+                                InputScalar::new(alpha, F::elem_type_native()),
+                                InputScalar::new(zero_tol, F::elem_type_native()),
+                                InputScalar::new(static_reg, F::elem_type_native()),
                                 use_plane,
                                 large_red_len,
                                 bk_panel_nb,
@@ -4638,22 +4642,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                         }
                         if let Some((ref tiles, num_tiles)) = *trailing {
                             unsafe {
-                                batched_bk_trailing_32_kernel::launch_unchecked::<F, R>(
+                                batched_bk_trailing_32_kernel::launch_unchecked::<F>(
                                     bk_large_client,
                                     grid_2d_for_blocks(num_tiles, 1),
                                     CubeDim::new_2d(16, 16),
                                     l_buf.as_arg(),
                                     bk_w_raw.as_arg(),
-                                    ArrayArg::from_raw_parts(
+                                    BufferArg::from_raw_parts(
                                         self.bk_state.clone(),
                                         self.bk_state_len,
                                     ),
-                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                                    ArrayArg::from_raw_parts(
+                                    BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    BufferArg::from_raw_parts(
                                         bkl.panel_meta.clone(),
                                         panel_meta_len,
                                     ),
-                                    ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                                    BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                                     j0 as u32,
                                     num_tiles as u32,
                                     bk_panel_nb,
@@ -4664,35 +4668,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 }
                 if let Some((ref ids, count)) = lvl.bk_small {
                     unsafe {
-                        batched_snode_bk_small_kernel::launch_unchecked::<F, R>(
+                        batched_snode_bk_small_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(count, 1),
                             CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                             l_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(ids.clone(), count),
-                            alpha,
-                            zero_tol,
-                            static_reg,
+                            BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            BufferArg::from_raw_parts(status.handle().clone(), 3),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(ids.clone(), count),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
                             count as u32,
                         );
                     }
                     if let Some((ref oids, ocount)) = lvl.offdiag_small {
                         unsafe {
-                            batched_snode_offdiag_small_kernel::launch_unchecked::<F, R>(
+                            batched_snode_offdiag_small_kernel::launch_unchecked::<F>(
                                 client,
                                 grid_2d_for_blocks(ocount, 1),
                                 CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                                 l_buf.as_arg(),
                                 w_buf.as_arg(),
-                                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                                ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                                ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
-                                ArrayArg::from_raw_parts(oids.clone(), ocount),
+                                BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                                BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                                BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                                BufferArg::from_raw_parts(oids.clone(), ocount),
                                 ocount as u32,
                             );
                         }
@@ -4701,19 +4705,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 }
                 if let Some((ref ids, count)) = lvl.bk_medium {
                     unsafe {
-                        batched_snode_bk_medium_kernel::launch_unchecked::<F, R>(
+                        batched_snode_bk_medium_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(count, 1),
                             CubeDim::new_1d(BK_MEDIUM_THREADS as u32),
                             l_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(ids.clone(), count),
-                            alpha,
-                            zero_tol,
-                            static_reg,
+                            BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            BufferArg::from_raw_parts(status.handle().clone(), 3),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(ids.clone(), count),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
                             count as u32,
                             use_plane,
                             bk_red_len,
@@ -4730,35 +4734,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 let small_client = streams.worker(0);
                 if let Some((ref ids, count)) = lvl.bk_small {
                     unsafe {
-                        batched_snode_bk_small_kernel::launch_unchecked::<F, R>(
+                        batched_snode_bk_small_kernel::launch_unchecked::<F>(
                             small_client,
                             grid_2d_for_blocks(count, 1),
                             CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                             l_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(ids.clone(), count),
-                            alpha,
-                            zero_tol,
-                            static_reg,
+                            BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            BufferArg::from_raw_parts(status.handle().clone(), 3),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(ids.clone(), count),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
                             count as u32,
                         );
                     }
                     if let Some((ref oids, ocount)) = lvl.offdiag_small {
                         unsafe {
-                            batched_snode_offdiag_small_kernel::launch_unchecked::<F, R>(
+                            batched_snode_offdiag_small_kernel::launch_unchecked::<F>(
                                 small_client,
                                 grid_2d_for_blocks(ocount, 1),
                                 CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                                 l_buf.as_arg(),
                                 w_buf.as_arg(),
-                                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                                ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                                ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
-                                ArrayArg::from_raw_parts(oids.clone(), ocount),
+                                BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                                BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                                BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                                BufferArg::from_raw_parts(oids.clone(), ocount),
                                 ocount as u32,
                             );
                         }
@@ -4767,19 +4771,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 }
                 if let Some((ref ids, count)) = lvl.bk_medium {
                     unsafe {
-                        batched_snode_bk_medium_kernel::launch_unchecked::<F, R>(
+                        batched_snode_bk_medium_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(count, 1),
                             CubeDim::new_1d(BK_MEDIUM_THREADS as u32),
                             l_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(ids.clone(), count),
-                            alpha,
-                            zero_tol,
-                            static_reg,
+                            BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            BufferArg::from_raw_parts(status.handle().clone(), 3),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(ids.clone(), count),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
                             count as u32,
                             use_plane,
                             bk_red_len,
@@ -4790,38 +4794,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             } else {
                 if let Some((ref ids, count)) = lvl.bk_small {
                     unsafe {
-                        batched_snode_bk_small_kernel::launch_unchecked::<F, R>(
+                        batched_snode_bk_small_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(count, 1),
                             CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                             l_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(ids.clone(), count),
-                            alpha,
-                            zero_tol,
-                            static_reg,
+                            BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            BufferArg::from_raw_parts(status.handle().clone(), 3),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(ids.clone(), count),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
                             count as u32,
                         );
                     }
                 }
                 if let Some((ref ids, count)) = lvl.bk_medium {
                     unsafe {
-                        batched_snode_bk_medium_kernel::launch_unchecked::<F, R>(
+                        batched_snode_bk_medium_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(count, 1),
                             CubeDim::new_1d(BK_MEDIUM_THREADS as u32),
                             l_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                            ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                            ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(ids.clone(), count),
-                            alpha,
-                            zero_tol,
-                            static_reg,
+                            BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            BufferArg::from_raw_parts(status.handle().clone(), 3),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(ids.clone(), count),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
                             count as u32,
                             use_plane,
                             bk_red_len,
@@ -4833,23 +4837,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                     let panel_meta_len = bkl.num_panels * 2;
                     for &(j0, ref trailing) in &bkl.steps {
                         unsafe {
-                            batched_bk_lasyf_panel_kernel::launch_unchecked::<F, R>(
+                            batched_bk_lasyf_panel_kernel::launch_unchecked::<F>(
                                 client,
                                 panel_cc.clone(),
                                 CubeDim::new_1d(WORKGROUP_SIZE),
                                 l_buf.as_arg(),
                                 bk_w_raw.as_arg(),
-                                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                                ArrayArg::from_raw_parts(status.handle().clone(), 3),
-                                ArrayArg::from_raw_parts(self.bk_state.clone(), self.bk_state_len),
-                                ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                                ArrayArg::from_raw_parts(bkl.panel_meta.clone(), panel_meta_len),
+                                BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                                BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                                BufferArg::from_raw_parts(status.handle().clone(), 3),
+                                BufferArg::from_raw_parts(self.bk_state.clone(), self.bk_state_len),
+                                BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                BufferArg::from_raw_parts(bkl.panel_meta.clone(), panel_meta_len),
                                 j0 as u32,
                                 bkl.num_panels as u32,
-                                alpha,
-                                zero_tol,
-                                static_reg,
+                                InputScalar::new(alpha, F::elem_type_native()),
+                                InputScalar::new(zero_tol, F::elem_type_native()),
+                                InputScalar::new(static_reg, F::elem_type_native()),
                                 use_plane,
                                 large_red_len,
                                 bk_panel_nb,
@@ -4857,22 +4861,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                         }
                         if let Some((ref tiles, num_tiles)) = *trailing {
                             unsafe {
-                                batched_bk_trailing_32_kernel::launch_unchecked::<F, R>(
+                                batched_bk_trailing_32_kernel::launch_unchecked::<F>(
                                     client,
                                     grid_2d_for_blocks(num_tiles, 1),
                                     CubeDim::new_2d(16, 16),
                                     l_buf.as_arg(),
                                     bk_w_raw.as_arg(),
-                                    ArrayArg::from_raw_parts(
+                                    BufferArg::from_raw_parts(
                                         self.bk_state.clone(),
                                         self.bk_state_len,
                                     ),
-                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                                    ArrayArg::from_raw_parts(
+                                    BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    BufferArg::from_raw_parts(
                                         bkl.panel_meta.clone(),
                                         panel_meta_len,
                                     ),
-                                    ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                                    BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                                     j0 as u32,
                                     num_tiles as u32,
                                     bk_panel_nb,
@@ -4886,34 +4890,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             // Off-diagonal panel: W_10 <- (F_10 * P_s^T) * L_s^{-T}, L_10 <- W_10 * D_s^{-1}.
             if !offdiag_small_done && let Some((ref ids, count)) = lvl.offdiag_small {
                 unsafe {
-                    batched_snode_offdiag_small_kernel::launch_unchecked::<F, R>(
+                    batched_snode_offdiag_small_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(count, 1),
                         CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                         l_buf.as_arg(),
                         w_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
-                        ArrayArg::from_raw_parts(ids.clone(), count),
+                        BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                        BufferArg::from_raw_parts(ids.clone(), count),
                         count as u32,
                     );
                 }
             }
             if let Some((ref tiles, num_tiles)) = lvl.offdiag_tiled {
                 unsafe {
-                    batched_snode_offdiag_tiled_kernel::launch_unchecked::<F, R>(
+                    batched_snode_offdiag_tiled_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
                         l_buf.as_arg(),
                         w_buf.as_arg(),
-                        ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                        BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
                         num_tiles as u32,
                         use_plane,
                     );
@@ -4928,16 +4932,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                     if has_schur_batched && idx == lvl.schur_large.len() {
                         if let Some((ref tiles, num_tiles)) = lvl.schur_batched {
                             unsafe {
-                                batched_ldlt_schur_32_kernel::launch_unchecked::<F, R>(
+                                batched_ldlt_schur_32_kernel::launch_unchecked::<F>(
                                     c,
                                     grid_2d_for_blocks(num_tiles, 1),
                                     CubeDim::new_2d(16, 16),
                                     l_buf.as_arg(),
                                     w_buf.as_arg(),
                                     cb_buf.as_arg(),
-                                    ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                                    ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
-                                    ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                                    BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                                    BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                                     num_tiles as u32,
                                 );
                             }
@@ -4949,7 +4953,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                         let nb = m_off.div_ceil(SCHUR64_TILE);
                         let total_blocks = nb * (nb + 1) / 2;
                         unsafe {
-                            ldlt_schur_64_kernel::launch_unchecked::<F, R>(
+                            ldlt_schur_64_kernel::launch_unchecked::<F>(
                                 c,
                                 grid_2d_for_blocks(total_blocks, 1),
                                 CubeDim::new_2d(16, 16),
@@ -4970,16 +4974,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             } else {
                 if let Some((ref tiles, num_tiles)) = lvl.schur_batched {
                     unsafe {
-                        batched_ldlt_schur_32_kernel::launch_unchecked::<F, R>(
+                        batched_ldlt_schur_32_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(num_tiles, 1),
                             CubeDim::new_2d(16, 16),
                             l_buf.as_arg(),
                             w_buf.as_arg(),
                             cb_buf.as_arg(),
-                            ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            ArrayArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
-                            ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                            BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                             num_tiles as u32,
                         );
                     }
@@ -4990,7 +4994,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                     let nb = m_off.div_ceil(SCHUR64_TILE);
                     let total_blocks = nb * (nb + 1) / 2;
                     unsafe {
-                        ldlt_schur_64_kernel::launch_unchecked::<F, R>(
+                        ldlt_schur_64_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(total_blocks, 1),
                             CubeDim::new_2d(16, 16),
@@ -5056,7 +5060,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///   match [`Self::dim`].
     /// - [`LibreSparseError::SingularMatrix`] if an unrecoverable singular pivot occurs (for
     ///   instance when `static_pivot_eps == 0.0` and a zero pivot is encountered).
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Inertia> {
+    pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<Inertia> {
         self.factorized = false;
         let status = self.factorize_device_status(client, a)?;
         let inertia = match status.read_inertia(client) {
@@ -5110,12 +5114,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///   [`Self::factorize_device_status`] has not been called successfully.
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` does not equal
     ///   [`Self::dim`].
-    pub fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt"));
         }
@@ -5153,20 +5152,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
 
         // 1. Optional symmetric equilibration D_s * b, then permute y_work <- P * (D_s * b).
         let rhs_handle = if let Some(ref ds) = self.eq_scale {
-            let mut z_vec = DeviceVec::<R, F>::from_handle(self.z_buf.clone(), n);
+            let mut z_vec = DeviceVec::<F>::from_handle(self.z_buf.clone(), n);
             scale_vec_with_device_factors(client, ds, b, &mut z_vec)?;
             self.z_buf.clone()
         } else {
             b.handle().clone()
         };
         unsafe {
-            permute_vec_kernel::launch_unchecked::<F, R>(
+            permute_vec_kernel::launch_unchecked::<F>(
                 client,
                 cc_n.clone(),
                 cd_n,
-                ArrayArg::from_raw_parts(rhs_handle, n),
-                ArrayArg::from_raw_parts(self.perm_dev.clone(), n),
-                ArrayArg::from_raw_parts(self.y_work.clone(), n),
+                BufferArg::from_raw_parts(rhs_handle, n),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.y_work.clone(), n),
                 n as u32,
             );
         }
@@ -5175,17 +5174,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         for lvl in &self.levels {
             if let Some((ref small_ids, cnt)) = lvl.solve_small_snodes {
                 unsafe {
-                    ldlt_fwd_snode_small_kernel::launch_unchecked::<F, R>(
+                    ldlt_fwd_snode_small_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(cnt, 1),
                         CubeDim::new_1d(SMALL_SNODE_COLS as u32),
-                        ArrayArg::from_raw_parts(self.l_values.clone(), l_len),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), n),
-                        ArrayArg::from_raw_parts(self.z_buf.clone(), n),
-                        ArrayArg::from_raw_parts(self.fwd_work.clone(), fwd_len),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(small_ids.clone(), cnt),
+                        BufferArg::from_raw_parts(self.l_values.clone(), l_len),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.y_work.clone(), n),
+                        BufferArg::from_raw_parts(self.z_buf.clone(), n),
+                        BufferArg::from_raw_parts(self.fwd_work.clone(), fwd_len),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(small_ids.clone(), cnt),
                         cnt as u32,
                         use_plane,
                     );
@@ -5193,16 +5192,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
             if let Some((ref ids, cnt)) = lvl.solve_med_trsv {
                 unsafe {
-                    batched_ldlt_trsv_kernel::launch_unchecked::<F, R>(
+                    batched_ldlt_trsv_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(cnt, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.l_values.clone(), l_len),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), n),
-                        ArrayArg::from_raw_parts(self.z_buf.clone(), n),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), cnt),
+                        BufferArg::from_raw_parts(self.l_values.clone(), l_len),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.y_work.clone(), n),
+                        BufferArg::from_raw_parts(self.z_buf.clone(), n),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(ids.clone(), cnt),
                         cnt as u32,
                         false,
                         use_plane,
@@ -5215,18 +5214,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 let k = sm.ncols;
                 let (cc_k, cd_k) = launch_config_1d(k);
                 unsafe {
-                    ldlt_permute_sub_kernel::launch_unchecked::<F, R>(
+                    ldlt_permute_sub_kernel::launch_unchecked::<F>(
                         client,
                         cc_k,
                         cd_k,
-                        ArrayArg::from_raw_parts(self.y_work.clone(), n),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.z_buf.clone(), n),
+                        BufferArg::from_raw_parts(self.y_work.clone(), n),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.z_buf.clone(), n),
                         sm.col_start as u32,
                         k as u32,
                     );
                 }
-                trsv_submatrix::<R, F>(
+                trsv_submatrix::<F>(
                     client,
                     Uplo::Lower,
                     Transpose::NoTrans,
@@ -5241,15 +5240,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
             if let Some((ref tiles, num_tiles)) = lvl.solve_fwd_gemv_tiles {
                 unsafe {
-                    batched_ldlt_fwd_gemv_kernel::launch_unchecked::<F, R>(
+                    batched_ldlt_fwd_gemv_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_1d(SOLVE_FWD_GEMV_ROWS as u32),
-                        ArrayArg::from_raw_parts(self.l_values.clone(), l_len),
-                        ArrayArg::from_raw_parts(self.z_buf.clone(), n),
-                        ArrayArg::from_raw_parts(self.fwd_work.clone(), fwd_len),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                        BufferArg::from_raw_parts(self.l_values.clone(), l_len),
+                        BufferArg::from_raw_parts(self.z_buf.clone(), n),
+                        BufferArg::from_raw_parts(self.fwd_work.clone(), fwd_len),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
                         num_tiles as u32,
                     );
                 }
@@ -5257,15 +5256,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             if lvl.fwd_num_targets > 0 {
                 let (cc_t, cd_t) = launch_config_1d(lvl.fwd_num_targets);
                 unsafe {
-                    ldlt_fwd_gather_sub_kernel::launch_unchecked::<F, R>(
+                    ldlt_fwd_gather_sub_kernel::launch_unchecked::<F>(
                         client,
                         cc_t,
                         cd_t,
-                        ArrayArg::from_raw_parts(self.fwd_work.clone(), fwd_len),
-                        ArrayArg::from_raw_parts(lvl.fwd_target_rows.clone(), lvl.fwd_num_targets),
-                        ArrayArg::from_raw_parts(lvl.fwd_row_ptr.clone(), lvl.fwd_num_targets + 1),
-                        ArrayArg::from_raw_parts(lvl.fwd_src_indices.clone(), fwd_len),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), n),
+                        BufferArg::from_raw_parts(self.fwd_work.clone(), fwd_len),
+                        BufferArg::from_raw_parts(lvl.fwd_target_rows.clone(), lvl.fwd_num_targets),
+                        BufferArg::from_raw_parts(lvl.fwd_row_ptr.clone(), lvl.fwd_num_targets + 1),
+                        BufferArg::from_raw_parts(lvl.fwd_src_indices.clone(), fwd_len),
+                        BufferArg::from_raw_parts(self.y_work.clone(), n),
                         lvl.fwd_num_targets as u32,
                     );
                 }
@@ -5274,14 +5273,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
 
         // 3. Block-diagonal solve D * w = z.
         unsafe {
-            ldlt_diag_solve_kernel::launch_unchecked::<F, R>(
+            ldlt_diag_solve_kernel::launch_unchecked::<F>(
                 client,
                 cc_n.clone(),
                 cd_n,
-                ArrayArg::from_raw_parts(self.d_data.clone(), n * 2),
-                ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                ArrayArg::from_raw_parts(self.z_buf.clone(), n),
-                ArrayArg::from_raw_parts(self.w_buf.clone(), n),
+                BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                BufferArg::from_raw_parts(self.z_buf.clone(), n),
+                BufferArg::from_raw_parts(self.w_buf.clone(), n),
                 n as u32,
             );
         }
@@ -5290,17 +5289,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         for lvl in self.levels.iter().rev() {
             if let Some((ref small_ids, cnt)) = lvl.solve_small_snodes {
                 unsafe {
-                    ldlt_bwd_snode_small_kernel::launch_unchecked::<F, R>(
+                    ldlt_bwd_snode_small_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(cnt, 1),
                         CubeDim::new_1d(SMALL_SNODE_COLS as u32),
-                        ArrayArg::from_raw_parts(self.l_values.clone(), l_len),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.snode_rows.clone(), rows_len),
-                        ArrayArg::from_raw_parts(self.w_buf.clone(), n),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), n),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(small_ids.clone(), cnt),
+                        BufferArg::from_raw_parts(self.l_values.clone(), l_len),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.snode_rows.clone(), rows_len),
+                        BufferArg::from_raw_parts(self.w_buf.clone(), n),
+                        BufferArg::from_raw_parts(self.y_work.clone(), n),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(small_ids.clone(), cnt),
                         cnt as u32,
                         use_plane,
                     );
@@ -5308,16 +5307,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
             if let Some((ref tiles, num_tiles)) = lvl.solve_bwd_gemv_tiles {
                 unsafe {
-                    batched_ldlt_bwd_gemv_kernel::launch_unchecked::<F, R>(
+                    batched_ldlt_bwd_gemv_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(num_tiles, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.l_values.clone(), l_len),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), n),
-                        ArrayArg::from_raw_parts(self.w_buf.clone(), n),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.snode_rows.clone(), rows_len),
-                        ArrayArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                        BufferArg::from_raw_parts(self.l_values.clone(), l_len),
+                        BufferArg::from_raw_parts(self.y_work.clone(), n),
+                        BufferArg::from_raw_parts(self.w_buf.clone(), n),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.snode_rows.clone(), rows_len),
+                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
                         num_tiles as u32,
                         use_plane,
                     );
@@ -5325,16 +5324,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
             if let Some((ref ids, cnt)) = lvl.solve_med_trsv {
                 unsafe {
-                    batched_ldlt_trsv_kernel::launch_unchecked::<F, R>(
+                    batched_ldlt_trsv_kernel::launch_unchecked::<F>(
                         client,
                         grid_2d_for_blocks(cnt, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
-                        ArrayArg::from_raw_parts(self.l_values.clone(), l_len),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.w_buf.clone(), n),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), n),
-                        ArrayArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        ArrayArg::from_raw_parts(ids.clone(), cnt),
+                        BufferArg::from_raw_parts(self.l_values.clone(), l_len),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.w_buf.clone(), n),
+                        BufferArg::from_raw_parts(self.y_work.clone(), n),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(ids.clone(), cnt),
                         cnt as u32,
                         true,
                         use_plane,
@@ -5345,7 +5344,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             for &s in &lvl.solve_huge_trsv {
                 let sm = &self.symbolic.snodes[s];
                 let k = sm.ncols;
-                trsv_submatrix::<R, F>(
+                trsv_submatrix::<F>(
                     client,
                     Uplo::Lower,
                     Transpose::Trans,
@@ -5359,13 +5358,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 );
                 let (cc_k, cd_k) = launch_config_1d(k);
                 unsafe {
-                    ldlt_unpermute_sub_kernel::launch_unchecked::<F, R>(
+                    ldlt_unpermute_sub_kernel::launch_unchecked::<F>(
                         client,
                         cc_k,
                         cd_k,
-                        ArrayArg::from_raw_parts(self.w_buf.clone(), n),
-                        ArrayArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        ArrayArg::from_raw_parts(self.y_work.clone(), n),
+                        BufferArg::from_raw_parts(self.w_buf.clone(), n),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.y_work.clone(), n),
                         sm.col_start as u32,
                         k as u32,
                     );
@@ -5375,18 +5374,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
 
         // 5. Unpermute x <- P^T * x_perm.
         unsafe {
-            unpermute_vec_kernel::launch_unchecked::<F, R>(
+            unpermute_vec_kernel::launch_unchecked::<F>(
                 client,
                 cc_n,
                 cd_n,
-                ArrayArg::from_raw_parts(self.y_work.clone(), n),
-                ArrayArg::from_raw_parts(self.inv_perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.y_work.clone(), n),
+                BufferArg::from_raw_parts(self.inv_perm_dev.clone(), n),
                 x.as_array_arg(),
                 n as u32,
             );
         }
         if let Some(ref ds) = self.eq_scale {
-            let x_ro = DeviceVec::<R, F>::from_handle(x.handle().clone(), n);
+            let x_ro = DeviceVec::<F>::from_handle(x.handle().clone(), n);
             scale_vec_with_device_factors(client, ds, &x_ro, x)?;
         }
 
@@ -5425,9 +5424,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///   `x.nrows() != self.dim()`, or `b.ncols() != x.ncols()`.
     pub fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt"));
@@ -5458,14 +5457,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         if n == 0 || nrhs == 0 {
             return Ok(());
         }
-        let rhs_col = DeviceVec::<R, F>::uninit(client, n);
-        let mut sol_col = DeviceVec::<R, F>::uninit(client, n);
+        let rhs_col = DeviceVec::<F>::uninit(client, n);
+        let mut sol_col = DeviceVec::<F>::uninit(client, n);
         let ld_b = b.ld();
         let ld_x = x.ld();
         let (cc, cd) = launch_config_1d(n);
         for c in 0..nrhs {
             unsafe {
-                copy_col_out_kernel::launch_unchecked::<F, R>(
+                copy_col_out_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -5477,7 +5476,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
             self.solve(client, &rhs_col, &mut sol_col)?;
             unsafe {
-                copy_col_in_kernel::launch_unchecked::<F, R>(
+                copy_col_in_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -5517,11 +5516,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///
     /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`.
-    pub fn solve_mat_in_place(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn solve_mat_in_place(&mut self, client: &Client, b: &mut DenseMatrix<F>) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt"));
         }
@@ -5538,13 +5533,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             return Ok(());
         }
         // Solve each RHS column using pre-allocated buffers.
-        let rhs_col = DeviceVec::<R, F>::uninit(client, n);
-        let mut sol_col = DeviceVec::<R, F>::uninit(client, n);
+        let rhs_col = DeviceVec::<F>::uninit(client, n);
+        let mut sol_col = DeviceVec::<F>::uninit(client, n);
         let ld = b.ld();
         let (cc, cd) = launch_config_1d(n);
         for c in 0..nrhs {
             unsafe {
-                copy_col_out_kernel::launch_unchecked::<F, R>(
+                copy_col_out_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -5556,7 +5551,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
             self.solve(client, &rhs_col, &mut sol_col)?;
             unsafe {
-                copy_col_in_kernel::launch_unchecked::<F, R>(
+                copy_col_in_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -5571,9 +5566,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<R, F>
-    for SparseLdlt<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F> for SparseLdlt<F> {
     #[inline]
     fn dim(&self) -> usize {
         self.dim()
@@ -5584,27 +5577,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::Dire
         self.is_factorized()
     }
 
-    fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         SparseLdlt::solve(self, client, b, x)
     }
 
     fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         SparseLdlt::solve_mat(self, client, b, x)
     }
 }
 
 #[cube(launch_unchecked)]
-fn copy_col_out_kernel<F: Float>(mat: &Array<F>, vec: &mut Array<F>, col_off: u32, n: u32) {
+fn copy_col_out_kernel<F: Float>(mat: &[F], vec: &mut [F], col_off: u32, n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let off = col_off as usize;
@@ -5616,7 +5604,7 @@ fn copy_col_out_kernel<F: Float>(mat: &Array<F>, vec: &mut Array<F>, col_off: u3
 }
 
 #[cube(launch_unchecked)]
-fn copy_col_in_kernel<F: Float>(vec: &Array<F>, mat: &mut Array<F>, col_off: u32, n: u32) {
+fn copy_col_in_kernel<F: Float>(vec: &[F], mat: &mut [F], col_off: u32, n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let off = col_off as usize;

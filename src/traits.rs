@@ -26,7 +26,7 @@ use crate::types::{CsrMatrix, DeviceVec};
 /// `MinresSolver`, `IdrsSolver`), sparse eigensolvers (`lanczos_eig`, `arnoldi_eig`,
 /// `lobpcg_solve`), matrix-exponential actions (`expmv`), and trace estimators
 /// (`hutchpp_trace`, `xtrace`).
-pub trait LinearOperator<R: Runtime, F: Float> {
+pub trait LinearOperator<F: Float> {
     /// Returns the dimension `n` of the square `n × n` linear operator.
     fn nrows(&self) -> usize;
 
@@ -37,7 +37,7 @@ pub trait LinearOperator<R: Runtime, F: Float> {
     ///
     /// # Parameters
     /// - `self`: Operator representing `A` of dimension `n × n`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
     /// - `x`: Input [`DeviceVec`] of length `n` residing in device memory.
     /// - `y`: Output [`DeviceVec`] of length `n` in device memory, overwritten with `A x`.
     ///
@@ -48,12 +48,7 @@ pub trait LinearOperator<R: Runtime, F: Float> {
     /// Returns [`LibreSparseError::DimensionMismatch`] if `x.len() != self.nrows()` or
     /// `y.len() != self.nrows()`, or another [`LibreSparseError`] variant if an underlying
     /// kernel or device operation fails.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()>;
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()>;
 
     /// Apply the operator to a column-major block of vectors, overwriting `y` with `A X`.
     ///
@@ -66,7 +61,7 @@ pub trait LinearOperator<R: Runtime, F: Float> {
     ///
     /// # Parameters
     /// - `self`: Operator representing `A` of dimension `n × n`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
     /// - `x`: Input column-major [`DenseMatrix`] of shape `n × k` in device memory.
     /// - `y`: Output column-major [`DenseMatrix`] of shape `n × k` in device memory,
     ///   overwritten with `A X`.
@@ -78,12 +73,7 @@ pub trait LinearOperator<R: Runtime, F: Float> {
     /// - [`LibreSparseError::DimensionMismatch`] if `x.nrows() != self.nrows()`,
     ///   `y.nrows() != self.nrows()`, or `y.ncols() != x.ncols()`.
     /// - Any error propagated by [`LinearOperator::apply`].
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -105,8 +95,8 @@ pub trait LinearOperator<R: Runtime, F: Float> {
         if n == 0 || x.ncols() == 0 {
             return Ok(());
         }
-        let mut x_col = DeviceVec::<R, F>::uninit(client, n);
-        let mut y_col = DeviceVec::<R, F>::uninit(client, n);
+        let mut x_col = DeviceVec::<F>::uninit(client, n);
+        let mut y_col = DeviceVec::<F>::uninit(client, n);
         for j in 0..x.ncols() {
             x.copy_col_to_vec(client, j, &mut x_col)?;
             self.apply(client, &x_col, &mut y_col)?;
@@ -117,7 +107,7 @@ pub trait LinearOperator<R: Runtime, F: Float> {
 
     /// Internal fast-path hook allowing PCG to fuse `SpMV + dot` for [`CsrMatrix`] operators.
     #[doc(hidden)]
-    fn as_csr(&self) -> Option<&CsrMatrix<R, F>> {
+    fn as_csr(&self) -> Option<&CsrMatrix<F>> {
         None
     }
 }
@@ -132,14 +122,14 @@ pub trait LinearOperator<R: Runtime, F: Float> {
 /// (`SpaiPreconditioner`, `AinvPreconditioner`), algebraic multigrid (`AmgPreconditioner`),
 /// overlapping domain decomposition (`AdditiveSchwarzPreconditioner`), and randomized
 /// `NystromPreconditioner`.
-pub trait Preconditioner<R: Runtime, F: Float> {
+pub trait Preconditioner<F: Float> {
     /// Apply the preconditioner to a single residual vector, overwriting `z` with `M⁻¹ r`.
     ///
     /// Callers must pass distinct device buffers for `r` and `z`.
     ///
     /// # Parameters
     /// - `self`: Preconditioner representing `M⁻¹`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
     /// - `r`: Input residual [`DeviceVec`] of length `n` in device memory.
     /// - `z`: Output preconditioned [`DeviceVec`] of length `n` in device memory, overwritten
     ///   with `M⁻¹ r`.
@@ -151,12 +141,7 @@ pub trait Preconditioner<R: Runtime, F: Float> {
     /// Returns [`LibreSparseError::DimensionMismatch`] if `r` or `z` does not match the
     /// preconditioner's dimension, or another [`LibreSparseError`] variant if an internal
     /// solve or device kernel fails.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()>;
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()>;
 
     /// Apply the preconditioner to a column-major block of vectors, overwriting `z` with
     /// `M⁻¹ R`.
@@ -168,7 +153,7 @@ pub trait Preconditioner<R: Runtime, F: Float> {
     ///
     /// # Parameters
     /// - `self`: Preconditioner representing `M⁻¹`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
     /// - `r`: Input column-major [`DenseMatrix`] of shape `n × k` in device memory.
     /// - `z`: Output column-major [`DenseMatrix`] of shape `n × k` in device memory,
     ///   overwritten with `M⁻¹ R`.
@@ -181,12 +166,7 @@ pub trait Preconditioner<R: Runtime, F: Float> {
     /// - [`LibreSparseError::DimensionMismatch`] if `z.nrows() != r.nrows()` or
     ///   `z.ncols() != r.ncols()`.
     /// - Any error propagated by [`Preconditioner::apply`].
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DenseMatrix<R, F>,
-        z: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, r: &DenseMatrix<F>, z: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -200,8 +180,8 @@ pub trait Preconditioner<R: Runtime, F: Float> {
         if r.nrows() == 0 || r.ncols() == 0 {
             return Ok(());
         }
-        let mut r_col = DeviceVec::<R, F>::uninit(client, r.nrows());
-        let mut z_col = DeviceVec::<R, F>::uninit(client, r.nrows());
+        let mut r_col = DeviceVec::<F>::uninit(client, r.nrows());
+        let mut z_col = DeviceVec::<F>::uninit(client, r.nrows());
         for j in 0..r.ncols() {
             r.copy_col_to_vec(client, j, &mut r_col)?;
             self.apply(client, &r_col, &mut z_col)?;
@@ -220,7 +200,7 @@ pub trait Preconditioner<R: Runtime, F: Float> {
     /// Internal fast-path hook allowing PCG to fuse `(x, r, z, rho)` updates for Jacobi
     /// preconditioners.
     #[doc(hidden)]
-    fn jacobi_inv_diag(&self) -> Option<&DeviceVec<R, F>> {
+    fn jacobi_inv_diag(&self) -> Option<&DeviceVec<F>> {
         None
     }
 }
@@ -231,7 +211,7 @@ pub trait Preconditioner<R: Runtime, F: Float> {
 /// Commonly implemented by rectangular sparse or dense matrices (such as `CsrTransposePair`,
 /// `DenseMatrix`, or matrix-free Jacobian operators) for least-squares Krylov solvers
 /// (`CgnrSolver`, `LsqrSolver`, `LsmrSolver`) and randomized truncated SVD (`rsvd_operator`).
-pub trait RectangularOperator<R: Runtime, F: Float> {
+pub trait RectangularOperator<F: Float> {
     /// Returns the number of rows `m` of `A` (output dimension of [`Self::apply`] and input
     /// dimension of [`Self::apply_transpose`]).
     fn nrows(&self) -> usize;
@@ -244,7 +224,7 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
     ///
     /// # Parameters
     /// - `self`: Rectangular operator `A` of shape `m × n`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
     /// - `x`: Input [`DeviceVec`] of length `n` in device memory.
     /// - `y`: Output [`DeviceVec`] of length `m` in device memory, overwritten with `A x`.
     ///
@@ -254,18 +234,13 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `x.len() != self.ncols()` or
     /// `y.len() != self.nrows()`, or another [`LibreSparseError`] variant on device failure.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()>;
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()>;
 
     /// Transpose action: overwrite `y` (length `n`) with `Aᵀ x` (where `x` has length `m`).
     ///
     /// # Parameters
     /// - `self`: Rectangular operator `A` of shape `m × n`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
     /// - `x`: Input [`DeviceVec`] of length `m` in device memory.
     /// - `y`: Output [`DeviceVec`] of length `n` in device memory, overwritten with `Aᵀ x`.
     ///
@@ -277,9 +252,9 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
     /// `y.len() != self.ncols()`, or another [`LibreSparseError`] variant on device failure.
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()>;
 
     /// Forward block action: overwrite `y` (`m × k`) with `A X` (`X` is `n × k`).
@@ -290,7 +265,7 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
     ///
     /// # Parameters
     /// - `self`: Rectangular operator `A` of shape `m × n`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
     /// - `x`: Input column-major [`DenseMatrix`] of shape `n × k` in device memory.
     /// - `y`: Output column-major [`DenseMatrix`] of shape `m × k` in device memory,
     ///   overwritten with `A X`.
@@ -302,12 +277,7 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
     /// - [`LibreSparseError::DimensionMismatch`] if `x.nrows() != self.ncols()`,
     ///   `y.nrows() != self.nrows()`, or `y.ncols() != x.ncols()`.
     /// - Any error propagated by [`RectangularOperator::apply`].
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -328,8 +298,8 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
         if self.nrows() == 0 || x.ncols() == 0 {
             return Ok(());
         }
-        let mut x_col = DeviceVec::<R, F>::uninit(client, self.ncols());
-        let mut y_col = DeviceVec::<R, F>::uninit(client, self.nrows());
+        let mut x_col = DeviceVec::<F>::uninit(client, self.ncols());
+        let mut y_col = DeviceVec::<F>::uninit(client, self.nrows());
         for j in 0..x.ncols() {
             x.copy_col_to_vec(client, j, &mut x_col)?;
             self.apply(client, &x_col, &mut y_col)?;
@@ -345,7 +315,7 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
     ///
     /// # Parameters
     /// - `self`: Rectangular operator `A` of shape `m × n`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU kernels.
     /// - `x`: Input column-major [`DenseMatrix`] of shape `m × k` in device memory.
     /// - `y`: Output column-major [`DenseMatrix`] of shape `n × k` in device memory,
     ///   overwritten with `Aᵀ X`.
@@ -359,9 +329,9 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
     /// - Any error propagated by [`RectangularOperator::apply_transpose`].
     fn apply_transpose_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
+        client: &Client,
+        x: &DenseMatrix<F>,
+        y: &mut DenseMatrix<F>,
     ) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
@@ -383,8 +353,8 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
         if self.ncols() == 0 || x.ncols() == 0 {
             return Ok(());
         }
-        let mut x_col = DeviceVec::<R, F>::uninit(client, self.nrows());
-        let mut y_col = DeviceVec::<R, F>::uninit(client, self.ncols());
+        let mut x_col = DeviceVec::<F>::uninit(client, self.nrows());
+        let mut y_col = DeviceVec::<F>::uninit(client, self.ncols());
         for j in 0..x.ncols() {
             x.copy_col_to_vec(client, j, &mut x_col)?;
             self.apply_transpose(client, &x_col, &mut y_col)?;
@@ -402,7 +372,7 @@ pub trait RectangularOperator<R: Runtime, F: Float> {
 /// factorization backends generically (including via `&mut dyn DirectSolver<R, F>`) while
 /// maintaining uniform out-of-place solve semantics and
 /// [`LibreSparseError::NotFactorized`] safety guarantees.
-pub trait DirectSolver<R: Runtime, F: Float> {
+pub trait DirectSolver<F: Float> {
     /// Returns the dimension `n` of the square `n × n` linear system.
     fn dim(&self) -> usize;
 
@@ -417,7 +387,7 @@ pub trait DirectSolver<R: Runtime, F: Float> {
     ///
     /// # Parameters
     /// - `self`: Factorized direct solver holding valid numeric factors for `A`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU solve kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU solve kernels.
     /// - `b`: Right-hand side [`DeviceVec`] of length `self.dim()` in device memory.
     /// - `x`: Output solution [`DeviceVec`] of length `self.dim()` in device memory.
     ///
@@ -430,12 +400,7 @@ pub trait DirectSolver<R: Runtime, F: Float> {
     ///   `x.len() != self.dim()`.
     /// - [`LibreSparseError::SingularMatrix`] or [`LibreSparseError::DeviceError`] if the
     ///   triangular solve encounters a zero pivot or device failure.
-    fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()>;
+    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()>;
 
     /// Solve `A X = B` for multiple column-major right-hand sides `B`, writing the solution
     /// into `X`.
@@ -445,7 +410,7 @@ pub trait DirectSolver<R: Runtime, F: Float> {
     ///
     /// # Parameters
     /// - `self`: Factorized direct solver holding valid numeric factors for `A`.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU solve kernels.
+    /// - `client`: CubeCL [`Client`] used to enqueue GPU solve kernels.
     /// - `b`: Right-hand side column-major [`DenseMatrix`] of shape `n × k` in device memory.
     /// - `x`: Output solution column-major [`DenseMatrix`] of shape `n × k` in device memory.
     ///
@@ -460,8 +425,8 @@ pub trait DirectSolver<R: Runtime, F: Float> {
     ///   triangular solve encounters a zero pivot or device failure.
     fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()>;
 }

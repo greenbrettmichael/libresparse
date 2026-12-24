@@ -58,8 +58,8 @@ enum FactorWaveGroup {
 }
 
 /// Build lower-triangular DAG wavefront schedule (same dependencies for both IC(0) and ILU(0)).
-fn build_lower_wavefront_schedule<R: Runtime>(
-    client: &ComputeClient<R>,
+fn build_lower_wavefront_schedule(
+    client: &Client,
     n: usize,
     row_ptr: &[i32],
     col_ind: &[i32],
@@ -160,10 +160,10 @@ fn build_lower_wavefront_schedule<R: Runtime>(
 /// device breakdown `status[0] = 0` in the same launch.
 #[cube(launch_unchecked)]
 fn gather_factor_values_kernel<F: Float>(
-    src_vals: &Array<F>,
-    map: &Array<i32>,
-    dst_vals: &mut Array<F>,
-    status: &mut Array<i32>,
+    src_vals: &[F],
+    map: &[i32],
+    dst_vals: &mut [F],
+    status: &mut [i32],
     nnz_u32: u32,
 ) {
     if ABSOLUTE_POS == 0 {
@@ -186,12 +186,12 @@ fn gather_factor_values_kernel<F: Float>(
 #[cube]
 fn ic0_factorize_row<F: Float>(
     row: usize,
-    l_row_ptr: &Array<i32>,
-    entry_meta: &Array<u32>,
-    dot_pairs: &Array<u32>,
-    l_vals: &mut Array<F>,
-    inv_diag: &mut Array<F>,
-    status: &mut Array<i32>,
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    inv_diag: &mut [F],
+    status: &mut [i32],
 ) {
     let row_start = l_row_ptr[row] as usize;
     let row_end = l_row_ptr[row + 1] as usize;
@@ -234,13 +234,13 @@ fn ic0_factorize_row<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ic0_wide_level_kernel<F: Float>(
-    l_row_ptr: &Array<i32>,
-    entry_meta: &Array<u32>,
-    dot_pairs: &Array<u32>,
-    l_vals: &mut Array<F>,
-    inv_diag: &mut Array<F>,
-    level_rows: &Array<i32>,
-    status: &mut Array<i32>,
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    inv_diag: &mut [F],
+    level_rows: &[i32],
+    status: &mut [i32],
     level_start_u32: u32,
     level_count_u32: u32,
 ) {
@@ -260,14 +260,14 @@ fn ic0_wide_level_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ic0_fused_levels_kernel<F: Float>(
-    l_row_ptr: &Array<i32>,
-    entry_meta: &Array<u32>,
-    dot_pairs: &Array<u32>,
-    l_vals: &mut Array<F>,
-    inv_diag: &mut Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
-    status: &mut Array<i32>,
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    inv_diag: &mut [F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    status: &mut [i32],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
 ) {
@@ -318,13 +318,13 @@ fn ic0_fused_levels_kernel<F: Float>(
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 10.3.
 /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
 ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
-pub struct Ic0Preconditioner<R: Runtime, F: Float> {
+pub struct Ic0Preconditioner<F: Float> {
     n: usize,
     src_nnz: usize,
     src_pattern_id: u64,
-    l: CsrMatrix<R, F>,
-    l_t: CsrMatrix<R, F>,
-    l_transpose_plan: CsrTransposePlan<R>,
+    l: CsrMatrix<F>,
+    l_t: CsrMatrix<F>,
+    l_transpose_plan: CsrTransposePlan,
     lower_map: Handle,
     entry_meta: Handle,
     entry_meta_len: usize,
@@ -335,15 +335,15 @@ pub struct Ic0Preconditioner<R: Runtime, F: Float> {
     level_offsets_dev: Handle,
     num_levels: usize,
     groups: Vec<FactorWaveGroup>,
-    l_packed: LevelPackedTriangular<R, F>,
-    u_packed: LevelPackedTriangular<R, F>,
+    l_packed: LevelPackedTriangular<F>,
+    u_packed: LevelPackedTriangular<F>,
     l_to_u: Handle,
     status: Handle,
     scratch_a: Handle,
     scratch_b: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
     /// Analyze the CSR sparsity pattern of an SPD matrix `a` and compute its initial GPU `IC(0)`
     /// factorization `A ≈ L Lᵀ`.
     ///
@@ -375,7 +375,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
     /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot `d ≤ 0` is encountered
     ///   during numeric factorization.
     /// - [`LibreSparseError::DeviceError`] on GPU readback or transfer failure.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "Ic0Preconditioner::from_csr (matrix must be square)",
@@ -488,7 +488,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         let (num_levels, level_rows, level_offsets_dev, groups) =
             build_lower_wavefront_schedule(client, n, &l_row_ptr, &l_col_ind);
 
-        let l_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+        let l_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
             &l_row_ptr,
@@ -500,7 +500,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         let l_transpose_plan = CsrTransposePlan::analyze(client, &l)?;
         let l_t = l_transpose_plan.transpose(client, &l)?;
         let (lt_rp, lt_ci) = l_t.pattern_to_host(client)?;
-        let u_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+        let u_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
             &lt_rp,
@@ -577,11 +577,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
     /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
     ///   the symbolic analysis from [`Self::from_csr`].
     /// - Propagates errors from updating the transposed factor `Lᵀ`.
-    pub fn refactorize_unchecked(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn refactorize_unchecked(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "Ic0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
@@ -601,14 +597,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         let l_nnz = self.l.nnz();
         let (cc_g, cd_g) = launch_config_1d(l_nnz);
         unsafe {
-            gather_factor_values_kernel::launch_unchecked::<F, R>(
+            gather_factor_values_kernel::launch_unchecked::<F>(
                 client,
                 cc_g,
                 cd_g,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(self.lower_map.clone(), l_nnz.max(1)),
+                BufferArg::from_raw_parts(self.lower_map.clone(), l_nnz.max(1)),
                 self.l.values_arg(),
-                ArrayArg::from_raw_parts(self.status.clone(), 1),
+                BufferArg::from_raw_parts(self.status.clone(), 1),
                 l_nnz as u32,
             );
         }
@@ -620,21 +616,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
                     lvl_end,
                     threads,
                 } => unsafe {
-                    ic0_fused_levels_kernel::launch_unchecked::<F, R>(
+                    ic0_fused_levels_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(threads),
                         self.l.row_ptr_arg(),
-                        ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
-                        ArrayArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
+                        BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                        BufferArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
                         self.l.values_arg(),
-                        ArrayArg::from_raw_parts(self.inv_diag.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.level_rows.clone(), self.n),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.inv_diag.clone(), self.n),
+                        BufferArg::from_raw_parts(self.level_rows.clone(), self.n),
+                        BufferArg::from_raw_parts(
                             self.level_offsets_dev.clone(),
                             self.num_levels + 1,
                         ),
-                        ArrayArg::from_raw_parts(self.status.clone(), 1),
+                        BufferArg::from_raw_parts(self.status.clone(), 1),
                         lvl_start as u32,
                         lvl_end as u32,
                     );
@@ -642,17 +638,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
                 FactorWaveGroup::Wide { start, count } => {
                     let (cc, cd) = launch_config_1d(count);
                     unsafe {
-                        ic0_wide_level_kernel::launch_unchecked::<F, R>(
+                        ic0_wide_level_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
                             self.l.row_ptr_arg(),
-                            ArrayArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
-                            ArrayArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
+                            BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
+                            BufferArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
                             self.l.values_arg(),
-                            ArrayArg::from_raw_parts(self.inv_diag.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.level_rows.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.status.clone(), 1),
+                            BufferArg::from_raw_parts(self.inv_diag.clone(), self.n),
+                            BufferArg::from_raw_parts(self.level_rows.clone(), self.n),
+                            BufferArg::from_raw_parts(self.status.clone(), 1),
                             start as u32,
                             count as u32,
                         );
@@ -692,7 +688,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
     /// - [`LibreSparseError::NotPositiveDefinite`] with the 1-based failing `pivot` row index if
     ///   any diagonal pivot satisfied `d ≤ 0`.
     /// - [`LibreSparseError::DeviceError`] if reading the device flag fails.
-    pub fn check_status(&self, client: &ComputeClient<R>) -> Result<()> {
+    pub fn check_status(&self, client: &Client) -> Result<()> {
         if self.n == 0 {
             return Ok(());
         }
@@ -731,7 +727,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
     ///   analysis.
     /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot `d ≤ 0` is encountered.
     /// - [`LibreSparseError::DeviceError`] on GPU readback failure.
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         self.refactorize_unchecked(client, a)?;
         self.check_status(client)
     }
@@ -750,24 +746,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
     /// # Returns
     /// Shared reference to the device-resident lower-triangular [`CsrMatrix`] `L`.
     #[inline]
-    pub fn factor_l(&self) -> &CsrMatrix<R, F> {
+    pub fn factor_l(&self) -> &CsrMatrix<F> {
         &self.l
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for Ic0Preconditioner<R, F>
-{
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for Ic0Preconditioner<F> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if self.n == 0 {
             return Ok(());
         }
-        gather_perm_vec::<R, F>(
+        gather_perm_vec::<F>(
             client,
             r.handle(),
             self.n,
@@ -777,7 +766,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         );
         self.l_packed
             .solve_permuted(client, &self.scratch_a, &self.scratch_b);
-        gather_perm_vec::<R, F>(
+        gather_perm_vec::<F>(
             client,
             &self.scratch_b,
             self.n,
@@ -787,7 +776,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         );
         self.u_packed
             .solve_permuted(client, &self.scratch_a, &self.scratch_b);
-        gather_perm_vec::<R, F>(
+        gather_perm_vec::<F>(
             client,
             &self.scratch_b,
             self.n,
@@ -806,12 +795,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 #[cube]
 fn ilu0_factorize_row<F: Float>(
     row: usize,
-    row_info: &Array<u32>,
-    lower_meta: &Array<u32>,
-    upd_pairs: &Array<u32>,
-    lu_vals: &mut Array<F>,
-    inv_diag: &mut Array<F>,
-    status: &mut Array<i32>,
+    row_info: &[u32],
+    lower_meta: &[u32],
+    upd_pairs: &[u32],
+    lu_vals: &mut [F],
+    inv_diag: &mut [F],
+    status: &mut [i32],
 ) {
     let rb = row * 3;
     let mut e = row_info[rb] as usize;
@@ -851,13 +840,13 @@ fn ilu0_factorize_row<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ilu0_wide_level_kernel<F: Float>(
-    row_info: &Array<u32>,
-    lower_meta: &Array<u32>,
-    upd_pairs: &Array<u32>,
-    lu_vals: &mut Array<F>,
-    inv_diag: &mut Array<F>,
-    level_rows: &Array<i32>,
-    status: &mut Array<i32>,
+    row_info: &[u32],
+    lower_meta: &[u32],
+    upd_pairs: &[u32],
+    lu_vals: &mut [F],
+    inv_diag: &mut [F],
+    level_rows: &[i32],
+    status: &mut [i32],
     level_start_u32: u32,
     level_count_u32: u32,
 ) {
@@ -877,14 +866,14 @@ fn ilu0_wide_level_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ilu0_fused_levels_kernel<F: Float>(
-    row_info: &Array<u32>,
-    lower_meta: &Array<u32>,
-    upd_pairs: &Array<u32>,
-    lu_vals: &mut Array<F>,
-    inv_diag: &mut Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
-    status: &mut Array<i32>,
+    row_info: &[u32],
+    lower_meta: &[u32],
+    upd_pairs: &[u32],
+    lu_vals: &mut [F],
+    inv_diag: &mut [F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    status: &mut [i32],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
 ) {
@@ -939,11 +928,11 @@ fn ilu0_fused_levels_kernel<F: Float>(
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 10.3.2.
 /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
 ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
-pub struct Ilu0Preconditioner<R: Runtime, F: Float> {
+pub struct Ilu0Preconditioner<F: Float> {
     n: usize,
     src_nnz: usize,
     src_pattern_id: u64,
-    lu: CsrMatrix<R, F>,
+    lu: CsrMatrix<F>,
     src_map: Handle,
     row_info: Handle,
     row_info_len: usize,
@@ -956,15 +945,15 @@ pub struct Ilu0Preconditioner<R: Runtime, F: Float> {
     level_offsets_dev: Handle,
     num_levels: usize,
     groups: Vec<FactorWaveGroup>,
-    l_packed: LevelPackedTriangular<R, F>,
-    u_packed: LevelPackedTriangular<R, F>,
+    l_packed: LevelPackedTriangular<F>,
+    u_packed: LevelPackedTriangular<F>,
     l_to_u: Handle,
     status: Handle,
     scratch_a: Handle,
     scratch_b: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
     /// Analyze the CSR sparsity pattern of a square matrix `a` and compute its initial GPU
     /// `ILU(0)` factorization `A ≈ L U`.
     ///
@@ -994,7 +983,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
     /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` is encountered
     ///   during numeric factorization.
     /// - [`LibreSparseError::DeviceError`] on GPU readback or transfer failure.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "Ilu0Preconditioner::from_csr (matrix must be square)",
@@ -1117,7 +1106,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
 
         let (num_levels, level_rows, level_offsets_dev, groups) =
             build_lower_wavefront_schedule(client, n, &lu_row_ptr, &lu_col_ind);
-        let l_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+        let l_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
             &lu_row_ptr,
@@ -1125,7 +1114,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
             Uplo::Lower,
             true,
         );
-        let u_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+        let u_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
             &lu_row_ptr,
@@ -1203,11 +1192,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
     /// # Errors
     /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
     ///   the symbolic analysis from [`Self::from_csr`].
-    pub fn refactorize_unchecked(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn refactorize_unchecked(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "Ilu0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
@@ -1227,14 +1212,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
         let nnz = self.lu.nnz();
         let (cc_g, cd_g) = launch_config_1d(nnz);
         unsafe {
-            gather_factor_values_kernel::launch_unchecked::<F, R>(
+            gather_factor_values_kernel::launch_unchecked::<F>(
                 client,
                 cc_g,
                 cd_g,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(self.src_map.clone(), nnz.max(1)),
+                BufferArg::from_raw_parts(self.src_map.clone(), nnz.max(1)),
                 self.lu.values_arg(),
-                ArrayArg::from_raw_parts(self.status.clone(), 1),
+                BufferArg::from_raw_parts(self.status.clone(), 1),
                 nnz as u32,
             );
         }
@@ -1246,21 +1231,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
                     lvl_end,
                     threads,
                 } => unsafe {
-                    ilu0_fused_levels_kernel::launch_unchecked::<F, R>(
+                    ilu0_fused_levels_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(self.row_info.clone(), self.row_info_len),
-                        ArrayArg::from_raw_parts(self.lower_meta.clone(), self.lower_meta_len),
-                        ArrayArg::from_raw_parts(self.upd_pairs.clone(), self.upd_pairs_len),
+                        BufferArg::from_raw_parts(self.row_info.clone(), self.row_info_len),
+                        BufferArg::from_raw_parts(self.lower_meta.clone(), self.lower_meta_len),
+                        BufferArg::from_raw_parts(self.upd_pairs.clone(), self.upd_pairs_len),
                         self.lu.values_arg(),
-                        ArrayArg::from_raw_parts(self.inv_diag.clone(), self.n),
-                        ArrayArg::from_raw_parts(self.level_rows.clone(), self.n),
-                        ArrayArg::from_raw_parts(
+                        BufferArg::from_raw_parts(self.inv_diag.clone(), self.n),
+                        BufferArg::from_raw_parts(self.level_rows.clone(), self.n),
+                        BufferArg::from_raw_parts(
                             self.level_offsets_dev.clone(),
                             self.num_levels + 1,
                         ),
-                        ArrayArg::from_raw_parts(self.status.clone(), 1),
+                        BufferArg::from_raw_parts(self.status.clone(), 1),
                         lvl_start as u32,
                         lvl_end as u32,
                     );
@@ -1268,17 +1253,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
                 FactorWaveGroup::Wide { start, count } => {
                     let (cc, cd) = launch_config_1d(count);
                     unsafe {
-                        ilu0_wide_level_kernel::launch_unchecked::<F, R>(
+                        ilu0_wide_level_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
-                            ArrayArg::from_raw_parts(self.row_info.clone(), self.row_info_len),
-                            ArrayArg::from_raw_parts(self.lower_meta.clone(), self.lower_meta_len),
-                            ArrayArg::from_raw_parts(self.upd_pairs.clone(), self.upd_pairs_len),
+                            BufferArg::from_raw_parts(self.row_info.clone(), self.row_info_len),
+                            BufferArg::from_raw_parts(self.lower_meta.clone(), self.lower_meta_len),
+                            BufferArg::from_raw_parts(self.upd_pairs.clone(), self.upd_pairs_len),
                             self.lu.values_arg(),
-                            ArrayArg::from_raw_parts(self.inv_diag.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.level_rows.clone(), self.n),
-                            ArrayArg::from_raw_parts(self.status.clone(), 1),
+                            BufferArg::from_raw_parts(self.inv_diag.clone(), self.n),
+                            BufferArg::from_raw_parts(self.level_rows.clone(), self.n),
+                            BufferArg::from_raw_parts(self.status.clone(), 1),
                             start as u32,
                             count as u32,
                         );
@@ -1310,7 +1295,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
     /// # Errors
     /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` occurred.
     /// - [`LibreSparseError::DeviceError`] if reading the device flag fails.
-    pub fn check_status(&self, client: &ComputeClient<R>) -> Result<()> {
+    pub fn check_status(&self, client: &Client) -> Result<()> {
         if self.n == 0 {
             return Ok(());
         }
@@ -1350,7 +1335,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
     ///   analysis.
     /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` is encountered.
     /// - [`LibreSparseError::DeviceError`] on GPU readback failure.
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         self.refactorize_unchecked(client, a)?;
         self.check_status(client)
     }
@@ -1370,24 +1355,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
     /// # Returns
     /// Shared reference to the device-resident combined [`CsrMatrix`].
     #[inline]
-    pub fn factor_lu(&self) -> &CsrMatrix<R, F> {
+    pub fn factor_lu(&self) -> &CsrMatrix<F> {
         &self.lu
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for Ilu0Preconditioner<R, F>
-{
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for Ilu0Preconditioner<F> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if self.n == 0 {
             return Ok(());
         }
-        gather_perm_vec::<R, F>(
+        gather_perm_vec::<F>(
             client,
             r.handle(),
             self.n,
@@ -1397,7 +1375,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         );
         self.l_packed
             .solve_permuted(client, &self.scratch_a, &self.scratch_b);
-        gather_perm_vec::<R, F>(
+        gather_perm_vec::<F>(
             client,
             &self.scratch_b,
             self.n,
@@ -1407,7 +1385,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         );
         self.u_packed
             .solve_permuted(client, &self.scratch_a, &self.scratch_b);
-        gather_perm_vec::<R, F>(
+        gather_perm_vec::<F>(
             client,
             &self.scratch_b,
             self.n,
@@ -1427,10 +1405,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 /// `BatchedDenseMatrix` (padding any incomplete final block with identity `1.0` on diagonal).
 #[cube(launch_unchecked)]
 fn extract_diag_blocks_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    blocks: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    blocks: &mut [F],
     n_u32: u32,
     bsize_u32: u32,
     num_blocks_u32: u32,
@@ -1488,9 +1466,9 @@ fn extract_diag_blocks_kernel<F: Float>(
 /// Fused single-launch Block-Jacobi apply kernel handling arbitrary `n` (including partial tail block).
 #[cube(launch_unchecked)]
 fn block_jacobi_apply_kernel<F: Float>(
-    l_blocks: &Array<F>,
-    r: &Array<F>,
-    z: &mut Array<F>,
+    l_blocks: &[F],
+    r: &[F],
+    z: &mut [F],
     n_u32: u32,
     bsize_u32: u32,
     num_blocks_u32: u32,
@@ -1569,13 +1547,13 @@ fn block_jacobi_apply_kernel<F: Float>(
 ///   Section 10.2 (Block Preconditioners / Block Jacobi).
 /// - R. Barrett et al., *Templates for the Solution of Linear Systems: Building Blocks for
 ///   Iterative Methods*, SIAM, 1994, Chapter 3 (Preconditioners).
-pub struct BlockJacobiPreconditioner<R: Runtime, F: Float> {
+pub struct BlockJacobiPreconditioner<F: Float> {
     n: usize,
     block_size: usize,
-    factors: BatchedDenseMatrix<R, F>,
+    factors: BatchedDenseMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
+impl<F: Float + CubeElement> BlockJacobiPreconditioner<F> {
     /// Extracts `block_size × block_size` SPD diagonal blocks from CSR matrix `a` and computes
     /// their batched Cholesky factors on the GPU.
     ///
@@ -1610,11 +1588,7 @@ impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
     /// - [`LibreSparseError::NotPositiveDefinite`] if any diagonal block is not SPD during
     ///   batched Cholesky factorization.
     /// - [`LibreSparseError::DeviceError`] if a device operation or status readback fails.
-    pub fn from_csr(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        block_size: usize,
-    ) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>, block_size: usize) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockJacobiPreconditioner::from_csr (matrix must be square)",
@@ -1659,7 +1633,7 @@ impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
     /// - [`LibreSparseError::NotPositiveDefinite`] if any updated diagonal block is not SPD.
     /// - [`LibreSparseError::DeviceError`] if a device operation fails.
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockJacobiPreconditioner::refactorize",
@@ -1673,7 +1647,7 @@ impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
         let num_blocks = self.factors.batch_count();
         let (cc, cd) = launch_config_1d(num_blocks);
         unsafe {
-            extract_diag_blocks_kernel::launch_unchecked::<F, R>(
+            extract_diag_blocks_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1718,9 +1692,9 @@ impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
     /// - [`LibreSparseError::NotPositiveDefinite`] if any block fails Cholesky factorization.
     /// - [`LibreSparseError::DeviceError`] if a device operation fails.
     pub fn from_blocks(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
-        mut blocks: BatchedDenseMatrix<R, F>,
+        mut blocks: BatchedDenseMatrix<F>,
     ) -> Result<Self> {
         if blocks.nrows() != blocks.ncols() || blocks.nrows() == 0 {
             return Err(LibreSparseError::InvalidConfig(
@@ -1757,13 +1731,8 @@ impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for BlockJacobiPreconditioner<R, F> {
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement> Preconditioner<F> for BlockJacobiPreconditioner<F> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockJacobiPreconditioner::apply",
@@ -1777,7 +1746,7 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for BlockJacobiPre
         let num_blocks = self.factors.batch_count();
         let (cc, cd) = launch_config_1d(num_blocks);
         unsafe {
-            block_jacobi_apply_kernel::launch_unchecked::<F, R>(
+            block_jacobi_apply_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,

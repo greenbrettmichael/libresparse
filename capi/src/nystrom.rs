@@ -4,7 +4,7 @@
 use core::ffi::c_void;
 
 use libresparse_core::{
-    Backend, ComputeClient, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, IterativeConfig,
+    Backend, Client, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, IterativeConfig,
     LibreSparseError, LinearOperator, NystromConfig, NystromPreconditioner, Result as CoreResult,
     nystrom_approx, nystrom_approx_csr, nystrom_approx_dense, nystrom_pcg_solve,
 };
@@ -22,13 +22,14 @@ use crate::types::{
 // Matrix-Free Callback Operator Adapter
 // ============================================================================
 
-struct NystromCallbackOp {
+struct NystromCallbackOp<R> {
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
+    _marker: core::marker::PhantomData<R>,
 }
 
-impl<R, F> LinearOperator<R, F> for NystromCallbackOp
+impl<R, F> LinearOperator<F> for NystromCallbackOp<R>
 where
     R: Backend,
     F: FfiScalar,
@@ -39,12 +40,7 @@ where
         self.dim
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> CoreResult<()> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
         let mut y_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_mut(y);
@@ -69,14 +65,14 @@ where
 // ============================================================================
 
 fn nystrom_approx_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: NystromConfig,
 ) -> FfiResult<(LsVec, LsDense, f64, f64)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_nystrom_approx_csr")?;
     let res = nystrom_approx_csr(ctx, am, cfg)?;
@@ -89,13 +85,13 @@ where
 }
 
 fn nystrom_approx_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: NystromConfig,
 ) -> FfiResult<(LsVec, LsDense, f64, f64)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_nystrom_approx_dense")?;
     let res = nystrom_approx_dense(ctx, am, cfg)?;
@@ -108,7 +104,7 @@ where
 }
 
 fn nystrom_approx_op_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -116,13 +112,14 @@ fn nystrom_approx_op_impl<R: Backend, F: FfiScalar>(
 ) -> FfiResult<(LsVec, LsDense, f64, f64)>
 where
     LsContext: ContextBuild<R>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let op = NystromCallbackOp {
         dim,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let res = nystrom_approx(ctx, &op, cfg)?;
     Ok((
@@ -244,14 +241,14 @@ pub unsafe extern "C" fn ls_nystrom_approx_op(
 // ============================================================================
 
 fn precond_nystrom_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     mu: f64,
     cfg: NystromConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_precond_nystrom_from_csr")?;
     let p = NystromPreconditioner::from_csr(ctx, am, mu, cfg)?;
@@ -259,14 +256,14 @@ where
 }
 
 fn precond_nystrom_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     mu: f64,
     cfg: NystromConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_precond_nystrom_from_dense")?;
     let p = NystromPreconditioner::from_dense(ctx, am, mu, cfg)?;
@@ -274,7 +271,7 @@ where
 }
 
 fn precond_nystrom_op_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -284,24 +281,25 @@ fn precond_nystrom_op_impl<R: Backend, F: FfiScalar>(
 where
     LsContext: ContextBuild<R>,
     LsVec: VecBorrowWrap<R, F>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let op = NystromCallbackOp {
         dim,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let p = NystromPreconditioner::from_operator(ctx, &op, mu, cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::Nystrom(Box::new(p))))
 }
 
 fn precond_nystrom_update_reg_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     precond: &mut LsPrecond,
     new_mu: f64,
 ) -> FfiResult<()>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let p = precond.borrow_typed_mut("ls_precond_nystrom_update_regularization")?;
     match p {
@@ -403,7 +401,7 @@ pub unsafe extern "C" fn ls_precond_nystrom_update_regularization(
 // ============================================================================
 
 fn nystrom_pcg_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     mu: f64,
     b: &LsVec,
@@ -412,8 +410,8 @@ fn nystrom_pcg_csr_impl<R: Backend, F: FfiScalar>(
     pcg_cfg: &IterativeConfig,
 ) -> FfiResult<LsSolveReport>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_nystrom_pcg_solve_csr a")?;
     let bv = b.borrow_typed("ls_nystrom_pcg_solve_csr b")?;
@@ -423,7 +421,7 @@ where
 }
 
 fn nystrom_pcg_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     mu: f64,
     b: &LsVec,
@@ -432,8 +430,8 @@ fn nystrom_pcg_dense_impl<R: Backend, F: FfiScalar>(
     pcg_cfg: &IterativeConfig,
 ) -> FfiResult<LsSolveReport>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_nystrom_pcg_solve_dense a")?;
     let bv = b.borrow_typed("ls_nystrom_pcg_solve_dense b")?;

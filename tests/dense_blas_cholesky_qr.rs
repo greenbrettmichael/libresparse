@@ -194,7 +194,7 @@ fn rel_inf_err<F: TestFloat>(got: &[F], expected: &[f64]) -> f64 {
 // Suite 1: DenseMatrix container & LinearOperator
 // ============================================================================
 
-fn test_dense_container<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_dense_container<F: TestFloat>(client: &Client) {
     let m = 13;
     let n = 9;
     let (_, col_f) = gen_col_major::<F>(m, n, 11);
@@ -234,7 +234,7 @@ fn test_dense_container<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     assert_eq!(cloned.to_col_major_vec(client).unwrap(), col_f);
 
     // Identity matrix
-    let id = DenseMatrix::<R, F>::identity(client, 19);
+    let id = DenseMatrix::<F>::identity(client, 19);
     let id_host = id.to_col_major_vec(client).unwrap();
     for col in 0..19 {
         for row in 0..19 {
@@ -244,7 +244,7 @@ fn test_dense_container<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     }
 
     // Error handling
-    assert!(DenseMatrix::<R, F>::from_col_major_ld(client, 5, 3, 4, &[]).is_err());
+    assert!(DenseMatrix::<F>::from_col_major_ld(client, 5, 3, 4, &[]).is_err());
 
     // DenseMatrix implements LinearOperator -> works with pcg_solve!
     let n_spd = 40;
@@ -294,7 +294,7 @@ fn test_dense_container<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 // Suite 2: BLAS-2 gemv & trsv
 // ============================================================================
 
-fn test_gemv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_gemv<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-12 } else { 1e-5 };
 
     for &(m, n) in &[(1, 1), (17, 29), (300, 197), (512, 260), (1024, 1024)] {
@@ -380,7 +380,7 @@ fn test_gemv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn test_trsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_trsv<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
     for &n in &[1usize, 17, 32, 33, 97, 160] {
@@ -426,7 +426,7 @@ fn test_trsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 // Suite 3: BLAS-3 gemm, syrk, trsm
 // ============================================================================
 
-fn test_gemm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_gemm<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-12 } else { 1e-4 };
 
     let shapes = [
@@ -534,7 +534,7 @@ fn test_gemm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn test_syrk<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_syrk<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-12 } else { 1e-4 };
     let sentinel = 4242.5;
 
@@ -619,7 +619,7 @@ fn test_syrk<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn test_trsm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_trsm<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
     let m = 73;
     let n = 45;
@@ -724,7 +724,7 @@ fn test_trsm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 // Suite 4: Blocked Dense Cholesky (potrf, potrf_device_status, potrs, potrs_vec)
 // ============================================================================
 
-fn test_cholesky<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_cholesky<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 1e-3 };
     let sentinel = 1337.25;
 
@@ -879,7 +879,7 @@ fn test_cholesky<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 // Suite 5: Blocked Householder QR (geqrf, ormqr, ormqr_vec, qr_solve, qr_solve_mat)
 // ============================================================================
 
-fn test_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_qr<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
     // Factor & verify orthogonality (Q^T Q = I) and reconstruction (Q R = A) across shapes.
@@ -890,7 +890,7 @@ fn test_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         assert_eq!(tau.len(), m.min(n));
 
         // Form explicit m x m orthogonal factor Q = Q * I_m.
-        let mut q_dev = DenseMatrix::<R, F>::identity(client, m);
+        let mut q_dev = DenseMatrix::<F>::identity(client, m);
         ormqr(client, Transpose::NoTrans, &qr_dev, &tau, &mut q_dev).unwrap();
 
         let q_host = q_dev.to_col_major_vec(client).unwrap();
@@ -1223,7 +1223,7 @@ fn test_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 /// Split-K, and compact triangular dispatch) across `n ∈ {256, 512, 1024, 1536}` and all
 /// transpose / uplo / beta combinations via exact sampled CPU dot products plus full
 /// inactive-triangle sentinel preservation.
-fn test_gemm_syrk_large_fast_paths<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn test_gemm_syrk_large_fast_paths<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 2e-4 };
     let sentinel = 4242.5;
 
@@ -1469,16 +1469,16 @@ fn test_gemm_syrk_large_fast_paths<R: Runtime, F: TestFloat>(client: &ComputeCli
     }
 }
 
-fn run_dense_blas_cholesky_qr_suite<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    test_dense_container::<R, F>(client);
-    test_gemv::<R, F>(client);
-    test_trsv::<R, F>(client);
-    test_gemm::<R, F>(client);
-    test_syrk::<R, F>(client);
-    test_gemm_syrk_large_fast_paths::<R, F>(client);
-    test_trsm::<R, F>(client);
-    test_cholesky::<R, F>(client);
-    test_qr::<R, F>(client);
+fn run_dense_blas_cholesky_qr_suite<F: TestFloat>(client: &Client) {
+    test_dense_container::<F>(client);
+    test_gemv::<F>(client);
+    test_trsv::<F>(client);
+    test_gemm::<F>(client);
+    test_syrk::<F>(client);
+    test_gemm_syrk_large_fast_paths::<F>(client);
+    test_trsm::<F>(client);
+    test_cholesky::<F>(client);
+    test_qr::<F>(client);
 }
 
 mod common;
@@ -1630,7 +1630,7 @@ mod upper_cholesky_sym_csr {
     // ------------------------------------------------------------------------------------------------
     // 1. Uplo::Upper Dense Cholesky + CsrMatrix::from_symmetric_triangle
     // ------------------------------------------------------------------------------------------------
-    fn test_upper_cholesky_and_symmetric_csr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_upper_cholesky_and_symmetric_csr<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
         for &n in &[25usize, 129, 260] {
@@ -1814,10 +1814,8 @@ mod upper_cholesky_sym_csr {
         );
     }
 
-    pub fn check_upper_cholesky_and_symmetric_csr<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-    ) {
-        test_upper_cholesky_and_symmetric_csr::<R, F>(client);
+    pub fn check_upper_cholesky_and_symmetric_csr<F: TestFloat>(client: &Client) {
+        test_upper_cholesky_and_symmetric_csr::<F>(client);
     }
 }
 
@@ -1826,20 +1824,18 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn dense_blas_cholesky_qr() {
                 let client = $get_client;
-                run_dense_blas_cholesky_qr_suite::<$runtime, $float>(&client);
+                run_dense_blas_cholesky_qr_suite::<$float>(&client);
             }
 
             #[test]
             fn upper_cholesky_and_symmetric_csr() {
                 let client = $get_client;
-                upper_cholesky_sym_csr::check_upper_cholesky_and_symmetric_csr::<$runtime, $float>(
-                    &client,
-                );
+                upper_cholesky_sym_csr::check_upper_cholesky_and_symmetric_csr::<$float>(&client);
             }
         }
     };
@@ -1849,7 +1845,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -1857,7 +1853,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

@@ -69,12 +69,12 @@ const PANEL_THREADS: usize = 256;
 /// - `0`: factorization succeeded (`U` has all nonzero diagonal pivots).
 /// - `k > 0`: `U[k - 1, k - 1]` (1-based index `k`) is exactly zero, so `A` is singular.
 #[derive(Debug)]
-pub struct LuStatus<R: Runtime> {
+pub struct LuStatus {
     handle: Handle,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> LuStatus<R> {
+impl LuStatus {
     /// Allocate a zero-initialized (`info = 0`) device status buffer.
     ///
     /// # Parameters
@@ -83,7 +83,7 @@ impl<R: Runtime> LuStatus<R> {
     ///
     /// # Returns
     /// A [`LuStatus`] handle initialized to `0` (nonsingular).
-    pub fn zero(client: &ComputeClient<R>) -> Self {
+    pub fn zero(client: &Client) -> Self {
         let handle = client.create_from_slice(i32::as_bytes(&[0i32]));
         Self {
             handle,
@@ -116,7 +116,7 @@ impl<R: Runtime> LuStatus<R> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if the device read fails or returns fewer than 4
     ///   bytes.
-    pub fn read_info(&self, client: &ComputeClient<R>) -> Result<i32> {
+    pub fn read_info(&self, client: &Client) -> Result<i32> {
         let bytes = client
             .read_one(self.handle.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -140,7 +140,7 @@ impl<R: Runtime> LuStatus<R> {
     /// - [`LibreSparseError::SingularMatrix`] with `pivot = info as usize` (1-based) if the
     ///   matrix is singular.
     /// - [`LibreSparseError::DeviceError`] if reading from the device fails.
-    pub fn check(&self, client: &ComputeClient<R>) -> Result<()> {
+    pub fn check(&self, client: &Client) -> Result<()> {
         let info = self.read_info(client)?;
         if info == 0 {
             Ok(())
@@ -162,13 +162,13 @@ impl<R: Runtime> LuStatus<R> {
 /// Entry `ipiv[k]` (`0 ≤ k < min(m, n)`) stores the **0-based** row index swapped with row `k`
 /// at elimination step `k` (note: 0-based, unlike Fortran LAPACK's 1-based `IPIV`).
 #[derive(Debug)]
-pub struct LuPivots<R: Runtime> {
+pub struct LuPivots {
     handle: Handle,
     len: usize,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> LuPivots<R> {
+impl LuPivots {
     /// Return the number of pivot entries (`min(m, n)`).
     ///
     /// # Returns
@@ -203,7 +203,7 @@ impl<R: Runtime> LuPivots<R> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading from the device fails.
-    pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<i32>> {
+    pub fn to_vec(&self, client: &Client) -> Result<Vec<i32>> {
         if self.len == 0 {
             return Ok(Vec::new());
         }
@@ -223,9 +223,9 @@ impl<R: Runtime> LuPivots<R> {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn getf2_panel_kernel<F: Float>(
-    a: &mut Array<F>,
-    ipiv: &mut Array<i32>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    ipiv: &mut [i32],
+    info: &mut [i32],
     m_u32: u32,
     lda_u32: u32,
     j0_u32: u32,
@@ -240,12 +240,12 @@ fn getf2_panel_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_max_val = SharedMemory::<F>::new(PANEL_THREADS);
-    let mut s_max_idx = SharedMemory::<u32>::new(PANEL_THREADS);
-    let mut s_urow = SharedMemory::<F>::new(ib);
-    let mut s_piv_row = SharedMemory::<u32>::new(1usize);
-    let mut s_inv_piv = SharedMemory::<F>::new(1usize);
-    let mut s_is_zero = SharedMemory::<u32>::new(1usize);
+    let mut s_max_val = Shared::<[F]>::new_slice(PANEL_THREADS);
+    let mut s_max_idx = Shared::<[u32]>::new_slice(PANEL_THREADS);
+    let mut s_urow = Shared::<[F]>::new_slice(ib);
+    let mut s_piv_row = Shared::<[u32]>::new_slice(1usize);
+    let mut s_inv_piv = Shared::<[F]>::new_slice(1usize);
+    let mut s_is_zero = Shared::<[u32]>::new_slice(1usize);
 
     let mut k = 0usize;
     while k < jb {
@@ -453,9 +453,9 @@ const PTRS_COLS_PER_CTA: usize = 8;
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn calu_local_lu_kernel<F: Float>(
-    a: &Array<F>,
-    cand_vals: &mut Array<F>,
-    cand_rows: &mut Array<u32>,
+    a: &[F],
+    cand_vals: &mut [F],
+    cand_rows: &mut [u32],
     m_u32: u32,
     lda_u32: u32,
     col_q_u32: u32,
@@ -494,11 +494,11 @@ fn calu_local_lu_kernel<F: Float>(
     } else {
         CALU_LOCAL_THREADS
     });
-    let mut s_urow = SharedMemory::<F>::new(ib);
-    let mut s_win = SharedMemory::<u32>::new(ib);
-    let mut s_max_v = SharedMemory::<F>::new(red_len);
-    let mut s_max_i = SharedMemory::<u32>::new(red_len);
-    let mut s_inv_piv = SharedMemory::<F>::new(1usize);
+    let mut s_urow = Shared::<[F]>::new_slice(ib);
+    let mut s_win = Shared::<[u32]>::new_slice(ib);
+    let mut s_max_v = Shared::<[F]>::new_slice(red_len);
+    let mut s_max_i = Shared::<[u32]>::new_slice(red_len);
+    let mut s_inv_piv = Shared::<[F]>::new_slice(1usize);
 
     let mut v = Array::<F>::new(ib);
     let mut my_gr = r_begin as u32;
@@ -670,11 +670,11 @@ fn calu_local_lu_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn calu_reduce_lu_kernel<F: Float>(
-    a: &mut Array<F>,
-    cand_vals: &Array<F>,
-    cand_rows: &Array<u32>,
-    ipiv: &mut Array<i32>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    cand_vals: &[F],
+    cand_rows: &[u32],
+    ipiv: &mut [i32],
+    info: &mut [i32],
     lda_u32: u32,
     col_q_u32: u32,
     cb_u32: u32,
@@ -694,17 +694,17 @@ fn calu_reduce_lu_kernel<F: Float>(
     let ib_stride = comptime!(ib + 1);
 
     let red_len = comptime!(if use_plane { num_warps } else { PANEL_THREADS });
-    let mut s_max_val = SharedMemory::<F>::new(red_len);
-    let mut s_max_idx = SharedMemory::<u32>::new(red_len);
-    let mut s_urow = SharedMemory::<F>::new(ib);
-    let mut s_lu = SharedMemory::<F>::new(comptime!(ib * (ib + 1)));
-    let mut s_win_rows = SharedMemory::<u32>::new(ib);
-    let mut s_ipiv = SharedMemory::<u32>::new(ib);
-    let mut s_top_val = SharedMemory::<u32>::new(ib);
-    let mut s_ext_dst = SharedMemory::<u32>::new(ib);
-    let mut s_ext_src = SharedMemory::<u32>::new(ib);
-    let mut s_n_ext = SharedMemory::<u32>::new(1usize);
-    let mut s_inv_piv = SharedMemory::<F>::new(1usize);
+    let mut s_max_val = Shared::<[F]>::new_slice(red_len);
+    let mut s_max_idx = Shared::<[u32]>::new_slice(red_len);
+    let mut s_urow = Shared::<[F]>::new_slice(ib);
+    let mut s_lu = Shared::<[F]>::new_slice(comptime!(ib * (ib + 1)));
+    let mut s_win_rows = Shared::<[u32]>::new_slice(ib);
+    let mut s_ipiv = Shared::<[u32]>::new_slice(ib);
+    let mut s_top_val = Shared::<[u32]>::new_slice(ib);
+    let mut s_ext_dst = Shared::<[u32]>::new_slice(ib);
+    let mut s_ext_src = Shared::<[u32]>::new_slice(ib);
+    let mut s_n_ext = Shared::<[u32]>::new_slice(1usize);
+    let mut s_inv_piv = Shared::<[F]>::new_slice(1usize);
 
     let mut va = Array::<F>::new(ib);
     let mut vb = Array::<F>::new(comptime!(if two_rows { ib } else { 1usize }));
@@ -973,8 +973,8 @@ fn calu_reduce_lu_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn calu_trsm_and_laswp_kernel<F: Float>(
-    a: &mut Array<F>,
-    ipiv: &Array<i32>,
+    a: &mut [F],
+    ipiv: &[i32],
     m_u32: u32,
     lda_u32: u32,
     col_q_u32: u32,
@@ -993,10 +993,10 @@ fn calu_trsm_and_laswp_kernel<F: Float>(
     let trsm_blocks = trsm_blocks_u32 as usize;
     let ib_stride = comptime!(ib + 1);
 
-    let mut s_lu = SharedMemory::<F>::new(comptime!(ib * (ib + 1)));
-    let mut s_inv_u = SharedMemory::<F>::new(ib);
-    let mut s_ipiv = SharedMemory::<u32>::new(ib);
-    let mut s_row = SharedMemory::<F>::new(comptime!(ib * CALU_CHUNK_STRIDE));
+    let mut s_lu = Shared::<[F]>::new_slice(comptime!(ib * (ib + 1)));
+    let mut s_inv_u = Shared::<[F]>::new_slice(ib);
+    let mut s_ipiv = Shared::<[u32]>::new_slice(ib);
+    let mut s_row = Shared::<[F]>::new_slice(comptime!(ib * CALU_CHUNK_STRIDE));
 
     if b < trsm_blocks {
         // Load upper-triangular U11 into padded SMEM and pre-invert its diagonal.
@@ -1102,8 +1102,8 @@ fn calu_trsm_and_laswp_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn laswp_cols_kernel<F: Float>(
-    a: &mut Array<F>,
-    ipiv: &Array<i32>,
+    a: &mut [F],
+    ipiv: &[i32],
     lda_u32: u32,
     c_start_u32: u32,
     num_cols_u32: u32,
@@ -1118,7 +1118,7 @@ fn laswp_cols_kernel<F: Float>(
     let k_start = k_start_u32 as usize;
     let k_end = k_end_u32 as usize;
 
-    let mut s_ipiv = SharedMemory::<u32>::new(128usize);
+    let mut s_ipiv = Shared::<[u32]>::new_slice(128usize);
 
     let mut base_col = (CUBE_POS_X as usize) * (CUBE_DIM_X as usize);
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -1197,8 +1197,8 @@ fn laswp_cols_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn laswp_left_deferred_kernel<F: Float>(
-    a: &mut Array<F>,
-    ipiv: &Array<i32>,
+    a: &mut [F],
+    ipiv: &[i32],
     lda_u32: u32,
     col_start_u32: u32,
     num_cols_u32: u32,
@@ -1211,7 +1211,7 @@ fn laswp_left_deferred_kernel<F: Float>(
     let k_end = col_start + num_cols;
     let ib = ib_u32 as usize;
 
-    let mut s_ipiv = SharedMemory::<u32>::new(128usize);
+    let mut s_ipiv = Shared::<[u32]>::new_slice(128usize);
 
     let mut base_lc = (CUBE_POS_X as usize) * (CUBE_DIM_X as usize);
     let grid_stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -1262,12 +1262,7 @@ fn laswp_left_deferred_kernel<F: Float>(
 /// Apply row interchanges `ipiv[0..n]` to a single vector `x` on device (single-thread sequential
 /// swap — avoids any host transfer while costing ~1 µs).
 #[cube(launch_unchecked)]
-fn laswp_vec_kernel<F: Float>(
-    x: &mut Array<F>,
-    ipiv: &Array<i32>,
-    n_u32: u32,
-    #[comptime] reverse: bool,
-) {
+fn laswp_vec_kernel<F: Float>(x: &mut [F], ipiv: &[i32], n_u32: u32, #[comptime] reverse: bool) {
     if ABSOLUTE_POS != 0 {
         terminate!();
     }
@@ -1341,27 +1336,27 @@ fn laswp_vec_kernel<F: Float>(
 ///   `xGETRF`. SIAM.
 /// - Grigori, L., Demmel, J. W., & Xiang, H. (2011). *CALU: A Communication Optimal LU
 ///   Factorization Algorithm*. SIAM J. Matrix Anal. Appl. 32(4), 1317–1350.
-pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-) -> Result<(LuPivots<R>, LuStatus<R>)> {
+pub fn getrf_device_status<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
+) -> Result<(LuPivots, LuStatus)> {
     getrf_device_status_impl(client, a, None)
 }
 
 /// Internal `f32` dense LU factorization with optional low-precision Tensor Core trailing GEMM.
-pub(crate) fn getrf_f32_with_lowp<R: Runtime>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, f32>,
+pub(crate) fn getrf_f32_with_lowp(
+    client: &Client,
+    a: &mut DenseMatrix<f32>,
     lowp: Option<LowPrecision>,
-) -> Result<(LuPivots<R>, LuStatus<R>)> {
+) -> Result<(LuPivots, LuStatus)> {
     getrf_device_status_impl(client, a, lowp)
 }
 
-fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
+fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
     lowp: Option<LowPrecision>,
-) -> Result<(LuPivots<R>, LuStatus<R>)> {
+) -> Result<(LuPivots, LuStatus)> {
     let active_lowp = if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
         lowp
     } else {
@@ -1416,7 +1411,7 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
         None
     };
 
-    let factor_panel = |c: &ComputeClient<R>, j0: usize, jb: usize| {
+    let factor_panel = |c: &Client, j0: usize, jb: usize| {
         // Two-level panel LU on A[j0..m, j0..j0+jb] using `ib` micro-panels.
         let mut c0 = 0usize;
         while c0 < jb {
@@ -1434,13 +1429,13 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
                 let cand_ld = n_cand | 1;
                 let two_rows = n_cand > PANEL_THREADS;
                 unsafe {
-                    calu_local_lu_kernel::launch_unchecked::<F, R>(
+                    calu_local_lu_kernel::launch_unchecked::<F>(
                         c,
                         CubeCount::Static(num_blocks as u32, 1, 1),
                         CubeDim::new_1d(CALU_LOCAL_THREADS as u32),
                         a_buf.as_arg(),
-                        ArrayArg::from_raw_parts(cand_vals.clone(), vals_len),
-                        ArrayArg::from_raw_parts(cand_rows.clone(), rows_len),
+                        BufferArg::from_raw_parts(cand_vals.clone(), vals_len),
+                        BufferArg::from_raw_parts(cand_rows.clone(), rows_len),
                         m as u32,
                         lda as u32,
                         col_q as u32,
@@ -1453,14 +1448,14 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
                     );
                 }
                 unsafe {
-                    calu_reduce_lu_kernel::launch_unchecked::<F, R>(
+                    calu_reduce_lu_kernel::launch_unchecked::<F>(
                         c,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(PANEL_THREADS as u32),
                         a_buf.as_arg(),
-                        ArrayArg::from_raw_parts(cand_vals.clone(), vals_len),
-                        ArrayArg::from_raw_parts(cand_rows.clone(), rows_len),
-                        ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        BufferArg::from_raw_parts(cand_vals.clone(), vals_len),
+                        BufferArg::from_raw_parts(cand_rows.clone(), rows_len),
+                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
                         status_buf.as_arg(),
                         lda as u32,
                         col_q as u32,
@@ -1476,12 +1471,12 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
                 need_calu_trsm = true;
             } else {
                 unsafe {
-                    getf2_panel_kernel::launch_unchecked::<F, R>(
+                    getf2_panel_kernel::launch_unchecked::<F>(
                         c,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(PANEL_THREADS as u32),
                         a_buf.as_arg(),
-                        ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
                         status_buf.as_arg(),
                         m as u32,
                         lda as u32,
@@ -1508,12 +1503,12 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
             let total_fused_blocks = trsm_blocks + ptrs_blocks;
             if total_fused_blocks > 0 {
                 unsafe {
-                    calu_trsm_and_laswp_kernel::launch_unchecked::<F, R>(
+                    calu_trsm_and_laswp_kernel::launch_unchecked::<F>(
                         c,
                         CubeCount::Static(total_fused_blocks, 1, 1),
                         CubeDim::new_1d(CALU_CHUNK_H as u32),
                         a_buf.as_arg(),
-                        ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
                         m as u32,
                         lda as u32,
                         col_q as u32,
@@ -1559,12 +1554,12 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
         if jb > ib {
             let (cc, cd) = launch_config_1d(jb);
             unsafe {
-                laswp_left_deferred_kernel::launch_unchecked::<F, R>(
+                laswp_left_deferred_kernel::launch_unchecked::<F>(
                     c,
                     cc,
                     cd,
                     a_buf.as_arg(),
-                    ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
                     lda as u32,
                     j0 as u32,
                     jb as u32,
@@ -1574,92 +1569,91 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
         }
     };
 
-    let update_cols =
-        |c: &ComputeClient<R>, j0: usize, jb: usize, col_start: usize, ncols: usize| {
-            let (cc, cd) = launch_config_1d(ncols);
-            unsafe {
-                laswp_cols_kernel::launch_unchecked::<F, R>(
+    let update_cols = |c: &Client, j0: usize, jb: usize, col_start: usize, ncols: usize| {
+        let (cc, cd) = launch_config_1d(ncols);
+        unsafe {
+            laswp_cols_kernel::launch_unchecked::<F>(
+                c,
+                cc,
+                cd,
+                a_buf.as_arg(),
+                BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                lda as u32,
+                col_start as u32,
+                ncols as u32,
+                j0 as u32,
+                (j0 + jb) as u32,
+                false,
+            );
+        }
+
+        let a11_off = j0 + j0 * lda;
+        let a12_off = j0 + col_start * lda;
+        trsm_submatrix(
+            c,
+            Side::Left,
+            Uplo::Lower,
+            Transpose::NoTrans,
+            Diag::Unit,
+            jb,
+            ncols,
+            F::new(1.0),
+            a_buf,
+            a11_off,
+            lda,
+            a_buf,
+            a12_off,
+            lda,
+        );
+
+        let rem_rows = m - (j0 + jb);
+        if rem_rows > 0 {
+            let a21_off = (j0 + jb) + j0 * lda;
+            let a22_off = (j0 + jb) + col_start * lda;
+            if let Some(prec) = active_lowp {
+                gemm_submatrix_lowp(
                     c,
-                    cc,
-                    cd,
-                    a_buf.as_arg(),
-                    ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                    lda as u32,
-                    col_start as u32,
-                    ncols as u32,
-                    j0 as u32,
-                    (j0 + jb) as u32,
-                    false,
+                    prec,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    rem_rows,
+                    ncols,
+                    jb,
+                    -1.0f32,
+                    a_buf,
+                    a21_off,
+                    lda,
+                    a_buf,
+                    a12_off,
+                    lda,
+                    1.0f32,
+                    a_buf,
+                    a22_off,
+                    lda,
+                );
+            } else {
+                gemm_submatrix(
+                    c,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    rem_rows,
+                    ncols,
+                    jb,
+                    F::new(-1.0),
+                    a_buf,
+                    a21_off,
+                    lda,
+                    a_buf,
+                    a12_off,
+                    lda,
+                    F::new(1.0),
+                    a_buf,
+                    a22_off,
+                    lda,
                 );
             }
-
-            let a11_off = j0 + j0 * lda;
-            let a12_off = j0 + col_start * lda;
-            trsm_submatrix(
-                c,
-                Side::Left,
-                Uplo::Lower,
-                Transpose::NoTrans,
-                Diag::Unit,
-                jb,
-                ncols,
-                F::new(1.0),
-                a_buf,
-                a11_off,
-                lda,
-                a_buf,
-                a12_off,
-                lda,
-            );
-
-            let rem_rows = m - (j0 + jb);
-            if rem_rows > 0 {
-                let a21_off = (j0 + jb) + j0 * lda;
-                let a22_off = (j0 + jb) + col_start * lda;
-                if let Some(prec) = active_lowp {
-                    gemm_submatrix_lowp(
-                        c,
-                        prec,
-                        Transpose::NoTrans,
-                        Transpose::NoTrans,
-                        rem_rows,
-                        ncols,
-                        jb,
-                        -1.0f32,
-                        a_buf,
-                        a21_off,
-                        lda,
-                        a_buf,
-                        a12_off,
-                        lda,
-                        1.0f32,
-                        a_buf,
-                        a22_off,
-                        lda,
-                    );
-                } else {
-                    gemm_submatrix(
-                        c,
-                        Transpose::NoTrans,
-                        Transpose::NoTrans,
-                        rem_rows,
-                        ncols,
-                        jb,
-                        F::new(-1.0),
-                        a_buf,
-                        a21_off,
-                        lda,
-                        a_buf,
-                        a12_off,
-                        lda,
-                        F::new(1.0),
-                        a_buf,
-                        a22_off,
-                        lda,
-                    );
-                }
-            }
-        };
+        }
+    };
 
     if streams.is_multi_stream() {
         // 2-stream lookahead: overlap panel j1 (low-SM-count, latency-bound on `panel_client`)
@@ -1716,12 +1710,12 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
     if k_min > nb {
         let (cc, cd) = launch_config_1d(k_min);
         unsafe {
-            laswp_left_deferred_kernel::launch_unchecked::<F, R>(
+            laswp_left_deferred_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 a_buf.as_arg(),
-                ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
                 lda as u32,
                 0u32,
                 k_min as u32,
@@ -1758,10 +1752,10 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
 ///   Hopkins University Press.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xGETRF`. SIAM.
-pub fn getrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-) -> Result<LuPivots<R>> {
+pub fn getrf<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
+) -> Result<LuPivots> {
     let (ipiv, status) = getrf_device_status(client, a)?;
     status.check(client)?;
     Ok(ipiv)
@@ -1799,12 +1793,12 @@ pub fn getrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xGETRS`. SIAM.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
-pub fn getrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn getrs<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
-    lu: &DenseMatrix<R, F>,
-    ipiv: &LuPivots<R>,
-    b: &mut DenseMatrix<R, F>,
+    lu: &DenseMatrix<F>,
+    ipiv: &LuPivots,
+    b: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let n = lu.nrows();
     if lu.ncols() != n {
@@ -1839,12 +1833,12 @@ pub fn getrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     match trans {
         Transpose::NoTrans => {
             unsafe {
-                laswp_cols_kernel::launch_unchecked::<F, R>(
+                laswp_cols_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     b.raw_buf().as_arg(),
-                    ArrayArg::from_raw_parts(ipiv.handle().clone(), n),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), n),
                     b.ld() as u32,
                     0u32,
                     nrhs as u32,
@@ -1920,12 +1914,12 @@ pub fn getrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 b.ld(),
             );
             unsafe {
-                laswp_cols_kernel::launch_unchecked::<F, R>(
+                laswp_cols_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     b.raw_buf().as_arg(),
-                    ArrayArg::from_raw_parts(ipiv.handle().clone(), n),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), n),
                     b.ld() as u32,
                     0u32,
                     nrhs as u32,
@@ -1966,12 +1960,12 @@ pub fn getrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xGETRS`. SIAM.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
-pub fn getrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn getrs_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
-    lu: &DenseMatrix<R, F>,
-    ipiv: &LuPivots<R>,
-    x: &mut DeviceVec<R, F>,
+    lu: &DenseMatrix<F>,
+    ipiv: &LuPivots,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     let n = lu.nrows();
     if lu.ncols() != n {
@@ -2002,12 +1996,12 @@ pub fn getrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     match trans {
         Transpose::NoTrans => {
             unsafe {
-                laswp_vec_kernel::launch_unchecked::<F, R>(
+                laswp_vec_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(1),
                     x.as_array_arg(),
-                    ArrayArg::from_raw_parts(ipiv.handle().clone(), n),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), n),
                     n as u32,
                     false,
                 );
@@ -2026,12 +2020,12 @@ pub fn getrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             trsv(client, Uplo::Upper, Transpose::Trans, Diag::NonUnit, lu, x)?;
             trsv(client, Uplo::Lower, Transpose::Trans, Diag::Unit, lu, x)?;
             unsafe {
-                laswp_vec_kernel::launch_unchecked::<F, R>(
+                laswp_vec_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(1),
                     x.as_array_arg(),
-                    ArrayArg::from_raw_parts(ipiv.handle().clone(), n),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), n),
                     n as u32,
                     true,
                 );
@@ -2064,10 +2058,10 @@ pub fn getrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xGESV`. SIAM.
-pub fn lu_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-    x: &mut DeviceVec<R, F>,
+pub fn lu_solve<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     let ipiv = getrf(client, a)?;
     getrs_vec(client, Transpose::NoTrans, a, &ipiv, x)
@@ -2095,10 +2089,10 @@ pub fn lu_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xGESV`. SIAM.
-pub fn lu_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-    b: &mut DenseMatrix<R, F>,
+pub fn lu_solve_mat<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
+    b: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let ipiv = getrf(client, a)?;
     getrs(client, Transpose::NoTrans, a, &ipiv, b)
@@ -2114,20 +2108,20 @@ pub fn lu_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// `DenseLu` owns and reuses its GPU factor buffer across same-dimension
 /// [`factorize`](DenseLu::factorize) calls, preserves right-hand side buffers via out-of-place
 /// solves, and prevents use of invalid factors via [`LibreSparseError::NotFactorized`].
-pub struct DenseLu<R: Runtime, F: Float> {
+pub struct DenseLu<F: Float> {
     dim: usize,
-    factor: Option<DenseMatrix<R, F>>,
-    pivots: Option<LuPivots<R>>,
+    factor: Option<DenseMatrix<F>>,
+    pivots: Option<LuPivots>,
     factorized: bool,
 }
 
-impl<R: Runtime, F: Float> Default for DenseLu<R, F> {
+impl<F: Float> Default for DenseLu<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<R: Runtime, F: Float> DenseLu<R, F> {
+impl<F: Float> DenseLu<F> {
     /// Create an empty, unfactorized dense LU solver handle.
     ///
     /// # Returns
@@ -2167,7 +2161,7 @@ impl<R: Runtime, F: Float> DenseLu<R, F> {
     /// `Some(&DenseMatrix)` when [`is_factorized`](DenseLu::is_factorized) is `true`, or
     /// `None` otherwise.
     #[inline]
-    pub fn factor(&self) -> Option<&DenseMatrix<R, F>> {
+    pub fn factor(&self) -> Option<&DenseMatrix<F>> {
         if self.factorized {
             self.factor.as_ref()
         } else {
@@ -2182,7 +2176,7 @@ impl<R: Runtime, F: Float> DenseLu<R, F> {
     /// `Some(&LuPivots)` when [`is_factorized`](DenseLu::is_factorized) is `true`, or `None`
     /// otherwise.
     #[inline]
-    pub fn pivots(&self) -> Option<&LuPivots<R>> {
+    pub fn pivots(&self) -> Option<&LuPivots> {
         if self.factorized {
             self.pivots.as_ref()
         } else {
@@ -2191,7 +2185,7 @@ impl<R: Runtime, F: Float> DenseLu<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DenseLu<F> {
     /// Convenience constructor that clones `a` on the device and immediately computes its LU
     /// factorization with partial pivoting (`P A = L U`).
     ///
@@ -2209,7 +2203,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
     ///
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
-    pub fn factorize_new(client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<Self> {
+    pub fn factorize_new(client: &Client, a: &DenseMatrix<F>) -> Result<Self> {
         let mut solver = Self::new();
         solver.factorize(client, a)?;
         Ok(solver)
@@ -2235,7 +2229,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
     ///
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &DenseMatrix<F>) -> Result<()> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseLu::factorize (matrix must be square)",
@@ -2284,11 +2278,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
     ///
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
-    pub fn factorize_in_place(
-        &mut self,
-        client: &ComputeClient<R>,
-        mut a: DenseMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn factorize_in_place(&mut self, client: &Client, mut a: DenseMatrix<F>) -> Result<()> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseLu::factorize_in_place (matrix must be square)",
@@ -2332,10 +2322,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
     ///   `xGETRS`. SIAM.
     pub fn solve_op(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         trans: Transpose,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
     ) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DenseLu"));
@@ -2390,12 +2380,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
     /// # References
     /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
     ///   `xGETRS`. SIAM.
-    pub fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         self.solve_op(client, Transpose::NoTrans, b, x)
     }
 
@@ -2425,10 +2410,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
     ///   `xGETRS`. SIAM.
     pub fn solve_mat_op(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         trans: Transpose,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DenseLu"));
@@ -2493,17 +2478,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
     ///   `xGETRS`. SIAM.
     pub fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         self.solve_mat_op(client, Transpose::NoTrans, b, x)
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<R, F>
-    for DenseLu<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F> for DenseLu<F> {
     #[inline]
     fn dim(&self) -> usize {
         self.dim()
@@ -2514,20 +2497,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::Dire
         self.is_factorized()
     }
 
-    fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         DenseLu::solve(self, client, b, x)
     }
 
     fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         DenseLu::solve_mat(self, client, b, x)
     }

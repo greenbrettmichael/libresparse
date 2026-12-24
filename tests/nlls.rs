@@ -55,18 +55,15 @@ mod suite {
     }
 
     #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> ComputeClient<cubecl::wgpu::WgpuRuntime> {
+    fn shared_wgpu_client() -> Client {
         use std::sync::OnceLock;
-        static CLIENT: OnceLock<ComputeClient<cubecl::wgpu::WgpuRuntime>> = OnceLock::new();
+        static CLIENT: OnceLock<Client> = OnceLock::new();
         CLIENT
-            .get_or_init(|| cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default()))
+            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
             .clone()
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -114,19 +111,14 @@ mod suite {
         n: usize,
     }
 
-    impl<R: Runtime, F: TestFloat> RectangularOperator<R, F> for RosenbrockOp {
+    impl<F: TestFloat> RectangularOperator<F> for RosenbrockOp {
         fn nrows(&self) -> usize {
             self.n
         }
         fn ncols(&self) -> usize {
             self.n
         }
-        fn apply(
-            &self,
-            client: &ComputeClient<R>,
-            v: &DeviceVec<R, F>,
-            y: &mut DeviceVec<R, F>,
-        ) -> Result<()> {
+        fn apply(&self, client: &Client, v: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
             let vh = vec_to_f64(client, v);
             let mut yh = vec![0.0_f64; self.n];
             for p in 0..(self.n / 2) {
@@ -142,9 +134,9 @@ mod suite {
         }
         fn apply_transpose(
             &self,
-            client: &ComputeClient<R>,
-            u: &DeviceVec<R, F>,
-            y: &mut DeviceVec<R, F>,
+            client: &Client,
+            u: &DeviceVec<F>,
+            y: &mut DeviceVec<F>,
         ) -> Result<()> {
             let uh = vec_to_f64(client, u);
             let mut yh = vec![0.0_f64; self.n];
@@ -167,7 +159,7 @@ mod suite {
         jac_kind: RosenbrockJacKind,
     }
 
-    impl<R: Runtime, F: TestFloat> NllsProblem<R, F> for ExtendedRosenbrock {
+    impl<F: TestFloat> NllsProblem<F> for ExtendedRosenbrock {
         fn num_residuals(&self) -> usize {
             self.n
         }
@@ -176,9 +168,9 @@ mod suite {
         }
         fn eval_residual(
             &mut self,
-            client: &ComputeClient<R>,
-            x: &DeviceVec<R, F>,
-            r: &mut DeviceVec<R, F>,
+            client: &Client,
+            x: &DeviceVec<F>,
+            r: &mut DeviceVec<F>,
         ) -> Result<()> {
             let xh = vec_to_f64(client, x);
             let mut rh = vec![0.0_f64; self.n];
@@ -192,11 +184,7 @@ mod suite {
             let tmp = DeviceVec::from_slice(client, &rf);
             r.copy_from(client, &tmp)
         }
-        fn eval_jacobian(
-            &mut self,
-            client: &ComputeClient<R>,
-            x: &DeviceVec<R, F>,
-        ) -> Result<NllsJacobian<R, F>> {
+        fn eval_jacobian(&mut self, client: &Client, x: &DeviceVec<F>) -> Result<NllsJacobian<F>> {
             let xh = vec_to_f64(client, x);
             match self.jac_kind {
                 RosenbrockJacKind::Dense => {
@@ -250,7 +238,7 @@ mod suite {
         y: Vec<f64>,
     }
 
-    impl<R: Runtime, F: TestFloat> NllsProblem<R, F> for ExponentialFitProblem {
+    impl<F: TestFloat> NllsProblem<F> for ExponentialFitProblem {
         fn num_residuals(&self) -> usize {
             self.t.len()
         }
@@ -259,9 +247,9 @@ mod suite {
         }
         fn eval_residual(
             &mut self,
-            client: &ComputeClient<R>,
-            x: &DeviceVec<R, F>,
-            r: &mut DeviceVec<R, F>,
+            client: &Client,
+            x: &DeviceVec<F>,
+            r: &mut DeviceVec<F>,
         ) -> Result<()> {
             let xh = vec_to_f64(client, x);
             let (a, b) = (xh[0], xh[1]);
@@ -274,11 +262,7 @@ mod suite {
             let tmp = DeviceVec::from_slice(client, &rf);
             r.copy_from(client, &tmp)
         }
-        fn eval_jacobian(
-            &mut self,
-            client: &ComputeClient<R>,
-            x: &DeviceVec<R, F>,
-        ) -> Result<NllsJacobian<R, F>> {
+        fn eval_jacobian(&mut self, client: &Client, x: &DeviceVec<F>) -> Result<NllsJacobian<F>> {
             let xh = vec_to_f64(client, x);
             let (a, b) = (xh[0], xh[1]);
             let m = self.t.len();
@@ -357,14 +341,14 @@ mod suite {
         }
     }
 
-    impl<R: Runtime, F: TestFloat> BlockSchurProblem<R, F> for SyntheticBaProblem {
+    impl<F: TestFloat> BlockSchurProblem<F> for SyntheticBaProblem {
         fn n_b(&self) -> usize {
             self.num_cams * 2
         }
         fn n_c(&self) -> usize {
             self.num_pts * 2
         }
-        fn eval_cost(&mut self, client: &ComputeClient<R>, x: &DeviceVec<R, F>) -> Result<f64> {
+        fn eval_cost(&mut self, client: &Client, x: &DeviceVec<F>) -> Result<f64> {
             let xh = vec_to_f64(client, x);
             let nb = self.num_cams * 2;
             let mut cost = 0.0;
@@ -388,9 +372,9 @@ mod suite {
         }
         fn eval_normal_equations(
             &mut self,
-            client: &ComputeClient<R>,
-            x: &DeviceVec<R, F>,
-        ) -> Result<BlockSchurNormalEquations<R, F>> {
+            client: &Client,
+            x: &DeviceVec<F>,
+        ) -> Result<BlockSchurNormalEquations<F>> {
             let xh = vec_to_f64(client, x);
             let nb = self.num_cams * 2;
             let nc = self.num_pts * 2;
@@ -533,7 +517,7 @@ mod suite {
     // Pillar 1 Test Suite: NLLS (LM, Dogleg, Robust Losses, Block-Schur)
     // ============================================================================
 
-    fn check_pillar1_nlls<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar1_nlls<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-6 } else { 5e-3 };
         let grad_tol = if F::is_f64() { 1e-9 } else { 1e-4 };
         let step_tol = if F::is_f64() { 1e-9 } else { 1e-5 };
@@ -546,7 +530,7 @@ mod suite {
             F::from_f64(4.0), // s = 25.0 (outlier)
         ];
         let r_dev = DeviceVec::from_slice(client, &r_host);
-        let mut sqrt_w = DeviceVec::<R, F>::zeros(client, 4);
+        let mut sqrt_w = DeviceVec::<F>::zeros(client, 4);
 
         let loss_cases: &[(RobustLoss, f64)] = &[
             (RobustLoss::Trivial, 0.5 * (0.25 + 25.0)),
@@ -782,8 +766,8 @@ mod suite {
         }
     }
 
-    pub fn check_nlls<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar1_nlls::<R, F>(client);
+    pub fn check_nlls<F: TestFloat>(client: &Client) {
+        check_pillar1_nlls::<F>(client);
     }
 }
 
@@ -792,12 +776,12 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn nlls_lm_dogleg_robust_and_block_schur() {
                 let client = $get_client;
-                suite::check_nlls::<$runtime, $float>(&client);
+                suite::check_nlls::<$float>(&client);
             }
         }
     };
@@ -807,7 +791,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -815,7 +799,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

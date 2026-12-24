@@ -58,7 +58,7 @@ const TRSM_RIGHT_FUSED_F64: usize = 64;
 
 #[cube]
 fn write_c_elem<F: Float + CubeElement>(
-    c: &mut Array<F>,
+    c: &mut [F],
     c_off: usize,
     ldc: usize,
     row: usize,
@@ -82,7 +82,7 @@ fn write_c_elem<F: Float + CubeElement>(
 
 #[cube]
 fn write_syrk_elem<F: Float + CubeElement>(
-    c: &mut Array<F>,
+    c: &mut [F],
     c_off: usize,
     ldc: usize,
     row: usize,
@@ -141,10 +141,10 @@ fn transpose_4x4_plane<F: Float>(
     let mask1 = comptime!(1u32 << shift1);
     let mask2 = comptime!(2u32 << shift1);
 
-    let v0 = v[0];
-    let v1 = v[1];
-    let v2 = v[2];
-    let v3 = v[3];
+    let v0 = v.extract(0usize);
+    let v1 = v.extract(1usize);
+    let v2 = v.extract(2usize);
+    let v3 = v.extract(3usize);
 
     let p1 = (lane >> shift1) & 1u32;
     let peer1 = lane ^ mask1;
@@ -166,17 +166,17 @@ fn transpose_4x4_plane<F: Float>(
     let r2b = plane_shuffle(s2b, peer2);
 
     let mut out = Vector::<F, Const<4>>::empty();
-    out[0] = if p2 == 0u32 { w0 } else { r2a };
-    out[1] = if p2 == 0u32 { w1 } else { r2b };
-    out[2] = if p2 == 0u32 { r2a } else { w2 };
-    out[3] = if p2 == 0u32 { r2b } else { w3 };
+    out.insert(0usize, if p2 == 0u32 { w0 } else { r2a });
+    out.insert(1usize, if p2 == 0u32 { w1 } else { r2b });
+    out.insert(2usize, if p2 == 0u32 { r2a } else { w2 });
+    out.insert(3usize, if p2 == 0u32 { r2b } else { w3 });
     out
 }
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn write_c_vec4<F: Float + CubeElement>(
-    c: &mut Array<Vector<F, Const<4>>>,
+    c: &mut [Vector<F, Const<4>>],
     c_off4: usize,
     ldc4: usize,
     row4: usize,
@@ -201,7 +201,7 @@ fn write_c_vec4<F: Float + CubeElement>(
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn write_syrk_vec4<F: Float + CubeElement>(
-    c: &mut Array<Vector<F, Const<4>>>,
+    c: &mut [Vector<F, Const<4>>],
     c_off4: usize,
     ldc4: usize,
     row4: usize,
@@ -231,15 +231,16 @@ fn write_syrk_vec4<F: Float + CubeElement>(
                 let mut out = Vector::<F, Const<4>>::empty();
                 #[unroll]
                 for j in 0..4usize {
-                    out[j] = if row0 + j >= col {
+                    let val = if row0 + j >= col {
                         if comptime!(beta_is_zero) {
-                            alpha * acc[j]
+                            alpha * acc.extract(j)
                         } else {
-                            alpha * acc[j] + beta * old[j]
+                            alpha * acc.extract(j) + beta * old.extract(j)
                         }
                     } else {
-                        old[j]
+                        old.extract(j)
                     };
+                    out.insert(j, val);
                 }
                 c[idx] = out;
             }
@@ -254,15 +255,16 @@ fn write_syrk_vec4<F: Float + CubeElement>(
             let mut out = Vector::<F, Const<4>>::empty();
             #[unroll]
             for j in 0..4usize {
-                out[j] = if row0 + j <= col {
+                let val = if row0 + j <= col {
                     if comptime!(beta_is_zero) {
-                        alpha * acc[j]
+                        alpha * acc.extract(j)
                     } else {
-                        alpha * acc[j] + beta * old[j]
+                        alpha * acc.extract(j) + beta * old.extract(j)
                     }
                 } else {
-                    old[j]
+                    old.extract(j)
                 };
+                out.insert(j, val);
             }
             c[idx] = out;
         }
@@ -277,11 +279,11 @@ fn write_syrk_vec4<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
-    a: &Array<Vector<F, Const<4>>>,
-    b: &Array<Vector<F, Const<4>>>,
-    c: &mut Array<Vector<F, Const<4>>>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, Const<4>>],
+    b: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -297,6 +299,8 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
     #[comptime] beta_is_zero: bool,
     #[comptime] is_splitk: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
@@ -332,8 +336,8 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
     }
     let k_end4 = k_end >> 2usize;
 
-    let mut as_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
-    let mut bs_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
+    let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+    let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
     let mut c00 = zero4;
@@ -463,23 +467,23 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
                 let nb0 = bs_tile[base_n + (ty ^ kn)];
                 let nb1 = bs_tile[base_n + ((ty + 16) ^ kn)];
 
-                c00 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-                c01 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-                c02 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-                c03 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
-                c04 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-                c05 += a0 * Vector::<F, Const<4>>::new(b1[1usize]);
-                c06 += a0 * Vector::<F, Const<4>>::new(b1[2usize]);
-                c07 += a0 * Vector::<F, Const<4>>::new(b1[3usize]);
+                c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+                c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+                c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+                c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+                c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+                c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+                c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+                c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-                c10 += a1 * Vector::<F, Const<4>>::new(b0[0usize]);
-                c11 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-                c12 += a1 * Vector::<F, Const<4>>::new(b0[2usize]);
-                c13 += a1 * Vector::<F, Const<4>>::new(b0[3usize]);
-                c14 += a1 * Vector::<F, Const<4>>::new(b1[0usize]);
-                c15 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-                c16 += a1 * Vector::<F, Const<4>>::new(b1[2usize]);
-                c17 += a1 * Vector::<F, Const<4>>::new(b1[3usize]);
+                c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+                c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+                c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+                c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+                c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+                c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+                c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+                c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
                 a0 = na0;
                 a1 = na1;
@@ -504,23 +508,23 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
             }
 
             // Final kk = 7 FMAs from registers
-            c00 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c01 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c02 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c03 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
-            c04 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-            c05 += a0 * Vector::<F, Const<4>>::new(b1[1usize]);
-            c06 += a0 * Vector::<F, Const<4>>::new(b1[2usize]);
-            c07 += a0 * Vector::<F, Const<4>>::new(b1[3usize]);
+            c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+            c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+            c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+            c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-            c10 += a1 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c11 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c12 += a1 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c13 += a1 * Vector::<F, Const<4>>::new(b0[3usize]);
-            c14 += a1 * Vector::<F, Const<4>>::new(b1[0usize]);
-            c15 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-            c16 += a1 * Vector::<F, Const<4>>::new(b1[2usize]);
-            c17 += a1 * Vector::<F, Const<4>>::new(b1[3usize]);
+            c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+            c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+            c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+            c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
             sync_cube();
             stage = next_stage;
@@ -543,23 +547,23 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
             let nb0 = bs_tile[base_n + (ty ^ kn)];
             let nb1 = bs_tile[base_n + ((ty + 16) ^ kn)];
 
-            c00 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c01 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c02 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c03 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
-            c04 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-            c05 += a0 * Vector::<F, Const<4>>::new(b1[1usize]);
-            c06 += a0 * Vector::<F, Const<4>>::new(b1[2usize]);
-            c07 += a0 * Vector::<F, Const<4>>::new(b1[3usize]);
+            c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+            c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+            c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+            c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-            c10 += a1 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c11 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c12 += a1 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c13 += a1 * Vector::<F, Const<4>>::new(b0[3usize]);
-            c14 += a1 * Vector::<F, Const<4>>::new(b1[0usize]);
-            c15 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-            c16 += a1 * Vector::<F, Const<4>>::new(b1[2usize]);
-            c17 += a1 * Vector::<F, Const<4>>::new(b1[3usize]);
+            c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+            c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+            c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+            c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
             a0 = na0;
             a1 = na1;
@@ -567,23 +571,23 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
             b1 = nb1;
         }
 
-        c00 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-        c01 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-        c02 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-        c03 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
-        c04 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-        c05 += a0 * Vector::<F, Const<4>>::new(b1[1usize]);
-        c06 += a0 * Vector::<F, Const<4>>::new(b1[2usize]);
-        c07 += a0 * Vector::<F, Const<4>>::new(b1[3usize]);
+        c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+        c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+        c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+        c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+        c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+        c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+        c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+        c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-        c10 += a1 * Vector::<F, Const<4>>::new(b0[0usize]);
-        c11 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-        c12 += a1 * Vector::<F, Const<4>>::new(b0[2usize]);
-        c13 += a1 * Vector::<F, Const<4>>::new(b0[3usize]);
-        c14 += a1 * Vector::<F, Const<4>>::new(b1[0usize]);
-        c15 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-        c16 += a1 * Vector::<F, Const<4>>::new(b1[2usize]);
-        c17 += a1 * Vector::<F, Const<4>>::new(b1[3usize]);
+        c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+        c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+        c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+        c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+        c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+        c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+        c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+        c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
     }
 
     let r4_0 = row_start4 + tx;
@@ -838,11 +842,11 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
-    a: &Array<Vector<F, Const<4>>>,
-    b: &Array<Vector<F, Const<4>>>,
-    c: &mut Array<Vector<F, Const<4>>>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, Const<4>>],
+    b: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -858,6 +862,8 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
     #[comptime] beta_is_zero: bool,
     #[comptime] is_splitk: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
@@ -893,8 +899,8 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
     }
     let k_end4 = k_end >> 2usize;
 
-    let mut as_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
-    let mut bs_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
+    let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+    let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
     let mut c0 = zero4;
@@ -999,10 +1005,10 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
                 let base = src_base + kk * 16;
                 let a0 = as_tile[base + (tx ^ kk)];
                 let b0 = bs_tile[base + (ty ^ kk)];
-                c0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-                c1 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-                c2 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-                c3 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
+                c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+                c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+                c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+                c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
             }
 
             let next_stage = 1usize - stage;
@@ -1031,10 +1037,10 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
             let base = src_base + kk * 16;
             let a0 = as_tile[base + (tx ^ kk)];
             let b0 = bs_tile[base + (ty ^ kk)];
-            c0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c1 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c2 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c3 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
+            c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
         }
     }
 
@@ -1114,11 +1120,11 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
-    a: &Array<Vector<F, Const<4>>>,
-    b: &Array<Vector<F, Const<4>>>,
-    c: &mut Array<Vector<F, Const<4>>>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, Const<4>>],
+    b: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -1134,6 +1140,8 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
     #[comptime] beta_is_zero: bool,
     #[comptime] is_splitk: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize; // 0..15 (16 vec4 = 64 rows)
     let ty = UNIT_POS_Y as usize; // 0..7  (8 vec4 = 32 cols)
     let tid = ty * 16 + tx; // 0..127 (4 warps)
@@ -1170,8 +1178,8 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
     let k_end4 = k_end >> 2usize;
 
     // 2 stages × 16 K × 16 row-vec4 (8 KB) + 2 stages × 16 K × 8 col-vec4 (4 KB) = 12 KB
-    let mut as_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
-    let mut bs_tile = SharedMemory::<Vector<F, Const<4>>>::new(256usize);
+    let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+    let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
     let mut c0 = zero4;
@@ -1312,10 +1320,10 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
             for kk in 0..16usize {
                 let a0 = as_tile[src_a + kk * 16 + (tx ^ kk)];
                 let b0 = bs_tile[src_b + kk * 8 + (ty ^ (kk & 7))];
-                c0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-                c1 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-                c2 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-                c3 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
+                c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+                c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+                c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+                c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
             }
 
             let next_stage = 1usize - stage;
@@ -1348,10 +1356,10 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
         for kk in 0..16usize {
             let a0 = as_tile[src_a + kk * 16 + (tx ^ kk)];
             let b0 = bs_tile[src_b + kk * 8 + (ty ^ (kk & 7))];
-            c0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c1 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c2 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c3 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
+            c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
         }
     }
 
@@ -1427,11 +1435,11 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
-    a: &Array<Vector<F, Const<4>>>,
-    b: &Array<Vector<F, Const<4>>>,
-    c: &mut Array<Vector<F, Const<4>>>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, Const<4>>],
+    b: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
     k_u32: u32,
     k_chunk_u32: u32,
@@ -1446,6 +1454,8 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
     #[comptime] beta_is_zero: bool,
     #[comptime] is_splitk: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let (bx, by) = decode_tri_block(CUBE_POS_X as usize, is_lower);
 
     let tx = UNIT_POS_X as usize;
@@ -1481,8 +1491,8 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
     }
     let k_end4 = k_end >> 2usize;
 
-    let mut as_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
-    let mut bs_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
+    let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+    let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
     let mut c00 = zero4;
@@ -1600,23 +1610,23 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
                 let nb0 = bs_tile[base_n + (ty ^ kn)];
                 let nb1 = bs_tile[base_n + ((ty + 16) ^ kn)];
 
-                c00 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-                c01 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-                c02 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-                c03 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
-                c04 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-                c05 += a0 * Vector::<F, Const<4>>::new(b1[1usize]);
-                c06 += a0 * Vector::<F, Const<4>>::new(b1[2usize]);
-                c07 += a0 * Vector::<F, Const<4>>::new(b1[3usize]);
+                c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+                c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+                c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+                c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+                c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+                c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+                c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+                c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-                c10 += a1 * Vector::<F, Const<4>>::new(b0[0usize]);
-                c11 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-                c12 += a1 * Vector::<F, Const<4>>::new(b0[2usize]);
-                c13 += a1 * Vector::<F, Const<4>>::new(b0[3usize]);
-                c14 += a1 * Vector::<F, Const<4>>::new(b1[0usize]);
-                c15 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-                c16 += a1 * Vector::<F, Const<4>>::new(b1[2usize]);
-                c17 += a1 * Vector::<F, Const<4>>::new(b1[3usize]);
+                c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+                c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+                c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+                c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+                c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+                c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+                c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+                c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
                 a0 = na0;
                 a1 = na1;
@@ -1636,23 +1646,23 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
                 bs_tile[idx] = transpose_4x4_plane::<F>(pref_b, lane, 1u32);
             }
 
-            c00 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c01 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c02 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c03 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
-            c04 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-            c05 += a0 * Vector::<F, Const<4>>::new(b1[1usize]);
-            c06 += a0 * Vector::<F, Const<4>>::new(b1[2usize]);
-            c07 += a0 * Vector::<F, Const<4>>::new(b1[3usize]);
+            c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+            c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+            c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+            c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-            c10 += a1 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c11 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c12 += a1 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c13 += a1 * Vector::<F, Const<4>>::new(b0[3usize]);
-            c14 += a1 * Vector::<F, Const<4>>::new(b1[0usize]);
-            c15 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-            c16 += a1 * Vector::<F, Const<4>>::new(b1[2usize]);
-            c17 += a1 * Vector::<F, Const<4>>::new(b1[3usize]);
+            c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+            c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+            c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+            c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
             sync_cube();
             stage = next_stage;
@@ -1674,23 +1684,23 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
             let nb0 = bs_tile[base_n + (ty ^ kn)];
             let nb1 = bs_tile[base_n + ((ty + 16) ^ kn)];
 
-            c00 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c01 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c02 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c03 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
-            c04 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-            c05 += a0 * Vector::<F, Const<4>>::new(b1[1usize]);
-            c06 += a0 * Vector::<F, Const<4>>::new(b1[2usize]);
-            c07 += a0 * Vector::<F, Const<4>>::new(b1[3usize]);
+            c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+            c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+            c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+            c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-            c10 += a1 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c11 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c12 += a1 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c13 += a1 * Vector::<F, Const<4>>::new(b0[3usize]);
-            c14 += a1 * Vector::<F, Const<4>>::new(b1[0usize]);
-            c15 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-            c16 += a1 * Vector::<F, Const<4>>::new(b1[2usize]);
-            c17 += a1 * Vector::<F, Const<4>>::new(b1[3usize]);
+            c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+            c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+            c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+            c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
             a0 = na0;
             a1 = na1;
@@ -1698,23 +1708,23 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
             b1 = nb1;
         }
 
-        c00 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-        c01 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-        c02 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-        c03 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
-        c04 += a0 * Vector::<F, Const<4>>::new(b1[0usize]);
-        c05 += a0 * Vector::<F, Const<4>>::new(b1[1usize]);
-        c06 += a0 * Vector::<F, Const<4>>::new(b1[2usize]);
-        c07 += a0 * Vector::<F, Const<4>>::new(b1[3usize]);
+        c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+        c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+        c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+        c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+        c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+        c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+        c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+        c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
 
-        c10 += a1 * Vector::<F, Const<4>>::new(b0[0usize]);
-        c11 += a1 * Vector::<F, Const<4>>::new(b0[1usize]);
-        c12 += a1 * Vector::<F, Const<4>>::new(b0[2usize]);
-        c13 += a1 * Vector::<F, Const<4>>::new(b0[3usize]);
-        c14 += a1 * Vector::<F, Const<4>>::new(b1[0usize]);
-        c15 += a1 * Vector::<F, Const<4>>::new(b1[1usize]);
-        c16 += a1 * Vector::<F, Const<4>>::new(b1[2usize]);
-        c17 += a1 * Vector::<F, Const<4>>::new(b1[3usize]);
+        c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+        c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+        c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+        c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+        c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
+        c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
+        c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
+        c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
     }
 
     let r4_0 = row_start4 + tx;
@@ -2014,11 +2024,11 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
-    a: &Array<Vector<F, Const<4>>>,
-    b: &Array<Vector<F, Const<4>>>,
-    c: &mut Array<Vector<F, Const<4>>>,
-    alpha: F,
-    beta: F,
+    a: &[Vector<F, Const<4>>],
+    b: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
     k_u32: u32,
     k_chunk_u32: u32,
@@ -2033,6 +2043,8 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
     #[comptime] beta_is_zero: bool,
     #[comptime] is_splitk: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let (bx, by) = decode_tri_block(CUBE_POS_X as usize, is_lower);
 
     let tx = UNIT_POS_X as usize;
@@ -2068,8 +2080,8 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
     }
     let k_end4 = k_end >> 2usize;
 
-    let mut as_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
-    let mut bs_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
+    let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+    let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
     let mut c0 = zero4;
@@ -2166,10 +2178,10 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
                 let base = src_base + kk * 16;
                 let a0 = as_tile[base + (tx ^ kk)];
                 let b0 = bs_tile[base + (ty ^ kk)];
-                c0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-                c1 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-                c2 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-                c3 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
+                c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+                c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+                c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+                c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
             }
 
             let next_stage = 1usize - stage;
@@ -2195,10 +2207,10 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
             let base = src_base + kk * 16;
             let a0 = as_tile[base + (tx ^ kk)];
             let b0 = bs_tile[base + (ty ^ kk)];
-            c0 += a0 * Vector::<F, Const<4>>::new(b0[0usize]);
-            c1 += a0 * Vector::<F, Const<4>>::new(b0[1usize]);
-            c2 += a0 * Vector::<F, Const<4>>::new(b0[2usize]);
-            c3 += a0 * Vector::<F, Const<4>>::new(b0[3usize]);
+            c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
+            c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
+            c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
+            c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
         }
     }
 
@@ -2285,10 +2297,10 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn splitk_reduce_vec4_kernel<F: Float + CubeElement>(
-    partials: &Array<Vector<F, Const<4>>>,
-    c: &mut Array<Vector<F, Const<4>>>,
-    alpha: F,
-    beta: F,
+    partials: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
     m4_u32: u32,
     n_u32: u32,
     slices_u32: u32,
@@ -2296,6 +2308,8 @@ fn splitk_reduce_vec4_kernel<F: Float + CubeElement>(
     ldc4_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let idx = ABSOLUTE_POS;
     let m4 = m4_u32 as usize;
     let n = n_u32 as usize;
@@ -2325,10 +2339,10 @@ fn splitk_reduce_vec4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn syrk_splitk_reduce_vec4_kernel<F: Float + CubeElement>(
-    partials: &Array<Vector<F, Const<4>>>,
-    c: &mut Array<Vector<F, Const<4>>>,
-    alpha: F,
-    beta: F,
+    partials: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
     n4_u32: u32,
     n_u32: u32,
     slices_u32: u32,
@@ -2337,6 +2351,8 @@ fn syrk_splitk_reduce_vec4_kernel<F: Float + CubeElement>(
     #[comptime] is_lower: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let idx = ABSOLUTE_POS;
     let n4 = n4_u32 as usize;
     let n = n_u32 as usize;
@@ -2383,11 +2399,11 @@ fn syrk_splitk_reduce_vec4_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_submatrix_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -2401,6 +2417,8 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
@@ -2418,8 +2436,8 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
     let row_start = (CUBE_POS_X as usize) * TILE_M;
     let col_start = (CUBE_POS_Y as usize) * TILE_N;
 
-    let mut as_tile = SharedMemory::<F>::new(TILE_K * TILE_PAD_M);
-    let mut bs_tile = SharedMemory::<F>::new(TILE_K * TILE_PAD_N);
+    let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE_PAD_M);
+    let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE_PAD_N);
 
     let mut c00 = F::new(0.0);
     let mut c01 = F::new(0.0);
@@ -2569,11 +2587,11 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_tile32_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -2587,6 +2605,8 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
@@ -2604,8 +2624,8 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
     let row_start = (CUBE_POS_X as usize) * TILE32;
     let col_start = (CUBE_POS_Y as usize) * TILE32;
 
-    let mut as_tile = SharedMemory::<F>::new(TILE_K * TILE32_PAD);
-    let mut bs_tile = SharedMemory::<F>::new(TILE_K * TILE32_PAD);
+    let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE32_PAD);
+    let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE32_PAD);
 
     let mut c00 = F::new(0.0);
     let mut c01 = F::new(0.0);
@@ -2708,9 +2728,9 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_splitk_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    partials: &mut Array<F>,
+    a: &[F],
+    b: &[F],
+    partials: &mut [F],
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -2744,8 +2764,8 @@ fn gemm_splitk_kernel<F: Float + CubeElement>(
         k_end = k;
     }
 
-    let mut as_tile = SharedMemory::<F>::new(TILE_K * TILE16_PAD);
-    let mut bs_tile = SharedMemory::<F>::new(TILE_K * TILE16_PAD);
+    let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE16_PAD);
+    let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE16_PAD);
 
     let mut acc = F::new(0.0);
     let mut k0 = k_start;
@@ -2808,10 +2828,10 @@ fn gemm_splitk_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn splitk_reduce_kernel<F: Float + CubeElement>(
-    partials: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    partials: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     slices_u32: u32,
@@ -2819,6 +2839,8 @@ fn splitk_reduce_kernel<F: Float + CubeElement>(
     ldc_u32: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let idx = ABSOLUTE_POS;
     let m = m_u32 as usize;
     let n = n_u32 as usize;
@@ -2845,11 +2867,11 @@ fn splitk_reduce_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn syrk_tile32_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
     k_u32: u32,
     a_offset: u32,
@@ -2862,6 +2884,8 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
     #[comptime] trans_a: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let (bx, by) = decode_tri_block(CUBE_POS_X as usize, is_lower);
 
     let tx = UNIT_POS_X as usize;
@@ -2880,8 +2904,8 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
     let row_start = bx * TILE32;
     let col_start = by * TILE32;
 
-    let mut as_tile = SharedMemory::<F>::new(TILE_K * TILE32_PAD);
-    let mut bs_tile = SharedMemory::<F>::new(TILE_K * TILE32_PAD);
+    let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE32_PAD);
+    let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE32_PAD);
 
     let mut c00 = F::new(0.0);
     let mut c01 = F::new(0.0);
@@ -3014,11 +3038,11 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_tile128_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -3032,6 +3056,8 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
     let tid = ty * 16 + tx;
@@ -3049,8 +3075,8 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
     let row_start = (CUBE_POS_X as usize) * TILE128;
     let col_start = (CUBE_POS_Y as usize) * TILE128;
 
-    let mut as_tile = SharedMemory::<F>::new(TILE128_K * TILE128_PAD);
-    let mut bs_tile = SharedMemory::<F>::new(TILE128_K * TILE128_PAD);
+    let mut as_tile = Shared::<[F]>::new_slice(TILE128_K * TILE128_PAD);
+    let mut bs_tile = Shared::<[F]>::new_slice(TILE128_K * TILE128_PAD);
 
     let mut c00 = F::new(0.0);
     let mut c01 = F::new(0.0);
@@ -3358,11 +3384,11 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn syrk_tile128_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
     k_u32: u32,
     a_offset: u32,
@@ -3375,6 +3401,8 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
     #[comptime] trans_a: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let (bx, by) = decode_tri_block(CUBE_POS_X as usize, is_lower);
 
     let tx = UNIT_POS_X as usize;
@@ -3393,8 +3421,8 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
     let row_start = bx * TILE128;
     let col_start = by * TILE128;
 
-    let mut as_tile = SharedMemory::<F>::new(TILE128_K * TILE128_PAD);
-    let mut bs_tile = SharedMemory::<F>::new(TILE128_K * TILE128_PAD);
+    let mut as_tile = Shared::<[F]>::new_slice(TILE128_K * TILE128_PAD);
+    let mut bs_tile = Shared::<[F]>::new_slice(TILE128_K * TILE128_PAD);
 
     let mut c00 = F::new(0.0);
     let mut c01 = F::new(0.0);
@@ -4452,11 +4480,11 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn syrk_submatrix_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
     k_u32: u32,
     a_offset: u32,
@@ -4469,6 +4497,8 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
     #[comptime] trans_a: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let (bx, by) = decode_tri_block(CUBE_POS_X as usize, is_lower);
 
     let tx = UNIT_POS_X as usize;
@@ -4487,8 +4517,8 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
     let row_start = bx * TILE_M;
     let col_start = by * TILE_N;
 
-    let mut as_tile = SharedMemory::<F>::new(TILE_K * TILE_PAD_M);
-    let mut bs_tile = SharedMemory::<F>::new(TILE_K * TILE_PAD_N);
+    let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE_PAD_M);
+    let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE_PAD_N);
 
     let mut c00 = F::new(0.0);
     let mut c01 = F::new(0.0);
@@ -4813,8 +4843,8 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn trsm_left_block_kernel<F: Float>(
-    a: &Array<F>,
-    b: &mut Array<F>,
+    a: &[F],
+    b: &mut [F],
     a_offset: u32,
     lda_u32: u32,
     b_offset: u32,
@@ -4843,8 +4873,8 @@ fn trsm_left_block_kernel<F: Float>(
         nc = TRSM_BLOCK_SIZE;
     }
 
-    let mut sa = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
 
     // Coalesced load of op(A_kk)[row, col] into sa[col * stride + row] (with pre-inverted diagonal)
     // and B into sb[row * stride + c] (stride-1 across columns for zero bank conflicts).
@@ -4933,8 +4963,8 @@ fn trsm_left_block_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_left_warp_kernel<F: Float>(
-    a: &Array<F>,
-    b: &mut Array<F>,
+    a: &[F],
+    b: &mut [F],
     a_offset: u32,
     lda_u32: u32,
     b_offset: u32,
@@ -4954,7 +4984,7 @@ fn trsm_left_warp_kernel<F: Float>(
     let b_off = b_offset as usize;
     let ldb = ldb_u32 as usize;
 
-    let mut sa = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
 
     // Coalesced cooperative load of op(A_kk)[r, c] into sa[c * stride + r] with pre-inverted diag.
     if comptime!(!is_trans) {
@@ -5049,8 +5079,8 @@ fn trsm_left_warp_kernel<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_left_solve4_warp<F: Float>(
-    sa: &SharedMemory<F>,
-    sb: &mut SharedMemory<F>,
+    sa: &Shared<[F]>,
+    sb: &mut Shared<[F]>,
     sb_base: usize,
     max_block: usize,
     p0: usize,
@@ -5160,8 +5190,8 @@ fn trsm_left_solve4_warp<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_left_gemm_update_warp<F: Float>(
-    sa: &SharedMemory<F>,
-    sb: &mut SharedMemory<F>,
+    sa: &Shared<[F]>,
+    sb: &mut Shared<[F]>,
     sb_warp: usize,
     max_block: usize,
     p0: usize,
@@ -5307,8 +5337,8 @@ fn trsm_left_gemm_update_warp<F: Float>(
     clippy::manual_div_ceil
 )]
 fn trsm_left_fused_panel_kernel<F: Float>(
-    a: &Array<F>,
-    b: &mut Array<F>,
+    a: &[F],
+    b: &mut [F],
     a_offset: u32,
     lda_u32: u32,
     b_offset: u32,
@@ -5335,8 +5365,8 @@ fn trsm_left_fused_panel_kernel<F: Float>(
     let col_base = (CUBE_POS_X as usize) * cols_per_cta + warp * cols_per_warp;
     let sb_warp = warp * cols_per_warp * max_block;
 
-    let mut sa = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(cols_per_cta * max_block);
+    let mut sa = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(cols_per_cta * max_block);
 
     // Coalesced load of B[0..jb_macro, col_base..col_base+cols_per_warp].
     let mut ci = 0usize;
@@ -5655,8 +5685,8 @@ fn trsm_left_fused_panel_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_right_warp_kernel<F: Float>(
-    a: &Array<F>,
-    b: &mut Array<F>,
+    a: &[F],
+    b: &mut [F],
     a_offset: u32,
     lda_u32: u32,
     b_offset: u32,
@@ -5686,8 +5716,8 @@ fn trsm_right_warp_kernel<F: Float>(
         nr = TRSM_BLOCK_SIZE;
     }
 
-    let mut sa = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
 
     // Coalesced cooperative load of op(A_kk)[p, c] into row-major sa[p * stride + c] with
     // pre-inverted diagonal so sa[k * stride + lane] is stride-1 across lanes.
@@ -5855,8 +5885,8 @@ fn trsm_right_warp_kernel<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_right_solve4_warp<F: Float>(
-    sa: &SharedMemory<F>,
-    sb: &mut SharedMemory<F>,
+    sa: &Shared<[F]>,
+    sb: &mut Shared<[F]>,
     sb_stride: usize,
     r_base: usize,
     nr: usize,
@@ -5974,8 +6004,8 @@ fn trsm_right_solve4_warp<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_right_gemm_update_warp<F: Float>(
-    sa: &SharedMemory<F>,
-    sb: &mut SharedMemory<F>,
+    sa: &Shared<[F]>,
+    sb: &mut Shared<[F]>,
     sb_stride: usize,
     warp: usize,
     nr: usize,
@@ -6169,8 +6199,8 @@ fn trsm_right_gemm_update_warp<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_right_fused_panel_kernel<F: Float>(
-    a: &Array<F>,
-    b: &mut Array<F>,
+    a: &[F],
+    b: &mut [F],
     a_offset: u32,
     lda_u32: u32,
     b_offset: u32,
@@ -6204,8 +6234,8 @@ fn trsm_right_fused_panel_kernel<F: Float>(
     }
 
     let sb_stride = comptime!(macro_blk + 1);
-    let mut sa = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(rows_per_cta * sb_stride);
+    let mut sa = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(rows_per_cta * sb_stride);
 
     // Coalesced cooperative load of B[row0..row0+nr, 0..jb_macro] into sb[r * sb_stride + col].
     if comptime!(rows_per_cta == 64) {
@@ -6500,8 +6530,8 @@ fn trsm_right_fused_panel_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn trsm_right_block_kernel<F: Float>(
-    a: &Array<F>,
-    b: &mut Array<F>,
+    a: &[F],
+    b: &mut [F],
     a_offset: u32,
     lda_u32: u32,
     b_offset: u32,
@@ -6530,8 +6560,8 @@ fn trsm_right_block_kernel<F: Float>(
         nr = TRSM_BLOCK_SIZE;
     }
 
-    let mut sa = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(TRSM_BLOCK_SIZE * TRSM_SMEM_STRIDE);
 
     // Load op(A_kk)[row, col] into sa[col * stride + row] with pre-inverted diagonal.
     if tid < jb {
@@ -6619,8 +6649,8 @@ fn trsm_right_block_kernel<F: Float>(
 /// Internal submatrix `gemm`:
 /// $C[c_{\text{off}}..] \leftarrow \alpha \operatorname{op}(A[a_{\text{off}}..]) \operatorname{op}(B[b_{\text{off}}..]) + \beta C[c_{\text{off}}..]$.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     m: usize,
@@ -6674,15 +6704,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
             let blocks128 = gx128 * gy128;
             if blocks128 >= 128 && k >= 128 {
                 unsafe {
-                    gemm_tile128_vec4_kernel::launch_unchecked::<F, R>(
+                    gemm_tile128_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(gx128 as u32, gy128 as u32, 1),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         c.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         k as u32,
@@ -6710,15 +6740,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
                 let partials = RawBuf::new(&partials_handle, partials_len);
                 unsafe {
-                    gemm_tile128_vec4_kernel::launch_unchecked::<F, R>(
+                    gemm_tile128_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(gx128 as u32, gy128 as u32, slices as u32),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         partials.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         k as u32,
@@ -6734,14 +6764,14 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         true,
                         true,
                     );
-                    splitk_reduce_vec4_kernel::launch_unchecked::<F, R>(
+                    splitk_reduce_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(mn4.div_ceil(256) as u32, 1, 1),
                         CubeDim::new_1d(256),
                         partials.as_vec4_arg(),
                         c.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         m4 as u32,
                         n as u32,
                         slices as u32,
@@ -6766,15 +6796,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                     let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
                     let partials = RawBuf::new(&partials_handle, partials_len);
                     unsafe {
-                        gemm_tile64x32_vec4_kernel::launch_unchecked::<F, R>(
+                        gemm_tile64x32_vec4_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(gx as u32, gy as u32, slices as u32),
                             CubeDim::new_2d(16, 8),
                             a.as_vec4_arg(),
                             b.as_vec4_arg(),
                             partials.as_vec4_arg(),
-                            alpha,
-                            beta,
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(beta, F::elem_type_native()),
                             m as u32,
                             n as u32,
                             k as u32,
@@ -6790,14 +6820,14 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                             true,
                             true,
                         );
-                        splitk_reduce_vec4_kernel::launch_unchecked::<F, R>(
+                        splitk_reduce_vec4_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(mn4.div_ceil(256) as u32, 1, 1),
                             CubeDim::new_1d(256),
                             partials.as_vec4_arg(),
                             c.as_vec4_arg(),
-                            alpha,
-                            beta,
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(beta, F::elem_type_native()),
                             m4 as u32,
                             n as u32,
                             slices as u32,
@@ -6810,15 +6840,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 }
                 if gx >= 8 || k >= 64 {
                     unsafe {
-                        gemm_tile64x32_vec4_kernel::launch_unchecked::<F, R>(
+                        gemm_tile64x32_vec4_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(gx as u32, gy as u32, 1),
                             CubeDim::new_2d(16, 8),
                             a.as_vec4_arg(),
                             b.as_vec4_arg(),
                             c.as_vec4_arg(),
-                            alpha,
-                            beta,
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(beta, F::elem_type_native()),
                             m as u32,
                             n as u32,
                             k as u32,
@@ -6851,15 +6881,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
                 let partials = RawBuf::new(&partials_handle, partials_len);
                 unsafe {
-                    gemm_tile64_vec4_kernel::launch_unchecked::<F, R>(
+                    gemm_tile64_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(gx64 as u32, gy64 as u32, slices as u32),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         partials.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         k as u32,
@@ -6875,14 +6905,14 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                         true,
                         true,
                     );
-                    splitk_reduce_vec4_kernel::launch_unchecked::<F, R>(
+                    splitk_reduce_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(mn4.div_ceil(256) as u32, 1, 1),
                         CubeDim::new_1d(256),
                         partials.as_vec4_arg(),
                         c.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         m4 as u32,
                         n as u32,
                         slices as u32,
@@ -6897,15 +6927,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 let gx64 = m.div_ceil(TILE_M) as u32;
                 let gy64 = n.div_ceil(TILE_N) as u32;
                 unsafe {
-                    gemm_tile64_vec4_kernel::launch_unchecked::<F, R>(
+                    gemm_tile64_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(gx64, gy64, 1),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         c.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         k as u32,
@@ -6941,7 +6971,7 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
         let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
         let partials = RawBuf::new(&partials_handle, partials_len);
         unsafe {
-            gemm_splitk_kernel::launch_unchecked::<F, R>(
+            gemm_splitk_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(grid_x as u32, grid_y as u32, slices as u32),
                 CubeDim::new_2d(WG_DIM, WG_DIM),
@@ -6959,14 +6989,14 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                 trans_a == Transpose::Trans,
                 trans_b == Transpose::Trans,
             );
-            splitk_reduce_kernel::launch_unchecked::<F, R>(
+            splitk_reduce_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(mn.div_ceil(256) as u32, 1, 1),
                 CubeDim::new_1d(256),
                 partials.as_arg(),
                 c.as_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 slices as u32,
@@ -6982,15 +7012,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
         let grid_x = m.div_ceil(TILE32) as u32;
         let grid_y = n.div_ceil(TILE32) as u32;
         unsafe {
-            gemm_tile32_kernel::launch_unchecked::<F, R>(
+            gemm_tile32_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(grid_x, grid_y, 1),
                 CubeDim::new_2d(WG_DIM, WG_DIM),
                 a.as_arg(),
                 b.as_arg(),
                 c.as_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 k as u32,
@@ -7013,15 +7043,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
         let gy128 = n.div_ceil(TILE128);
         if gx128 * gy128 >= 64 {
             unsafe {
-                gemm_tile128_kernel::launch_unchecked::<F, R>(
+                gemm_tile128_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(gx128 as u32, gy128 as u32, 1),
                     CubeDim::new_2d(WG_DIM, WG_DIM),
                     a.as_arg(),
                     b.as_arg(),
                     c.as_arg(),
-                    alpha,
-                    beta,
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
                     m as u32,
                     n as u32,
                     k as u32,
@@ -7043,15 +7073,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     let grid_x = m.div_ceil(TILE_M) as u32;
     let grid_y = n.div_ceil(TILE_N) as u32;
     unsafe {
-        gemm_submatrix_kernel::launch_unchecked::<F, R>(
+        gemm_submatrix_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(grid_x, grid_y, 1),
             CubeDim::new_2d(WG_DIM, WG_DIM),
             a.as_arg(),
             b.as_arg(),
             c.as_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             m as u32,
             n as u32,
             k as u32,
@@ -7105,15 +7135,15 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
 ///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §1.1.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn gemm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: F,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
     beta: F,
-    c: &mut DenseMatrix<R, F>,
+    c: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let (m, ka) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
@@ -7174,8 +7204,8 @@ pub fn gemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// Updates strictly the triangle specified by `uplo` of `C[c_offset..]` in a single compact
 /// triangular GPU dispatch (`tri = T * (T + 1) / 2` workgroups).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn gemm_tri_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     trans: Transpose,
     n: usize,
@@ -7223,15 +7253,15 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
             let tri128 = tiles128 * (tiles128 + 1) / 2;
             if tri128 >= 105 && k >= 60 {
                 unsafe {
-                    syrk_tile128_vec4_kernel::launch_unchecked::<F, R>(
+                    syrk_tile128_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(tri128 as u32, 1, 1),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         c.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         n as u32,
                         k as u32,
                         k as u32,
@@ -7258,15 +7288,15 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
                 let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
                 let partials = RawBuf::new(&partials_handle, partials_len);
                 unsafe {
-                    syrk_tile128_vec4_kernel::launch_unchecked::<F, R>(
+                    syrk_tile128_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(tri128 as u32, 1, slices as u32),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         partials.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         n as u32,
                         k as u32,
                         k_chunk as u32,
@@ -7281,14 +7311,14 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
                         true,
                         true,
                     );
-                    syrk_splitk_reduce_vec4_kernel::launch_unchecked::<F, R>(
+                    syrk_splitk_reduce_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(nn4.div_ceil(256) as u32, 1, 1),
                         CubeDim::new_1d(256),
                         partials.as_vec4_arg(),
                         c.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         n4 as u32,
                         n as u32,
                         slices as u32,
@@ -7312,15 +7342,15 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
                 let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
                 let partials = RawBuf::new(&partials_handle, partials_len);
                 unsafe {
-                    syrk_tile64_vec4_kernel::launch_unchecked::<F, R>(
+                    syrk_tile64_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(tri64 as u32, 1, slices as u32),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         partials.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         n as u32,
                         k as u32,
                         k_chunk as u32,
@@ -7335,14 +7365,14 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
                         true,
                         true,
                     );
-                    syrk_splitk_reduce_vec4_kernel::launch_unchecked::<F, R>(
+                    syrk_splitk_reduce_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(nn4.div_ceil(256) as u32, 1, 1),
                         CubeDim::new_1d(256),
                         partials.as_vec4_arg(),
                         c.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         n4 as u32,
                         n as u32,
                         slices as u32,
@@ -7356,15 +7386,15 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
             }
             if tri64 >= 10 || (tri64 >= 3 && k >= 64) {
                 unsafe {
-                    syrk_tile64_vec4_kernel::launch_unchecked::<F, R>(
+                    syrk_tile64_vec4_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(tri64 as u32, 1, 1),
                         CubeDim::new_2d(WG_DIM, WG_DIM),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         c.as_vec4_arg(),
-                        alpha,
-                        beta,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
                         n as u32,
                         k as u32,
                         k as u32,
@@ -7394,15 +7424,15 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
         let tiles = n.div_ceil(TILE32);
         let tri = (tiles * (tiles + 1) / 2) as u32;
         unsafe {
-            syrk_tile32_kernel::launch_unchecked::<F, R>(
+            syrk_tile32_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(tri, 1, 1),
                 CubeDim::new_2d(WG_DIM, WG_DIM),
                 a.as_arg(),
                 b.as_arg(),
                 c.as_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 n as u32,
                 k as u32,
                 a_offset as u32,
@@ -7422,15 +7452,15 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
         let tiles = n.div_ceil(TILE128);
         let tri = (tiles * (tiles + 1) / 2) as u32;
         unsafe {
-            syrk_tile128_kernel::launch_unchecked::<F, R>(
+            syrk_tile128_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(tri, 1, 1),
                 CubeDim::new_2d(WG_DIM, WG_DIM),
                 a.as_arg(),
                 b.as_arg(),
                 c.as_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 n as u32,
                 k as u32,
                 a_offset as u32,
@@ -7449,15 +7479,15 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
     let tiles = n.div_ceil(TILE_M);
     let tri = (tiles * (tiles + 1) / 2) as u32;
     unsafe {
-        syrk_submatrix_kernel::launch_unchecked::<F, R>(
+        syrk_submatrix_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(tri, 1, 1),
             CubeDim::new_2d(WG_DIM, WG_DIM),
             a.as_arg(),
             b.as_arg(),
             c.as_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             n as u32,
             k as u32,
             a_offset as u32,
@@ -7476,8 +7506,8 @@ pub(crate) fn gemm_tri_submatrix<R: Runtime, F: Float + CubeElement + num_traits
 /// Internal submatrix symmetric rank-$k$ update (`syrk`):
 /// updates only the triangle specified by `uplo` of $C[c_{\text{off}}..]$.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn syrk_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     trans: Transpose,
     n: usize,
@@ -7535,14 +7565,14 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
 ///   University Press.
 #[allow(clippy::too_many_arguments)]
-pub fn syrk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn syrk<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     trans: Transpose,
     alpha: F,
-    a: &DenseMatrix<R, F>,
+    a: &DenseMatrix<F>,
     beta: F,
-    c: &mut DenseMatrix<R, F>,
+    c: &mut DenseMatrix<F>,
 ) -> Result<()> {
     if c.nrows() != c.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -7585,8 +7615,8 @@ pub fn syrk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - `Side::Left`: $\operatorname{op}(A)\, X = \alpha B$ (`A` is `m x m`, `B` is `m x n`)
 /// - `Side::Right`: $X\, \operatorname{op}(A) = \alpha B$ (`A` is `n x n`, `B` is `m x n`)
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn trsm_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     side: Side,
     uplo: Uplo,
     trans: Transpose,
@@ -7671,7 +7701,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                     let jb = macro_blk.min(m - k);
                     unsafe {
                         if use_fused && jb > TRSM_BLOCK_SIZE {
-                            trsm_left_fused_panel_kernel::launch_unchecked::<F, R>(
+                            trsm_left_fused_panel_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(col_blocks_fused, 1, 1),
                                 CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, fused_warps as u32),
@@ -7691,7 +7721,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                                 is_unit,
                             );
                         } else if use_warp {
-                            trsm_left_warp_kernel::launch_unchecked::<F, R>(
+                            trsm_left_warp_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(col_blocks_warp, 1, 1),
                                 CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, TRSM_WARPS as u32),
@@ -7708,7 +7738,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                                 is_unit,
                             );
                         } else {
-                            trsm_left_block_kernel::launch_unchecked::<F, R>(
+                            trsm_left_block_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(col_blocks_fb, 1, 1),
                                 CubeDim::new_1d(TRSM_BLOCK_SIZE as u32),
@@ -7761,7 +7791,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                     let jb = macro_blk.min(m - k);
                     unsafe {
                         if use_fused && jb > TRSM_BLOCK_SIZE {
-                            trsm_left_fused_panel_kernel::launch_unchecked::<F, R>(
+                            trsm_left_fused_panel_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(col_blocks_fused, 1, 1),
                                 CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, fused_warps as u32),
@@ -7781,7 +7811,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                                 is_unit,
                             );
                         } else if use_warp {
-                            trsm_left_warp_kernel::launch_unchecked::<F, R>(
+                            trsm_left_warp_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(col_blocks_warp, 1, 1),
                                 CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, TRSM_WARPS as u32),
@@ -7798,7 +7828,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                                 is_unit,
                             );
                         } else {
-                            trsm_left_block_kernel::launch_unchecked::<F, R>(
+                            trsm_left_block_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(col_blocks_fb, 1, 1),
                                 CubeDim::new_1d(TRSM_BLOCK_SIZE as u32),
@@ -7886,7 +7916,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                     let jb = macro_blk.min(n - k);
                     unsafe {
                         if use_fused && jb > TRSM_BLOCK_SIZE {
-                            trsm_right_fused_panel_kernel::launch_unchecked::<F, R>(
+                            trsm_right_fused_panel_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(row_blocks_fused, 1, 1),
                                 CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, TRSM_WARPS as u32),
@@ -7905,7 +7935,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                                 is_unit,
                             );
                         } else if use_warp {
-                            trsm_right_warp_kernel::launch_unchecked::<F, R>(
+                            trsm_right_warp_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(row_blocks, 1, 1),
                                 CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, TRSM_WARPS as u32),
@@ -7922,7 +7952,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                                 is_unit,
                             );
                         } else {
-                            trsm_right_block_kernel::launch_unchecked::<F, R>(
+                            trsm_right_block_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(row_blocks, 1, 1),
                                 CubeDim::new_1d(TRSM_BLOCK_SIZE as u32),
@@ -7976,7 +8006,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                     let jb = macro_blk.min(n - k);
                     unsafe {
                         if use_fused && jb > TRSM_BLOCK_SIZE {
-                            trsm_right_fused_panel_kernel::launch_unchecked::<F, R>(
+                            trsm_right_fused_panel_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(row_blocks_fused, 1, 1),
                                 CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, TRSM_WARPS as u32),
@@ -7995,7 +8025,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                                 is_unit,
                             );
                         } else if use_warp {
-                            trsm_right_warp_kernel::launch_unchecked::<F, R>(
+                            trsm_right_warp_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(row_blocks, 1, 1),
                                 CubeDim::new_2d(TRSM_BLOCK_SIZE as u32, TRSM_WARPS as u32),
@@ -8012,7 +8042,7 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
                                 is_unit,
                             );
                         } else {
-                            trsm_right_block_kernel::launch_unchecked::<F, R>(
+                            trsm_right_block_kernel::launch_unchecked::<F>(
                                 client,
                                 CubeCount::Static(row_blocks, 1, 1),
                                 CubeDim::new_1d(TRSM_BLOCK_SIZE as u32),
@@ -8104,15 +8134,15 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
 ///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.1.
 #[allow(clippy::too_many_arguments)]
-pub fn trsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn trsm<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     side: Side,
     uplo: Uplo,
     trans: Transpose,
     diag: Diag,
     alpha: F,
-    a: &DenseMatrix<R, F>,
-    b: &mut DenseMatrix<R, F>,
+    a: &DenseMatrix<F>,
+    b: &mut DenseMatrix<F>,
 ) -> Result<()> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -8181,15 +8211,15 @@ pub fn trsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
 ///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn gemm_view<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: F,
-    a: DenseView<'_, R, F>,
-    b: DenseView<'_, R, F>,
+    a: DenseView<'_, F>,
+    b: DenseView<'_, F>,
     beta: F,
-    c: &mut DenseViewMut<'_, R, F>,
+    c: &mut DenseViewMut<'_, F>,
 ) -> Result<()> {
     let (m, ka) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
@@ -8273,14 +8303,14 @@ pub fn gemm_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
 ///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 #[allow(clippy::too_many_arguments)]
-pub fn syrk_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn syrk_view<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     trans: Transpose,
     alpha: F,
-    a: DenseView<'_, R, F>,
+    a: DenseView<'_, F>,
     beta: F,
-    c: &mut DenseViewMut<'_, R, F>,
+    c: &mut DenseViewMut<'_, F>,
 ) -> Result<()> {
     if c.nrows() != c.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -8353,15 +8383,15 @@ pub fn syrk_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
 ///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 #[allow(clippy::too_many_arguments)]
-pub fn trsm_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn trsm_view<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     side: Side,
     uplo: Uplo,
     trans: Transpose,
     diag: Diag,
     alpha: F,
-    a: DenseView<'_, R, F>,
-    b: &mut DenseViewMut<'_, R, F>,
+    a: DenseView<'_, F>,
+    b: &mut DenseViewMut<'_, F>,
 ) -> Result<()> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {

@@ -84,13 +84,13 @@ fn make_rbf_kernel_host(n: usize, sigma: f64) -> Vec<f64> {
 
 /// 2D 5-point Poisson Laplacian on an `nx x ny` grid with optional high-contrast diagonal spikes
 /// on the first `num_spikes` DOFs (classic SPD problem with outlier modes).
-fn make_spiked_laplacian_csr<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
+fn make_spiked_laplacian_csr<F: TestFloat>(
+    client: &Client,
     nx: usize,
     ny: usize,
     num_spikes: usize,
     spike_scale: f64,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let n = nx * ny;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::new();
@@ -127,11 +127,7 @@ fn make_spiked_laplacian_csr<R: Runtime, F: TestFloat>(
     CsrMatrix::from_host(client, n, n, &row_ptr, &col_ind, &vals).unwrap()
 }
 
-fn check_orthonormal<R: Runtime, F: TestFloat>(
-    client: &ComputeClient<R>,
-    u: &DenseMatrix<R, F>,
-    tol: f64,
-) {
+fn check_orthonormal<F: TestFloat>(client: &Client, u: &DenseMatrix<F>, tol: f64) {
     let n = u.nrows();
     let k = u.ncols();
     let u_host: Vec<f64> = u
@@ -171,7 +167,7 @@ fn frob_rel_err(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// 1. Exact low-rank SPSD recovery for both Gaussian and SRHT (power-of-2 and non-power-of-2 n).
-fn check_exact_low_rank_gaussian_and_srht<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_exact_low_rank_gaussian_and_srht<F: TestFloat>(client: &Client) {
     let lambdas: Vec<f64> = (0..10).map(|i| 100.0 * (0.65_f64).powi(i)).collect();
     let rank = lambdas.len();
     let (ortho_tol, recon_tol, eig_tol, apply_tol) = if F::is_f64() {
@@ -229,8 +225,8 @@ fn check_exact_low_rank_gaussian_and_srht<R: Runtime, F: TestFloat>(client: &Com
                 .map(|i| F::from_f64(((i as f64) * 0.37).sin()))
                 .collect();
             let x_dev = DeviceVec::from_slice(client, &x_host);
-            let mut y_approx = DeviceVec::<R, F>::uninit(client, n);
-            let mut y_ref = DeviceVec::<R, F>::uninit(client, n);
+            let mut y_approx = DeviceVec::<F>::uninit(client, n);
+            let mut y_ref = DeviceVec::<F>::uninit(client, n);
             approx.apply(client, &x_dev, &mut y_approx).unwrap();
             gemv(
                 client,
@@ -264,7 +260,7 @@ fn check_exact_low_rank_gaussian_and_srht<R: Runtime, F: TestFloat>(client: &Com
 }
 
 /// 2. RBF kernel spectral decay accuracy vs exact `syevd` + power iteration improvement.
-fn check_rbf_kernel_and_power_iters<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_rbf_kernel_and_power_iters<F: TestFloat>(client: &Client) {
     let n = 128;
     let k_host = make_rbf_kernel_host(n, 0.12);
     let k_vals: Vec<F> = k_host.iter().map(|&v| F::from_f64(v)).collect();
@@ -359,7 +355,7 @@ fn check_rbf_kernel_and_power_iters<R: Runtime, F: TestFloat>(client: &ComputeCl
 }
 
 /// 3. Explicit zero-shift on a rank-deficient matrix triggers eigendecomposition fallback safely.
-fn check_zero_shift_rank_deficient_fallback<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_zero_shift_rank_deficient_fallback<F: TestFloat>(client: &Client) {
     let n = 96;
     let lambdas = [50.0, 20.0, 10.0, 5.0, 2.0, 1.0];
     let a_host = make_low_rank_spsd_host(n, &lambdas, 0xFACE_0001);
@@ -398,7 +394,7 @@ fn check_zero_shift_rank_deficient_fallback<R: Runtime, F: TestFloat>(client: &C
 }
 
 /// 4. Frangella–Tropp–Udell Nyström-PCG on ill-conditioned Kernel Ridge Regression `(K + mu*I)x = b`.
-fn check_nystrom_pcg_kernel_ridge<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_nystrom_pcg_kernel_ridge<F: TestFloat>(client: &Client) {
     let n = 256;
     let k_host = make_rbf_kernel_host(n, 0.15);
     let k_vals: Vec<F> = k_host.iter().map(|&v| F::from_f64(v)).collect();
@@ -415,7 +411,7 @@ fn check_nystrom_pcg_kernel_ridge<R: Runtime, F: TestFloat>(client: &ComputeClie
     let x_true_host: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.19).cos()).collect();
     let x_true_f: Vec<F> = x_true_host.iter().map(|&v| F::from_f64(v)).collect();
     let x_true_dev = DeviceVec::from_slice(client, &x_true_f);
-    let mut b_dev = DeviceVec::<R, F>::uninit(client, n);
+    let mut b_dev = DeviceVec::<F>::uninit(client, n);
     op.apply(client, &x_true_dev, &mut b_dev).unwrap();
 
     let pcg_cfg = IterativeConfig {
@@ -425,7 +421,7 @@ fn check_nystrom_pcg_kernel_ridge<R: Runtime, F: TestFloat>(client: &ComputeClie
     };
 
     // Baseline: unpreconditioned PCG.
-    let mut x_unpre = DeviceVec::<R, F>::zeros(client, n);
+    let mut x_unpre = DeviceVec::<F>::zeros(client, n);
     let rep_unpre = pcg_solve(
         client,
         &op,
@@ -443,7 +439,7 @@ fn check_nystrom_pcg_kernel_ridge<R: Runtime, F: TestFloat>(client: &ComputeClie
         let d_eff = precond.effective_dimension();
         assert!(d_eff > 1.0 && d_eff < 28.0, "unexpected d_eff={d_eff}");
 
-        let mut x_nys = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_nys = DeviceVec::<F>::zeros(client, n);
         let rep_nys = pcg_solve(client, &op, &precond, &b_dev, &mut x_nys, &pcg_cfg).unwrap();
         assert!(
             rep_nys.converged,
@@ -478,7 +474,7 @@ fn check_nystrom_pcg_kernel_ridge<R: Runtime, F: TestFloat>(client: &ComputeClie
     }
 
     // One-call convenience helper `nystrom_pcg_solve`.
-    let mut x_one = DeviceVec::<R, F>::zeros(client, n);
+    let mut x_one = DeviceVec::<F>::zeros(client, n);
     let rep_one = nystrom_pcg_solve(
         client,
         &k_dev,
@@ -493,8 +489,8 @@ fn check_nystrom_pcg_kernel_ridge<R: Runtime, F: TestFloat>(client: &ComputeClie
 }
 
 /// 5. Sparse CSR Nyström preconditioner, regularization sweep (`update_regularization`), and `mu = 0`.
-fn check_sparse_csr_and_regularization_sweep<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let a = make_spiked_laplacian_csr::<R, F>(client, 16, 16, 8, 500.0);
+fn check_sparse_csr_and_regularization_sweep<F: TestFloat>(client: &Client) {
+    let a = make_spiked_laplacian_csr::<F>(client, 16, 16, 8, 500.0);
     let n = a.nrows();
     let approx = nystrom_approx_csr(client, &a, NystromConfig::new(24).with_seed(101)).unwrap();
     assert!(approx.eigenvalues_host[0] > 1000.0);
@@ -517,10 +513,10 @@ fn check_sparse_csr_and_regularization_sweep<R: Runtime, F: TestFloat>(client: &
         assert!((precond.mu() - mu).abs() < 1e-15);
 
         let op = ShiftedOperator::new(&a, mu);
-        let mut b = DeviceVec::<R, F>::uninit(client, n);
+        let mut b = DeviceVec::<F>::uninit(client, n);
         op.apply(client, &x_true_dev, &mut b).unwrap();
 
-        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        let mut x = DeviceVec::<F>::zeros(client, n);
         let rep = pcg_solve(client, &op, &precond, &b, &mut x, &pcg_cfg).unwrap();
         assert!(
             rep.converged,
@@ -541,24 +537,19 @@ fn check_sparse_csr_and_regularization_sweep<R: Runtime, F: TestFloat>(client: &
 }
 
 /// Custom matrix-free SPD operator: `A x = V * (V^T x) + delta * x` (never forms n x n matrix).
-struct MatrixFreeGramOp<R: Runtime, F: Float> {
-    v: DenseMatrix<R, F>, // n x r
+struct MatrixFreeGramOp<F: Float> {
+    v: DenseMatrix<F>, // n x r
     delta: f64,
 }
 
-impl<R: Runtime, F: TestFloat> LinearOperator<R, F> for MatrixFreeGramOp<R, F> {
+impl<F: TestFloat> LinearOperator<F> for MatrixFreeGramOp<F> {
     fn nrows(&self) -> usize {
         self.v.nrows()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> CoreResult<()> {
         let r = self.v.ncols();
-        let mut tmp = DeviceVec::<R, F>::uninit(client, r);
+        let mut tmp = DeviceVec::<F>::uninit(client, r);
         gemv(
             client,
             Transpose::Trans,
@@ -585,7 +576,7 @@ impl<R: Runtime, F: TestFloat> LinearOperator<R, F> for MatrixFreeGramOp<R, F> {
 }
 
 /// 6. Matrix-free `LinearOperator` Nyström approximation, Nyström-PCG, and `apply_mat` consistency.
-fn check_matrix_free_operator_and_apply_mat<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_matrix_free_operator_and_apply_mat<F: TestFloat>(client: &Client) {
     let n = 160;
     let r = 10;
     // Build V (n x r) with scaled columns so A = V V^T + 0.01 I has strong top-10 eigenvalues.
@@ -624,7 +615,7 @@ fn check_matrix_free_operator_and_apply_mat<R: Runtime, F: TestFloat>(client: &C
         .map(|i| F::from_f64(((i as f64) * 0.27).sin()))
         .collect();
     let r_mat = DenseMatrix::from_col_major(client, n, nrhs, &r_host).unwrap();
-    let mut z_mat = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+    let mut z_mat = DenseMatrix::<F>::uninit(client, n, nrhs);
     precond.apply_mat(client, &r_mat, &mut z_mat).unwrap();
     let z_mat_host: Vec<f64> = z_mat
         .to_col_major_vec(client)
@@ -633,7 +624,7 @@ fn check_matrix_free_operator_and_apply_mat<R: Runtime, F: TestFloat>(client: &C
         .map(TestFloat::to_f64_val)
         .collect();
 
-    let mut z_col = DeviceVec::<R, F>::uninit(client, n);
+    let mut z_col = DeviceVec::<F>::uninit(client, n);
     let mat_tol = if F::is_f64() { 1e-12 } else { 1e-5 };
     for j in 0..nrhs {
         let r_col = DeviceVec::from_slice(client, &r_host[j * n..(j + 1) * n]);
@@ -654,10 +645,10 @@ fn check_matrix_free_operator_and_apply_mat<R: Runtime, F: TestFloat>(client: &C
         .map(|i| F::from_f64(((i as f64) * 0.07).cos()))
         .collect();
     let x_true_dev = DeviceVec::from_slice(client, &x_true);
-    let mut b = DeviceVec::<R, F>::uninit(client, n);
+    let mut b = DeviceVec::<F>::uninit(client, n);
     shifted.apply(client, &x_true_dev, &mut b).unwrap();
 
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     let rep = pcg_solve(
         client,
         &shifted,
@@ -680,10 +671,10 @@ fn check_matrix_free_operator_and_apply_mat<R: Runtime, F: TestFloat>(client: &C
 }
 
 /// 7. Edge cases: zero matrix, full rank (`rank == n`), and invalid configurations.
-fn check_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn check_edge_cases_and_validation<F: TestFloat>(client: &Client) {
     // Zero matrix: returns zero eigenvalues and identity preconditioner for mu > 0.
     let n = 32;
-    let zero_mat = DenseMatrix::<R, F>::zeros(client, n, n);
+    let zero_mat = DenseMatrix::<F>::zeros(client, n, n);
     let approx = nystrom_approx_dense(client, &zero_mat, NystromConfig::new(8)).unwrap();
     assert!(approx.eigenvalues_host.iter().all(|&v| v == 0.0));
     assert_eq!(approx.tail_eigenvalue, 0.0);
@@ -699,7 +690,7 @@ fn check_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &ComputeCli
     let pre = approx.into_preconditioner(client, 1.0).unwrap();
     let r_vals: Vec<F> = (0..n).map(|i| F::from_f64((i + 1) as f64)).collect();
     let r_dev = DeviceVec::from_slice(client, &r_vals);
-    let mut z_dev = DeviceVec::<R, F>::uninit(client, n);
+    let mut z_dev = DeviceVec::<F>::uninit(client, n);
     pre.apply(client, &r_dev, &mut z_dev).unwrap();
     let z_host: Vec<f64> = z_dev
         .to_vec(client)

@@ -71,10 +71,11 @@ fn grid_2d_blocks(num_blocks: usize) -> (CubeCount, u32) {
 
 #[cube(launch_unchecked)]
 fn batched_fill_kernel<F: Float + CubeElement, N: Size>(
-    out: &mut Array<Vector<F, N>>,
-    value: F,
+    out: &mut [Vector<F, N>],
+    value: InputScalar,
     n_vecs: u32,
 ) {
+    let value = value.get::<F>();
     let v = Vector::<F, N>::new(value);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -87,8 +88,8 @@ fn batched_fill_kernel<F: Float + CubeElement, N: Size>(
 
 #[cube(launch_unchecked)]
 fn batched_copy_kernel<F: Float, N: Size>(
-    src: &Array<Vector<F, N>>,
-    dst: &mut Array<Vector<F, N>>,
+    src: &[Vector<F, N>],
+    dst: &mut [Vector<F, N>],
     n_vecs: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -118,17 +119,17 @@ fn batched_copy_kernel<F: Float, N: Size>(
 ///
 /// For batches whose matrices have differing dimensions `(m_b, n_b)`, see
 /// `crate::vbatched::VariableBatchedMatrix`.
-pub struct BatchedDenseMatrix<R: Runtime, F: Float> {
+pub struct BatchedDenseMatrix<F: Float> {
     pub(crate) handle: Handle,
     batch_count: usize,
     nrows: usize,
     ncols: usize,
     ld: usize,
     stride: usize,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
+impl<F: Float + CubeElement> BatchedDenseMatrix<F> {
     /// Allocate an uninitialized, tightly packed strided batch (`ld = nrows`, `stride = nrows * ncols`)
     /// on the GPU.
     ///
@@ -143,12 +144,7 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
     ///
     /// # Returns
     /// A newly allocated `BatchedDenseMatrix<R, F>` with uninitialized element values.
-    pub fn uninit(
-        client: &ComputeClient<R>,
-        batch_count: usize,
-        nrows: usize,
-        ncols: usize,
-    ) -> Self {
+    pub fn uninit(client: &Client, batch_count: usize, nrows: usize, ncols: usize) -> Self {
         let ld = nrows;
         let stride = nrows * ncols;
         let total = batch_count * stride;
@@ -178,12 +174,7 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
     ///
     /// # Returns
     /// A newly allocated `BatchedDenseMatrix<R, F>` whose entries are all `0.0`.
-    pub fn zeros(
-        client: &ComputeClient<R>,
-        batch_count: usize,
-        nrows: usize,
-        ncols: usize,
-    ) -> Self {
+    pub fn zeros(client: &Client, batch_count: usize, nrows: usize, ncols: usize) -> Self {
         let mat = Self::uninit(client, batch_count, nrows, ncols);
         let total = batch_count * mat.stride;
         if total > 0 {
@@ -191,13 +182,13 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
             let n_vecs = total / vec_size;
             let (cc, cd) = launch_config_1d(n_vecs);
             unsafe {
-                batched_fill_kernel::launch_unchecked::<F, R>(
+                batched_fill_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     vec_size,
                     mat.as_array_arg(),
-                    F::new(0.0),
+                    InputScalar::new(F::new(0.0), F::elem_type_native()),
                     n_vecs as u32,
                 );
             }
@@ -226,7 +217,7 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`]: if `data.len() != batch_count * nrows * ncols`.
     pub fn from_col_major(
-        client: &ComputeClient<R>,
+        client: &Client,
         batch_count: usize,
         nrows: usize,
         ncols: usize,
@@ -323,8 +314,8 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
     }
 
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.total_storage().max(1)) }
+    pub(crate) fn as_array_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.total_storage().max(1)) }
     }
 
     /// Download all matrices in the batch to host memory as a tightly packed column-major `Vec<F>`
@@ -343,7 +334,7 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if the device readback fails or returns fewer bytes
     ///   than `self.total_storage()`.
-    pub fn to_col_major_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
+    pub fn to_col_major_vec(&self, client: &Client) -> Result<Vec<F>> {
         if self.is_empty() {
             return Ok(Vec::new());
         }
@@ -383,7 +374,7 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
     ///
     /// # Returns
     /// A new `BatchedDenseMatrix<R, F>` with identical dimensions, layout, and element values.
-    pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
+    pub fn clone_device(&self, client: &Client) -> Self {
         let total = self.total_storage();
         let out = Self {
             handle: client.empty(total.max(1) * size_of::<F>()),
@@ -399,7 +390,7 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
             let n_vecs = total / vec_size;
             let (cc, cd) = launch_config_1d(n_vecs);
             unsafe {
-                batched_copy_kernel::launch_unchecked::<F, R>(
+                batched_copy_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -427,7 +418,7 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`]: if any of `batch_count`, `nrows`, `ncols`, `ld`,
     ///   or `stride` differ between `self` and `src`.
-    pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) -> Result<()> {
+    pub fn copy_from(&mut self, client: &Client, src: &Self) -> Result<()> {
         if self.batch_count != src.batch_count
             || self.nrows != src.nrows
             || self.ncols != src.ncols
@@ -446,7 +437,7 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
             let n_vecs = total / vec_size;
             let (cc, cd) = launch_config_1d(n_vecs);
             unsafe {
-                batched_copy_kernel::launch_unchecked::<F, R>(
+                batched_copy_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -473,13 +464,13 @@ impl<R: Runtime, F: Float + CubeElement> BatchedDenseMatrix<R, F> {
 /// factorization—essential inside iterative Levenberg–Marquardt / Bundle Adjustment damping loops,
 /// Block-Jacobi setup, and batched Riccati recursions where callers either check status lazily or
 /// inspect which specific blocks failed SPD checks.
-pub struct BatchedCholeskyStatus<R: Runtime> {
+pub struct BatchedCholeskyStatus {
     pub(crate) handle: Handle,
     batch_count: usize,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> BatchedCholeskyStatus<R> {
+impl BatchedCholeskyStatus {
     /// Return the number of per-batch status entries stored in this buffer.
     #[inline]
     pub fn batch_count(&self) -> usize {
@@ -498,7 +489,7 @@ impl<R: Runtime> BatchedCholeskyStatus<R> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if reading the device buffer fails.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<Vec<i32>> {
+    pub fn to_host(&self, client: &Client) -> Result<Vec<i32>> {
         if self.batch_count == 0 {
             return Ok(Vec::new());
         }
@@ -521,7 +512,7 @@ impl<R: Runtime> BatchedCholeskyStatus<R> {
     /// - [`LibreSparseError::DeviceError`]: if reading the device buffer fails.
     /// - [`LibreSparseError::BatchedNotPositiveDefinite`]: for the first batch index `batch` whose
     ///   status code `pivot > 0` indicates a non-positive pivot.
-    pub fn check(&self, client: &ComputeClient<R>) -> Result<()> {
+    pub fn check(&self, client: &Client) -> Result<()> {
         let infos = self.to_host(client)?;
         for (batch, info) in infos.into_iter().enumerate() {
             if info > 0 {
@@ -544,11 +535,11 @@ impl<R: Runtime> BatchedCholeskyStatus<R> {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_batched_tiny_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -563,6 +554,8 @@ fn gemm_batched_tiny_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let k = k_u32 as usize;
@@ -616,11 +609,11 @@ fn gemm_batched_tiny_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -638,6 +631,8 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
     if bid >= total_blocks_u32 as usize {
         terminate!();
@@ -666,8 +661,8 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
     let a_base = batch * (stride_a_u32 as usize);
     let b_base = batch * (stride_b_u32 as usize);
 
-    let mut sa = SharedMemory::<F>::new(BATCH_TILE * BATCH_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(BATCH_TILE * BATCH_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
 
     let mut acc = F::new(0.0);
     let mut k0 = 0usize;
@@ -765,15 +760,15 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
 ///   if the inner contraction dimensions `k` of `op(A_b)` and `op(B_b)` do not match, or if `c`
 ///   does not have shape `(m, n)`.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn gemm_strided_batched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: F,
-    a: &BatchedDenseMatrix<R, F>,
-    b: &BatchedDenseMatrix<R, F>,
+    a: &BatchedDenseMatrix<F>,
+    b: &BatchedDenseMatrix<F>,
     beta: F,
-    c: &mut BatchedDenseMatrix<R, F>,
+    c: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
     let batch = a.batch_count();
     if b.batch_count() != batch || c.batch_count() != batch {
@@ -821,15 +816,15 @@ pub fn gemm_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Flo
         let total = batch * m * n;
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            gemm_batched_tiny_kernel::launch_unchecked::<F, R>(
+            gemm_batched_tiny_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 a.as_array_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 ka as u32,
@@ -851,15 +846,15 @@ pub fn gemm_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Flo
         let total_blocks = batch * tm * tn;
         let (cc, gx) = grid_2d_blocks(total_blocks);
         unsafe {
-            gemm_batched_tiled_kernel::launch_unchecked::<F, R>(
+            gemm_batched_tiled_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(BATCH_TILE as u32, BATCH_TILE as u32),
                 a.as_array_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 m as u32,
                 n as u32,
                 ka as u32,
@@ -890,10 +885,10 @@ pub fn gemm_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Flo
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn syrk_batched_tiny_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
     k_u32: u32,
     lda_u32: u32,
@@ -905,6 +900,8 @@ fn syrk_batched_tiny_kernel<F: Float + CubeElement>(
     #[comptime] trans: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let n = n_u32 as usize;
     let k = k_u32 as usize;
     let nn = n * n;
@@ -958,10 +955,10 @@ fn syrk_batched_tiny_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn syrk_batched_tiled_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    c: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
     k_u32: u32,
     lda_u32: u32,
@@ -975,6 +972,8 @@ fn syrk_batched_tiled_kernel<F: Float + CubeElement>(
     #[comptime] trans: bool,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
     if bid >= total_blocks_u32 as usize {
         terminate!();
@@ -1006,8 +1005,8 @@ fn syrk_batched_tiled_kernel<F: Float + CubeElement>(
     let col = tile_c * BATCH_TILE + ty;
     let a_base = batch * (stride_a_u32 as usize);
 
-    let mut sa = SharedMemory::<F>::new(BATCH_TILE * BATCH_SMEM_STRIDE);
-    let mut sb = SharedMemory::<F>::new(BATCH_TILE * BATCH_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
+    let mut sb = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
 
     let mut acc = F::new(0.0);
     let mut k0 = 0usize;
@@ -1108,14 +1107,14 @@ fn syrk_batched_tiled_kernel<F: Float + CubeElement>(
 /// - [`LibreSparseError::DimensionMismatch`]: if `c.batch_count() != a.batch_count()`, or if
 ///   `c.nrows() != n` or `c.ncols() != n`.
 #[allow(clippy::too_many_arguments)]
-pub fn syrk_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn syrk_strided_batched<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     trans: Transpose,
     alpha: F,
-    a: &BatchedDenseMatrix<R, F>,
+    a: &BatchedDenseMatrix<F>,
     beta: F,
-    c: &mut BatchedDenseMatrix<R, F>,
+    c: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
     let batch = a.batch_count();
     if c.batch_count() != batch {
@@ -1148,14 +1147,14 @@ pub fn syrk_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Flo
         let total = batch * n * n;
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            syrk_batched_tiny_kernel::launch_unchecked::<F, R>(
+            syrk_batched_tiny_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 a.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 n as u32,
                 k as u32,
                 a.ld() as u32,
@@ -1173,14 +1172,14 @@ pub fn syrk_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Flo
         let total_blocks = batch * tn * tn;
         let (cc, gx) = grid_2d_blocks(total_blocks);
         unsafe {
-            syrk_batched_tiled_kernel::launch_unchecked::<F, R>(
+            syrk_batched_tiled_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(BATCH_TILE as u32, BATCH_TILE as u32),
                 a.as_array_arg(),
                 c.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 n as u32,
                 k as u32,
                 a.ld() as u32,
@@ -1207,8 +1206,8 @@ pub fn syrk_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Flo
 /// `9x9`, `12x12` camera/landmark & Block-Jacobi blocks). Zero barriers, 256 batches/CTA!
 #[cube(launch_unchecked)]
 fn potrf_batched_small_kernel<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     n_u32: u32,
     ld_u32: u32,
     stride_u32: u32,
@@ -1223,7 +1222,7 @@ fn potrf_batched_small_kernel<F: Float>(
     let gstride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while b < batch_count {
         let base = b * stride;
-        let mut fail: i32 = 0;
+        let mut fail = 0i32;
 
         let mut j = 0usize;
         while j < n && fail == 0 {
@@ -1273,8 +1272,8 @@ fn potrf_batched_small_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn potrf_batched_smem_kernel<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     n_u32: u32,
     ld_u32: u32,
     stride_u32: u32,
@@ -1295,9 +1294,9 @@ fn potrf_batched_smem_kernel<F: Float>(
 
     let sm_stride = comptime!(tile + 1);
     let mat_elems = comptime!(tile * (tile + 1));
-    let mut s_mat = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_inv = SharedMemory::<F>::new(m_per_cta);
-    let mut s_fail = SharedMemory::<i32>::new(m_per_cta);
+    let mut s_mat = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_inv = Shared::<[F]>::new_slice(m_per_cta);
+    let mut s_fail = Shared::<[i32]>::new_slice(m_per_cta);
     let mat_off = ty * mat_elems;
 
     // Coalesced load of lower triangle into column-major SMEM.
@@ -1369,8 +1368,8 @@ fn potrf_batched_smem_kernel<F: Float>(
 /// 1-CTA-per-batch lower Cholesky for medium/large blocks (`n > 32`), reusing `potrf_cta_impl`.
 #[cube(launch_unchecked)]
 fn potrf_batched_cta_kernel<F: Float>(
-    a: &mut Array<F>,
-    info: &mut Array<i32>,
+    a: &mut [F],
+    info: &mut [i32],
     n_u32: u32,
     ld_u32: u32,
     stride_u32: u32,
@@ -1398,7 +1397,7 @@ fn potrf_batched_cta_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn zero_i32_kernel(out: &mut Array<i32>, n_u32: u32) {
+fn zero_i32_kernel(out: &mut [i32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -1445,10 +1444,10 @@ fn zero_i32_kernel(out: &mut Array<i32>, n_u32: u32) {
 ///
 /// # Errors
 /// - [`LibreSparseError::DimensionMismatch`]: if `a` is not square (`a.nrows() != a.ncols()`).
-pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut BatchedDenseMatrix<R, F>,
-) -> Result<BatchedCholeskyStatus<R>> {
+pub fn potrf_strided_batched_device_status<F: Float + CubeElement>(
+    client: &Client,
+    a: &mut BatchedDenseMatrix<F>,
+) -> Result<BatchedCholeskyStatus> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrf_strided_batched (matrices must be square)",
@@ -1470,12 +1469,12 @@ pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
     if n <= 6 || (size_of::<F>() > 4 && n <= 9) {
         let (cc, cd) = launch_config_1d(batch);
         unsafe {
-            potrf_batched_small_kernel::launch_unchecked::<F, R>(
+            potrf_batched_small_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 a.as_array_arg(),
-                ArrayArg::from_raw_parts(info_handle.clone(), batch),
+                BufferArg::from_raw_parts(info_handle.clone(), batch),
                 n as u32,
                 a.ld() as u32,
                 a.stride() as u32,
@@ -1495,12 +1494,12 @@ pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
         let num_blocks = batch.div_ceil(m_per_cta);
         let (cc, gx) = grid_2d_blocks(num_blocks);
         unsafe {
-            potrf_batched_smem_kernel::launch_unchecked::<F, R>(
+            potrf_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(tile as u32, m_per_cta as u32),
                 a.as_array_arg(),
-                ArrayArg::from_raw_parts(info_handle.clone(), batch),
+                BufferArg::from_raw_parts(info_handle.clone(), batch),
                 n as u32,
                 a.ld() as u32,
                 a.stride() as u32,
@@ -1514,11 +1513,11 @@ pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
         // Zero per-batch status flags before calling potrf_cta_impl.
         let (cc_z, cd_z) = launch_config_1d(batch);
         unsafe {
-            zero_i32_kernel::launch_unchecked::<R>(
+            zero_i32_kernel::launch_unchecked(
                 client,
                 cc_z,
                 cd_z,
-                ArrayArg::from_raw_parts(info_handle.clone(), batch),
+                BufferArg::from_raw_parts(info_handle.clone(), batch),
                 batch as u32,
             );
         }
@@ -1526,12 +1525,12 @@ pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
         let is_f32 = core::mem::size_of::<F>() == 4;
         let (cc, gx) = grid_2d_blocks(batch);
         unsafe {
-            potrf_batched_cta_kernel::launch_unchecked::<F, R>(
+            potrf_batched_cta_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
                 a.as_array_arg(),
-                ArrayArg::from_raw_parts(info_handle.clone(), batch),
+                BufferArg::from_raw_parts(info_handle.clone(), batch),
                 n as u32,
                 a.ld() as u32,
                 a.stride() as u32,
@@ -1581,9 +1580,9 @@ pub fn potrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
 /// - [`LibreSparseError::BatchedNotPositiveDefinite`]: if any batch matrix encounters a non-positive
 ///   diagonal pivot (reports the first failing `batch` index and 1-based `pivot` index).
-pub fn potrf_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut BatchedDenseMatrix<R, F>,
+pub fn potrf_strided_batched<F: Float + CubeElement>(
+    client: &Client,
+    a: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
     let status = potrf_strided_batched_device_status(client, a)?;
     status.check(client)
@@ -1597,9 +1596,9 @@ pub fn potrf_strided_batched<R: Runtime, F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn trsm_left_batched_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    alpha: F,
+    a: &[F],
+    b: &mut [F],
+    alpha: InputScalar,
     m_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -1611,6 +1610,7 @@ fn trsm_left_batched_kernel<F: Float + CubeElement>(
     #[comptime] trans: bool,
     #[comptime] unit: bool,
 ) {
+    let alpha = alpha.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let total = (batch_u32 as usize) * n;
@@ -1686,9 +1686,9 @@ fn trsm_left_batched_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn trsm_right_batched_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    alpha: F,
+    a: &[F],
+    b: &mut [F],
+    alpha: InputScalar,
     m_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -1700,6 +1700,7 @@ fn trsm_right_batched_kernel<F: Float + CubeElement>(
     #[comptime] trans: bool,
     #[comptime] unit: bool,
 ) {
+    let alpha = alpha.get::<F>();
     let m = m_u32 as usize;
     let n = n_u32 as usize;
     let total = (batch_u32 as usize) * m;
@@ -1776,8 +1777,8 @@ fn trsm_right_batched_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn potrs_batched_fused_kernel<F: Float>(
-    l: &Array<F>,
-    b: &mut Array<F>,
+    l: &[F],
+    b: &mut [F],
     n_u32: u32,
     nrhs_u32: u32,
     ldl_u32: u32,
@@ -1839,9 +1840,9 @@ fn potrs_batched_fused_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn potrs_vec_batched_out_of_place_kernel<F: Float>(
-    l: &Array<F>,
-    r: &Array<F>,
-    z: &mut Array<F>,
+    l: &[F],
+    r: &[F],
+    z: &mut [F],
     n_u32: u32,
     ldl_u32: u32,
     stride_l_u32: u32,
@@ -1896,9 +1897,9 @@ fn potrs_vec_batched_out_of_place_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_left_batched_smem_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    alpha: F,
+    a: &[F],
+    b: &mut [F],
+    alpha: InputScalar,
     m_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -1914,6 +1915,7 @@ fn trsm_left_batched_smem_kernel<F: Float + CubeElement>(
     #[comptime] trans: bool,
     #[comptime] unit: bool,
 ) {
+    let alpha = alpha.get::<F>();
     let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
@@ -1929,8 +1931,8 @@ fn trsm_left_batched_smem_kernel<F: Float + CubeElement>(
     let sm_stride = comptime!(tile + 1);
     let a_elems = comptime!(tile * (tile + 1));
     let b_elems = comptime!(col_tile * (tile + 1));
-    let mut s_a = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_b = SharedMemory::<F>::new(comptime!(m_per_cta * col_tile * (tile + 1)));
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_b = Shared::<[F]>::new_slice(comptime!(m_per_cta * col_tile * (tile + 1)));
     let a_off = ty * a_elems;
     let b_off = ty * b_elems;
 
@@ -2040,9 +2042,9 @@ fn trsm_left_batched_smem_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_right_batched_smem_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &mut Array<F>,
-    alpha: F,
+    a: &[F],
+    b: &mut [F],
+    alpha: InputScalar,
     m_u32: u32,
     n_u32: u32,
     lda_u32: u32,
@@ -2058,6 +2060,7 @@ fn trsm_right_batched_smem_kernel<F: Float + CubeElement>(
     #[comptime] trans: bool,
     #[comptime] unit: bool,
 ) {
+    let alpha = alpha.get::<F>();
     let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
@@ -2074,8 +2077,8 @@ fn trsm_right_batched_smem_kernel<F: Float + CubeElement>(
     let b_stride = comptime!(row_tile + 1);
     let a_elems = comptime!(tile * (tile + 1));
     let b_elems = comptime!(tile * (row_tile + 1));
-    let mut s_a = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_b = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (row_tile + 1)));
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_b = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (row_tile + 1)));
     let a_off = ty * a_elems;
     let b_off = ty * b_elems;
 
@@ -2228,15 +2231,15 @@ fn trsm_right_batched_smem_kernel<F: Float + CubeElement>(
 ///   is not square with order matching `b.nrows()` ([`Side::Left`]) or `b.ncols()`
 ///   ([`Side::Right`]).
 #[allow(clippy::too_many_arguments)]
-pub fn trsm_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn trsm_strided_batched<F: Float + CubeElement>(
+    client: &Client,
     side: Side,
     uplo: Uplo,
     trans: Transpose,
     diag: Diag,
     alpha: F,
-    a: &BatchedDenseMatrix<R, F>,
-    b: &mut BatchedDenseMatrix<R, F>,
+    a: &BatchedDenseMatrix<F>,
+    b: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
     let batch = a.batch_count();
     if b.batch_count() != batch {
@@ -2290,13 +2293,13 @@ pub fn trsm_strided_batched<R: Runtime, F: Float + CubeElement>(
                 let num_blocks = batch.div_ceil(m_per_cta);
                 let (cc, gx) = grid_2d_blocks(num_blocks);
                 unsafe {
-                    trsm_left_batched_smem_kernel::launch_unchecked::<F, R>(
+                    trsm_left_batched_smem_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(tile as u32, m_per_cta as u32),
                         a.as_array_arg(),
                         b.as_array_arg(),
-                        alpha,
+                        InputScalar::new(alpha, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         a.ld() as u32,
@@ -2317,13 +2320,13 @@ pub fn trsm_strided_batched<R: Runtime, F: Float + CubeElement>(
                 let total = batch * n;
                 let (cc, cd) = launch_config_1d(total);
                 unsafe {
-                    trsm_left_batched_kernel::launch_unchecked::<F, R>(
+                    trsm_left_batched_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         a.as_array_arg(),
                         b.as_array_arg(),
-                        alpha,
+                        InputScalar::new(alpha, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         a.ld() as u32,
@@ -2360,13 +2363,13 @@ pub fn trsm_strided_batched<R: Runtime, F: Float + CubeElement>(
                 let num_blocks = batch.div_ceil(m_per_cta);
                 let (cc, gx) = grid_2d_blocks(num_blocks);
                 unsafe {
-                    trsm_right_batched_smem_kernel::launch_unchecked::<F, R>(
+                    trsm_right_batched_smem_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         CubeDim::new_2d(tile as u32, m_per_cta as u32),
                         a.as_array_arg(),
                         b.as_array_arg(),
-                        alpha,
+                        InputScalar::new(alpha, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         a.ld() as u32,
@@ -2387,13 +2390,13 @@ pub fn trsm_strided_batched<R: Runtime, F: Float + CubeElement>(
                 let total = batch * m;
                 let (cc, cd) = launch_config_1d(total);
                 unsafe {
-                    trsm_right_batched_kernel::launch_unchecked::<F, R>(
+                    trsm_right_batched_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         a.as_array_arg(),
                         b.as_array_arg(),
-                        alpha,
+                        InputScalar::new(alpha, F::elem_type_native()),
                         m as u32,
                         n as u32,
                         a.ld() as u32,
@@ -2420,8 +2423,8 @@ pub fn trsm_strided_batched<R: Runtime, F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn potrs_batched_smem_kernel<F: Float>(
-    l: &Array<F>,
-    b: &mut Array<F>,
+    l: &[F],
+    b: &mut [F],
     n_u32: u32,
     nrhs_u32: u32,
     ldl_u32: u32,
@@ -2449,8 +2452,8 @@ fn potrs_batched_smem_kernel<F: Float>(
     let sm_stride = comptime!(tile + 1);
     let l_elems = comptime!(tile * (tile + 1));
     let b_elems = comptime!(col_tile * (tile + 1));
-    let mut s_l = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_b = SharedMemory::<F>::new(comptime!(m_per_cta * col_tile * (tile + 1)));
+    let mut s_l = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_b = Shared::<[F]>::new_slice(comptime!(m_per_cta * col_tile * (tile + 1)));
     let l_off = ty * l_elems;
     let b_off = ty * b_elems;
 
@@ -2572,10 +2575,10 @@ fn potrs_batched_smem_kernel<F: Float>(
 /// # Errors
 /// - [`LibreSparseError::DimensionMismatch`]: if `b.batch_count() != l.batch_count()`, `l` is not
 ///   square (`l.nrows() != l.ncols()`), or `b.nrows() != l.nrows()`.
-pub fn potrs_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    l: &BatchedDenseMatrix<R, F>,
-    b: &mut BatchedDenseMatrix<R, F>,
+pub fn potrs_strided_batched<F: Float + CubeElement>(
+    client: &Client,
+    l: &BatchedDenseMatrix<F>,
+    b: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
     let batch = l.batch_count();
     if b.batch_count() != batch {
@@ -2615,7 +2618,7 @@ pub fn potrs_strided_batched<R: Runtime, F: Float + CubeElement>(
         let num_blocks = batch.div_ceil(m_per_cta);
         let (cc, gx) = grid_2d_blocks(num_blocks);
         unsafe {
-            potrs_batched_smem_kernel::launch_unchecked::<F, R>(
+            potrs_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(tile as u32, m_per_cta as u32),
@@ -2638,7 +2641,7 @@ pub fn potrs_strided_batched<R: Runtime, F: Float + CubeElement>(
         let total = batch * nrhs;
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            potrs_batched_fused_kernel::launch_unchecked::<F, R>(
+            potrs_batched_fused_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -2689,11 +2692,11 @@ pub fn potrs_strided_batched<R: Runtime, F: Float + CubeElement>(
 /// # Errors
 /// - [`LibreSparseError::DimensionMismatch`]: if `l` is not square (`l.nrows() != l.ncols()`), or
 ///   if `r.len() != batch_count * n` or `z.len() != batch_count * n`.
-pub fn potrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    l: &BatchedDenseMatrix<R, F>,
-    r: &DeviceVec<R, F>,
-    z: &mut DeviceVec<R, F>,
+pub fn potrs_vec_strided_batched<F: Float + CubeElement>(
+    client: &Client,
+    l: &BatchedDenseMatrix<F>,
+    r: &DeviceVec<F>,
+    z: &mut DeviceVec<F>,
 ) -> Result<()> {
     let batch = l.batch_count();
     let n = l.nrows();
@@ -2721,7 +2724,7 @@ pub fn potrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(batch);
     unsafe {
-        potrs_vec_batched_out_of_place_kernel::launch_unchecked::<F, R>(
+        potrs_vec_batched_out_of_place_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -2751,13 +2754,13 @@ pub fn potrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
 /// Stays entirely on device between batched LU factorization and repeated triangular solves
 /// ([`getrs_strided_batched`], [`getrs_vec_strided_batched`]) in non-symmetric Block-Jacobi
 /// preconditioners, batched Newton/SQP steps, and batched FEM local linear solves.
-pub struct BatchedLuPivots<R: Runtime> {
-    pub(crate) pivots: DeviceVec<R, u32>,
+pub struct BatchedLuPivots {
+    pub(crate) pivots: DeviceVec<u32>,
     batch_count: usize,
     n: usize,
 }
 
-impl<R: Runtime> BatchedLuPivots<R> {
+impl BatchedLuPivots {
     /// Return the number of matrices (`batch_count`) represented in this pivot buffer.
     #[inline]
     pub fn batch_count(&self) -> usize {
@@ -2772,7 +2775,7 @@ impl<R: Runtime> BatchedLuPivots<R> {
 
     /// Borrow the flat device pivot vector (length `batch_count * dim`, 0-based row swap indices).
     #[inline]
-    pub fn pivots_vec(&self) -> &DeviceVec<R, u32> {
+    pub fn pivots_vec(&self) -> &DeviceVec<u32> {
         &self.pivots
     }
 
@@ -2787,7 +2790,7 @@ impl<R: Runtime> BatchedLuPivots<R> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if reading the device buffer fails.
-    pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<u32>> {
+    pub fn to_vec(&self, client: &Client) -> Result<Vec<u32>> {
         self.pivots.to_vec(client)
     }
 }
@@ -2802,14 +2805,14 @@ impl<R: Runtime> BatchedLuPivots<R> {
 /// Enables zero-sync GPU pipelines for batched LU factorization (e.g., Block-Jacobi setup or
 /// batched non-symmetric linear solves) where singularity checking can be deferred or performed
 /// per-block without stalling the host stream immediately after `getrf`.
-pub struct BatchedLuStatus<R: Runtime> {
-    info: DeviceVec<R, u32>,
+pub struct BatchedLuStatus {
+    info: DeviceVec<u32>,
 }
 
-impl<R: Runtime> BatchedLuStatus<R> {
+impl BatchedLuStatus {
     /// Borrow the underlying device vector of per-batch status codes (length `batch_count`).
     #[inline]
-    pub fn info_vec(&self) -> &DeviceVec<R, u32> {
+    pub fn info_vec(&self) -> &DeviceVec<u32> {
         &self.info
     }
 
@@ -2824,7 +2827,7 @@ impl<R: Runtime> BatchedLuStatus<R> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if reading the device buffer fails.
-    pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<u32>> {
+    pub fn to_vec(&self, client: &Client) -> Result<Vec<u32>> {
         self.info.to_vec(client)
     }
 
@@ -2840,7 +2843,7 @@ impl<R: Runtime> BatchedLuStatus<R> {
     /// - [`LibreSparseError::DeviceError`]: if reading the device buffer fails.
     /// - [`LibreSparseError::SingularMatrix`]: for the first singular matrix encountered, carrying
     ///   its 1-based failing pivot column index `pivot`.
-    pub fn check(&self, client: &ComputeClient<R>) -> Result<()> {
+    pub fn check(&self, client: &Client) -> Result<()> {
         let host = self.info.to_vec(client)?;
         for &code in &host {
             if code != 0 {
@@ -2858,9 +2861,9 @@ impl<R: Runtime> BatchedLuStatus<R> {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn getrf_batched_smem_kernel<F: Float>(
-    a: &mut Array<F>,
-    pivots: &mut Array<u32>,
-    info: &mut Array<u32>,
+    a: &mut [F],
+    pivots: &mut [u32],
+    info: &mut [u32],
     n_u32: u32,
     lda_u32: u32,
     stride_a_u32: u32,
@@ -2884,10 +2887,10 @@ fn getrf_batched_smem_kernel<F: Float>(
     }
 
     let sm_stride = comptime!(tile + 1);
-    let mut s_a = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_piv_row = SharedMemory::<u32>::new(comptime!(m_per_cta));
-    let mut s_inv_diag = SharedMemory::<F>::new(comptime!(m_per_cta));
-    let mut s_fail = SharedMemory::<u32>::new(comptime!(m_per_cta));
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_piv_row = Shared::<[u32]>::new_slice(comptime!(m_per_cta));
+    let mut s_inv_diag = Shared::<[F]>::new_slice(comptime!(m_per_cta));
+    let mut s_fail = Shared::<[u32]>::new_slice(comptime!(m_per_cta));
     let a_off = ty * tile * sm_stride;
 
     // Coalesced load of n x n matrix into SMEM (column-major with sm_stride = tile + 1).
@@ -2979,9 +2982,9 @@ fn getrf_batched_smem_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn getrf_batched_general_kernel<F: Float>(
-    a: &mut Array<F>,
-    pivots: &mut Array<u32>,
-    info: &mut Array<u32>,
+    a: &mut [F],
+    pivots: &mut [u32],
+    info: &mut [u32],
     n_u32: u32,
     lda_u32: u32,
     stride_a_u32: u32,
@@ -3001,10 +3004,10 @@ fn getrf_batched_general_kernel<F: Float>(
         a_base = b * stride_a;
     }
 
-    let mut s_val = SharedMemory::<F>::new(block_size);
-    let mut s_idx = SharedMemory::<u32>::new(block_size);
-    let mut s_meta_piv = SharedMemory::<u32>::new(2usize);
-    let mut s_meta_inv = SharedMemory::<F>::new(1usize);
+    let mut s_val = Shared::<[F]>::new_slice(block_size);
+    let mut s_idx = Shared::<[u32]>::new_slice(block_size);
+    let mut s_meta_piv = Shared::<[u32]>::new_slice(2usize);
+    let mut s_meta_inv = Shared::<[F]>::new_slice(1usize);
 
     if tid == 0 {
         s_meta_piv[1] = 0u32; // first singular 1-based column
@@ -3154,10 +3157,10 @@ fn getrf_batched_general_kernel<F: Float>(
 ///
 /// # Errors
 /// - [`LibreSparseError::InvalidMatrix`]: if `a` is not square (`a.nrows() != a.ncols()`).
-pub fn getrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut BatchedDenseMatrix<R, F>,
-) -> Result<(BatchedLuPivots<R>, BatchedLuStatus<R>)> {
+pub fn getrf_strided_batched_device_status<F: Float + CubeElement>(
+    client: &Client,
+    a: &mut BatchedDenseMatrix<F>,
+) -> Result<(BatchedLuPivots, BatchedLuStatus)> {
     let batch = a.batch_count();
     let n = a.nrows();
     if a.ncols() != n {
@@ -3167,8 +3170,8 @@ pub fn getrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
             a.ncols()
         )));
     }
-    let pivots = DeviceVec::<R, u32>::zeros(client, batch * n);
-    let info = DeviceVec::<R, u32>::zeros(client, batch);
+    let pivots = DeviceVec::<u32>::zeros(client, batch * n);
+    let info = DeviceVec::<u32>::zeros(client, batch);
     if batch == 0 || n == 0 {
         return Ok((
             BatchedLuPivots {
@@ -3197,7 +3200,7 @@ pub fn getrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
         let num_blocks = batch.div_ceil(m_per_cta);
         let (cc, gx) = grid_2d_blocks(num_blocks);
         unsafe {
-            getrf_batched_smem_kernel::launch_unchecked::<F, R>(
+            getrf_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(tile as u32, m_per_cta as u32),
@@ -3223,7 +3226,7 @@ pub fn getrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
         };
         let (cc, gx) = grid_2d_blocks(batch);
         unsafe {
-            getrf_batched_general_kernel::launch_unchecked::<F, R>(
+            getrf_batched_general_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_1d(block_size as u32),
@@ -3281,10 +3284,10 @@ pub fn getrf_strided_batched_device_status<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
 /// - [`LibreSparseError::SingularMatrix`]: if any matrix in the batch encounters an exact zero
 ///   pivot (`pivot` reports the 1-based failing column index of the first singular batch).
-pub fn getrf_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut BatchedDenseMatrix<R, F>,
-) -> Result<BatchedLuPivots<R>> {
+pub fn getrf_strided_batched<F: Float + CubeElement>(
+    client: &Client,
+    a: &mut BatchedDenseMatrix<F>,
+) -> Result<BatchedLuPivots> {
     let (pivots, status) = getrf_strided_batched_device_status(client, a)?;
     status.check(client)?;
     Ok(pivots)
@@ -3294,9 +3297,9 @@ pub fn getrf_strided_batched<R: Runtime, F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn getrs_batched_smem_kernel<F: Float>(
-    lu: &Array<F>,
-    pivots: &Array<u32>,
-    b: &mut Array<F>,
+    lu: &[F],
+    pivots: &[u32],
+    b: &mut [F],
     n_u32: u32,
     nrhs_u32: u32,
     ldlu_u32: u32,
@@ -3330,9 +3333,9 @@ fn getrs_batched_smem_kernel<F: Float>(
     }
 
     let sm_stride = comptime!(tile + 1);
-    let mut s_lu = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_b = SharedMemory::<F>::new(comptime!(m_per_cta * col_tile * (tile + 1)));
-    let mut s_piv = SharedMemory::<u32>::new(comptime!(m_per_cta * tile));
+    let mut s_lu = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_b = Shared::<[F]>::new_slice(comptime!(m_per_cta * col_tile * (tile + 1)));
+    let mut s_piv = Shared::<[u32]>::new_slice(comptime!(m_per_cta * tile));
     let lu_off = ty * tile * sm_stride;
     let b_off = ty * col_tile * sm_stride;
     let piv_off = ty * tile;
@@ -3467,8 +3470,8 @@ fn getrs_batched_smem_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn laswp_strided_batched_kernel<F: Float>(
-    pivots: &Array<u32>,
-    b: &mut Array<F>,
+    pivots: &[u32],
+    b: &mut [F],
     n_u32: u32,
     nrhs_u32: u32,
     ldb_u32: u32,
@@ -3511,10 +3514,10 @@ fn laswp_strided_batched_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn getrs_vec_batched_kernel<F: Float>(
-    lu: &Array<F>,
-    pivots: &Array<u32>,
-    r: &Array<F>,
-    z: &mut Array<F>,
+    lu: &[F],
+    pivots: &[u32],
+    r: &[F],
+    z: &mut [F],
     n_u32: u32,
     ldlu_u32: u32,
     stride_lu_u32: u32,
@@ -3653,12 +3656,12 @@ fn getrs_vec_batched_kernel<F: Float>(
 /// - [`LibreSparseError::InvalidMatrix`]: if `lu` is not square (`lu.nrows() != lu.ncols()`).
 /// - [`LibreSparseError::DimensionMismatch`]: if `pivots.batch_count()` or `b.batch_count()` does
 ///   not match `lu.batch_count()`, or if `pivots.dim() != n` or `b.nrows() != n`.
-pub fn getrs_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn getrs_strided_batched<F: Float + CubeElement>(
+    client: &Client,
     trans: Transpose,
-    lu: &BatchedDenseMatrix<R, F>,
-    pivots: &BatchedLuPivots<R>,
-    b: &mut BatchedDenseMatrix<R, F>,
+    lu: &BatchedDenseMatrix<F>,
+    pivots: &BatchedLuPivots,
+    b: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
     let batch = lu.batch_count();
     let n = lu.nrows();
@@ -3714,7 +3717,7 @@ pub fn getrs_strided_batched<R: Runtime, F: Float + CubeElement>(
         let num_blocks = batch.div_ceil(m_per_cta);
         let (cc, gx) = grid_2d_blocks(num_blocks);
         unsafe {
-            getrs_batched_smem_kernel::launch_unchecked::<F, R>(
+            getrs_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(tile as u32, m_per_cta as u32),
@@ -3740,7 +3743,7 @@ pub fn getrs_strided_batched<R: Runtime, F: Float + CubeElement>(
         let (cc, cd) = launch_config_1d(total);
         if !is_trans {
             unsafe {
-                laswp_strided_batched_kernel::launch_unchecked::<F, R>(
+                laswp_strided_batched_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -3796,7 +3799,7 @@ pub fn getrs_strided_batched<R: Runtime, F: Float + CubeElement>(
                 b,
             )?;
             unsafe {
-                laswp_strided_batched_kernel::launch_unchecked::<F, R>(
+                laswp_strided_batched_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -3853,13 +3856,13 @@ pub fn getrs_strided_batched<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::InvalidMatrix`]: if `lu` is not square (`lu.nrows() != lu.ncols()`).
 /// - [`LibreSparseError::DimensionMismatch`]: if `pivots` does not match `(batch_count, n)`, or if
 ///   `r.len() != batch_count * n` or `z.len() != batch_count * n`.
-pub fn getrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn getrs_vec_strided_batched<F: Float + CubeElement>(
+    client: &Client,
     trans: Transpose,
-    lu: &BatchedDenseMatrix<R, F>,
-    pivots: &BatchedLuPivots<R>,
-    r: &DeviceVec<R, F>,
-    z: &mut DeviceVec<R, F>,
+    lu: &BatchedDenseMatrix<F>,
+    pivots: &BatchedLuPivots,
+    r: &DeviceVec<F>,
+    z: &mut DeviceVec<F>,
 ) -> Result<()> {
     let batch = lu.batch_count();
     let n = lu.nrows();
@@ -3894,7 +3897,7 @@ pub fn getrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(batch);
     unsafe {
-        getrs_vec_batched_kernel::launch_unchecked::<F, R>(
+        getrs_vec_batched_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -3920,8 +3923,8 @@ pub fn getrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn geqrf_batched_smem_kernel<F: Float>(
-    a: &mut Array<F>,
-    tau: &mut Array<F>,
+    a: &mut [F],
+    tau: &mut [F],
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -3949,9 +3952,9 @@ fn geqrf_batched_smem_kernel<F: Float>(
     }
 
     let sm_stride = comptime!(tile + 1);
-    let mut s_a = SharedMemory::<F>::new(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_tau = SharedMemory::<F>::new(comptime!(m_per_cta));
-    let mut s_scale = SharedMemory::<F>::new(comptime!(m_per_cta));
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
+    let mut s_tau = Shared::<[F]>::new_slice(comptime!(m_per_cta));
+    let mut s_scale = Shared::<[F]>::new_slice(comptime!(m_per_cta));
     let a_off = ty * tile * sm_stride;
 
     // Coalesced load of m x n matrix into SMEM.
@@ -4040,8 +4043,8 @@ fn geqrf_batched_smem_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn geqrf_batched_general_kernel<F: Float>(
-    a: &mut Array<F>,
-    tau: &mut Array<F>,
+    a: &mut [F],
+    tau: &mut [F],
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
@@ -4065,8 +4068,8 @@ fn geqrf_batched_general_kernel<F: Float>(
         a_base = b * stride_a;
     }
 
-    let mut s_red = SharedMemory::<F>::new(block_size);
-    let mut s_meta = SharedMemory::<F>::new(2usize);
+    let mut s_red = Shared::<[F]>::new_slice(block_size);
+    let mut s_meta = Shared::<[F]>::new_slice(2usize);
 
     let mut j = 0usize;
     while j < k_dim {
@@ -4196,15 +4199,15 @@ fn geqrf_batched_general_kernel<F: Float>(
 /// # Errors
 /// Currently infallible for all valid [`BatchedDenseMatrix`] dimensions (returns `Ok` with a
 /// zero-length `tau` vector when `batch_count == 0`, `m == 0`, or `n == 0`).
-pub fn geqrf_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut BatchedDenseMatrix<R, F>,
-) -> Result<DeviceVec<R, F>> {
+pub fn geqrf_strided_batched<F: Float + CubeElement>(
+    client: &Client,
+    a: &mut BatchedDenseMatrix<F>,
+) -> Result<DeviceVec<F>> {
     let batch = a.batch_count();
     let m = a.nrows();
     let n = a.ncols();
     let k = m.min(n);
-    let tau = DeviceVec::<R, F>::zeros(client, batch * k);
+    let tau = DeviceVec::<F>::zeros(client, batch * k);
     if batch == 0 || k == 0 {
         return Ok(tau);
     }
@@ -4227,7 +4230,7 @@ pub fn geqrf_strided_batched<R: Runtime, F: Float + CubeElement>(
         let num_blocks = batch.div_ceil(m_per_cta);
         let (cc, gx) = grid_2d_blocks(num_blocks);
         unsafe {
-            geqrf_batched_smem_kernel::launch_unchecked::<F, R>(
+            geqrf_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_2d(tile as u32, m_per_cta as u32),
@@ -4248,7 +4251,7 @@ pub fn geqrf_strided_batched<R: Runtime, F: Float + CubeElement>(
         let block_size = 128usize;
         let (cc, gx) = grid_2d_blocks(batch);
         unsafe {
-            geqrf_batched_general_kernel::launch_unchecked::<F, R>(
+            geqrf_batched_general_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 CubeDim::new_1d(block_size as u32),
@@ -4274,9 +4277,9 @@ pub fn geqrf_strided_batched<R: Runtime, F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ormqr_strided_batched_kernel<F: Float>(
-    qr: &Array<F>,
-    tau: &Array<F>,
-    c: &mut Array<F>,
+    qr: &[F],
+    tau: &[F],
+    c: &mut [F],
     m_c_u32: u32,
     n_c_u32: u32,
     k_u32: u32,
@@ -4392,13 +4395,13 @@ fn ormqr_strided_batched_kernel<F: Float>(
 /// - [`LibreSparseError::DimensionMismatch`]: if `c.batch_count() != qr.batch_count()`,
 ///   `tau.len() != batch_count * min(qr.nrows(), qr.ncols())`, or the matching dimension of `c`
 ///   (`c.nrows()` for [`Side::Left`], `c.ncols()` for [`Side::Right`]) does not equal `qr.nrows()`.
-pub fn ormqr_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn ormqr_strided_batched<F: Float + CubeElement>(
+    client: &Client,
     side: Side,
     trans: Transpose,
-    qr: &BatchedDenseMatrix<R, F>,
-    tau: &DeviceVec<R, F>,
-    c: &mut BatchedDenseMatrix<R, F>,
+    qr: &BatchedDenseMatrix<F>,
+    tau: &DeviceVec<F>,
+    c: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
     let batch = qr.batch_count();
     if c.batch_count() != batch {
@@ -4435,7 +4438,7 @@ pub fn ormqr_strided_batched<R: Runtime, F: Float + CubeElement>(
     let lines = batch * if is_left { c.ncols() } else { c.nrows() };
     let (cc, cd) = launch_config_1d(lines);
     unsafe {
-        ormqr_strided_batched_kernel::launch_unchecked::<F, R>(
+        ormqr_strided_batched_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -4463,9 +4466,9 @@ pub fn ormqr_strided_batched<R: Runtime, F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_qr_backsolve_kernel<F: Float>(
-    qr: &Array<F>,
-    qty: &Array<F>,
-    x: &mut Array<F>,
+    qr: &[F],
+    qty: &[F],
+    x: &mut [F],
     n_u32: u32,
     nrhs_u32: u32,
     ldqr_u32: u32,
@@ -4547,11 +4550,11 @@ fn batched_qr_backsolve_kernel<F: Float>(
 ///   not supported by this routine).
 /// - [`LibreSparseError::DimensionMismatch`]: if `b.batch_count() != a.batch_count()` or
 ///   `b.nrows() != a.nrows()`.
-pub fn qr_solve_strided_batched<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut BatchedDenseMatrix<R, F>,
-    b: &BatchedDenseMatrix<R, F>,
-) -> Result<BatchedDenseMatrix<R, F>> {
+pub fn qr_solve_strided_batched<F: Float + CubeElement>(
+    client: &Client,
+    a: &mut BatchedDenseMatrix<F>,
+    b: &BatchedDenseMatrix<F>,
+) -> Result<BatchedDenseMatrix<F>> {
     let batch = a.batch_count();
     let m = a.nrows();
     let n = a.ncols();
@@ -4573,7 +4576,7 @@ pub fn qr_solve_strided_batched<R: Runtime, F: Float + CubeElement>(
         });
     }
     let nrhs = b.ncols();
-    let x = BatchedDenseMatrix::<R, F>::zeros(client, batch, n, nrhs);
+    let x = BatchedDenseMatrix::<F>::zeros(client, batch, n, nrhs);
     if batch == 0 || n == 0 || nrhs == 0 {
         return Ok(x);
     }
@@ -4585,7 +4588,7 @@ pub fn qr_solve_strided_batched<R: Runtime, F: Float + CubeElement>(
     let total = batch * nrhs;
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        batched_qr_backsolve_kernel::launch_unchecked::<F, R>(
+        batched_qr_backsolve_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,

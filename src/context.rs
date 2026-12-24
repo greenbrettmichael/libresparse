@@ -1,11 +1,11 @@
 //! Ergonomic GPU context wrapper ([`GpuContext`]), backend/scalar trait aliases, and
 //! synchronization helpers.
 //!
-//! ## `GpuContext` vs. Raw `ComputeClient`
-//! All `libresparse` kernels accept CubeCL's `&ComputeClient<R>` directly so advanced callers
+//! ## `GpuContext` vs. Raw `Client`
+//! All `libresparse` kernels accept CubeCL's `&Client` directly so advanced callers
 //! can integrate `libresparse` into an existing CubeCL application or drive multiple streams via
-//! `StreamPool`. For typical applications, [`GpuContext`] wraps a `ComputeClient<R>` and
-//! implements [`Deref`] (`Target = ComputeClient<R>`), providing:
+//! `StreamPool`. For typical applications, [`GpuContext`] wraps a [`Client`] and
+//! implements [`Deref`] (`Target = Client`), providing:
 //! - One-line backend initialization (`GpuContext::cuda_default()`, `GpuContext::wgpu()`,
 //!   `GpuContext::wgpu_from_setup(...)`) without adding `cubecl` to `Cargo.toml`.
 //! - Concise device-container constructors (`vec_from_slice`, `zeros`, `dense_from_col_major`,
@@ -15,6 +15,7 @@
 
 use core::ops::Deref;
 
+use cubecl::__private::Runtime;
 use cubecl::prelude::*;
 
 use crate::complex::{Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec};
@@ -27,9 +28,8 @@ use crate::types::{CsrMatrix, DeviceScalar, DeviceVec};
 /// Marker trait for any CubeCL GPU runtime backend supported by `libresparse` (such as
 /// `CudaRuntime` or `WgpuRuntime`).
 ///
-/// Blanket-implemented for every `R: cubecl::prelude::Runtime`. Commonly used in generic
-/// function signatures (e.g., `fn solve<R: Backend>(ctx: &GpuContext<R>)`) so downstream
-/// crates do not need to import `cubecl` directly.
+/// Blanket-implemented for every `R: Runtime` so downstream crates do not need to depend on
+/// `cubecl` directly when writing backend-generic helper wrappers.
 pub trait Backend: Runtime {}
 impl<R: Runtime> Backend for R {}
 
@@ -41,59 +41,59 @@ impl<R: Runtime> Backend for R {}
 pub trait Scalar: Float + CubeElement + num_traits::Float {}
 impl<F: Float + CubeElement + num_traits::Float> Scalar for F {}
 
-/// Thin ergonomic wrapper around a CubeCL [`ComputeClient`].
+/// Thin ergonomic wrapper around a CubeCL [`Client`].
 ///
 /// Commonly created once per GPU device at application startup (e.g., via `GpuContext::cuda_default()`
 /// or `GpuContext::wgpu()`) and passed by shared reference (`&ctx`) to every `libresparse` solver
-/// and BLAS/SpBLAS call. Because `GpuContext<R>` implements [`Deref`] with
-/// `Target = ComputeClient<R>`, `&ctx` coerces seamlessly wherever a `&ComputeClient<R>` is
+/// and BLAS/SpBLAS call. Because [`GpuContext`] implements [`Deref`] with
+/// `Target = Client`, `&ctx` coerces seamlessly wherever a `&Client` is
 /// expected, while also offering convenient device-container constructors and synchronization
 /// helpers without requiring a direct `cubecl` dependency.
 #[derive(Clone)]
-pub struct GpuContext<R: Runtime> {
-    client: ComputeClient<R>,
+pub struct GpuContext {
+    client: Client,
 }
 
-impl<R: Runtime> core::fmt::Debug for GpuContext<R> {
+impl core::fmt::Debug for GpuContext {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("GpuContext").finish_non_exhaustive()
     }
 }
 
-impl<R: Runtime> GpuContext<R> {
-    /// Wraps an existing CubeCL [`ComputeClient`] in a [`GpuContext`].
+impl GpuContext {
+    /// Wraps an existing CubeCL [`Client`] in a [`GpuContext`].
     ///
     /// # Parameters
-    /// - `client`: Existing CubeCL [`ComputeClient`] for runtime `R`.
+    /// - `client`: Existing CubeCL [`Client`].
     ///
     /// # Returns
     /// A [`GpuContext`] owning `client`.
     #[inline]
-    pub fn from_client(client: ComputeClient<R>) -> Self {
+    pub fn from_client(client: Client) -> Self {
         Self { client }
     }
 
-    /// Borrows the underlying CubeCL [`ComputeClient`].
+    /// Borrows the underlying CubeCL [`Client`].
     ///
     /// # Parameters
     /// - `self`: Reference to this GPU context.
     ///
     /// # Returns
-    /// Shared reference to the wrapped [`ComputeClient`].
+    /// Shared reference to the wrapped [`Client`].
     #[inline]
-    pub fn client(&self) -> &ComputeClient<R> {
+    pub fn client(&self) -> &Client {
         &self.client
     }
 
-    /// Consumes this [`GpuContext`] and returns the underlying CubeCL [`ComputeClient`].
+    /// Consumes this [`GpuContext`] and returns the underlying CubeCL [`Client`].
     ///
     /// # Parameters
     /// - `self`: Owned GPU context to unwrap.
     ///
     /// # Returns
-    /// The underlying [`ComputeClient`].
+    /// The underlying [`Client`].
     #[inline]
-    pub fn into_client(self) -> ComputeClient<R> {
+    pub fn into_client(self) -> Client {
         self.client
     }
 
@@ -106,7 +106,7 @@ impl<R: Runtime> GpuContext<R> {
     /// - `self`: Reference to this GPU context.
     #[inline]
     pub fn memory_cleanup(&self) {
-        self.client.memory_cleanup();
+        let _ = self.client.memory_cleanup();
     }
 
     /// Uploads a host slice into a newly allocated [`DeviceVec`].
@@ -118,7 +118,7 @@ impl<R: Runtime> GpuContext<R> {
     /// # Returns
     /// A [`DeviceVec`] of length `data.len()` residing in device memory.
     #[inline]
-    pub fn vec_from_slice<T: CubePrimitive + CubeElement>(&self, data: &[T]) -> DeviceVec<R, T> {
+    pub fn vec_from_slice<T: CubePrimitive + CubeElement>(&self, data: &[T]) -> DeviceVec<T> {
         DeviceVec::from_slice(&self.client, data)
     }
 
@@ -131,7 +131,7 @@ impl<R: Runtime> GpuContext<R> {
     /// # Returns
     /// A zero-initialized [`DeviceVec`] of length `len` in device memory.
     #[inline]
-    pub fn zeros<T: Numeric + CubeElement>(&self, len: usize) -> DeviceVec<R, T> {
+    pub fn zeros<T: Numeric + CubeElement>(&self, len: usize) -> DeviceVec<T> {
         DeviceVec::zeros(&self.client, len)
     }
 
@@ -145,7 +145,7 @@ impl<R: Runtime> GpuContext<R> {
     /// # Returns
     /// A [`DeviceVec`] of length `len` filled with `value`.
     #[inline]
-    pub fn fill<T: Numeric + CubeElement>(&self, len: usize, value: T) -> DeviceVec<R, T> {
+    pub fn fill<T: Numeric + CubeElement>(&self, len: usize, value: T) -> DeviceVec<T> {
         DeviceVec::fill(&self.client, len, value)
     }
 
@@ -158,7 +158,7 @@ impl<R: Runtime> GpuContext<R> {
     /// # Returns
     /// A [`DeviceScalar`] initialized to `value` in device memory.
     #[inline]
-    pub fn scalar<F: Float + CubeElement>(&self, value: F) -> DeviceScalar<R, F> {
+    pub fn scalar<F: Float + CubeElement>(&self, value: F) -> DeviceScalar<F> {
         DeviceScalar::from_value(&self.client, value)
     }
 
@@ -183,7 +183,7 @@ impl<R: Runtime> GpuContext<R> {
         nrows: usize,
         ncols: usize,
         data: &[F],
-    ) -> Result<DenseMatrix<R, F>> {
+    ) -> Result<DenseMatrix<F>> {
         DenseMatrix::from_col_major(&self.client, nrows, ncols, data)
     }
 
@@ -209,7 +209,7 @@ impl<R: Runtime> GpuContext<R> {
         nrows: usize,
         ncols: usize,
         data: &[F],
-    ) -> Result<DenseMatrix<R, F>> {
+    ) -> Result<DenseMatrix<F>> {
         DenseMatrix::from_row_major(&self.client, nrows, ncols, data)
     }
 
@@ -228,7 +228,7 @@ impl<R: Runtime> GpuContext<R> {
         &self,
         nrows: usize,
         ncols: usize,
-    ) -> DenseMatrix<R, F> {
+    ) -> DenseMatrix<F> {
         DenseMatrix::zeros(&self.client, nrows, ncols)
     }
 
@@ -256,7 +256,7 @@ impl<R: Runtime> GpuContext<R> {
         row_ptr: &[i32],
         col_ind: &[i32],
         values: &[F],
-    ) -> Result<CsrMatrix<R, F>> {
+    ) -> Result<CsrMatrix<F>> {
         CsrMatrix::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
@@ -287,7 +287,7 @@ impl<R: Runtime> GpuContext<R> {
         row_ptr: &[usize],
         col_ind: &[usize],
         values: &[F],
-    ) -> Result<CsrMatrix<R, F>> {
+    ) -> Result<CsrMatrix<F>> {
         CsrMatrix::from_host_usize(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
@@ -318,7 +318,7 @@ impl<R: Runtime> GpuContext<R> {
         row_ptr: &[i32],
         col_ind: &[i32],
         values: &[F],
-    ) -> Result<CsrMatrix<R, F>> {
+    ) -> Result<CsrMatrix<F>> {
         CsrMatrix::from_symmetric_triangle(&self.client, n, uplo, row_ptr, col_ind, values)
     }
 
@@ -349,7 +349,7 @@ impl<R: Runtime> GpuContext<R> {
         rows: &[i32],
         cols: &[i32],
         values: &[F],
-    ) -> Result<CsrMatrix<R, F>> {
+    ) -> Result<CsrMatrix<F>> {
         coo_to_csr(&self.client, nrows, ncols, rows, cols, values)
     }
 
@@ -363,7 +363,7 @@ impl<R: Runtime> GpuContext<R> {
     /// # Returns
     /// A [`ComplexDeviceVec`] of length `data.len()` in device memory.
     #[inline]
-    pub fn complex_vec_from_slice<F: Scalar>(&self, data: &[Complex<F>]) -> ComplexDeviceVec<R, F> {
+    pub fn complex_vec_from_slice<F: Scalar>(&self, data: &[Complex<F>]) -> ComplexDeviceVec<F> {
         ComplexDeviceVec::from_slice(&self.client, data)
     }
 
@@ -376,7 +376,7 @@ impl<R: Runtime> GpuContext<R> {
     /// # Returns
     /// A zero-initialized [`ComplexDeviceVec`] of length `len`.
     #[inline]
-    pub fn complex_zeros<F: Scalar>(&self, len: usize) -> ComplexDeviceVec<R, F> {
+    pub fn complex_zeros<F: Scalar>(&self, len: usize) -> ComplexDeviceVec<F> {
         ComplexDeviceVec::zeros(&self.client, len)
     }
 
@@ -400,7 +400,7 @@ impl<R: Runtime> GpuContext<R> {
         nrows: usize,
         ncols: usize,
         data: &[Complex<F>],
-    ) -> Result<ComplexDenseMatrix<R, F>> {
+    ) -> Result<ComplexDenseMatrix<F>> {
         ComplexDenseMatrix::from_col_major(&self.client, nrows, ncols, data)
     }
 
@@ -418,7 +418,7 @@ impl<R: Runtime> GpuContext<R> {
         &self,
         nrows: usize,
         ncols: usize,
-    ) -> ComplexDenseMatrix<R, F> {
+    ) -> ComplexDenseMatrix<F> {
         ComplexDenseMatrix::zeros(&self.client, nrows, ncols)
     }
 
@@ -445,7 +445,7 @@ impl<R: Runtime> GpuContext<R> {
         row_ptr: &[i32],
         col_ind: &[i32],
         values: &[Complex<F>],
-    ) -> Result<ComplexCsrMatrix<R, F>> {
+    ) -> Result<ComplexCsrMatrix<F>> {
         ComplexCsrMatrix::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
@@ -473,7 +473,7 @@ impl<R: Runtime> GpuContext<R> {
         row_ptr: &[i64],
         col_ind: &[i64],
         values: &[F],
-    ) -> Result<crate::types::CsrMatrix64<R, F>> {
+    ) -> Result<crate::types::CsrMatrix64<F>> {
         crate::types::CsrMatrix64::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
@@ -502,7 +502,7 @@ impl<R: Runtime> GpuContext<R> {
         rows: &[i64],
         cols: &[i64],
         values: &[F],
-    ) -> Result<crate::types::CsrMatrix64<R, F>> {
+    ) -> Result<crate::types::CsrMatrix64<F>> {
         crate::types::CsrMatrix64::from_coo_i64(&self.client, nrows, ncols, rows, cols, values)
     }
 
@@ -550,7 +550,7 @@ impl<R: Runtime> GpuContext<R> {
 /// from external CUDA/Vulkan/WGPU code, or to surface asynchronous GPU execution errors.
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] whose active stream/queue is synchronized.
+/// - `client`: CubeCL [`Client`] whose active stream/queue is synchronized.
 ///
 /// # Returns
 /// `Ok(())` once all queued device operations have finished.
@@ -558,13 +558,13 @@ impl<R: Runtime> GpuContext<R> {
 /// # Errors
 /// Returns [`LibreSparseError::DeviceError`] if the underlying runtime reports a device or
 /// execution error during synchronization.
-pub fn sync_device<R: Runtime>(client: &ComputeClient<R>) -> Result<()> {
+pub fn sync_device(client: &Client) -> Result<()> {
     cubecl::future::block_on(client.sync())
         .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))
 }
 
-impl<R: Runtime> Deref for GpuContext<R> {
-    type Target = ComputeClient<R>;
+impl Deref for GpuContext {
+    type Target = Client;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -572,15 +572,15 @@ impl<R: Runtime> Deref for GpuContext<R> {
     }
 }
 
-impl<R: Runtime> From<ComputeClient<R>> for GpuContext<R> {
+impl From<Client> for GpuContext {
     #[inline]
-    fn from(client: ComputeClient<R>) -> Self {
+    fn from(client: Client) -> Self {
         Self::from_client(client)
     }
 }
 
 #[cfg(feature = "cuda")]
-impl GpuContext<cubecl::cuda::CudaRuntime> {
+impl GpuContext {
     /// Initializes a CUDA [`GpuContext`] on default device `0`.
     ///
     /// # Returns
@@ -603,7 +603,7 @@ impl GpuContext<cubecl::cuda::CudaRuntime> {
 }
 
 #[cfg(feature = "wgpu")]
-impl GpuContext<cubecl::wgpu::WgpuRuntime> {
+impl GpuContext {
     /// Initializes a WebGPU / Vulkan SPIR-V / Metal / DX12 [`GpuContext`] on the default adapter.
     ///
     /// # Returns
@@ -629,7 +629,7 @@ impl GpuContext<cubecl::wgpu::WgpuRuntime> {
     /// # Returns
     /// A WGPU [`GpuContext`] bound to `device`.
     pub fn wgpu_device(device: cubecl::wgpu::WgpuDevice) -> Self {
-        Self::from_client(cubecl::wgpu::WgpuRuntime::client(&device))
+        Self::from_client(cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&device))
     }
 
     /// Attaches `libresparse` to an **externally created [`cubecl::wgpu::WgpuSetup`]**, sharing
@@ -647,7 +647,7 @@ impl GpuContext<cubecl::wgpu::WgpuRuntime> {
     /// A WGPU [`GpuContext`] executing on the caller's `wgpu::Device` / `wgpu::Queue`.
     pub fn wgpu_from_setup(setup: cubecl::wgpu::WgpuSetup) -> Self {
         let dev = cubecl::wgpu::init_device(setup, cubecl::wgpu::RuntimeOptions::default());
-        Self::from_client(cubecl::wgpu::WgpuRuntime::client(&dev))
+        Self::from_client(cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&dev))
     }
 
     /// Initializes a fresh WGPU [`GpuContext`] and returns both the context and its underlying
@@ -667,7 +667,9 @@ impl GpuContext<cubecl::wgpu::WgpuRuntime> {
             &dev,
             cubecl::wgpu::RuntimeOptions::default(),
         );
-        let ctx = Self::from_client(cubecl::wgpu::WgpuRuntime::client(&dev));
+        let ctx = Self::from_client(
+            cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&dev),
+        );
         (ctx, setup)
     }
 }

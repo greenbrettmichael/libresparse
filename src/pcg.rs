@@ -30,7 +30,7 @@ use crate::traits::{LinearOperator, Preconditioner};
 use crate::types::{CsrMatrix, DeviceScalar, DeviceVec, launch_config_1d};
 
 #[cube(launch_unchecked)]
-fn zero_u32_kernel(flag: &mut Array<u32>) {
+fn zero_u32_kernel(flag: &mut [u32]) {
     if ABSOLUTE_POS == 0 {
         flag[0] = 0u32;
     }
@@ -53,21 +53,16 @@ fn zero_u32_kernel(flag: &mut Array<u32>) {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IdentityPreconditioner;
 
-impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for IdentityPreconditioner {
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement> Preconditioner<F> for IdentityPreconditioner {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         z.copy_from(client, r)
     }
 
     fn apply_mat(
         &self,
-        client: &ComputeClient<R>,
-        r: &crate::dense::DenseMatrix<R, F>,
-        z: &mut crate::dense::DenseMatrix<R, F>,
+        client: &Client,
+        r: &crate::dense::DenseMatrix<F>,
+        z: &mut crate::dense::DenseMatrix<F>,
     ) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
@@ -82,12 +77,7 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for IdentityPrecon
 }
 
 #[cube(launch_unchecked)]
-fn invert_diag_kernel<F: Float>(
-    diag: &Array<F>,
-    inv_diag: &mut Array<F>,
-    zero_flag: &mut Array<u32>,
-    n: u32,
-) {
+fn invert_diag_kernel<F: Float>(diag: &[F], inv_diag: &mut [F], zero_flag: &mut [u32], n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -131,11 +121,11 @@ fn invert_diag_kernel<F: Float>(
 ///
 /// # References
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 9.2.
-pub struct JacobiPreconditioner<R: Runtime, F: Float> {
-    inv_diag: DeviceVec<R, F>,
+pub struct JacobiPreconditioner<F: Float> {
+    inv_diag: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float> JacobiPreconditioner<R, F> {
+impl<F: Float> JacobiPreconditioner<F> {
     /// Construct a Jacobi preconditioner directly from a pre-computed device inverse-diagonal
     /// vector `d_inv` where `d_inv[i] = 1 / M_{ii}`.
     ///
@@ -144,7 +134,7 @@ impl<R: Runtime, F: Float> JacobiPreconditioner<R, F> {
     ///
     /// # Returns
     /// A [`JacobiPreconditioner`] wrapping `inv_diag` with zero GPU launches or copies.
-    pub fn from_inv_diagonal(inv_diag: DeviceVec<R, F>) -> Self {
+    pub fn from_inv_diagonal(inv_diag: DeviceVec<F>) -> Self {
         Self { inv_diag }
     }
 
@@ -153,12 +143,12 @@ impl<R: Runtime, F: Float> JacobiPreconditioner<R, F> {
     /// # Returns
     /// Shared reference to the stored [`DeviceVec`] of inverse diagonal entries.
     #[inline]
-    pub fn inv_diagonal(&self) -> &DeviceVec<R, F> {
+    pub fn inv_diagonal(&self) -> &DeviceVec<F> {
         &self.inv_diag
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> JacobiPreconditioner<R, F> {
+impl<F: Float + CubeElement> JacobiPreconditioner<F> {
     /// Extract the main diagonal of a square [`CsrMatrix`] and invert it on the device to form
     /// `M⁻¹ = diag(A)⁻¹`.
     ///
@@ -180,7 +170,7 @@ impl<R: Runtime, F: Float + CubeElement> JacobiPreconditioner<R, F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (from diagonal extraction).
     /// - [`LibreSparseError::NumericalBreakdown`] if any diagonal entry is zero (or missing).
     /// - [`LibreSparseError::DeviceError`] if reading back the zero-diagonal status flag fails.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         let diag = a.extract_diagonal(client)?;
         Self::from_diagonal(client, &diag)
     }
@@ -206,7 +196,7 @@ impl<R: Runtime, F: Float + CubeElement> JacobiPreconditioner<R, F> {
     /// # Errors
     /// - [`LibreSparseError::NumericalBreakdown`] if any entry `diag[i] == 0`.
     /// - [`LibreSparseError::DeviceError`] if reading back the zero-diagonal status flag fails.
-    pub fn from_diagonal(client: &ComputeClient<R>, diag: &DeviceVec<R, F>) -> Result<Self> {
+    pub fn from_diagonal(client: &Client, diag: &DeviceVec<F>) -> Result<Self> {
         let n = diag.len();
         let inv_diag = DeviceVec::uninit(client, n);
         if n == 0 {
@@ -216,13 +206,13 @@ impl<R: Runtime, F: Float + CubeElement> JacobiPreconditioner<R, F> {
         let flag_handle = client.create_from_slice(u32::as_bytes(&[0u32]));
         let (cube_count, cube_dim) = launch_config_1d(n);
         unsafe {
-            invert_diag_kernel::launch_unchecked::<F, R>(
+            invert_diag_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
                 diag.as_array_arg(),
                 inv_diag.as_array_arg(),
-                ArrayArg::from_raw_parts(flag_handle.clone(), 1),
+                BufferArg::from_raw_parts(flag_handle.clone(), 1),
                 n as u32,
             );
         }
@@ -242,21 +232,16 @@ impl<R: Runtime, F: Float + CubeElement> JacobiPreconditioner<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for JacobiPreconditioner<R, F> {
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+impl<F: Float + CubeElement> Preconditioner<F> for JacobiPreconditioner<F> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         hadamard_mul(client, &self.inv_diag, r, z)
     }
 
     fn apply_mat(
         &self,
-        client: &ComputeClient<R>,
-        r: &crate::dense::DenseMatrix<R, F>,
-        z: &mut crate::dense::DenseMatrix<R, F>,
+        client: &Client,
+        r: &crate::dense::DenseMatrix<F>,
+        z: &mut crate::dense::DenseMatrix<F>,
     ) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
@@ -265,7 +250,7 @@ impl<R: Runtime, F: Float + CubeElement> Preconditioner<R, F> for JacobiPrecondi
     }
 
     #[inline]
-    fn jacobi_inv_diag(&self) -> Option<&DeviceVec<R, F>> {
+    fn jacobi_inv_diag(&self) -> Option<&DeviceVec<F>> {
         Some(&self.inv_diag)
     }
 }
@@ -417,22 +402,22 @@ impl SolveReport {
 /// - M. R. Hestenes and E. Stiefel (1952), *Methods of Conjugate Gradients for Solving Linear
 ///   Systems*, Journal of Research of the National Bureau of Standards, 49(6):409–436.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Chapters 6 & 9.
-pub struct PcgSolver<R: Runtime, F: Float> {
+pub struct PcgSolver<F: Float> {
     dim: usize,
-    scratch: DotScratch<R, F>,
-    r: DeviceVec<R, F>,
-    z: DeviceVec<R, F>,
-    p: DeviceVec<R, F>,
-    ap: DeviceVec<R, F>,
-    rho: DeviceScalar<R, F>,
-    rho_new: DeviceScalar<R, F>,
-    pap: DeviceScalar<R, F>,
-    rr: DeviceScalar<R, F>,
-    bb: DeviceScalar<R, F>,
+    scratch: DotScratch<F>,
+    r: DeviceVec<F>,
+    z: DeviceVec<F>,
+    p: DeviceVec<F>,
+    ap: DeviceVec<F>,
+    rho: DeviceScalar<F>,
+    rho_new: DeviceScalar<F>,
+    pap: DeviceScalar<F>,
+    rr: DeviceScalar<F>,
+    bb: DeviceScalar<F>,
     breakdown_flag: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement> PcgSolver<R, F> {
+impl<F: Float + CubeElement> PcgSolver<F> {
     /// Allocate a reusable PCG GPU workspace for `n × n` linear systems.
     ///
     /// # Parameters
@@ -442,19 +427,19 @@ impl<R: Runtime, F: Float + CubeElement> PcgSolver<R, F> {
     ///
     /// # Returns
     /// An initialized [`PcgSolver`] ready for zero-allocation calls to [`Self::solve`].
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         Self {
             dim: n,
-            scratch: DotScratch::<R, F>::new(client, n),
-            r: DeviceVec::<R, F>::uninit(client, n),
-            z: DeviceVec::<R, F>::uninit(client, n),
-            p: DeviceVec::<R, F>::uninit(client, n),
-            ap: DeviceVec::<R, F>::uninit(client, n),
-            rho: DeviceScalar::<R, F>::uninit(client),
-            rho_new: DeviceScalar::<R, F>::uninit(client),
-            pap: DeviceScalar::<R, F>::uninit(client),
-            rr: DeviceScalar::<R, F>::uninit(client),
-            bb: DeviceScalar::<R, F>::uninit(client),
+            scratch: DotScratch::<F>::new(client, n),
+            r: DeviceVec::<F>::uninit(client, n),
+            z: DeviceVec::<F>::uninit(client, n),
+            p: DeviceVec::<F>::uninit(client, n),
+            ap: DeviceVec::<F>::uninit(client, n),
+            rho: DeviceScalar::<F>::uninit(client),
+            rho_new: DeviceScalar::<F>::uninit(client),
+            pap: DeviceScalar::<F>::uninit(client),
+            rr: DeviceScalar::<F>::uninit(client),
+            bb: DeviceScalar::<F>::uninit(client),
             breakdown_flag: client.create_from_slice(u32::as_bytes(&[0u32])),
         }
     }
@@ -469,7 +454,7 @@ impl<R: Runtime, F: Float + CubeElement> PcgSolver<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> PcgSolver<F> {
     /// Solve the symmetric positive-definite linear system `A x = b` reusing this workspace with
     /// **zero GPU allocations**.
     ///
@@ -518,16 +503,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
     /// - [`LibreSparseError::DeviceError`] or errors propagated from `op.apply` / `precond.apply`.
     pub fn solve<Op, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &Op,
         precond: &P,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        Op: LinearOperator<R, F> + ?Sized,
-        P: Preconditioner<R, F> + ?Sized,
+        Op: LinearOperator<F> + ?Sized,
+        P: Preconditioner<F> + ?Sized,
     {
         config.validate()?;
 
@@ -621,11 +606,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
 
         // Reset breakdown flag in-place on device (zero allocation).
         unsafe {
-            zero_u32_kernel::launch_unchecked::<R>(
+            zero_u32_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
-                ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                BufferArg::from_raw_parts(self.breakdown_flag.clone(), 1),
             );
         }
         let mut last_residual_norm = initial_residual_norm;
@@ -722,8 +707,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
             }
 
             if should_check {
-                let reads =
-                    client.read(vec![self.rr.handle().clone(), self.breakdown_flag.clone()]);
+                let reads = client
+                    .read(vec![self.rr.handle().clone(), self.breakdown_flag.clone()])
+                    .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
                 let rr_val = *F::from_bytes(&reads[0]).first().ok_or_else(|| {
                     LibreSparseError::DeviceError("short residual norm read".to_string())
                 })?;
@@ -850,19 +836,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
 /// - [`LibreSparseError::NumericalBreakdown`] if non-positive curvature `pᵀ A p ≤ 0` or a
 ///   non-finite residual norm is encountered (indicating `A` or `M` is not SPD).
 /// - [`LibreSparseError::DeviceError`] if a device scalar readback fails.
-pub fn pcg_solve<R, F, Op, P>(
-    client: &ComputeClient<R>,
+pub fn pcg_solve<F, Op, P>(
+    client: &Client,
     op: &Op,
     precond: &P,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: LinearOperator<R, F> + ?Sized,
-    P: Preconditioner<R, F> + ?Sized,
+    Op: LinearOperator<F> + ?Sized,
+    P: Preconditioner<F> + ?Sized,
 {
     config.validate()?;
     let n = op.nrows();
@@ -889,7 +874,7 @@ where
             relative_residual: 0.0,
         });
     }
-    let mut solver = PcgSolver::<R, F>::new(client, n);
+    let mut solver = PcgSolver::<F>::new(client, n);
     solver.solve(client, op, precond, b, x, config)
 }
 

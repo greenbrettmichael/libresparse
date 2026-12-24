@@ -58,7 +58,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -239,7 +239,7 @@ fn build_batched_dense<F: BenchFloat>(batch: usize, m: usize, n: usize, seed: u6
         .collect()
 }
 
-fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) {
+fn bench_gpu_suite<F: BenchFloat>(label: &str, client: &Client) {
     println!("\n=== GPU Backend: {label} ({}) ===", F::NAME);
 
     // ---- 1. CSR Transpose ----
@@ -511,7 +511,7 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
             atol: 0.0,
             ..IterativeConfig::default()
         };
-        let zeros = DeviceVec::<R, F>::zeros(client, n);
+        let zeros = DeviceVec::<F>::zeros(client, n);
         let mut x = DeviceVec::zeros(client, n);
         let rep = pcg_solve(client, &a, &ic0, &b, &mut x, &cfg).unwrap();
         sync_device(client);
@@ -584,7 +584,7 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
             atol: 0.0,
             ..IterativeConfig::default()
         };
-        let zeros = DeviceVec::<R, F>::zeros(client, n);
+        let zeros = DeviceVec::<F>::zeros(client, n);
         let mut x = DeviceVec::zeros(client, n);
         let brep = bicgstab_solve(client, &a, &ilu0, &b, &mut x, &kcfg).unwrap();
         sync_device(client);
@@ -683,7 +683,7 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
             .map(|i| F::from_f64_lossy(det_val(i as u64 + 77)))
             .collect();
         let b = DeviceVec::from_slice(client, &b_h);
-        let zeros = DeviceVec::<R, F>::zeros(client, n);
+        let zeros = DeviceVec::<F>::zeros(client, n);
         let mut x = DeviceVec::zeros(client, n);
         let cfg = IterativeConfig {
             max_iters: 200,
@@ -740,7 +740,7 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         }
         let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let b = DeviceVec::fill(client, n, F::from_f64_lossy(1.0));
-        let zeros = DeviceVec::<R, F>::zeros(client, n);
+        let zeros = DeviceVec::<F>::zeros(client, n);
         let mut x = DeviceVec::zeros(client, n);
         let cfg = IterativeConfig {
             max_iters: 400,
@@ -770,7 +770,7 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
 }
 
 #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-fn bench_mixed_precision<R: Runtime>(label: &str, client: &ComputeClient<R>) {
+fn bench_mixed_precision(label: &str, client: &Client) {
     use libresparse::{
         Ordering, RefinementConfig, SparseCholesky, mixed_precision_dense_cholesky_solve,
         mixed_precision_sparse_cholesky_solve, potrf_device_status, potrs_vec,
@@ -848,10 +848,8 @@ fn bench_mixed_precision<R: Runtime>(label: &str, client: &ComputeClient<R>) {
         let b = DeviceVec::from_slice(client, &b_h);
         let mut x = DeviceVec::zeros(client, n);
 
-        let mut s_f32 =
-            SparseCholesky::<R, f32>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
-        let mut s_f64 =
-            SparseCholesky::<R, f64>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
+        let mut s_f32 = SparseCholesky::<f32>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
+        let mut s_f64 = SparseCholesky::<f64>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
 
         let rep =
             mixed_precision_sparse_cholesky_solve(client, &a_f64, &mut s_f32, &b, &mut x, &rcfg)
@@ -897,26 +895,26 @@ fn main() {
     #[cfg(feature = "cuda")]
     {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
-        let client = CudaRuntime::client(&CudaDevice::new(0));
-        bench_gpu_suite::<CudaRuntime, f64>("CUDA", &client);
-        bench_gpu_suite::<CudaRuntime, f32>("CUDA", &client);
-        bench_mixed_precision::<CudaRuntime>("CUDA", &client);
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        bench_gpu_suite::<f64>("CUDA", &client);
+        bench_gpu_suite::<f32>("CUDA", &client);
+        bench_mixed_precision("CUDA", &client);
     }
 
     #[cfg(feature = "wgpu-spirv")]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        bench_gpu_suite::<WgpuRuntime, f64>("WGPU-SPIRV", &client);
-        bench_gpu_suite::<WgpuRuntime, f32>("WGPU-SPIRV", &client);
-        bench_mixed_precision::<WgpuRuntime>("WGPU-SPIRV", &client);
+        let client = libresparse::GpuContext::wgpu().into_client();
+        bench_gpu_suite::<f64>("WGPU-SPIRV", &client);
+        bench_gpu_suite::<f32>("WGPU-SPIRV", &client);
+        bench_mixed_precision("WGPU-SPIRV", &client);
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        bench_gpu_suite::<WgpuRuntime, f32>("WGPU", &client);
+        let client = libresparse::GpuContext::wgpu().into_client();
+        bench_gpu_suite::<f32>("WGPU", &client);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]

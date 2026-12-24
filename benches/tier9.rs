@@ -79,7 +79,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -95,10 +95,7 @@ fn det_val(seed: u64) -> f64 {
     2.0 * u - 1.0
 }
 
-fn build_poisson_2d<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-) -> CsrMatrix<R, F> {
+fn build_poisson_2d<F: BenchFloat>(client: &Client, g: usize) -> CsrMatrix<F> {
     let n = g * g;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(5 * n);
@@ -131,10 +128,7 @@ fn build_poisson_2d<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_mass_2d<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-) -> CsrMatrix<R, F> {
+fn build_mass_2d<F: BenchFloat>(client: &Client, g: usize) -> CsrMatrix<F> {
     let n = g * g;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(5 * n);
@@ -167,10 +161,7 @@ fn build_mass_2d<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_poisson_3d<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    g: usize,
-) -> CsrMatrix<R, F> {
+fn build_poisson_3d<F: BenchFloat>(client: &Client, g: usize) -> CsrMatrix<F> {
     let n = g * g * g;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(7 * n);
@@ -213,12 +204,12 @@ fn build_poisson_3d<R: Runtime, F: BenchFloat>(
     CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
 }
 
-fn build_conv_diff_2d<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_conv_diff_2d<F: BenchFloat>(
+    client: &Client,
     g: usize,
     beta_x: f64,
     beta_y: f64,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let n = g * g;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(5 * n);
@@ -253,12 +244,12 @@ fn build_conv_diff_2d<R: Runtime, F: BenchFloat>(
 
 /// Deterministic sparse rectangular matrix `m × n` with `nnz_per_row` sorted entries per row
 /// and a decaying low-rank spectral structure so power iteration captures strong singular values.
-fn build_sparse_rsvd_matrix<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_sparse_rsvd_matrix<F: BenchFloat>(
+    client: &Client,
     m: usize,
     n: usize,
     nnz_per_row: usize,
-) -> CsrMatrix<R, F> {
+) -> CsrMatrix<F> {
     let mut rp = Vec::with_capacity(m + 1);
     let mut ci = Vec::with_capacity(m * nnz_per_row);
     let mut vals = Vec::with_capacity(m * nnz_per_row);
@@ -295,11 +286,7 @@ fn build_sparse_rsvd_matrix<R: Runtime, F: BenchFloat>(
 }
 
 /// Deterministic dense matrix `m × n` with planted rank-40 decaying singular spectrum.
-fn build_dense_rsvd_matrix<R: Runtime, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    m: usize,
-    n: usize,
-) -> DenseMatrix<R, F> {
+fn build_dense_rsvd_matrix<F: BenchFloat>(client: &Client, m: usize, n: usize) -> DenseMatrix<F> {
     let mut data = vec![F::from_f64_lossy(0.0); m * n];
     // Fast deterministic low-rank + noise generation (rank 12 outer sum + small perturbation)
     let r = 12usize;
@@ -329,7 +316,7 @@ fn build_dense_rsvd_matrix<R: Runtime, F: BenchFloat>(
     DenseMatrix::from_col_major(client, m, n, &data).unwrap()
 }
 
-fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_lobpcg_suite<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== Tier 9.1: LOBPCG Preconditioned Block Eigensolver [{backend} / {}] ===",
         F::NAME
@@ -341,7 +328,7 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
     {
         let g = 256usize;
         let n = g * g;
-        let a = build_poisson_2d::<R, F>(client, g);
+        let a = build_poisson_2d::<F>(client, g);
         sync_device(client);
 
         // Warm up JIT kernels before timing AMG setup.
@@ -406,7 +393,7 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
         );
 
         // Generalized FEM (A x = lam B x) on 2D 256^2 with AMG
-        let b = build_mass_2d::<R, F>(client, g);
+        let b = build_mass_2d::<F>(client, g);
         let _ = lobpcg_solve_generalized(client, &a, Some(&b), &amg, &cfg, None, None).unwrap();
         sync_device(client);
         let mut gsamples = Vec::with_capacity(3);
@@ -433,7 +420,7 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
     {
         let g = 512usize;
         let n = g * g;
-        let a = build_poisson_2d::<R, F>(client, g);
+        let a = build_poisson_2d::<F>(client, g);
         let _ = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let t0 = Instant::now();
@@ -477,7 +464,7 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
     {
         let g = 48usize;
         let n = g * g * g;
-        let a = build_poisson_3d::<R, F>(client, g);
+        let a = build_poisson_3d::<F>(client, g);
         let _ = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let t0 = Instant::now();
@@ -519,7 +506,7 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
     client.memory_cleanup();
 }
 
-fn bench_lanczos_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_lanczos_suite<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== Tier 9.2: Thick-Restart Lanczos [{backend} / {}] ===",
         F::NAME
@@ -532,7 +519,7 @@ fn bench_lanczos_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, bac
     {
         let g = 256usize;
         let n = g * g;
-        let a = build_poisson_2d::<R, F>(client, g);
+        let a = build_poisson_2d::<F>(client, g);
         for (tname, target) in [
             ("LA", EigenTarget::LargestAlgebraic),
             ("SA", EigenTarget::SmallestAlgebraic),
@@ -574,7 +561,7 @@ fn bench_lanczos_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, bac
     {
         let g = 512usize;
         let n = g * g;
-        let a = build_poisson_2d::<R, F>(client, g);
+        let a = build_poisson_2d::<F>(client, g);
         let cfg = LanczosConfig {
             num_eigenvalues: k,
             target: EigenTarget::LargestAlgebraic,
@@ -611,7 +598,7 @@ fn bench_lanczos_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, bac
     {
         let g = 48usize;
         let n = g * g * g;
-        let a = build_poisson_3d::<R, F>(client, g);
+        let a = build_poisson_3d::<F>(client, g);
         for (tname, target) in [
             ("LA", EigenTarget::LargestAlgebraic),
             ("SA", EigenTarget::SmallestAlgebraic),
@@ -651,7 +638,7 @@ fn bench_lanczos_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, bac
     client.memory_cleanup();
 }
 
-fn bench_arnoldi_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_arnoldi_suite<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== Tier 9.3: Krylov-Schur / Arnoldi [{backend} / {}] ===",
         F::NAME
@@ -671,7 +658,7 @@ fn bench_arnoldi_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, bac
         (256usize, vec![("LM", NonSymEigenTarget::LargestMagnitude)]),
     ] {
         let n = g * g;
-        let a = build_conv_diff_2d::<R, F>(client, g, 0.35, 0.25);
+        let a = build_conv_diff_2d::<F>(client, g, 0.35, 0.25);
         for (tname, target) in targets {
             let cfg = ArnoldiConfig {
                 num_eigenvalues: k,
@@ -709,7 +696,7 @@ fn bench_arnoldi_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, bac
     client.memory_cleanup();
 }
 
-fn bench_shift_invert_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_shift_invert_suite<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== Tier 9.4: Shift-and-Invert Spectral Transformation [{backend} / {}] ===",
         F::NAME
@@ -721,9 +708,9 @@ fn bench_shift_invert_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>
 
     // Symmetric interior: 2D 128^2, 2D 256^2, 3D 24^3
     for (label, a) in [
-        ("2D 128^2", build_poisson_2d::<R, F>(client, 128)),
-        ("2D 256^2", build_poisson_2d::<R, F>(client, 256)),
-        ("3D 24^3 ", build_poisson_3d::<R, F>(client, 24)),
+        ("2D 128^2", build_poisson_2d::<F>(client, 128)),
+        ("2D 256^2", build_poisson_2d::<F>(client, 256)),
+        ("3D 24^3 ", build_poisson_3d::<F>(client, 24)),
     ] {
         let n = a.nrows();
         // Warm up JIT shaders on this exact supernode geometry before timing steady-state factor.
@@ -780,7 +767,7 @@ fn bench_shift_invert_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>
     {
         let g = 128usize;
         let n = g * g;
-        let a = build_conv_diff_2d::<R, F>(client, g, 0.06, 0.04);
+        let a = build_conv_diff_2d::<F>(client, g, 0.06, 0.04);
         let lu_cfg = SparseLuConfig {
             ordering: Ordering::Amd,
             ..Default::default()
@@ -832,7 +819,7 @@ fn bench_shift_invert_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>
     client.memory_cleanup();
 }
 
-fn bench_rsvd_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn bench_rsvd_suite<F: BenchFloat>(client: &Client, backend: &str) {
     println!(
         "\n=== Tier 9.5: Randomized & Truncated SVD (HMT) [{backend} / {}] ===",
         F::NAME
@@ -842,7 +829,7 @@ fn bench_rsvd_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backen
     {
         let m = 100_000usize;
         let n = 40_000usize;
-        let a = build_sparse_rsvd_matrix::<R, F>(client, m, n, 16);
+        let a = build_sparse_rsvd_matrix::<F>(client, m, n, 16);
         let pair = CsrTransposePair::new(client, a).unwrap();
         sync_device(client);
 
@@ -878,7 +865,7 @@ fn bench_rsvd_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backen
     {
         let m = 4096usize;
         let n = 2048usize;
-        let a = build_dense_rsvd_matrix::<R, F>(client, m, n);
+        let a = build_dense_rsvd_matrix::<F>(client, m, n);
         sync_device(client);
 
         for k in [16usize, 32usize] {
@@ -915,7 +902,7 @@ fn bench_rsvd_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backen
     client.memory_cleanup();
 }
 
-fn run_all<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
+fn run_all<F: BenchFloat>(client: &Client, backend: &str) {
     let filter = std::env::var("TIER9_FILTER").ok();
     let want = |name: &str| {
         filter
@@ -923,43 +910,43 @@ fn run_all<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) 
             .is_none_or(|f| f.split(',').any(|p| p.eq_ignore_ascii_case(name)))
     };
     if want("lobpcg") {
-        bench_lobpcg_suite::<R, F>(client, backend);
+        bench_lobpcg_suite::<F>(client, backend);
     }
     if want("lanczos") {
-        bench_lanczos_suite::<R, F>(client, backend);
+        bench_lanczos_suite::<F>(client, backend);
     }
     if want("arnoldi") {
-        bench_arnoldi_suite::<R, F>(client, backend);
+        bench_arnoldi_suite::<F>(client, backend);
     }
     if want("shift_invert") {
-        bench_shift_invert_suite::<R, F>(client, backend);
+        bench_shift_invert_suite::<F>(client, backend);
     }
     if want("rsvd") {
-        bench_rsvd_suite::<R, F>(client, backend);
+        bench_rsvd_suite::<F>(client, backend);
     }
 }
 
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let client = cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
-        run_all::<cubecl::cuda::CudaRuntime, f64>(&client, "cuda");
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        run_all::<f64>(&client, "cuda");
         client.memory_cleanup();
-        run_all::<cubecl::cuda::CudaRuntime, f32>(&client, "cuda");
+        run_all::<f32>(&client, "cuda");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
-        run_all::<cubecl::wgpu::WgpuRuntime, f64>(&client, "wgpu-spirv");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_all::<f64>(&client, "wgpu-spirv");
         client.memory_cleanup();
-        run_all::<cubecl::wgpu::WgpuRuntime, f32>(&client, "wgpu-spirv");
+        run_all::<f32>(&client, "wgpu-spirv");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
-        run_all::<cubecl::wgpu::WgpuRuntime, f32>(&client, "wgpu");
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_all::<f32>(&client, "wgpu");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

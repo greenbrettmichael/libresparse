@@ -75,8 +75,8 @@ use crate::types::{DeviceVec, launch_config_1d};
 /// column-major `dst` of shape `i_n x (i_before * i_after)`.
 #[cube(launch_unchecked)]
 fn tensor_unfold_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     i_before_u32: u32,
     i_n_u32: u32,
     i_after_u32: u32,
@@ -104,8 +104,8 @@ fn tensor_unfold_kernel<F: Float>(
 /// column-major tensor `dst` of logical shape `(i_before, i_n, i_after)`.
 #[cube(launch_unchecked)]
 fn tensor_fold_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     i_before_u32: u32,
     i_n_u32: u32,
     i_after_u32: u32,
@@ -134,8 +134,8 @@ fn tensor_fold_kernel<F: Float>(
 /// `dst` (`m x k`, `ld = m`).
 #[cube(launch_unchecked)]
 fn copy_prefix_cols_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     m_u32: u32,
     k_u32: u32,
     src_ld_u32: u32,
@@ -158,9 +158,9 @@ fn copy_prefix_cols_kernel<F: Float>(
 /// tightly-packed `dst` (`k x ncols`) while multiplying row `r` by `scales[r]`.
 #[cube(launch_unchecked)]
 fn scale_rows_slice_kernel<F: Float>(
-    src: &Array<F>,
-    scales: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    scales: &[F],
+    dst: &mut [F],
     k_u32: u32,
     ncols_u32: u32,
     src_ld_u32: u32,
@@ -182,9 +182,9 @@ fn scale_rows_slice_kernel<F: Float>(
 /// Scale column `c` of column-major `src` (`m x k`, `src_ld`) by `scales[c]` into `dst` (`m x k`).
 #[cube(launch_unchecked)]
 fn scale_cols_kernel<F: Float>(
-    src: &Array<F>,
-    scales: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    scales: &[F],
+    dst: &mut [F],
     m_u32: u32,
     k_u32: u32,
     src_ld_u32: u32,
@@ -208,9 +208,9 @@ fn scale_cols_kernel<F: Float>(
 /// `dst` has layout `(i_before, i_mid, rank)`.
 #[cube(launch_unchecked)]
 fn contract_mode_r_outer_kernel<F: Float>(
-    src: &Array<F>,
-    factor: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    factor: &[F],
+    dst: &mut [F],
     i_before_u32: u32,
     i_m_u32: u32,
     i_mid_u32: u32,
@@ -247,9 +247,9 @@ fn contract_mode_r_outer_kernel<F: Float>(
 /// `dst` has layout `(rank, i_mid1, i_after)`.
 #[cube(launch_unchecked)]
 fn contract_mode_r_inner_kernel<F: Float>(
-    src: &Array<F>,
-    factor: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    factor: &[F],
+    dst: &mut [F],
     rank_u32: u32,
     i_mid1_u32: u32,
     i_m_u32: u32,
@@ -284,9 +284,9 @@ fn contract_mode_r_inner_kernel<F: Float>(
 /// where `dst[(i + j * m) + c * (m * n)] = a[i + c * m] * b[j + c * n]`.
 #[cube(launch_unchecked)]
 fn khatri_rao_kernel<F: Float>(
-    a: &Array<F>,
-    b: &Array<F>,
-    dst: &mut Array<F>,
+    a: &[F],
+    b: &[F],
+    dst: &mut [F],
     m_u32: u32,
     n_u32: u32,
     r_u32: u32,
@@ -312,8 +312,8 @@ fn khatri_rao_kernel<F: Float>(
 /// `k = min(m, n)`.
 #[cube(launch_unchecked)]
 fn extract_upper_rect_r_kernel<F: Float>(
-    qr: &Array<F>,
-    r_out: &mut Array<F>,
+    qr: &[F],
+    r_out: &mut [F],
     k_u32: u32,
     n_u32: u32,
     ld_qr_u32: u32,
@@ -369,14 +369,14 @@ fn checked_numel(shape: &[usize]) -> Result<usize> {
 /// neuroimaging volumes, and multi-way recommender arrays — and serves as the primary
 /// input/output container for [`hosvd`], [`tucker_hooi`], [`cp_als`], [`tt_svd`], and
 /// [`mttkrp`].
-pub struct DenseTensor<R: Runtime, F: Float> {
+pub struct DenseTensor<F: Float> {
     handle: Handle,
     shape: Vec<usize>,
     numel: usize,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float> DenseTensor<R, F> {
+impl<F: Float> DenseTensor<F> {
     /// Mode dimensions `[I_0, I_1, …, I_{N-1}]`.
     ///
     /// # Returns
@@ -434,13 +434,13 @@ impl<R: Runtime, F: Float> DenseTensor<R, F> {
         &self.handle
     }
 
-    /// Construct a CubeCL [`ArrayArg`] referencing this tensor's contiguous device buffer.
+    /// Construct a CubeCL [`BufferArg`] referencing this tensor's contiguous device buffer.
     ///
     /// # Returns
-    /// An [`ArrayArg`] covering `self.numel().max(1)` elements for GPU kernel launches.
+    /// An [`BufferArg`] covering `self.numel().max(1)` elements for GPU kernel launches.
     #[inline]
-    pub fn as_array_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.numel.max(1)) }
+    pub fn as_array_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.numel.max(1)) }
     }
 
     /// Zero-copy view of this tensor's device buffer as a tightly-packed `nrows × ncols`
@@ -459,7 +459,7 @@ impl<R: Runtime, F: Float> DenseTensor<R, F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `nrows * ncols != self.numel()`.
-    pub fn as_dense_view(&self, nrows: usize, ncols: usize) -> Result<DenseMatrix<R, F>> {
+    pub fn as_dense_view(&self, nrows: usize, ncols: usize) -> Result<DenseMatrix<F>> {
         if nrows.saturating_mul(ncols) != self.numel {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseTensor::as_dense_view",
@@ -508,13 +508,13 @@ impl<R: Runtime, F: Float> DenseTensor<R, F> {
     ///
     /// # Returns
     /// A [`DeviceVec`] of length `self.numel()` aliasing the tensor's GPU memory.
-    pub fn as_vec_view(&self) -> DeviceVec<R, F> {
+    pub fn as_vec_view(&self) -> DeviceVec<F> {
         DeviceVec::from_handle_len(self.handle.clone(), self.numel)
     }
 
     /// Wrap an existing tightly-packed [`DenseMatrix`] (`ld == nrows`) zero-copy as a tensor of
     /// shape `shape` (`prod(shape) == nrows * ncols`).
-    pub(crate) fn from_packed_dense(mat: &DenseMatrix<R, F>, shape: Vec<usize>) -> Result<Self> {
+    pub(crate) fn from_packed_dense(mat: &DenseMatrix<F>, shape: Vec<usize>) -> Result<Self> {
         let numel = checked_numel(&shape)?;
         let mat_numel = mat.nrows().saturating_mul(mat.ncols());
         if numel != mat_numel {
@@ -534,7 +534,7 @@ impl<R: Runtime, F: Float> DenseTensor<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
+impl<F: Float + CubeElement> DenseTensor<F> {
     /// Allocate an uninitialized [`DenseTensor`] of the given `shape` on GPU.
     ///
     /// # Parameters
@@ -547,7 +547,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     /// # Errors
     /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
     /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
-    pub fn uninit(client: &ComputeClient<R>, shape: &[usize]) -> Result<Self> {
+    pub fn uninit(client: &Client, shape: &[usize]) -> Result<Self> {
         let numel = checked_numel(shape)?;
         let handle = client.empty(numel.max(1) * size_of::<F>());
         Ok(Self {
@@ -570,9 +570,9 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     /// # Errors
     /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
     /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
-    pub fn zeros(client: &ComputeClient<R>, shape: &[usize]) -> Result<Self> {
+    pub fn zeros(client: &Client, shape: &[usize]) -> Result<Self> {
         let numel = checked_numel(shape)?;
-        let v = DeviceVec::<R, F>::zeros(client, numel);
+        let v = DeviceVec::<F>::zeros(client, numel);
         Ok(Self {
             handle: v.handle().clone(),
             shape: shape.to_vec(),
@@ -597,7 +597,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
     /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
     /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != Π I_k`.
-    pub fn from_slice(client: &ComputeClient<R>, shape: &[usize], data: &[F]) -> Result<Self> {
+    pub fn from_slice(client: &Client, shape: &[usize], data: &[F]) -> Result<Self> {
         let numel = checked_numel(shape)?;
         if data.len() != numel {
             return Err(LibreSparseError::DimensionMismatch {
@@ -636,11 +636,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
     /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
     /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != Π I_k`.
-    pub fn from_row_major_slice(
-        client: &ComputeClient<R>,
-        shape: &[usize],
-        data: &[F],
-    ) -> Result<Self> {
+    pub fn from_row_major_slice(client: &Client, shape: &[usize], data: &[F]) -> Result<Self> {
         let numel = checked_numel(shape)?;
         if data.len() != numel {
             return Err(LibreSparseError::DimensionMismatch {
@@ -688,7 +684,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     ///
     /// # Returns
     /// A 2-way [`DenseTensor`] with shape `[mat.nrows(), mat.ncols()]`.
-    pub fn from_dense(client: &ComputeClient<R>, mat: &DenseMatrix<R, F>) -> Self {
+    pub fn from_dense(client: &Client, mat: &DenseMatrix<F>) -> Self {
         if mat.ld() == mat.nrows() {
             Self {
                 handle: mat.handle().clone(),
@@ -717,7 +713,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     ///
     /// # Errors
     /// Propagates any device-to-host read error from [`DeviceVec::to_vec`].
-    pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
+    pub fn to_vec(&self, client: &Client) -> Result<Vec<F>> {
         self.as_vec_view().to_vec(client)
     }
 
@@ -731,7 +727,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     ///
     /// # Errors
     /// Propagates any device-to-host read error from [`Self::to_vec`].
-    pub fn to_row_major_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
+    pub fn to_row_major_vec(&self, client: &Client) -> Result<Vec<F>> {
         let col_data = self.to_vec(client)?;
         if self.numel == 0 || self.shape.len() <= 1 {
             return Ok(col_data);
@@ -764,7 +760,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     ///
     /// # Returns
     /// An independent GPU-resident [`DenseTensor`] with identical shape and contents.
-    pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
+    pub fn clone_device(&self, client: &Client) -> Self {
         let cloned_vec = self.as_vec_view().clone_device(client);
         Self {
             handle: cloned_vec.handle().clone(),
@@ -795,7 +791,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     /// # References
     /// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
     ///   SIAM Review, 51(3), 455–500.
-    pub fn unfold(&self, client: &ComputeClient<R>, mode: usize) -> Result<DenseMatrix<R, F>> {
+    pub fn unfold(&self, client: &Client, mode: usize) -> Result<DenseMatrix<F>> {
         if mode >= self.shape.len() {
             return Err(LibreSparseError::InvalidConfig(format!(
                 "unfold mode ({mode}) out of range for {}-way tensor",
@@ -810,11 +806,11 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
             let cloned = self.clone_device(client);
             return Ok(DenseMatrix::from_handle_packed(cloned.handle, i_n, ncols));
         }
-        let out = DenseMatrix::<R, F>::uninit(client, i_n, ncols);
+        let out = DenseMatrix::<F>::uninit(client, i_n, ncols);
         if self.numel > 0 {
             let (cc, cd) = launch_config_1d(self.numel);
             unsafe {
-                tensor_unfold_kernel::launch_unchecked::<F, R>(
+                tensor_unfold_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -851,8 +847,8 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `mat.nrows() != shape[mode]` or
     ///   `mat.ncols() != (Π shape) / shape[mode]`.
     pub fn fold(
-        client: &ComputeClient<R>,
-        mat: &DenseMatrix<R, F>,
+        client: &Client,
+        mat: &DenseMatrix<F>,
         mode: usize,
         shape: &[usize],
     ) -> Result<Self> {
@@ -887,7 +883,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
         if numel > 0 {
             let (cc, cd) = launch_config_1d(numel);
             unsafe {
-                tensor_fold_kernel::launch_unchecked::<F, R>(
+                tensor_fold_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -904,7 +900,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DenseTensor<F> {
     /// Compute the Frobenius norm `‖X‖_F = (Σ X(i_0, …, i_{N-1})²)^(1/2)` entirely on GPU.
     ///
     /// # Parameters
@@ -915,7 +911,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
     ///
     /// # Errors
     /// Propagates any GPU BLAS-1 [`nrm2`] error.
-    pub fn frobenius_norm(&self, client: &ComputeClient<R>) -> Result<f64> {
+    pub fn frobenius_norm(&self, client: &Client) -> Result<f64> {
         if self.numel == 0 {
             return Ok(0.0);
         }
@@ -938,7 +934,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
     /// # Errors
     /// - [`LibreSparseError::InvalidConfig`] if `self.shape() != other.shape()`.
     /// - Propagates any GPU BLAS-1 (`axpy`, `nrm2`) error.
-    pub fn relative_error(&self, client: &ComputeClient<R>, other: &Self) -> Result<f64> {
+    pub fn relative_error(&self, client: &Client, other: &Self) -> Result<f64> {
         if self.shape != other.shape {
             return Err(LibreSparseError::InvalidConfig(format!(
                 "DenseTensor::relative_error shape mismatch: {:?} vs {:?}",
@@ -990,9 +986,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
     ///   SIAM Review, 51(3), 455–500.
     pub fn ttm(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         mode: usize,
-        mat: &DenseMatrix<R, F>,
+        mat: &DenseMatrix<F>,
         trans: Transpose,
     ) -> Result<Self> {
         let ndim = self.shape.len();
@@ -1024,7 +1020,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
         if mode == 0 {
             let i_after = self.numel / i_n;
             let x_view = self.as_dense_view(i_n, i_after)?;
-            let mut y_mat = DenseMatrix::<R, F>::zeros(client, j_out, i_after);
+            let mut y_mat = DenseMatrix::<F>::zeros(client, j_out, i_after);
             gemm(
                 client,
                 trans,
@@ -1046,7 +1042,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
                 Transpose::NoTrans => Transpose::Trans,
                 Transpose::Trans => Transpose::NoTrans,
             };
-            let mut y_mat = DenseMatrix::<R, F>::zeros(client, i_before, j_out);
+            let mut y_mat = DenseMatrix::<F>::zeros(client, i_before, j_out);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -1062,7 +1058,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
 
         // General interior mode: unfold -> BLAS-3 GEMM -> fold
         let x_unf = self.unfold(client, mode)?;
-        let mut y_unf = DenseMatrix::<R, F>::zeros(client, j_out, x_unf.ncols());
+        let mut y_unf = DenseMatrix::<F>::zeros(client, j_out, x_unf.ncols());
         gemm(
             client,
             trans,
@@ -1102,8 +1098,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
     /// - Propagates any error from [`DenseTensor::ttm`].
     pub fn ttm_chain(
         &self,
-        client: &ComputeClient<R>,
-        factors: &[DenseMatrix<R, F>],
+        client: &Client,
+        factors: &[DenseMatrix<F>],
         skip_mode: Option<usize>,
         trans: Transpose,
     ) -> Result<Self> {
@@ -1146,18 +1142,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
 // Internal GPU Helpers (Slicing, Left-Singular Vectors, Small-Matrix Solvers)
 // ============================================================================
 
-fn slice_prefix_cols<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
+fn slice_prefix_cols<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
     k: usize,
-) -> DenseMatrix<R, F> {
+) -> DenseMatrix<F> {
     let m = src.nrows();
-    let dst = DenseMatrix::<R, F>::uninit(client, m, k);
+    let dst = DenseMatrix::<F>::uninit(client, m, k);
     let total = m * k;
     if total > 0 {
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            copy_prefix_cols_kernel::launch_unchecked::<F, R>(
+            copy_prefix_cols_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1172,19 +1168,19 @@ fn slice_prefix_cols<R: Runtime, F: Float + CubeElement>(
     dst
 }
 
-fn scale_top_rows<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
-    scales: &DeviceVec<R, F>,
+fn scale_top_rows<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
+    scales: &DeviceVec<F>,
     k: usize,
-) -> DenseMatrix<R, F> {
+) -> DenseMatrix<F> {
     let ncols = src.ncols();
-    let dst = DenseMatrix::<R, F>::uninit(client, k, ncols);
+    let dst = DenseMatrix::<F>::uninit(client, k, ncols);
     let total = k * ncols;
     if total > 0 {
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            scale_rows_slice_kernel::launch_unchecked::<F, R>(
+            scale_rows_slice_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1200,19 +1196,19 @@ fn scale_top_rows<R: Runtime, F: Float + CubeElement>(
     dst
 }
 
-fn scale_cols<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DenseMatrix<R, F>,
-    scales: &DeviceVec<R, F>,
-) -> DenseMatrix<R, F> {
+fn scale_cols<F: Float + CubeElement>(
+    client: &Client,
+    src: &DenseMatrix<F>,
+    scales: &DeviceVec<F>,
+) -> DenseMatrix<F> {
     let m = src.nrows();
     let k = src.ncols();
-    let dst = DenseMatrix::<R, F>::uninit(client, m, k);
+    let dst = DenseMatrix::<F>::uninit(client, m, k);
     let total = m * k;
     if total > 0 {
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            scale_cols_kernel::launch_unchecked::<F, R>(
+            scale_cols_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1228,19 +1224,19 @@ fn scale_cols<R: Runtime, F: Float + CubeElement>(
     dst
 }
 
-fn extract_upper_rect_r<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    qr: &DenseMatrix<R, F>,
-) -> DenseMatrix<R, F> {
+fn extract_upper_rect_r<F: Float + CubeElement>(
+    client: &Client,
+    qr: &DenseMatrix<F>,
+) -> DenseMatrix<F> {
     let m = qr.nrows();
     let n = qr.ncols();
     let k = m.min(n);
-    let r_mat = DenseMatrix::<R, F>::uninit(client, k, n);
+    let r_mat = DenseMatrix::<F>::uninit(client, k, n);
     let total = k * n;
     if total > 0 {
         let (cc, cd) = launch_config_1d(total);
         unsafe {
-            extract_upper_rect_r_kernel::launch_unchecked::<F, R>(
+            extract_upper_rect_r_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1258,15 +1254,15 @@ fn extract_upper_rect_r<R: Runtime, F: Float + CubeElement>(
 /// Compute exact top-`k` left singular vectors `U` (`m x k`) of `a` (`m x n`) without
 /// forming the right singular vectors `Vt` when `a` is wide (`n > 1.5 * m`), avoiding `ormqr`
 /// back-transformation on the wide dimension.
-fn left_singular_vectors<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn left_singular_vectors<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     rank: usize,
     use_rsvd: bool,
     oversampling: usize,
     power_iters: usize,
     seed: u64,
-) -> Result<(DenseMatrix<R, F>, Vec<f64>)> {
+) -> Result<(DenseMatrix<F>, Vec<f64>)> {
     let m = a.nrows();
     let n = a.ncols();
     let min_dim = m.min(n);
@@ -1578,11 +1574,11 @@ impl TuckerConfig {
 /// Commonly used for multilinear PCA / subspace compression of scientific simulation fields,
 /// hyperspectral/medical imaging, denoising, and dimensionality reduction where mode
 /// subspaces interact through a dense coupling core `G`.
-pub struct TuckerDecomposition<R: Runtime, F: Float> {
+pub struct TuckerDecomposition<F: Float> {
     /// Compressed core tensor `G` of shape `[R_0, …, R_{N-1}]` on GPU.
-    pub core: DenseTensor<R, F>,
+    pub core: DenseTensor<F>,
     /// Column-orthonormal factor matrices `U_n ∈ ℝ^(I_n × R_n)` (`U_nᵀ U_n = I_{R_n}`) on GPU.
-    pub factors: Vec<DenseMatrix<R, F>>,
+    pub factors: Vec<DenseMatrix<F>>,
     /// Number of HOOI alternating sweeps executed (`0` for direct ST-HOSVD).
     pub iterations: usize,
     /// `true` if HOOI met its convergence tolerance (always `true` for ST-HOSVD).
@@ -1592,7 +1588,7 @@ pub struct TuckerDecomposition<R: Runtime, F: Float> {
     pub rel_error: f64,
 }
 
-impl<R: Runtime, F: Float> TuckerDecomposition<R, F> {
+impl<F: Float> TuckerDecomposition<F> {
     /// Original tensor shape `[I_0, …, I_{N-1}]`.
     ///
     /// # Returns
@@ -1629,7 +1625,7 @@ impl<R: Runtime, F: Float> TuckerDecomposition<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TuckerDecomposition<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> TuckerDecomposition<F> {
     /// Reconstruct the full dense tensor `X̂ = G ×₀ U₀ ×₁ … ×_{N-1} U_{N-1}` on GPU.
     ///
     /// Delegates to [`DenseTensor::ttm_chain`] so contractions proceed in optimal order.
@@ -1642,7 +1638,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TuckerDecomposition
     ///
     /// # Errors
     /// Propagates any error from [`DenseTensor::ttm_chain`].
-    pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseTensor<R, F>> {
+    pub fn reconstruct(&self, client: &Client) -> Result<DenseTensor<F>> {
         self.core
             .ttm_chain(client, &self.factors, None, Transpose::NoTrans)
     }
@@ -1676,11 +1672,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TuckerDecomposition
 ///   SIAM J. Sci. Comput., 34(2), A1027–A1052.
 /// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
 ///   SIAM Review, 51(3), 455–500.
-pub fn hosvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    tensor: &DenseTensor<R, F>,
+pub fn hosvd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    tensor: &DenseTensor<F>,
     ranks: &[usize],
-) -> Result<TuckerDecomposition<R, F>> {
+) -> Result<TuckerDecomposition<F>> {
     hosvd_with_config(client, tensor, &TuckerConfig::new(ranks.to_vec()))
 }
 
@@ -1722,11 +1718,11 @@ pub fn hosvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   SIAM J. Sci. Comput., 34(2), A1027–A1052.
 /// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
 ///   SIAM Review, 51(3), 455–500.
-pub fn hosvd_with_config<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    tensor: &DenseTensor<R, F>,
+pub fn hosvd_with_config<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    tensor: &DenseTensor<F>,
     config: &TuckerConfig,
-) -> Result<TuckerDecomposition<R, F>> {
+) -> Result<TuckerDecomposition<F>> {
     let ndim = tensor.ndim();
     if ndim == 0 || tensor.is_empty() {
         return Err(LibreSparseError::EmptyInput("hosvd"));
@@ -1760,7 +1756,7 @@ pub fn hosvd_with_config<R: Runtime, F: Float + CubeElement + num_traits::Float>
 
     let mut cur = tensor.clone_device(client);
     let mut cur_shape = tensor.shape().to_vec();
-    let mut factors: Vec<DenseMatrix<R, F>> = Vec::with_capacity(ndim);
+    let mut factors: Vec<DenseMatrix<F>> = Vec::with_capacity(ndim);
 
     for mode in 0..ndim {
         let unf = cur.unfold(client, mode)?;
@@ -1876,11 +1872,11 @@ pub fn hosvd_with_config<R: Runtime, F: Float + CubeElement + num_traits::Float>
 ///   SIAM J. Matrix Anal. Appl., 21(4), 1324–1342.
 /// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
 ///   SIAM Review, 51(3), 455–500.
-pub fn tucker_hooi<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    tensor: &DenseTensor<R, F>,
+pub fn tucker_hooi<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    tensor: &DenseTensor<F>,
     config: &TuckerConfig,
-) -> Result<TuckerDecomposition<R, F>> {
+) -> Result<TuckerDecomposition<F>> {
     let ndim = tensor.ndim();
     if ndim == 0 || tensor.is_empty() {
         return Err(LibreSparseError::EmptyInput("tucker_hooi"));
@@ -1997,12 +1993,12 @@ pub fn tucker_hooi<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   SIAM Review, 51(3), 455–500.
 /// - Phan, A.-H., Tichavský, P., & Cichocki, A. (2013). *Fast Alternating LS Algorithms for
 ///   High Order CANDECOMP/PARAFAC Tensor Factorizations*. IEEE Trans. Signal Process., 61(19).
-pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    tensor: &DenseTensor<R, F>,
-    factors: &[DenseMatrix<R, F>],
+pub fn mttkrp<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    tensor: &DenseTensor<F>,
+    factors: &[DenseMatrix<F>],
     mode: usize,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let ndim = tensor.ndim();
     if ndim < 2 {
         return Err(LibreSparseError::InvalidConfig(
@@ -2047,7 +2043,7 @@ pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // 2D matrix base case: direct GEMM
     if ndim == 2 {
         let x_mat = tensor.as_dense_view(tensor.shape()[0], tensor.shape()[1])?;
-        let mut out = DenseMatrix::<R, F>::zeros(client, i_mode, rank);
+        let mut out = DenseMatrix::<F>::zeros(client, i_mode, rank);
         if mode == 0 {
             gemm(
                 client,
@@ -2079,7 +2075,7 @@ pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let i_last = tensor.shape()[ndim - 1];
         let i_rest = tensor.numel() / i_last;
         let x_mat = tensor.as_dense_view(i_rest, i_last)?;
-        let mut cur_mat = DenseMatrix::<R, F>::zeros(client, i_rest, rank);
+        let mut cur_mat = DenseMatrix::<F>::zeros(client, i_rest, rank);
         gemm(
             client,
             Transpose::NoTrans,
@@ -2107,12 +2103,12 @@ pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let i_m = active_dims[pos].1;
             let i_mid: usize = active_dims[pos + 1..].iter().map(|&(_, d)| d).product();
             let next_rows = i_before * i_mid;
-            let next_buf = DenseMatrix::<R, F>::uninit(client, next_rows, rank);
+            let next_buf = DenseMatrix::<F>::uninit(client, next_rows, rank);
             let total = next_rows * rank;
             if total > 0 {
                 let (cc, cd) = launch_config_1d(total);
                 unsafe {
-                    contract_mode_r_outer_kernel::launch_unchecked::<F, R>(
+                    contract_mode_r_outer_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -2137,7 +2133,7 @@ pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let i_first = tensor.shape()[0];
         let i_rest = tensor.numel() / i_first;
         let x_mat = tensor.as_dense_view(i_first, i_rest)?;
-        let mut cur_mat = DenseMatrix::<R, F>::zeros(client, rank, i_rest);
+        let mut cur_mat = DenseMatrix::<F>::zeros(client, rank, i_rest);
         gemm(
             client,
             Transpose::Trans,
@@ -2162,12 +2158,12 @@ pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let i_m = active_dims[pos].1;
             let i_after: usize = active_dims[pos + 1..].iter().map(|&(_, d)| d).product();
             let next_cols = i_mid1 * i_after;
-            let next_buf = DenseMatrix::<R, F>::uninit(client, rank, next_cols);
+            let next_buf = DenseMatrix::<F>::uninit(client, rank, next_cols);
             let total = rank * next_cols;
             if total > 0 {
                 let (cc, cd) = launch_config_1d(total);
                 unsafe {
-                    contract_mode_r_inner_kernel::launch_unchecked::<F, R>(
+                    contract_mode_r_inner_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -2329,11 +2325,11 @@ impl CpConfig {
 /// and permutation) under mild Kruskal-rank conditions, making it the standard tool for
 /// interpretable latent factor extraction in chemometrics, neuroimaging (fMRI/EEG),
 /// psychometrics, and multi-way signal processing.
-pub struct CpDecomposition<R: Runtime, F: Float> {
+pub struct CpDecomposition<F: Float> {
     /// Component weights `λ ∈ ℝ^R` stored on GPU.
-    pub weights: DeviceVec<R, F>,
+    pub weights: DeviceVec<F>,
     /// Unit-column-norm factor matrices `A^(n) ∈ ℝ^(I_n × R)` stored on GPU.
-    pub factors: Vec<DenseMatrix<R, F>>,
+    pub factors: Vec<DenseMatrix<F>>,
     /// Number of ALS sweeps executed.
     pub iterations: usize,
     /// `true` if `|fit_k - fit_{k-1}| <= tol` was satisfied before reaching `max_iters`.
@@ -2344,7 +2340,7 @@ pub struct CpDecomposition<R: Runtime, F: Float> {
     pub rel_error: f64,
 }
 
-impl<R: Runtime, F: Float> CpDecomposition<R, F> {
+impl<F: Float> CpDecomposition<F> {
     /// Original tensor shape `[I_0, …, I_{N-1}]`.
     ///
     /// # Returns
@@ -2362,7 +2358,7 @@ impl<R: Runtime, F: Float> CpDecomposition<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> CpDecomposition<F> {
     /// Reconstruct the full dense tensor `X̂` on GPU via progressive Khatri–Rao product and
     /// BLAS-3 [`gemm`]: `X̂_(0) = (A^(0) diag(λ)) · (A^(1) ⊙ … ⊙ A^(N-1))ᵀ`.
     ///
@@ -2375,7 +2371,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, 
     /// # Errors
     /// - [`LibreSparseError::EmptyInput`] if `self.factors` is empty.
     /// - Propagates any GPU BLAS-3 [`gemm`] or shape error.
-    pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseTensor<R, F>> {
+    pub fn reconstruct(&self, client: &Client) -> Result<DenseTensor<F>> {
         let ndim = self.factors.len();
         if ndim == 0 {
             return Err(LibreSparseError::EmptyInput("CpDecomposition::reconstruct"));
@@ -2385,9 +2381,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, 
         let w0 = scale_cols(client, &self.factors[0], &self.weights);
         if ndim == 1 {
             // Sum columns of w0 into 1D tensor
-            let ones =
-                DenseMatrix::<R, F>::from_col_major(client, rank, 1, &vec![F::new(1.0); rank])?;
-            let mut y = DenseMatrix::<R, F>::zeros(client, shape[0], 1);
+            let ones = DenseMatrix::<F>::from_col_major(client, rank, 1, &vec![F::new(1.0); rank])?;
+            let mut y = DenseMatrix::<F>::zeros(client, shape[0], 1);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -2407,12 +2402,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, 
         for fac in &self.factors[2..] {
             let m = kr.nrows();
             let n = fac.nrows();
-            let next = DenseMatrix::<R, F>::uninit(client, m * n, rank);
+            let next = DenseMatrix::<F>::uninit(client, m * n, rank);
             let total = m * n * rank;
             if total > 0 {
                 let (cc, cd) = launch_config_1d(total);
                 unsafe {
-                    khatri_rao_kernel::launch_unchecked::<F, R>(
+                    khatri_rao_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -2429,7 +2424,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, 
         }
 
         // X_(0) = W_0 * K^T (shape I_0 x (I_1 * ... * I_{N-1}), directly Fortran tensor layout!)
-        let mut x_mat = DenseMatrix::<R, F>::zeros(client, shape[0], kr.nrows());
+        let mut x_mat = DenseMatrix::<F>::zeros(client, shape[0], kr.nrows());
         gemm(
             client,
             Transpose::NoTrans,
@@ -2445,12 +2440,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, 
 }
 
 /// Compute `G = Aᵀ A` (`r × r`) on GPU and download as column-major `f64` host slice.
-fn factor_gram_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn factor_gram_host<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
 ) -> Result<Vec<f64>> {
     let r = a.ncols();
-    let mut g = DenseMatrix::<R, F>::zeros(client, r, r);
+    let mut g = DenseMatrix::<F>::zeros(client, r, r);
     gemm(
         client,
         Transpose::Trans,
@@ -2469,10 +2464,10 @@ fn factor_gram_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Normalize columns of `mat` in-place on GPU and return column 2-norms in `f64`.
-fn normalize_factor_cols<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    mat: &DenseMatrix<R, F>,
-) -> Result<(DenseMatrix<R, F>, Vec<f64>)> {
+fn normalize_factor_cols<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    mat: &DenseMatrix<F>,
+) -> Result<(DenseMatrix<F>, Vec<f64>)> {
     let norms = dense_col_norms(client, mat)?;
     let inv_scales: Vec<F> = norms
         .iter()
@@ -2484,20 +2479,20 @@ fn normalize_factor_cols<R: Runtime, F: Float + CubeElement + num_traits::Float>
             }
         })
         .collect();
-    let inv_dev = DeviceVec::<R, F>::from_slice(client, &inv_scales);
+    let inv_dev = DeviceVec::<F>::from_slice(client, &inv_scales);
     let normalized = scale_cols(client, mat, &inv_dev);
     Ok((normalized, norms))
 }
 
 /// Compute column-wise inner products `Σ_i A[i, r] * B[i, r]` for `r = 0..R` on GPU.
-fn col_inner_products_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+fn col_inner_products_host<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
 ) -> Result<Vec<f64>> {
     // Diagonal of A^T * B
     let r = a.ncols();
-    let mut prod = DenseMatrix::<R, F>::zeros(client, r, r);
+    let mut prod = DenseMatrix::<F>::zeros(client, r, r);
     gemm(
         client,
         Transpose::Trans,
@@ -2559,11 +2554,11 @@ fn col_inner_products_host<R: Runtime, F: Float + CubeElement + num_traits::Floa
 ///   for an "Explanatory" Multi-Modal Factor Analysis*. UCLA Working Papers in Phonetics, 16, 1–84.
 /// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
 ///   SIAM Review, 51(3), 455–500.
-pub fn cp_als<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    tensor: &DenseTensor<R, F>,
+pub fn cp_als<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    tensor: &DenseTensor<F>,
     config: &CpConfig,
-) -> Result<CpDecomposition<R, F>> {
+) -> Result<CpDecomposition<F>> {
     let ndim = tensor.ndim();
     if ndim < 2 || tensor.is_empty() {
         return Err(LibreSparseError::InvalidConfig(
@@ -2580,18 +2575,18 @@ pub fn cp_als<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let x_norm_sq = x_norm * x_norm;
 
     // 1. Initialize factor matrices A^{(0..N-1)} (each I_n x rank) with unit-norm columns
-    let mut factors: Vec<DenseMatrix<R, F>> = Vec::with_capacity(ndim);
+    let mut factors: Vec<DenseMatrix<F>> = Vec::with_capacity(ndim);
     for mode in 0..ndim {
         let dim = tensor.shape()[mode];
         let seed_m = config
             .seed
             .wrapping_add(((mode as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let raw_fac = match config.init {
-            CpInit::Random => random_gaussian_matrix::<R, F>(client, dim, rank, seed_m),
+            CpInit::Random => random_gaussian_matrix::<F>(client, dim, rank, seed_m),
             CpInit::Hosvd => {
                 if mode == 0 {
                     // Mode 0 is updated first in ALS, so random initialization suffices and saves an SVD!
-                    random_gaussian_matrix::<R, F>(client, dim, rank, seed_m)
+                    random_gaussian_matrix::<F>(client, dim, rank, seed_m)
                 } else {
                     let unf = tensor.unfold(client, mode)?;
                     let svd_r = rank.min(dim).min(unf.ncols());
@@ -2601,7 +2596,7 @@ pub fn cp_als<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     } else {
                         // Pad extra columns with deterministic Gaussian vectors when rank > dim
                         let u_host = u.to_col_major_vec(client)?;
-                        let pad = random_gaussian_matrix::<R, F>(
+                        let pad = random_gaussian_matrix::<F>(
                             client,
                             dim,
                             rank - svd_r,
@@ -2666,7 +2661,7 @@ pub fn cp_als<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let v_inv_f64 = invert_small_spd_host(&v_gram, rank, config.regularization);
             let v_inv_f: Vec<F> = v_inv_f64.iter().map(|&v| f64_to_scalar(v)).collect();
             let v_inv_dev = DenseMatrix::from_col_major(client, rank, rank, &v_inv_f)?;
-            let mut a_unnorm = DenseMatrix::<R, F>::zeros(client, tensor.shape()[mode], rank);
+            let mut a_unnorm = DenseMatrix::<F>::zeros(client, tensor.shape()[mode], rank);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -2905,16 +2900,16 @@ impl TtConfig {
 /// # References
 /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
 ///   Computing*, 33(5), 2295–2317.
-pub struct TtTensor<R: Runtime, F: Float> {
+pub struct TtTensor<F: Float> {
     /// 3D TT core tensors `G_0, ..., G_{N-1}`, where `cores[k]` has shape `[r_k, I_k, r_{k+1}]`.
-    pub cores: Vec<DenseTensor<R, F>>,
+    pub cores: Vec<DenseTensor<F>>,
     /// Logical tensor dimensions `[I_0, ..., I_{N-1}]`.
     pub shape: Vec<usize>,
     /// TT bond ranks `[1, r_1, ..., r_{N-1}, 1]` of length `ndim + 1`.
     pub ranks: Vec<usize>,
 }
 
-impl<R: Runtime, F: Float> TtTensor<R, F> {
+impl<F: Float> TtTensor<F> {
     /// Returns the tensor order (number of modes `N`).
     ///
     /// # Returns
@@ -2976,7 +2971,7 @@ impl<R: Runtime, F: Float> TtTensor<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> TtTensor<F> {
     /// Reconstructs the full dense `N`-way tensor on GPU via sequential left-to-right
     /// zero-copy BLAS-3 GEMM core contractions.
     ///
@@ -2989,7 +2984,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
     /// # Errors
     /// - [`LibreSparseError::EmptyInput`] if the TT tensor has zero cores (`ndim == 0`).
     /// - Propagates any internal view-reshaping or BLAS-3 GEMM errors.
-    pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseTensor<R, F>> {
+    pub fn reconstruct(&self, client: &Client) -> Result<DenseTensor<F>> {
         let ndim = self.cores.len();
         if ndim == 0 {
             return Err(LibreSparseError::EmptyInput("TtTensor::reconstruct"));
@@ -3005,7 +3000,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
             let rk1 = self.ranks[k + 1];
             // Core k has shape [rk, ik, rk1] -> zero-copy view as rk x (ik * rk1)
             let g_mat = self.cores[k].as_dense_view(rk, ik * rk1)?;
-            let mut next = DenseMatrix::<R, F>::zeros(client, left_dim, ik * rk1);
+            let mut next = DenseMatrix::<F>::zeros(client, left_dim, ik * rk1);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -3043,12 +3038,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
     /// # References
     /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
     ///   Computing*, 33(5), 2295–2317 (Section 4.2).
-    pub fn frobenius_norm(&self, client: &ComputeClient<R>) -> Result<f64> {
+    pub fn frobenius_norm(&self, client: &Client) -> Result<f64> {
         let ndim = self.cores.len();
         if ndim == 0 {
             return Ok(0.0);
         }
-        let mut right_cores: Vec<DenseTensor<R, F>> =
+        let mut right_cores: Vec<DenseTensor<F>> =
             self.cores.iter().map(|c| c.clone_device(client)).collect();
         let mut r = self.ranks.clone();
         for k in (1..ndim).rev() {
@@ -3064,7 +3059,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
             // Absorb R^T into core k-1: G_{k-1} <- G_{k-1} * R^T
             let prev_rows = r[k - 1] * self.shape[k - 1];
             let g_prev = right_cores[k - 1].as_dense_view(prev_rows, rk)?;
-            let mut merged = DenseMatrix::<R, F>::zeros(client, prev_rows, r_new);
+            let mut merged = DenseMatrix::<F>::zeros(client, prev_rows, r_new);
             gemm(
                 client,
                 Transpose::NoTrans,
@@ -3102,7 +3097,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
     /// # References
     /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
     ///   Computing*, 33(5), 2295–2317 (Section 4.2).
-    pub fn dot(&self, client: &ComputeClient<R>, other: &Self) -> Result<f64> {
+    pub fn dot(&self, client: &Client, other: &Self) -> Result<f64> {
         if self.shape != other.shape {
             return Err(LibreSparseError::InvalidConfig(format!(
                 "TtTensor::dot shape mismatch: {:?} vs {:?}",
@@ -3114,7 +3109,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
             return Ok(0.0);
         }
         // Maintain transfer matrix E_k of shape rx_k x ry_k initialized to [1] (1 x 1)
-        let mut e_mat = DenseMatrix::<R, F>::from_col_major(client, 1, 1, &[F::new(1.0)])?;
+        let mut e_mat = DenseMatrix::<F>::from_col_major(client, 1, 1, &[F::new(1.0)])?;
         for k in 0..ndim {
             let rx_k = self.ranks[k];
             let ry_k = other.ranks[k];
@@ -3124,7 +3119,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
 
             // W = E_k^T * Gx_k (ry_k x (ik * rx_k1)), reshaped zero-copy as (ry_k * ik) x rx_k1
             let gx_wide = self.cores[k].as_dense_view(rx_k, ik * rx_k1)?;
-            let mut w_wide = DenseMatrix::<R, F>::zeros(client, ry_k, ik * rx_k1);
+            let mut w_wide = DenseMatrix::<F>::zeros(client, ry_k, ik * rx_k1);
             gemm(
                 client,
                 Transpose::Trans,
@@ -3139,7 +3134,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
 
             // E_{k+1} = W^T * Gy_k_tall (rx_k1 x ry_k1)
             let gy_tall = other.cores[k].as_dense_view(ry_k * ik, ry_k1)?;
-            let mut e_next = DenseMatrix::<R, F>::zeros(client, rx_k1, ry_k1);
+            let mut e_next = DenseMatrix::<F>::zeros(client, rx_k1, ry_k1);
             gemm(
                 client,
                 Transpose::Trans,
@@ -3190,11 +3185,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
 /// # References
 /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
 ///   Computing*, 33(5), 2295–2317 (Algorithm 1).
-pub fn tt_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    tensor: &DenseTensor<R, F>,
+pub fn tt_svd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    tensor: &DenseTensor<F>,
     config: &TtConfig,
-) -> Result<TtTensor<R, F>> {
+) -> Result<TtTensor<F>> {
     let ndim = tensor.ndim();
     if ndim == 0 || tensor.is_empty() {
         return Err(LibreSparseError::EmptyInput("tt_svd"));
@@ -3218,7 +3213,7 @@ pub fn tt_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         0.0
     };
 
-    let mut cores: Vec<DenseTensor<R, F>> = Vec::with_capacity(ndim);
+    let mut cores: Vec<DenseTensor<F>> = Vec::with_capacity(ndim);
     let mut ranks: Vec<usize> = Vec::with_capacity(ndim + 1);
     ranks.push(1);
 
@@ -3338,11 +3333,11 @@ pub fn tt_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
 ///   Computing*, 33(5), 2295–2317 (Algorithm 2).
-pub fn tt_round<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    tt: &TtTensor<R, F>,
+pub fn tt_round<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    tt: &TtTensor<F>,
     config: &TtConfig,
-) -> Result<TtTensor<R, F>> {
+) -> Result<TtTensor<F>> {
     let ndim = tt.ndim();
     if ndim == 0 {
         return Err(LibreSparseError::EmptyInput("tt_round"));
@@ -3356,8 +3351,7 @@ pub fn tt_round<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    let mut cores: Vec<DenseTensor<R, F>> =
-        tt.cores.iter().map(|c| c.clone_device(client)).collect();
+    let mut cores: Vec<DenseTensor<F>> = tt.cores.iter().map(|c| c.clone_device(client)).collect();
     let mut ranks = tt.ranks.clone();
 
     // Pass 1: Right-to-left QR orthogonalization (makes cores 1..N-1 right-orthogonal)
@@ -3390,7 +3384,7 @@ pub fn tt_round<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         // Absorb R^T into core k-1: G_{k-1} <- G_{k-1} * R^T
         let prev_rows = ranks[k - 1] * tt.shape[k - 1];
         let g_prev = cores[k - 1].as_dense_view(prev_rows, rk)?;
-        let mut merged = DenseMatrix::<R, F>::zeros(client, prev_rows, r_new);
+        let mut merged = DenseMatrix::<F>::zeros(client, prev_rows, r_new);
         gemm(
             client,
             Transpose::NoTrans,
@@ -3444,7 +3438,7 @@ pub fn tt_round<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         // Absorb s_vt into core k+1: G_{k+1} <- s_vt * G_{k+1}
         let next_cols = tt.shape[k + 1] * ranks[k + 2];
         let g_next = cores[k + 1].as_dense_view(rk1, next_cols)?;
-        let mut merged = DenseMatrix::<R, F>::zeros(client, r_new, next_cols);
+        let mut merged = DenseMatrix::<F>::zeros(client, r_new, next_cols);
         gemm(
             client,
             Transpose::NoTrans,

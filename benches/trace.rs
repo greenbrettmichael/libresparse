@@ -20,6 +20,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -66,12 +68,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn bench_gpu<R: Runtime, F: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: F,
-) -> f64 {
+fn bench_gpu<F: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: F) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -107,12 +104,12 @@ fn build_rbf_matrix<F: BenchFloat>(n: usize, sigma: f64, diag_reg: f64) -> (Vec<
     (a, diag, tr)
 }
 
-fn build_laplacian_2d<R: Backend, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_laplacian_2d<F: BenchFloat>(
+    client: &Client,
     nx: usize,
     ny: usize,
     shift: f64,
-) -> (CsrMatrix<R, F>, Vec<f64>, Vec<f64>) {
+) -> (CsrMatrix<F>, Vec<f64>, Vec<f64>) {
     let n = nx * ny;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::with_capacity(5 * n);
@@ -157,13 +154,13 @@ fn build_laplacian_2d<R: Backend, F: BenchFloat>(
     (csr, diag, eigs)
 }
 
-fn build_laplacian_3d<R: Backend, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn build_laplacian_3d<F: BenchFloat>(
+    client: &Client,
     nx: usize,
     ny: usize,
     nz: usize,
     shift: f64,
-) -> (CsrMatrix<R, F>, Vec<f64>, Vec<f64>) {
+) -> (CsrMatrix<F>, Vec<f64>, Vec<f64>) {
     let n = nx * ny * nz;
     let stride_y = nx;
     let stride_z = nx * ny;
@@ -234,7 +231,7 @@ fn vec_rel_err(exact: &[f64], approx: &[f64]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
-fn run_suite<R: Backend, F: BenchFloat>(client: &ComputeClient<R>, backend_name: &str) {
+fn run_suite<F: BenchFloat>(client: &Client, backend_name: &str) {
     println!();
     println!(
         "=========================================================================================="
@@ -336,8 +333,8 @@ fn run_suite<R: Backend, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
     }
 
     // ---- Workload 2: Sparse 2D (64x64) & 3D (24x24x24) SPD Laplacians ----
-    let (lap2d, diag2d, eigs2d) = build_laplacian_2d::<R, F>(client, 64, 64, 1.0);
-    let (lap3d, diag3d, eigs3d) = build_laplacian_3d::<R, F>(client, 24, 24, 24, 1.0);
+    let (lap2d, diag2d, eigs2d) = build_laplacian_2d::<F>(client, 64, 64, 1.0);
+    let (lap3d, diag3d, eigs3d) = build_laplacian_3d::<F>(client, 24, 24, 24, 1.0);
 
     for (label, csr, diag_ex, eigs) in [
         ("2D SPD Laplacian 64x64 (n=4096)", &lap2d, &diag2d, &eigs2d),
@@ -487,21 +484,21 @@ fn main() {
     #[cfg(feature = "cuda")]
     {
         let client = libresparse::CudaRuntime::client(&Default::default());
-        run_suite::<libresparse::CudaRuntime, f64>(&client, "CUDA");
-        run_suite::<libresparse::CudaRuntime, f32>(&client, "CUDA");
+        run_suite::<f64>(&client, "CUDA");
+        run_suite::<f32>(&client, "CUDA");
     }
 
     #[cfg(all(not(feature = "cuda"), feature = "wgpu-spirv"))]
     {
         let client = libresparse::WgpuRuntime::client(&Default::default());
-        run_suite::<libresparse::WgpuRuntime, f64>(&client, "WGPU-SPIRV");
-        run_suite::<libresparse::WgpuRuntime, f32>(&client, "WGPU-SPIRV");
+        run_suite::<f64>(&client, "WGPU-SPIRV");
+        run_suite::<f32>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(not(feature = "cuda"), not(feature = "wgpu-spirv"), feature = "wgpu"))]
     {
         let client = libresparse::WgpuRuntime::client(&Default::default());
-        run_suite::<libresparse::WgpuRuntime, f32>(&client, "WGPU-WGSL");
+        run_suite::<f32>(&client, "WGPU-WGSL");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

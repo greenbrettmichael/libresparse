@@ -181,26 +181,12 @@ pub unsafe extern "C" fn ls_context_supports_f64(ctx: *const LsContext) -> c_int
     i32::from(unsafe { (*ctx).supports_f64 })
 }
 
-fn sync_impl<R: Backend>(ctx: &GpuContext<R>) -> FfiResult<()> {
-    ctx.sync()?;
-    Ok(())
-}
-
-fn flush_impl<R: Backend>(ctx: &GpuContext<R>) -> FfiResult<()> {
-    ctx.flush()?;
-    Ok(())
-}
-
-fn cleanup_impl<R: Backend>(ctx: &GpuContext<R>) -> FfiResult<()> {
-    ctx.memory_cleanup();
-    Ok(())
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ls_context_sync(ctx: *const LsContext) -> LsStatus {
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
-        dispatch_ctx!(ctx, sync_impl)
+        ctx.gpu_context()?.sync()?;
+        Ok(())
     })
 }
 
@@ -208,7 +194,8 @@ pub unsafe extern "C" fn ls_context_sync(ctx: *const LsContext) -> LsStatus {
 pub unsafe extern "C" fn ls_context_flush(ctx: *const LsContext) -> LsStatus {
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
-        dispatch_ctx!(ctx, flush_impl)
+        ctx.gpu_context()?.flush()?;
+        Ok(())
     })
 }
 
@@ -216,7 +203,8 @@ pub unsafe extern "C" fn ls_context_flush(ctx: *const LsContext) -> LsStatus {
 pub unsafe extern "C" fn ls_context_memory_cleanup(ctx: *const LsContext) -> LsStatus {
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
-        dispatch_ctx!(ctx, cleanup_impl)
+        ctx.gpu_context()?.memory_cleanup();
+        Ok(())
     })
 }
 
@@ -224,30 +212,27 @@ pub unsafe extern "C" fn ls_context_memory_cleanup(ctx: *const LsContext) -> LsS
 // DeviceVec (`ls_vec_*`)
 // ============================================================================
 
-fn vec_zeros_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, len: usize) -> FfiResult<LsVec>
+fn vec_zeros_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, len: usize) -> FfiResult<LsVec>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     Ok(LsVec::from_typed(ctx.zeros::<F>(len)))
 }
 
-fn vec_from_slice_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    data: &[F],
-) -> FfiResult<LsVec>
+fn vec_from_slice_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, data: &[F]) -> FfiResult<LsVec>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     Ok(LsVec::from_typed(ctx.vec_from_slice(data)))
 }
 
 fn vec_write_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     v: &mut LsVec,
     data: &[F],
 ) -> FfiResult<()>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let dv = v.borrow_typed_mut("ls_vec_write")?;
     dv.write_slice(ctx, data)?;
@@ -255,12 +240,12 @@ where
 }
 
 fn vec_to_host_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     v: &LsVec,
     out: &mut [F],
 ) -> FfiResult<()>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let dv = v.borrow_typed("ls_vec_to_host")?;
     if out.len() != dv.len() {
@@ -279,12 +264,12 @@ where
 }
 
 fn vec_copy_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     src: &LsVec,
     dst: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = src.borrow_typed("ls_vec_copy")?;
     let d = dst.borrow_typed_mut("ls_vec_copy")?;
@@ -292,14 +277,9 @@ where
     Ok(())
 }
 
-fn vec_cast_impl<R: Backend>(
-    ctx: &GpuContext<R>,
-    src: &LsVec,
-    dst_dtype: LsDtype,
-) -> FfiResult<LsVec>
+fn vec_cast_impl<R: Backend>(ctx: &GpuContext, src: &LsVec, dst_dtype: LsDtype) -> FfiResult<LsVec>
 where
-    LsVec:
-        TypedRef<R, f32, Target = DeviceVec<R, f32>> + TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+    LsVec: TypedRef<R, f32, Target = DeviceVec<f32>> + TypedRef<R, f64, Target = DeviceVec<f64>>,
 {
     match (src.dtype(), dst_dtype) {
         (LS_DTYPE_F32, LS_DTYPE_F32) => {
@@ -312,23 +292,15 @@ where
         }
         (LS_DTYPE_F64, LS_DTYPE_F32) => {
             let s = <LsVec as TypedRef<R, f64>>::borrow_typed(src, "ls_vec_cast")?;
-            Ok(<LsVec as TypedRef<R, f32>>::from_typed(cast_vec::<
-                R,
-                f64,
-                f32,
-            >(
-                ctx, s
-            )))
+            Ok(<LsVec as TypedRef<R, f32>>::from_typed(
+                cast_vec::<f64, f32>(ctx, s),
+            ))
         }
         (LS_DTYPE_F32, LS_DTYPE_F64) => {
             let s = <LsVec as TypedRef<R, f32>>::borrow_typed(src, "ls_vec_cast")?;
-            Ok(<LsVec as TypedRef<R, f64>>::from_typed(cast_vec::<
-                R,
-                f32,
-                f64,
-            >(
-                ctx, s
-            )))
+            Ok(<LsVec as TypedRef<R, f64>>::from_typed(
+                cast_vec::<f32, f64>(ctx, s),
+            ))
         }
         _ => Err(FfiError::invalid("invalid dtype in ls_vec_cast")),
     }
@@ -359,9 +331,9 @@ pub unsafe extern "C" fn ls_vec_from_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         ctx.check_dtype(LS_DTYPE_F64)?;
         let slice = unsafe { slice_or_err(data, len, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, s: &[f64]) -> FfiResult<LsVec>
+        fn run<R: Backend>(c: &GpuContext, s: &[f64]) -> FfiResult<LsVec>
         where
-            LsVec: TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+            LsVec: TypedRef<R, f64, Target = DeviceVec<f64>>,
         {
             vec_from_slice_impl::<R, f64>(c, s)
         }
@@ -380,9 +352,9 @@ pub unsafe extern "C" fn ls_vec_from_f32(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let slice = unsafe { slice_or_err(data, len, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, s: &[f32]) -> FfiResult<LsVec>
+        fn run<R: Backend>(c: &GpuContext, s: &[f32]) -> FfiResult<LsVec>
         where
-            LsVec: TypedRef<R, f32, Target = DeviceVec<R, f32>>,
+            LsVec: TypedRef<R, f32, Target = DeviceVec<f32>>,
         {
             vec_from_slice_impl::<R, f32>(c, s)
         }
@@ -402,9 +374,9 @@ pub unsafe extern "C" fn ls_vec_write_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let vec = unsafe { mut_or_err(vec, "vec") }?;
         let slice = unsafe { slice_or_err(data, len, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, v: &mut LsVec, s: &[f64]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, v: &mut LsVec, s: &[f64]) -> FfiResult<()>
         where
-            LsVec: TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+            LsVec: TypedRef<R, f64, Target = DeviceVec<f64>>,
         {
             vec_write_impl::<R, f64>(c, v, s)
         }
@@ -423,9 +395,9 @@ pub unsafe extern "C" fn ls_vec_write_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let vec = unsafe { mut_or_err(vec, "vec") }?;
         let slice = unsafe { slice_or_err(data, len, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, v: &mut LsVec, s: &[f32]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, v: &mut LsVec, s: &[f32]) -> FfiResult<()>
         where
-            LsVec: TypedRef<R, f32, Target = DeviceVec<R, f32>>,
+            LsVec: TypedRef<R, f32, Target = DeviceVec<f32>>,
         {
             vec_write_impl::<R, f32>(c, v, s)
         }
@@ -444,9 +416,9 @@ pub unsafe extern "C" fn ls_vec_to_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let vec = unsafe { ref_or_err(vec, "vec") }?;
         let out = unsafe { mut_slice_or_err(out_data, len, "out_data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, v: &LsVec, o: &mut [f64]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, v: &LsVec, o: &mut [f64]) -> FfiResult<()>
         where
-            LsVec: TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+            LsVec: TypedRef<R, f64, Target = DeviceVec<f64>>,
         {
             vec_to_host_impl::<R, f64>(c, v, o)
         }
@@ -465,9 +437,9 @@ pub unsafe extern "C" fn ls_vec_to_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let vec = unsafe { ref_or_err(vec, "vec") }?;
         let out = unsafe { mut_slice_or_err(out_data, len, "out_data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, v: &LsVec, o: &mut [f32]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, v: &LsVec, o: &mut [f32]) -> FfiResult<()>
         where
-            LsVec: TypedRef<R, f32, Target = DeviceVec<R, f32>>,
+            LsVec: TypedRef<R, f32, Target = DeviceVec<f32>>,
         {
             vec_to_host_impl::<R, f32>(c, v, o)
         }
@@ -531,24 +503,24 @@ pub unsafe extern "C" fn ls_vec_destroy(vec: *mut LsVec) {
 // ============================================================================
 
 fn dense_zeros_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     Ok(LsDense::from_typed(ctx.dense_zeros::<F>(nrows, ncols)))
 }
 
 fn dense_from_col_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
     data: &[F],
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     Ok(LsDense::from_typed(
         ctx.dense_from_col_major(nrows, ncols, data)?,
@@ -556,13 +528,13 @@ where
 }
 
 fn dense_from_row_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
     data: &[F],
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     Ok(LsDense::from_typed(
         ctx.dense_from_row_major(nrows, ncols, data)?,
@@ -570,12 +542,12 @@ where
 }
 
 fn dense_write_col_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     m: &mut LsDense,
     data: &[F],
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let dm = m.borrow_typed_mut("ls_dense_write_col_major")?;
     dm.write_col_major(ctx, data)?;
@@ -583,12 +555,12 @@ where
 }
 
 fn dense_write_row_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     m: &mut LsDense,
     data: &[F],
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let dm = m.borrow_typed_mut("ls_dense_write_row_major")?;
     dm.write_row_major(ctx, data)?;
@@ -596,12 +568,12 @@ where
 }
 
 fn dense_to_col_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     m: &LsDense,
     out: &mut [F],
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let dm = m.borrow_typed("ls_dense_to_col_major")?;
     let expected = dm.nrows() * dm.ncols();
@@ -620,12 +592,12 @@ where
 }
 
 fn dense_to_row_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     m: &LsDense,
     out: &mut [F],
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let dm = m.borrow_typed("ls_dense_to_row_major")?;
     let expected = dm.nrows() * dm.ncols();
@@ -644,12 +616,12 @@ where
 }
 
 fn dense_copy_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     src: &LsDense,
     dst: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let s = src.borrow_typed("ls_dense_copy")?;
     let d = dst.borrow_typed_mut("ls_dense_copy")?;
@@ -658,13 +630,13 @@ where
 }
 
 fn dense_cast_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     src: &LsDense,
     dst_dtype: LsDtype,
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>
-        + TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
+    LsDense:
+        TypedRef<R, f32, Target = DenseMatrix<f32>> + TypedRef<R, f64, Target = DenseMatrix<f64>>,
 {
     match (src.dtype(), dst_dtype) {
         (LS_DTYPE_F32, LS_DTYPE_F32) => {
@@ -682,7 +654,6 @@ where
         (LS_DTYPE_F64, LS_DTYPE_F32) => {
             let s = <LsDense as TypedRef<R, f64>>::borrow_typed(src, "ls_dense_cast")?;
             Ok(<LsDense as TypedRef<R, f32>>::from_typed(cast_dense::<
-                R,
                 f64,
                 f32,
             >(
@@ -692,7 +663,6 @@ where
         (LS_DTYPE_F32, LS_DTYPE_F64) => {
             let s = <LsDense as TypedRef<R, f32>>::borrow_typed(src, "ls_dense_cast")?;
             Ok(<LsDense as TypedRef<R, f64>>::from_typed(cast_dense::<
-                R,
                 f32,
                 f64,
             >(
@@ -704,14 +674,14 @@ where
 }
 
 fn dense_add_diag_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     m: &mut LsDense,
     lambda: f64,
     diag_vec: Option<&LsVec>,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let dm = m.borrow_typed_mut("ls_dense_add_diagonal")?;
     let dv = match diag_vec {
@@ -749,9 +719,9 @@ pub unsafe extern "C" fn ls_dense_from_col_major_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         ctx.check_dtype(LS_DTYPE_F64)?;
         let slice = unsafe { slice_or_err(data, nrows * ncols, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, nr: usize, nc: usize, s: &[f64]) -> FfiResult<LsDense>
+        fn run<R: Backend>(c: &GpuContext, nr: usize, nc: usize, s: &[f64]) -> FfiResult<LsDense>
         where
-            LsDense: TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
+            LsDense: TypedRef<R, f64, Target = DenseMatrix<f64>>,
         {
             dense_from_col_impl::<R, f64>(c, nr, nc, s)
         }
@@ -771,9 +741,9 @@ pub unsafe extern "C" fn ls_dense_from_col_major_f32(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let slice = unsafe { slice_or_err(data, nrows * ncols, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, nr: usize, nc: usize, s: &[f32]) -> FfiResult<LsDense>
+        fn run<R: Backend>(c: &GpuContext, nr: usize, nc: usize, s: &[f32]) -> FfiResult<LsDense>
         where
-            LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
+            LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
         {
             dense_from_col_impl::<R, f32>(c, nr, nc, s)
         }
@@ -794,9 +764,9 @@ pub unsafe extern "C" fn ls_dense_from_row_major_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         ctx.check_dtype(LS_DTYPE_F64)?;
         let slice = unsafe { slice_or_err(data, nrows * ncols, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, nr: usize, nc: usize, s: &[f64]) -> FfiResult<LsDense>
+        fn run<R: Backend>(c: &GpuContext, nr: usize, nc: usize, s: &[f64]) -> FfiResult<LsDense>
         where
-            LsDense: TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
+            LsDense: TypedRef<R, f64, Target = DenseMatrix<f64>>,
         {
             dense_from_row_impl::<R, f64>(c, nr, nc, s)
         }
@@ -816,9 +786,9 @@ pub unsafe extern "C" fn ls_dense_from_row_major_f32(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let slice = unsafe { slice_or_err(data, nrows * ncols, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, nr: usize, nc: usize, s: &[f32]) -> FfiResult<LsDense>
+        fn run<R: Backend>(c: &GpuContext, nr: usize, nc: usize, s: &[f32]) -> FfiResult<LsDense>
         where
-            LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
+            LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
         {
             dense_from_row_impl::<R, f32>(c, nr, nc, s)
         }
@@ -838,9 +808,9 @@ pub unsafe extern "C" fn ls_dense_write_col_major_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let mat = unsafe { mut_or_err(mat, "mat") }?;
         let slice = unsafe { slice_or_err(data, len, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &mut LsDense, s: &[f64]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &mut LsDense, s: &[f64]) -> FfiResult<()>
         where
-            LsDense: TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
+            LsDense: TypedRef<R, f64, Target = DenseMatrix<f64>>,
         {
             dense_write_col_impl::<R, f64>(c, m, s)
         }
@@ -859,9 +829,9 @@ pub unsafe extern "C" fn ls_dense_write_col_major_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let mat = unsafe { mut_or_err(mat, "mat") }?;
         let slice = unsafe { slice_or_err(data, len, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &mut LsDense, s: &[f32]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &mut LsDense, s: &[f32]) -> FfiResult<()>
         where
-            LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
+            LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
         {
             dense_write_col_impl::<R, f32>(c, m, s)
         }
@@ -880,9 +850,9 @@ pub unsafe extern "C" fn ls_dense_write_row_major_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let mat = unsafe { mut_or_err(mat, "mat") }?;
         let slice = unsafe { slice_or_err(data, len, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &mut LsDense, s: &[f64]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &mut LsDense, s: &[f64]) -> FfiResult<()>
         where
-            LsDense: TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
+            LsDense: TypedRef<R, f64, Target = DenseMatrix<f64>>,
         {
             dense_write_row_impl::<R, f64>(c, m, s)
         }
@@ -901,9 +871,9 @@ pub unsafe extern "C" fn ls_dense_write_row_major_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let mat = unsafe { mut_or_err(mat, "mat") }?;
         let slice = unsafe { slice_or_err(data, len, "data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &mut LsDense, s: &[f32]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &mut LsDense, s: &[f32]) -> FfiResult<()>
         where
-            LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
+            LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
         {
             dense_write_row_impl::<R, f32>(c, m, s)
         }
@@ -922,9 +892,9 @@ pub unsafe extern "C" fn ls_dense_to_col_major_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let mat = unsafe { ref_or_err(mat, "mat") }?;
         let out = unsafe { mut_slice_or_err(out_data, len, "out_data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &LsDense, o: &mut [f64]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &LsDense, o: &mut [f64]) -> FfiResult<()>
         where
-            LsDense: TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
+            LsDense: TypedRef<R, f64, Target = DenseMatrix<f64>>,
         {
             dense_to_col_impl::<R, f64>(c, m, o)
         }
@@ -943,9 +913,9 @@ pub unsafe extern "C" fn ls_dense_to_col_major_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let mat = unsafe { ref_or_err(mat, "mat") }?;
         let out = unsafe { mut_slice_or_err(out_data, len, "out_data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &LsDense, o: &mut [f32]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &LsDense, o: &mut [f32]) -> FfiResult<()>
         where
-            LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
+            LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
         {
             dense_to_col_impl::<R, f32>(c, m, o)
         }
@@ -964,9 +934,9 @@ pub unsafe extern "C" fn ls_dense_to_row_major_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let mat = unsafe { ref_or_err(mat, "mat") }?;
         let out = unsafe { mut_slice_or_err(out_data, len, "out_data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &LsDense, o: &mut [f64]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &LsDense, o: &mut [f64]) -> FfiResult<()>
         where
-            LsDense: TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
+            LsDense: TypedRef<R, f64, Target = DenseMatrix<f64>>,
         {
             dense_to_row_impl::<R, f64>(c, m, o)
         }
@@ -985,9 +955,9 @@ pub unsafe extern "C" fn ls_dense_to_row_major_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let mat = unsafe { ref_or_err(mat, "mat") }?;
         let out = unsafe { mut_slice_or_err(out_data, len, "out_data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &LsDense, o: &mut [f32]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &LsDense, o: &mut [f32]) -> FfiResult<()>
         where
-            LsDense: TypedRef<R, f32, Target = DenseMatrix<R, f32>>,
+            LsDense: TypedRef<R, f32, Target = DenseMatrix<f32>>,
         {
             dense_to_row_impl::<R, f32>(c, m, o)
         }
@@ -1100,7 +1070,7 @@ pub unsafe extern "C" fn ls_dense_destroy(mat: *mut LsDense) {
 // ============================================================================
 
 fn csr_from_host_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
     row_ptr: &[i32],
@@ -1108,7 +1078,7 @@ fn csr_from_host_impl<R: Backend, F: FfiScalar>(
     values: &[F],
 ) -> FfiResult<LsCsr>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     Ok(LsCsr::from_typed(
         ctx.csr_from_host(nrows, ncols, row_ptr, col_ind, values)?,
@@ -1116,7 +1086,7 @@ where
 }
 
 fn csr_from_sym_tri_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     n: usize,
     uplo: LsUplo,
     row_ptr: &[i32],
@@ -1124,7 +1094,7 @@ fn csr_from_sym_tri_impl<R: Backend, F: FfiScalar>(
     values: &[F],
 ) -> FfiResult<LsCsr>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let uplo = parse_uplo(uplo)?;
     Ok(LsCsr::from_typed(ctx.csr_from_symmetric_triangle(
@@ -1133,7 +1103,7 @@ where
 }
 
 fn csr_from_coo_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
     rows: &[i32],
@@ -1141,7 +1111,7 @@ fn csr_from_coo_impl<R: Backend, F: FfiScalar>(
     values: &[F],
 ) -> FfiResult<LsCsr>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     Ok(LsCsr::from_typed(
         ctx.csr_from_coo(nrows, ncols, rows, cols, values)?,
@@ -1149,12 +1119,12 @@ where
 }
 
 fn csr_update_vals_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &mut LsCsr,
     values: &[F],
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let m = csr.borrow_typed_mut("ls_csr_update_values")?;
     m.update_values(ctx, values)?;
@@ -1162,13 +1132,13 @@ where
 }
 
 fn csr_update_vals_dev_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &mut LsCsr,
     values: &LsVec,
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let m = csr.borrow_typed_mut("ls_csr_update_values_device")?;
     let v = values.borrow_typed("ls_csr_update_values_device")?;
@@ -1176,9 +1146,9 @@ where
     Ok(())
 }
 
-fn csr_sort_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, csr: &mut LsCsr) -> FfiResult<()>
+fn csr_sort_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, csr: &mut LsCsr) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let m = csr.borrow_typed_mut("ls_csr_sort_indices")?;
     m.sort_indices(ctx)?;
@@ -1186,26 +1156,26 @@ where
 }
 
 fn csr_extract_diag_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &LsCsr,
 ) -> FfiResult<LsVec>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let m = csr.borrow_typed("ls_csr_extract_diagonal")?;
     Ok(LsVec::from_typed(m.extract_diagonal(ctx)?))
 }
 
 fn csr_add_diag_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &mut LsCsr,
     lambda: f64,
     diag_vec: Option<&LsVec>,
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let m = csr.borrow_typed_mut("ls_csr_add_diagonal")?;
     let dv = match diag_vec {
@@ -1217,13 +1187,13 @@ where
 }
 
 fn csr_scale_cols_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &mut LsCsr,
     scales: &LsVec,
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let m = csr.borrow_typed_mut("ls_csr_scale_cols")?;
     let s = scales.borrow_typed("ls_csr_scale_cols")?;
@@ -1232,13 +1202,13 @@ where
 }
 
 fn csr_row_norms_sq_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &LsCsr,
     out: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let m = csr.borrow_typed("ls_csr_row_norms_sq")?;
     let o = out.borrow_typed_mut("ls_csr_row_norms_sq")?;
@@ -1247,20 +1217,14 @@ where
     Ok(())
 }
 
-fn csr_cast_impl<R: Backend>(
-    ctx: &GpuContext<R>,
-    src: &LsCsr,
-    dst_dtype: LsDtype,
-) -> FfiResult<LsCsr>
+fn csr_cast_impl<R: Backend>(ctx: &GpuContext, src: &LsCsr, dst_dtype: LsDtype) -> FfiResult<LsCsr>
 where
-    LsCsr:
-        TypedRef<R, f32, Target = CsrMatrix<R, f32>> + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+    LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>> + TypedRef<R, f64, Target = CsrMatrix<f64>>,
 {
     match (src.dtype(), dst_dtype) {
         (LS_DTYPE_F32, LS_DTYPE_F32) => {
             let s = <LsCsr as TypedRef<R, f32>>::borrow_typed(src, "ls_csr_cast")?;
             Ok(<LsCsr as TypedRef<R, f32>>::from_typed(csr_cast_values::<
-                R,
                 f32,
                 f32,
             >(
@@ -1270,7 +1234,6 @@ where
         (LS_DTYPE_F64, LS_DTYPE_F64) => {
             let s = <LsCsr as TypedRef<R, f64>>::borrow_typed(src, "ls_csr_cast")?;
             Ok(<LsCsr as TypedRef<R, f64>>::from_typed(csr_cast_values::<
-                R,
                 f64,
                 f64,
             >(
@@ -1280,7 +1243,6 @@ where
         (LS_DTYPE_F64, LS_DTYPE_F32) => {
             let s = <LsCsr as TypedRef<R, f64>>::borrow_typed(src, "ls_csr_cast")?;
             Ok(<LsCsr as TypedRef<R, f32>>::from_typed(csr_cast_values::<
-                R,
                 f64,
                 f32,
             >(
@@ -1290,7 +1252,6 @@ where
         (LS_DTYPE_F32, LS_DTYPE_F64) => {
             let s = <LsCsr as TypedRef<R, f32>>::borrow_typed(src, "ls_csr_cast")?;
             Ok(<LsCsr as TypedRef<R, f64>>::from_typed(csr_cast_values::<
-                R,
                 f32,
                 f64,
             >(
@@ -1302,14 +1263,14 @@ where
 }
 
 fn csr_to_host_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     csr: &LsCsr,
     out_rp: &mut [i32],
     out_ci: &mut [i32],
     out_vals: &mut [F],
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let m = csr.borrow_typed("ls_csr_to_host")?;
     if out_rp.len() != m.nrows() + 1 || out_ci.len() != m.nnz() || out_vals.len() != m.nnz() {
@@ -1343,7 +1304,7 @@ pub unsafe extern "C" fn ls_csr_from_host_f64(
         let ci = unsafe { slice_or_err(col_ind, nnz, "col_ind") }?;
         let vals = unsafe { slice_or_err(values, nnz, "values") }?;
         fn run<R: Backend>(
-            c: &GpuContext<R>,
+            c: &GpuContext,
             nr: usize,
             nc: usize,
             rp: &[i32],
@@ -1351,7 +1312,7 @@ pub unsafe extern "C" fn ls_csr_from_host_f64(
             v: &[f64],
         ) -> FfiResult<LsCsr>
         where
-            LsCsr: TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+            LsCsr: TypedRef<R, f64, Target = CsrMatrix<f64>>,
         {
             csr_from_host_impl::<R, f64>(c, nr, nc, rp, ci, v)
         }
@@ -1377,7 +1338,7 @@ pub unsafe extern "C" fn ls_csr_from_host_f32(
         let ci = unsafe { slice_or_err(col_ind, nnz, "col_ind") }?;
         let vals = unsafe { slice_or_err(values, nnz, "values") }?;
         fn run<R: Backend>(
-            c: &GpuContext<R>,
+            c: &GpuContext,
             nr: usize,
             nc: usize,
             rp: &[i32],
@@ -1385,7 +1346,7 @@ pub unsafe extern "C" fn ls_csr_from_host_f32(
             v: &[f32],
         ) -> FfiResult<LsCsr>
         where
-            LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>,
+            LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>>,
         {
             csr_from_host_impl::<R, f32>(c, nr, nc, rp, ci, v)
         }
@@ -1412,7 +1373,7 @@ pub unsafe extern "C" fn ls_csr_from_symmetric_triangle_f64(
         let ci = unsafe { slice_or_err(col_ind, nnz, "col_ind") }?;
         let vals = unsafe { slice_or_err(values, nnz, "values") }?;
         fn run<R: Backend>(
-            c: &GpuContext<R>,
+            c: &GpuContext,
             n: usize,
             u: LsUplo,
             rp: &[i32],
@@ -1420,7 +1381,7 @@ pub unsafe extern "C" fn ls_csr_from_symmetric_triangle_f64(
             v: &[f64],
         ) -> FfiResult<LsCsr>
         where
-            LsCsr: TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+            LsCsr: TypedRef<R, f64, Target = CsrMatrix<f64>>,
         {
             csr_from_sym_tri_impl::<R, f64>(c, n, u, rp, ci, v)
         }
@@ -1446,7 +1407,7 @@ pub unsafe extern "C" fn ls_csr_from_symmetric_triangle_f32(
         let ci = unsafe { slice_or_err(col_ind, nnz, "col_ind") }?;
         let vals = unsafe { slice_or_err(values, nnz, "values") }?;
         fn run<R: Backend>(
-            c: &GpuContext<R>,
+            c: &GpuContext,
             n: usize,
             u: LsUplo,
             rp: &[i32],
@@ -1454,7 +1415,7 @@ pub unsafe extern "C" fn ls_csr_from_symmetric_triangle_f32(
             v: &[f32],
         ) -> FfiResult<LsCsr>
         where
-            LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>,
+            LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>>,
         {
             csr_from_sym_tri_impl::<R, f32>(c, n, u, rp, ci, v)
         }
@@ -1481,7 +1442,7 @@ pub unsafe extern "C" fn ls_csr_from_coo_f64(
         let c = unsafe { slice_or_err(cols, num_triplets, "cols") }?;
         let v = unsafe { slice_or_err(values, num_triplets, "values") }?;
         fn run<R: Backend>(
-            ctx: &GpuContext<R>,
+            ctx: &GpuContext,
             nr: usize,
             nc: usize,
             r: &[i32],
@@ -1489,7 +1450,7 @@ pub unsafe extern "C" fn ls_csr_from_coo_f64(
             v: &[f64],
         ) -> FfiResult<LsCsr>
         where
-            LsCsr: TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+            LsCsr: TypedRef<R, f64, Target = CsrMatrix<f64>>,
         {
             csr_from_coo_impl::<R, f64>(ctx, nr, nc, r, c, v)
         }
@@ -1515,7 +1476,7 @@ pub unsafe extern "C" fn ls_csr_from_coo_f32(
         let c = unsafe { slice_or_err(cols, num_triplets, "cols") }?;
         let v = unsafe { slice_or_err(values, num_triplets, "values") }?;
         fn run<R: Backend>(
-            ctx: &GpuContext<R>,
+            ctx: &GpuContext,
             nr: usize,
             nc: usize,
             r: &[i32],
@@ -1523,7 +1484,7 @@ pub unsafe extern "C" fn ls_csr_from_coo_f32(
             v: &[f32],
         ) -> FfiResult<LsCsr>
         where
-            LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>,
+            LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>>,
         {
             csr_from_coo_impl::<R, f32>(ctx, nr, nc, r, c, v)
         }
@@ -1543,9 +1504,9 @@ pub unsafe extern "C" fn ls_csr_update_values_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let csr = unsafe { mut_or_err(csr, "csr") }?;
         let vals = unsafe { slice_or_err(values, nnz, "values") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &mut LsCsr, v: &[f64]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &mut LsCsr, v: &[f64]) -> FfiResult<()>
         where
-            LsCsr: TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+            LsCsr: TypedRef<R, f64, Target = CsrMatrix<f64>>,
         {
             csr_update_vals_impl::<R, f64>(c, m, v)
         }
@@ -1564,9 +1525,9 @@ pub unsafe extern "C" fn ls_csr_update_values_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let csr = unsafe { mut_or_err(csr, "csr") }?;
         let vals = unsafe { slice_or_err(values, nnz, "values") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, m: &mut LsCsr, v: &[f32]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, m: &mut LsCsr, v: &[f32]) -> FfiResult<()>
         where
-            LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>,
+            LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>>,
         {
             csr_update_vals_impl::<R, f32>(c, m, v)
         }
@@ -1605,14 +1566,14 @@ pub unsafe extern "C" fn ls_csr_to_host_f64(
         let ci = unsafe { mut_slice_or_err(out_col_ind, nnz, "out_col_ind") }?;
         let vals = unsafe { mut_slice_or_err(out_values, nnz, "out_values") }?;
         fn run<R: Backend>(
-            c: &GpuContext<R>,
+            c: &GpuContext,
             m: &LsCsr,
             rp: &mut [i32],
             ci: &mut [i32],
             v: &mut [f64],
         ) -> FfiResult<()>
         where
-            LsCsr: TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+            LsCsr: TypedRef<R, f64, Target = CsrMatrix<f64>>,
         {
             csr_to_host_impl::<R, f64>(c, m, rp, ci, v)
         }
@@ -1637,14 +1598,14 @@ pub unsafe extern "C" fn ls_csr_to_host_f32(
         let ci = unsafe { mut_slice_or_err(out_col_ind, nnz, "out_col_ind") }?;
         let vals = unsafe { mut_slice_or_err(out_values, nnz, "out_values") }?;
         fn run<R: Backend>(
-            c: &GpuContext<R>,
+            c: &GpuContext,
             m: &LsCsr,
             rp: &mut [i32],
             ci: &mut [i32],
             v: &mut [f32],
         ) -> FfiResult<()>
         where
-            LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>,
+            LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>>,
         {
             csr_to_host_impl::<R, f32>(c, m, rp, ci, v)
         }
@@ -1813,13 +1774,13 @@ pub unsafe extern "C" fn ls_csr_destroy(csr: *mut LsCsr) {
 // ============================================================================
 
 fn batched_zeros_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     batch_count: usize,
     nrows: usize,
     ncols: usize,
 ) -> FfiResult<LsBatched>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     Ok(LsBatched::from_typed(BatchedDenseMatrix::zeros(
         ctx,
@@ -1830,14 +1791,14 @@ where
 }
 
 fn batched_from_slice_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     batch_count: usize,
     nrows: usize,
     ncols: usize,
     data: &[F],
 ) -> FfiResult<LsBatched>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     Ok(LsBatched::from_typed(BatchedDenseMatrix::from_col_major(
         ctx,
@@ -1849,12 +1810,12 @@ where
 }
 
 fn batched_to_host_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     b: &LsBatched,
     out: &mut [F],
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let bm = b.borrow_typed("ls_batched_to_host")?;
     let expected = bm.batch_count() * bm.nrows() * bm.ncols();
@@ -1902,14 +1863,14 @@ pub unsafe extern "C" fn ls_batched_from_col_major_f64(
         ctx.check_dtype(LS_DTYPE_F64)?;
         let slice = unsafe { slice_or_err(data, batch_count * nrows * ncols, "data") }?;
         fn run<R: Backend>(
-            c: &GpuContext<R>,
+            c: &GpuContext,
             bc: usize,
             nr: usize,
             nc: usize,
             s: &[f64],
         ) -> FfiResult<LsBatched>
         where
-            LsBatched: TypedRef<R, f64, Target = BatchedDenseMatrix<R, f64>>,
+            LsBatched: TypedRef<R, f64, Target = BatchedDenseMatrix<f64>>,
         {
             batched_from_slice_impl::<R, f64>(c, bc, nr, nc, s)
         }
@@ -1931,14 +1892,14 @@ pub unsafe extern "C" fn ls_batched_from_col_major_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let slice = unsafe { slice_or_err(data, batch_count * nrows * ncols, "data") }?;
         fn run<R: Backend>(
-            c: &GpuContext<R>,
+            c: &GpuContext,
             bc: usize,
             nr: usize,
             nc: usize,
             s: &[f32],
         ) -> FfiResult<LsBatched>
         where
-            LsBatched: TypedRef<R, f32, Target = BatchedDenseMatrix<R, f32>>,
+            LsBatched: TypedRef<R, f32, Target = BatchedDenseMatrix<f32>>,
         {
             batched_from_slice_impl::<R, f32>(c, bc, nr, nc, s)
         }
@@ -1958,9 +1919,9 @@ pub unsafe extern "C" fn ls_batched_to_col_major_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let batched = unsafe { ref_or_err(batched, "batched") }?;
         let out = unsafe { mut_slice_or_err(out_data, len, "out_data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, b: &LsBatched, o: &mut [f64]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, b: &LsBatched, o: &mut [f64]) -> FfiResult<()>
         where
-            LsBatched: TypedRef<R, f64, Target = BatchedDenseMatrix<R, f64>>,
+            LsBatched: TypedRef<R, f64, Target = BatchedDenseMatrix<f64>>,
         {
             batched_to_host_impl::<R, f64>(c, b, o)
         }
@@ -1979,9 +1940,9 @@ pub unsafe extern "C" fn ls_batched_to_col_major_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let batched = unsafe { ref_or_err(batched, "batched") }?;
         let out = unsafe { mut_slice_or_err(out_data, len, "out_data") }?;
-        fn run<R: Backend>(c: &GpuContext<R>, b: &LsBatched, o: &mut [f32]) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, b: &LsBatched, o: &mut [f32]) -> FfiResult<()>
         where
-            LsBatched: TypedRef<R, f32, Target = BatchedDenseMatrix<R, f32>>,
+            LsBatched: TypedRef<R, f32, Target = BatchedDenseMatrix<f32>>,
         {
             batched_to_host_impl::<R, f32>(c, b, o)
         }

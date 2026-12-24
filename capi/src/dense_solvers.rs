@@ -29,12 +29,12 @@ use crate::types::{
 // ============================================================================
 
 fn potrf_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: Uplo,
     a: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed_mut("ls_potrf")?;
     potrf_uplo(ctx, uplo, am)?;
@@ -42,13 +42,13 @@ where
 }
 
 fn potrs_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: Uplo,
     factor: &LsDense,
     b: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let fm = factor.borrow_typed("ls_potrs")?;
     let bm = b.borrow_typed_mut("ls_potrs")?;
@@ -57,14 +57,14 @@ where
 }
 
 fn potrs_vec_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: Uplo,
     factor: &LsDense,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let fm = factor.borrow_typed("ls_potrs_vec")?;
     let xv = x.borrow_typed_mut("ls_potrs_vec")?;
@@ -122,25 +122,25 @@ pub unsafe extern "C" fn ls_potrs_vec(
 // Dense QR (`ls_geqrf`, `ls_ormqr`, `ls_ormqr_vec`, `ls_qr_solve`, `ls_qr_solve_mat`)
 // ============================================================================
 
-fn geqrf_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, a: &mut LsDense) -> FfiResult<LsVec>
+fn geqrf_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, a: &mut LsDense) -> FfiResult<LsVec>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed_mut("ls_geqrf")?;
     Ok(LsVec::from_typed(geqrf(ctx, am)?))
 }
 
 fn ormqr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     qr: &LsDense,
     tau: &LsVec,
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let qm = qr.borrow_typed("ls_ormqr")?;
     let tv = tau.borrow_typed("ls_ormqr")?;
@@ -150,15 +150,15 @@ where
 }
 
 fn ormqr_vec_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     qr: &LsDense,
     tau: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let qm = qr.borrow_typed("ls_ormqr_vec")?;
     let tv = tau.borrow_typed("ls_ormqr_vec")?;
@@ -168,13 +168,13 @@ where
 }
 
 fn qr_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsVec,
 ) -> FfiResult<LsVec>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_qr_solve")?;
     let bv = b.borrow_typed("ls_qr_solve")?;
@@ -182,12 +182,12 @@ where
 }
 
 fn qr_solve_mat_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsDense,
 ) -> FfiResult<LsDense>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_qr_solve_mat")?;
     let bm = b.borrow_typed("ls_qr_solve_mat")?;
@@ -281,13 +281,13 @@ pub unsafe extern "C" fn ls_qr_solve_mat(
 // ============================================================================
 
 fn lu_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &mut LsDense,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed_mut("ls_lu_solve")?;
     let xv = x.borrow_typed_mut("ls_lu_solve")?;
@@ -296,12 +296,12 @@ where
 }
 
 fn lu_solve_mat_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &mut LsDense,
     b: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed_mut("ls_lu_solve_mat")?;
     let bm = b.borrow_typed_mut("ls_lu_solve_mat")?;
@@ -309,21 +309,21 @@ where
     Ok(())
 }
 
-fn dense_lu_create_impl<R: Backend, F: FfiScalar>(_ctx: &GpuContext<R>) -> FfiResult<LsDenseLu>
+fn dense_lu_create_impl<R: Backend, F: FfiScalar>(_ctx: &GpuContext) -> FfiResult<LsDenseLu>
 where
-    LsDenseLu: TypedRef<R, F, Target = DenseLu<R, F>>,
+    LsDenseLu: TypedRef<R, F, Target = DenseLu<F>>,
 {
     Ok(LsDenseLu::from_typed(DenseLu::new()))
 }
 
 fn dense_lu_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     lu: &mut LsDenseLu,
     a: &LsDense,
 ) -> FfiResult<()>
 where
-    LsDenseLu: TypedRef<R, F, Target = DenseLu<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDenseLu: TypedRef<R, F, Target = DenseLu<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let solver = lu.borrow_typed_mut("ls_dense_lu_factorize")?;
     let am = a.borrow_typed("ls_dense_lu_factorize")?;
@@ -332,15 +332,15 @@ where
 }
 
 fn dense_lu_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     lu: &mut LsDenseLu,
     trans: Transpose,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsDenseLu: TypedRef<R, F, Target = DenseLu<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDenseLu: TypedRef<R, F, Target = DenseLu<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let solver = lu.borrow_typed_mut("ls_dense_lu_solve")?;
     let bv = b.borrow_typed("ls_dense_lu_solve")?;
@@ -350,15 +350,15 @@ where
 }
 
 fn dense_lu_solve_mat_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     lu: &mut LsDenseLu,
     trans: Transpose,
     b: &LsDense,
     x: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDenseLu: TypedRef<R, F, Target = DenseLu<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDenseLu: TypedRef<R, F, Target = DenseLu<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let solver = lu.borrow_typed_mut("ls_dense_lu_solve_mat")?;
     let bm = b.borrow_typed("ls_dense_lu_solve_mat")?;
@@ -507,14 +507,14 @@ pub unsafe extern "C" fn ls_dense_lu_destroy(lu: *mut LsDenseLu) {
 // ============================================================================
 
 fn syevd_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     job: EigJob,
     uplo: Uplo,
     a: &LsDense,
 ) -> FfiResult<(LsVec, Option<LsDense>)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_syevd")?;
     let res = syevd(ctx, job, uplo, am)?;
@@ -525,7 +525,7 @@ where
 }
 
 fn sygvd_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     itype: GenEigType,
     job: EigJob,
     uplo: Uplo,
@@ -533,8 +533,8 @@ fn sygvd_impl<R: Backend, F: FfiScalar>(
     b: &LsDense,
 ) -> FfiResult<(LsVec, Option<LsDense>)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_sygvd")?;
     let bm = b.borrow_typed("ls_sygvd")?;
@@ -546,13 +546,13 @@ where
 }
 
 fn gesvd_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     job: SvdJob,
     a: &LsDense,
 ) -> FfiResult<(LsVec, Option<LsDense>, Option<LsDense>)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_gesvd")?;
     let res = gesvd(ctx, job, am)?;
@@ -678,7 +678,7 @@ pub unsafe extern "C" fn ls_gesvd(
 
 #[allow(clippy::too_many_arguments)]
 fn gemm_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f64,
@@ -688,7 +688,7 @@ fn gemm_batched_impl<R: Backend, F: FfiScalar>(
     c: &mut LsBatched,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_gemm_strided_batched")?;
     let bm = b.borrow_typed("ls_gemm_strided_batched")?;
@@ -707,7 +707,7 @@ where
 }
 
 fn syrk_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: Uplo,
     trans: Transpose,
     alpha: f64,
@@ -716,7 +716,7 @@ fn syrk_batched_impl<R: Backend, F: FfiScalar>(
     c: &mut LsBatched,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_syrk_strided_batched")?;
     let cm = c.borrow_typed_mut("ls_syrk_strided_batched")?;
@@ -734,7 +734,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn trsm_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     side: Side,
     uplo: Uplo,
     trans: Transpose,
@@ -744,7 +744,7 @@ fn trsm_batched_impl<R: Backend, F: FfiScalar>(
     b: &mut LsBatched,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_trsm_strided_batched")?;
     let bm = b.borrow_typed_mut("ls_trsm_strided_batched")?;
@@ -753,11 +753,11 @@ where
 }
 
 fn potrf_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &mut LsBatched,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let am = a.borrow_typed_mut("ls_potrf_strided_batched")?;
     potrf_strided_batched(ctx, am)?;
@@ -765,12 +765,12 @@ where
 }
 
 fn potrs_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     l: &LsBatched,
     b: &mut LsBatched,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let lm = l.borrow_typed("ls_potrs_strided_batched")?;
     let bm = b.borrow_typed_mut("ls_potrs_strided_batched")?;
@@ -779,14 +779,14 @@ where
 }
 
 fn potrs_vec_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     l: &LsBatched,
     r: &LsVec,
     z: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let lm = l.borrow_typed("ls_potrs_vec_strided_batched")?;
     let rv = r.borrow_typed("ls_potrs_vec_strided_batched")?;
@@ -796,12 +796,12 @@ where
 }
 
 fn getrf_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &mut LsBatched,
 ) -> FfiResult<LsBatchedLuPivots>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
-    LsBatchedLuPivots: BackendRef<R, Target = BatchedLuPivots<R>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
+    LsBatchedLuPivots: BackendRef<R, Target = BatchedLuPivots>,
 {
     let am = a.borrow_typed_mut("ls_getrf_strided_batched")?;
     Ok(LsBatchedLuPivots::from_backend(getrf_strided_batched(
@@ -810,15 +810,15 @@ where
 }
 
 fn getrs_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     lu: &LsBatched,
     pivots: &LsBatchedLuPivots,
     b: &mut LsBatched,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
-    LsBatchedLuPivots: BackendRef<R, Target = BatchedLuPivots<R>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
+    LsBatchedLuPivots: BackendRef<R, Target = BatchedLuPivots>,
 {
     let lum = lu.borrow_typed("ls_getrs_strided_batched")?;
     let piv = pivots.borrow_backend("ls_getrs_strided_batched")?;
@@ -828,7 +828,7 @@ where
 }
 
 fn getrs_vec_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     lu: &LsBatched,
     pivots: &LsBatchedLuPivots,
@@ -836,9 +836,9 @@ fn getrs_vec_batched_impl<R: Backend, F: FfiScalar>(
     z: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
-    LsBatchedLuPivots: BackendRef<R, Target = BatchedLuPivots<R>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
+    LsBatchedLuPivots: BackendRef<R, Target = BatchedLuPivots>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let lum = lu.borrow_typed("ls_getrs_vec_strided_batched")?;
     let piv = pivots.borrow_backend("ls_getrs_vec_strided_batched")?;
@@ -849,19 +849,19 @@ where
 }
 
 fn geqrf_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &mut LsBatched,
 ) -> FfiResult<LsVec>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed_mut("ls_geqrf_strided_batched")?;
     Ok(LsVec::from_typed(geqrf_strided_batched(ctx, am)?))
 }
 
 fn ormqr_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     side: Side,
     trans: Transpose,
     qr: &LsBatched,
@@ -869,8 +869,8 @@ fn ormqr_batched_impl<R: Backend, F: FfiScalar>(
     c: &mut LsBatched,
 ) -> FfiResult<()>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let qm = qr.borrow_typed("ls_ormqr_strided_batched")?;
     let tv = tau.borrow_typed("ls_ormqr_strided_batched")?;
@@ -880,12 +880,12 @@ where
 }
 
 fn qr_solve_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &mut LsBatched,
     b: &LsBatched,
 ) -> FfiResult<LsBatched>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let am = a.borrow_typed_mut("ls_qr_solve_strided_batched")?;
     let bm = b.borrow_typed("ls_qr_solve_strided_batched")?;

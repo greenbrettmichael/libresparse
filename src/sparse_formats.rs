@@ -112,7 +112,7 @@ impl Default for SellCsConfig {
 /// - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
 ///   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
 ///   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
-pub struct SellCsMatrix<R: Runtime, F: Float> {
+pub struct SellCsMatrix<F: Float> {
     nrows: usize,
     ncols: usize,
     nnz: usize,
@@ -121,14 +121,14 @@ pub struct SellCsMatrix<R: Runtime, F: Float> {
     num_slices: usize,
     sell_values_size: usize,
     has_perm: bool,
-    slice_offsets: DeviceVec<R, i32>,
-    col_ind: DeviceVec<R, i32>,
-    values: DeviceVec<R, F>,
-    row_perm: DeviceVec<R, i32>,
+    slice_offsets: DeviceVec<i32>,
+    col_ind: DeviceVec<i32>,
+    values: DeviceVec<F>,
+    row_perm: DeviceVec<i32>,
     row_perm_host: Vec<usize>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> SellCsMatrix<R, F> {
+impl<F: Float + CubeElement> SellCsMatrix<F> {
     /// Returns the number of logical rows `m` of the matrix.
     pub fn nrows(&self) -> usize {
         self.nrows
@@ -195,7 +195,7 @@ impl<R: Runtime, F: Float + CubeElement> SellCsMatrix<R, F> {
     /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to the host fails.
     /// - [`LibreSparseError::InvalidConfig`] if the padded `SELL-C-σ` buffer size overflows
     ///   `usize`.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         csr_to_sellcs_with_config(client, a, SellCsConfig::default())
     }
 
@@ -215,8 +215,8 @@ impl<R: Runtime, F: Float + CubeElement> SellCsMatrix<R, F> {
     ///   buffer length overflows `usize`.
     /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to the host fails.
     pub fn from_csr_with_config(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: SellCsConfig,
     ) -> Result<Self> {
         csr_to_sellcs_with_config(client, a, config)
@@ -236,7 +236,7 @@ impl<R: Runtime, F: Float + CubeElement> SellCsMatrix<R, F> {
     ///   fails.
     /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
     ///   validation.
-    pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
+    pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
         sellcs_to_csr(client, self)
     }
 }
@@ -245,13 +245,13 @@ impl<R: Runtime, F: Float + CubeElement> SellCsMatrix<R, F> {
 /// Storage buffers: 7 (`csr_rp`, `csr_ci`, `csr_vals`, `slice_offsets`, `row_perm`, `sell_ci`, `sell_vals`).
 #[cube(launch_unchecked)]
 fn csr_to_sellcs_kernel<F: Float + CubeElement>(
-    csr_rp: &Array<i32>,
-    csr_ci: &Array<i32>,
-    csr_vals: &Array<F>,
-    slice_offsets: &Array<i32>,
-    row_perm: &Array<i32>,
-    sell_ci: &mut Array<i32>,
-    sell_vals: &mut Array<F>,
+    csr_rp: &[i32],
+    csr_ci: &[i32],
+    csr_vals: &[F],
+    slice_offsets: &[i32],
+    row_perm: &[i32],
+    sell_ci: &mut [i32],
+    sell_vals: &mut [F],
     nrows: u32,
     slice_size: u32,
     num_slices: u32,
@@ -305,18 +305,20 @@ fn csr_to_sellcs_kernel<F: Float + CubeElement>(
 /// Storage buffers: 6 (`slice_offsets`, `sell_ci`, `sell_vals`, `row_perm`, `x`, `y`).
 #[cube(launch_unchecked)]
 fn sellcs_spmv_kernel<F: Float + CubeElement>(
-    slice_offsets: &Array<i32>,
-    sell_ci: &Array<i32>,
-    sell_vals: &Array<F>,
-    row_perm: &Array<i32>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    slice_offsets: &[i32],
+    sell_ci: &[i32],
+    sell_vals: &[F],
+    row_perm: &[i32],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     slice_size: u32,
     has_perm: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid >= nrows as usize {
         terminate!();
@@ -355,20 +357,22 @@ fn sellcs_spmv_kernel<F: Float + CubeElement>(
 /// Storage buffers: 6 (`slice_offsets`, `sell_ci`, `sell_vals`, `row_perm`, `b`, `c_out`).
 #[cube(launch_unchecked)]
 fn sellcs_spmm_kernel<F: Float + CubeElement>(
-    slice_offsets: &Array<i32>,
-    sell_ci: &Array<i32>,
-    sell_vals: &Array<F>,
-    row_perm: &Array<i32>,
-    b: &Array<F>,
-    c_out: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    slice_offsets: &[i32],
+    sell_ci: &[i32],
+    sell_vals: &[F],
+    row_perm: &[i32],
+    b: &[F],
+    c_out: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     ncols_a: u32,
     k_cols: u32,
     slice_size: u32,
     has_perm: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let k0 = (CUBE_POS_Y as usize) * 4usize;
     let n = nrows as usize;
@@ -468,10 +472,10 @@ fn sellcs_spmm_kernel<F: Float + CubeElement>(
 /// - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
 ///   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
 ///   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
-pub fn csr_to_sellcs<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<SellCsMatrix<R, F>> {
+pub fn csr_to_sellcs<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+) -> Result<SellCsMatrix<F>> {
     csr_to_sellcs_with_config(client, a, SellCsConfig::default())
 }
 
@@ -501,11 +505,11 @@ pub fn csr_to_sellcs<R: Runtime, F: Float + CubeElement>(
 /// - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
 ///   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
 ///   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
-pub fn csr_to_sellcs_with_config<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+pub fn csr_to_sellcs_with_config<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     config: SellCsConfig,
-) -> Result<SellCsMatrix<R, F>> {
+) -> Result<SellCsMatrix<F>> {
     if config.slice_size == 0 {
         return Err(LibreSparseError::InvalidConfig(
             "SellCsConfig::slice_size must be >= 1".into(),
@@ -575,14 +579,14 @@ pub fn csr_to_sellcs_with_config<R: Runtime, F: Float + CubeElement>(
     let slice_offsets = DeviceVec::from_slice(client, &slice_offsets_host);
     let row_perm = DeviceVec::from_slice(client, &row_perm_i32);
     let alloc_len = total_slots.max(1);
-    let col_ind = DeviceVec::<R, i32>::uninit(client, alloc_len);
-    let values = DeviceVec::<R, F>::uninit(client, alloc_len);
+    let col_ind = DeviceVec::<i32>::uninit(client, alloc_len);
+    let values = DeviceVec::<F>::uninit(client, alloc_len);
 
     if total_slots > 0 {
         let total_lanes = num_slices * c;
         let (cnt, dim) = grid_2d_for_threads(total_lanes, WORKGROUP_SIZE);
         unsafe {
-            csr_to_sellcs_kernel::launch_unchecked::<F, R>(
+            csr_to_sellcs_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
@@ -636,10 +640,10 @@ pub fn csr_to_sellcs_with_config<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::DeviceError`] if reading the `SELL-C-σ` device buffers to the host
 ///   fails.
 /// - [`LibreSparseError::InvalidCsr`] if reconstructing the CSR matrix fails validation.
-pub fn sellcs_to_csr<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &SellCsMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+pub fn sellcs_to_csr<F: Float + CubeElement>(
+    client: &Client,
+    a: &SellCsMatrix<F>,
+) -> Result<CsrMatrix<F>> {
     let nrows = a.nrows;
     let ncols = a.ncols;
     if nrows == 0 || a.sell_values_size == 0 {
@@ -706,11 +710,11 @@ pub fn sellcs_to_csr<R: Runtime, F: Float + CubeElement>(
 /// - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
 ///   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
 ///   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
-pub fn sellcs_spmv<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &SellCsMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
+pub fn sellcs_spmv<F: Float + CubeElement>(
+    client: &Client,
+    a: &SellCsMatrix<F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
     alpha: F,
     beta: F,
 ) -> Result<()> {
@@ -733,7 +737,7 @@ pub fn sellcs_spmv<R: Runtime, F: Float + CubeElement>(
     }
     let (cnt, dim) = grid_2d_for_threads(a.nrows, WORKGROUP_SIZE);
     unsafe {
-        sellcs_spmv_kernel::launch_unchecked::<F, R>(
+        sellcs_spmv_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
@@ -743,8 +747,8 @@ pub fn sellcs_spmv<R: Runtime, F: Float + CubeElement>(
             a.row_perm.as_arg(),
             x.as_arg(),
             y.as_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             a.nrows as u32,
             a.slice_size as u32,
             u32::from(a.has_perm),
@@ -781,12 +785,12 @@ pub fn sellcs_spmv<R: Runtime, F: Float + CubeElement>(
 /// - M. Kreutzer et al. (2014), *A Unified Sparse Matrix Data Format for Efficient General
 ///   Sparse Matrix-Vector Multiplication on Modern Processors with Wide SIMD Units*, SIAM J.
 ///   Sci. Comput. 36(5), C401–C423.
-pub fn sellcs_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn sellcs_spmv_op<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: Transpose,
-    a: &SellCsMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
+    a: &SellCsMatrix<F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
     alpha: F,
     beta: F,
 ) -> Result<()> {
@@ -825,11 +829,11 @@ pub fn sellcs_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - M. Kreutzer et al. (2014), *A Unified Sparse Matrix Data Format for Efficient General
 ///   Sparse Matrix-Vector Multiplication on Modern Processors with Wide SIMD Units*, SIAM J.
 ///   Sci. Comput. 36(5), C401–C423.
-pub fn sellcs_spmm<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &SellCsMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-    c_out: &mut DenseMatrix<R, F>,
+pub fn sellcs_spmm<F: Float + CubeElement>(
+    client: &Client,
+    a: &SellCsMatrix<F>,
+    b: &DenseMatrix<F>,
+    c_out: &mut DenseMatrix<F>,
     alpha: F,
     beta: F,
 ) -> Result<()> {
@@ -854,7 +858,7 @@ pub fn sellcs_spmm<R: Runtime, F: Float + CubeElement>(
     let gx = a.nrows.div_ceil(WORKGROUP_SIZE as usize).max(1) as u32;
     let gy = k.div_ceil(4).max(1) as u32;
     unsafe {
-        sellcs_spmm_kernel::launch_unchecked::<F, R>(
+        sellcs_spmm_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(gx, gy, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -864,8 +868,8 @@ pub fn sellcs_spmm<R: Runtime, F: Float + CubeElement>(
             a.row_perm.as_arg(),
             b.as_array_arg(),
             c_out.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             a.nrows as u32,
             a.ncols as u32,
             k as u32,
@@ -876,28 +880,16 @@ pub fn sellcs_spmm<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for SellCsMatrix<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for SellCsMatrix<F> {
     fn nrows(&self) -> usize {
         self.nrows
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         sellcs_spmv(client, self, x, y, F::new(1.0), F::new(0.0))
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
         sellcs_spmm(client, self, x, y, F::new(1.0), F::new(0.0))
     }
 }
@@ -928,7 +920,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
 /// # References
 /// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
 ///   Throughput-Oriented Processors*, SC '09.
-pub struct BlockedEllMatrix<R: Runtime, F: Float> {
+pub struct BlockedEllMatrix<F: Float> {
     nrows: usize,
     ncols: usize,
     block_size: usize,
@@ -937,11 +929,11 @@ pub struct BlockedEllMatrix<R: Runtime, F: Float> {
     max_blocks_per_row: usize,
     ell_cols: usize,
     nnz_blocks: usize,
-    ell_col_ind: DeviceVec<R, i32>,
-    ell_values: DeviceVec<R, F>,
+    ell_col_ind: DeviceVec<i32>,
+    ell_values: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
+impl<F: Float + CubeElement> BlockedEllMatrix<F> {
     /// Constructs a [`BlockedEllMatrix`] directly from host `ell_col_ind` and row-major
     /// `ell_values` arrays matching the `cuSPARSE` `CUSPARSE_FORMAT_BLOCKED_ELL` layout.
     ///
@@ -968,7 +960,7 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `ell_col_ind.len()` or `ell_values.len()`
     ///   does not match the expected padded sizes.
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         block_size: usize,
@@ -1044,11 +1036,7 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
     /// # Errors
     /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`.
     /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to the host fails.
-    pub fn from_csr(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        block_size: usize,
-    ) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>, block_size: usize) -> Result<Self> {
         csr_to_blocked_ell(client, a, block_size)
     }
 
@@ -1064,7 +1052,7 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading the BSR block pattern to the host fails.
-    pub fn from_bsr(client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_bsr(client: &Client, a: &BsrMatrix<F>) -> Result<Self> {
         bsr_to_blocked_ell(client, a)
     }
 
@@ -1130,7 +1118,7 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading the device buffers fails.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<F>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<F>)> {
         let mut ci = self.ell_col_ind.to_vec(client)?;
         let mut vals = self.ell_values.to_vec(client)?;
         ci.truncate(self.num_block_rows * self.max_blocks_per_row);
@@ -1151,7 +1139,7 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
     /// - [`LibreSparseError::DeviceError`] if downloading the `Blocked-ELL` buffers fails.
     /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
     ///   validation.
-    pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>>
+    pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>>
     where
         F: num_traits::Float,
     {
@@ -1164,11 +1152,11 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
 /// Storage buffers: 5 (`csr_rp`, `csr_ci`, `csr_vals`, `ell_col_ind`, `ell_values`).
 #[cube(launch_unchecked)]
 fn csr_to_blocked_ell_kernel<F: Float + CubeElement>(
-    csr_rp: &Array<i32>,
-    csr_ci: &Array<i32>,
-    csr_vals: &Array<F>,
-    ell_col_ind: &Array<i32>,
-    ell_values: &mut Array<F>,
+    csr_rp: &[i32],
+    csr_ci: &[i32],
+    csr_vals: &[F],
+    ell_col_ind: &[i32],
+    ell_values: &mut [F],
     nrows: u32,
     block_size: u32,
     max_blocks_per_row: u32,
@@ -1218,9 +1206,9 @@ fn csr_to_blocked_ell_kernel<F: Float + CubeElement>(
 /// Storage buffers: 4 (`bsr_rp`, `bsr_vals`, `ell_values` via slot mapping).
 #[cube(launch_unchecked)]
 fn bsr_to_blocked_ell_kernel<F: Float + CubeElement>(
-    bsr_rp: &Array<i32>,
-    bsr_vals: &Array<F>,
-    ell_values: &mut Array<F>,
+    bsr_rp: &[i32],
+    bsr_vals: &[F],
+    ell_values: &mut [F],
     num_block_rows: u32,
     block_size: u32,
     ell_cols: u32,
@@ -1262,12 +1250,12 @@ fn bsr_to_blocked_ell_kernel<F: Float + CubeElement>(
 /// Storage buffers: 4 (`ell_col_ind`, `ell_values`, `x`, `y`).
 #[cube(launch_unchecked)]
 fn blocked_ell_spmv_smem_kernel<F: Float + CubeElement>(
-    ell_col_ind: &Array<i32>,
-    ell_values: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    ell_col_ind: &[i32],
+    ell_values: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     ncols: u32,
     num_block_rows: u32,
@@ -1275,6 +1263,8 @@ fn blocked_ell_spmv_smem_kernel<F: Float + CubeElement>(
     ell_cols: u32,
     #[comptime] bs: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let br = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if br >= num_block_rows as usize {
         terminate!();
@@ -1287,7 +1277,7 @@ fn blocked_ell_spmv_smem_kernel<F: Float + CubeElement>(
     let ec = ell_cols as usize;
     let r = br * bsu + lr;
 
-    let mut s_x = SharedMemory::<F>::new(bs as usize);
+    let mut s_x = Shared::<[F]>::new_slice(bs as usize);
     let mut acc = F::new(0.0);
     let ci_base = br * mb;
     let row_base = r * ec;
@@ -1330,18 +1320,20 @@ fn blocked_ell_spmv_smem_kernel<F: Float + CubeElement>(
 /// Storage buffers: 4 (`ell_col_ind`, `ell_values`, `x`, `y`).
 #[cube(launch_unchecked)]
 fn blocked_ell_spmv_general_kernel<F: Float + CubeElement>(
-    ell_col_ind: &Array<i32>,
-    ell_values: &Array<F>,
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    ell_col_ind: &[i32],
+    ell_values: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     ncols: u32,
     block_size: u32,
     max_blocks_per_row: u32,
     ell_cols: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let r = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if r >= nrows as usize {
         terminate!();
@@ -1385,12 +1377,12 @@ fn blocked_ell_spmv_general_kernel<F: Float + CubeElement>(
 /// - Storage buffers: 4 (`ell_col_ind`, `ell_values`, `b`, `c_out`).
 #[cube(launch_unchecked)]
 fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
-    ell_col_ind: &Array<i32>,
-    ell_values: &Array<F>,
-    b: &Array<F>,
-    c_out: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    ell_col_ind: &[i32],
+    ell_values: &[F],
+    b: &[F],
+    c_out: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     ncols: u32,
     k_cols: u32,
@@ -1399,6 +1391,8 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
     ell_cols: u32,
     sub_rows_per_blk: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let tile_r = CUBE_POS_X as usize;
     let tile_j = CUBE_POS_Y as usize;
     let tid = UNIT_POS_X as usize;
@@ -1419,8 +1413,8 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
     let j0 = tile_j * 32usize;
 
     // Padded SMEM stride 17 avoids 16/32-way bank conflicts.
-    let mut s_a = SharedMemory::<F>::new(16usize * 17usize);
-    let mut s_b = SharedMemory::<F>::new(32usize * 17usize);
+    let mut s_a = Shared::<[F]>::new_slice(16usize * 17usize);
+    let mut s_b = Shared::<[F]>::new_slice(32usize * 17usize);
 
     let mut acc0 = F::new(0.0);
     let mut acc1 = F::new(0.0);
@@ -1500,12 +1494,12 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
 /// Storage buffers: 4 (`ell_col_ind`, `ell_values`, `b`, `c_out`).
 #[cube(launch_unchecked)]
 fn blocked_ell_spmm_general_kernel<F: Float + CubeElement>(
-    ell_col_ind: &Array<i32>,
-    ell_values: &Array<F>,
-    b: &Array<F>,
-    c_out: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    ell_col_ind: &[i32],
+    ell_values: &[F],
+    b: &[F],
+    c_out: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     nrows: u32,
     ncols: u32,
     k_cols: u32,
@@ -1513,6 +1507,8 @@ fn blocked_ell_spmm_general_kernel<F: Float + CubeElement>(
     max_blocks_per_row: u32,
     ell_cols: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     let k0 = (CUBE_POS_Y as usize) * 4usize;
     let n = nrows as usize;
@@ -1615,11 +1611,11 @@ fn blocked_ell_spmm_general_kernel<F: Float + CubeElement>(
 /// # References
 /// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
 ///   Throughput-Oriented Processors*, SC '09.
-pub fn csr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+pub fn csr_to_blocked_ell<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     block_size: usize,
-) -> Result<BlockedEllMatrix<R, F>> {
+) -> Result<BlockedEllMatrix<F>> {
     if block_size == 0 {
         return Err(LibreSparseError::InvalidConfig(
             "csr_to_blocked_ell: block_size must be >= 1".into(),
@@ -1672,12 +1668,12 @@ pub fn csr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
         DeviceVec::from_slice(client, &ell_col_ind_host)
     };
     let val_len = num_block_rows * block_size * ell_cols;
-    let ell_values = DeviceVec::<R, F>::zeros(client, val_len.max(1));
+    let ell_values = DeviceVec::<F>::zeros(client, val_len.max(1));
 
     if val_len > 0 && a.nnz() > 0 {
         let (cnt, dim) = grid_2d_for_threads(nrows, WORKGROUP_SIZE);
         unsafe {
-            csr_to_blocked_ell_kernel::launch_unchecked::<F, R>(
+            csr_to_blocked_ell_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
@@ -1725,10 +1721,10 @@ pub fn csr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
 ///
 /// # Errors
 /// - [`LibreSparseError::DeviceError`] if reading the BSR block pattern to the host fails.
-pub fn bsr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &BsrMatrix<R, F>,
-) -> Result<BlockedEllMatrix<R, F>> {
+pub fn bsr_to_blocked_ell<F: Float + CubeElement>(
+    client: &Client,
+    a: &BsrMatrix<F>,
+) -> Result<BlockedEllMatrix<F>> {
     let bs = a.block_size();
     let num_block_rows = a.num_block_rows();
     let num_block_cols = a.num_block_cols();
@@ -1755,12 +1751,12 @@ pub fn bsr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
         DeviceVec::from_slice(client, &ell_col_ind_host)
     };
     let val_len = num_block_rows * bs * ell_cols;
-    let ell_values = DeviceVec::<R, F>::zeros(client, val_len.max(1));
+    let ell_values = DeviceVec::<F>::zeros(client, val_len.max(1));
 
     if val_len > 0 && a.nnzb() > 0 {
         let (cnt, dim) = launch_config_1d(num_block_rows * bs);
         unsafe {
-            bsr_to_blocked_ell_kernel::launch_unchecked::<F, R>(
+            bsr_to_blocked_ell_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
@@ -1802,10 +1798,10 @@ pub fn bsr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
 /// - [`LibreSparseError::DeviceError`] if downloading `ell_col_ind` or `ell_values` fails.
 /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
 ///   validation.
-pub fn blocked_ell_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &BlockedEllMatrix<R, F>,
-) -> Result<CsrMatrix<R, F>> {
+pub fn blocked_ell_to_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &BlockedEllMatrix<F>,
+) -> Result<CsrMatrix<F>> {
     let (ci, vals) = a.to_host(client)?;
     let bs = a.block_size;
     let mb = a.max_blocks_per_row;
@@ -1876,11 +1872,11 @@ pub fn blocked_ell_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float
 /// # References
 /// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
 ///   Throughput-Oriented Processors*, SC '09.
-pub fn blocked_ell_spmv<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &BlockedEllMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
+pub fn blocked_ell_spmv<F: Float + CubeElement>(
+    client: &Client,
+    a: &BlockedEllMatrix<F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
     alpha: F,
     beta: F,
 ) -> Result<()> {
@@ -1903,7 +1899,7 @@ pub fn blocked_ell_spmv<R: Runtime, F: Float + CubeElement>(
     }
     if a.block_size <= 32 && a.block_size >= 4 && a.max_blocks_per_row > 0 {
         unsafe {
-            blocked_ell_spmv_smem_kernel::launch_unchecked::<F, R>(
+            blocked_ell_spmv_smem_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(a.num_block_rows),
                 CubeDim::new_1d(a.block_size as u32),
@@ -1911,8 +1907,8 @@ pub fn blocked_ell_spmv<R: Runtime, F: Float + CubeElement>(
                 a.ell_values.as_arg(),
                 x.as_arg(),
                 y.as_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 a.nrows as u32,
                 a.ncols as u32,
                 a.num_block_rows as u32,
@@ -1924,7 +1920,7 @@ pub fn blocked_ell_spmv<R: Runtime, F: Float + CubeElement>(
     } else {
         let (cnt, dim) = grid_2d_for_threads(a.nrows, WORKGROUP_SIZE);
         unsafe {
-            blocked_ell_spmv_general_kernel::launch_unchecked::<F, R>(
+            blocked_ell_spmv_general_kernel::launch_unchecked::<F>(
                 client,
                 cnt,
                 dim,
@@ -1932,8 +1928,8 @@ pub fn blocked_ell_spmv<R: Runtime, F: Float + CubeElement>(
                 a.ell_values.as_arg(),
                 x.as_arg(),
                 y.as_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 a.nrows as u32,
                 a.ncols as u32,
                 a.block_size as u32,
@@ -1972,12 +1968,12 @@ pub fn blocked_ell_spmv<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
 ///   Throughput-Oriented Processors*, SC '09.
-pub fn blocked_ell_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn blocked_ell_spmv_op<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     op: Transpose,
-    a: &BlockedEllMatrix<R, F>,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
+    a: &BlockedEllMatrix<F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
     alpha: F,
     beta: F,
 ) -> Result<()> {
@@ -2017,11 +2013,11 @@ pub fn blocked_ell_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Floa
 /// # References
 /// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
 ///   Throughput-Oriented Processors*, SC '09.
-pub fn blocked_ell_spmm<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &BlockedEllMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-    c_out: &mut DenseMatrix<R, F>,
+pub fn blocked_ell_spmm<F: Float + CubeElement>(
+    client: &Client,
+    a: &BlockedEllMatrix<F>,
+    b: &DenseMatrix<F>,
+    c_out: &mut DenseMatrix<F>,
     alpha: F,
     beta: F,
 ) -> Result<()> {
@@ -2049,7 +2045,7 @@ pub fn blocked_ell_spmm<R: Runtime, F: Float + CubeElement>(
         let gx = (a.num_block_rows * sub_rows_per_blk).max(1) as u32;
         let gy = k.div_ceil(32).max(1) as u32;
         unsafe {
-            blocked_ell_spmm_tiled16_kernel::launch_unchecked::<F, R>(
+            blocked_ell_spmm_tiled16_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(256),
@@ -2057,8 +2053,8 @@ pub fn blocked_ell_spmm<R: Runtime, F: Float + CubeElement>(
                 a.ell_values.as_arg(),
                 b.as_array_arg(),
                 c_out.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 a.nrows as u32,
                 a.ncols as u32,
                 k as u32,
@@ -2072,7 +2068,7 @@ pub fn blocked_ell_spmm<R: Runtime, F: Float + CubeElement>(
         let gx = a.nrows.div_ceil(WORKGROUP_SIZE as usize).max(1) as u32;
         let gy = k.div_ceil(4).max(1) as u32;
         unsafe {
-            blocked_ell_spmm_general_kernel::launch_unchecked::<F, R>(
+            blocked_ell_spmm_general_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -2080,8 +2076,8 @@ pub fn blocked_ell_spmm<R: Runtime, F: Float + CubeElement>(
                 a.ell_values.as_arg(),
                 b.as_array_arg(),
                 c_out.as_array_arg(),
-                alpha,
-                beta,
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
                 a.nrows as u32,
                 a.ncols as u32,
                 k as u32,
@@ -2094,28 +2090,16 @@ pub fn blocked_ell_spmm<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for BlockedEllMatrix<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for BlockedEllMatrix<F> {
     fn nrows(&self) -> usize {
         self.nrows
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         blocked_ell_spmv(client, self, x, y, F::new(1.0), F::new(0.0))
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
         blocked_ell_spmm(client, self, x, y, F::new(1.0), F::new(0.0))
     }
 }

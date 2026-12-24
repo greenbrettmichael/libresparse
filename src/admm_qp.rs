@@ -80,12 +80,7 @@ fn f_to_f64<F: num_traits::Float>(v: F) -> f64 {
 
 /// Elementwise `out[i] = a[i] * b[i]`.
 #[cube(launch_unchecked)]
-fn mul_vec_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
-    n_u32: u32,
-) {
+fn mul_vec_kernel<F: Float + CubeElement>(a: &[F], b: &[F], out: &mut [F], n_u32: u32) {
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -98,12 +93,13 @@ fn mul_vec_kernel<F: Float + CubeElement>(
 /// Elementwise `out[i] = scale * a[i] * b[i]`.
 #[cube(launch_unchecked)]
 fn scaled_mul_vec_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
-    scale: F,
+    a: &[F],
+    b: &[F],
+    out: &mut [F],
+    scale: InputScalar,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -118,12 +114,13 @@ fn scaled_mul_vec_kernel<F: Float + CubeElement>(
 /// - `rhs[n..n+m] = z[j] - rho_inv[j] * y[j]`
 #[cube(launch_unchecked)]
 fn admm_build_rhs_x_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    q_bar: &Array<F>,
-    rhs: &mut Array<F>,
-    sigma: F,
+    x: &[F],
+    q_bar: &[F],
+    rhs: &mut [F],
+    sigma: InputScalar,
     n_u32: u32,
 ) {
+    let sigma = sigma.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -135,10 +132,10 @@ fn admm_build_rhs_x_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn admm_build_rhs_z_kernel<F: Float + CubeElement>(
-    z: &Array<F>,
-    y: &Array<F>,
-    rho_inv: &Array<F>,
-    rhs: &mut Array<F>,
+    z: &[F],
+    y: &[F],
+    rho_inv: &[F],
+    rhs: &mut [F],
     n_u32: u32,
     m_u32: u32,
 ) {
@@ -156,12 +153,14 @@ fn admm_build_rhs_z_kernel<F: Float + CubeElement>(
 /// `x[i] = alpha * sol[i] + (1 - alpha) * x[i]`
 #[cube(launch_unchecked)]
 fn admm_update_x_kernel<F: Float + CubeElement>(
-    sol: &Array<F>,
-    x: &mut Array<F>,
-    alpha: F,
-    one_minus_alpha: F,
+    sol: &[F],
+    x: &mut [F],
+    alpha: InputScalar,
+    one_minus_alpha: InputScalar,
     n_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let one_minus_alpha = one_minus_alpha.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -181,17 +180,19 @@ fn admm_update_x_kernel<F: Float + CubeElement>(
 /// Notice `rho_inv` is derived in-register as `1 / rho` to stay well under the 8-buffer WGSL limit!
 #[cube(launch_unchecked)]
 fn admm_update_zy_kernel<F: Float + CubeElement>(
-    sol: &Array<F>,
-    rho: &Array<F>,
-    l_bar: &Array<F>,
-    u_bar: &Array<F>,
-    z: &mut Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    one_minus_alpha: F,
+    sol: &[F],
+    rho: &[F],
+    l_bar: &[F],
+    u_bar: &[F],
+    z: &mut [F],
+    y: &mut [F],
+    alpha: InputScalar,
+    one_minus_alpha: InputScalar,
     n_u32: u32,
     m_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let one_minus_alpha = one_minus_alpha.get::<F>();
     let n = n_u32 as usize;
     let m = m_u32 as usize;
     let mut j = ABSOLUTE_POS;
@@ -222,12 +223,7 @@ fn admm_update_zy_kernel<F: Float + CubeElement>(
 
 /// Elementwise `out[i] = a[i] - b[i]`.
 #[cube(launch_unchecked)]
-fn sub_vec_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
-    n_u32: u32,
-) {
+fn sub_vec_kernel<F: Float + CubeElement>(a: &[F], b: &[F], out: &mut [F], n_u32: u32) {
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -239,13 +235,7 @@ fn sub_vec_kernel<F: Float + CubeElement>(
 
 /// Elementwise `out[i] = a[i] + b[i] + c[i]`.
 #[cube(launch_unchecked)]
-fn sum3_vec_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    c: &Array<F>,
-    out: &mut Array<F>,
-    n_u32: u32,
-) {
+fn sum3_vec_kernel<F: Float + CubeElement>(a: &[F], b: &[F], c: &[F], out: &mut [F], n_u32: u32) {
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -259,13 +249,15 @@ fn sum3_vec_kernel<F: Float + CubeElement>(
 /// `z_new < lo` / `z_new > hi` stays finite and NaN-free in `f32`/`f64`.
 #[cube(launch_unchecked)]
 fn scale_bounds_kernel<F: Float + CubeElement>(
-    e: &Array<F>,
-    bound: &Array<F>,
-    out: &mut Array<F>,
-    inf_thresh: F,
-    inf_clamp: F,
+    e: &[F],
+    bound: &[F],
+    out: &mut [F],
+    inf_thresh: InputScalar,
+    inf_clamp: InputScalar,
     m_u32: u32,
 ) {
+    let inf_thresh = inf_thresh.get::<F>();
+    let inf_clamp = inf_clamp.get::<F>();
     let m = m_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -284,11 +276,11 @@ fn scale_bounds_kernel<F: Float + CubeElement>(
     }
 }
 
-fn launch_mul_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+fn launch_mul_vec<F: Float + CubeElement>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
 ) {
     let n = out.len();
     if n == 0 {
@@ -296,7 +288,7 @@ fn launch_mul_vec<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        mul_vec_kernel::launch_unchecked::<F, R>(
+        mul_vec_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -308,11 +300,11 @@ fn launch_mul_vec<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn launch_scaled_mul_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+fn launch_scaled_mul_vec<F: Float + CubeElement>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
     scale: F,
 ) {
     let n = out.len();
@@ -321,24 +313,24 @@ fn launch_scaled_mul_vec<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        scaled_mul_vec_kernel::launch_unchecked::<F, R>(
+        scaled_mul_vec_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             a.as_array_arg(),
             b.as_array_arg(),
             out.as_array_arg(),
-            scale,
+            InputScalar::new(scale, F::elem_type_native()),
             n as u32,
         );
     }
 }
 
-fn launch_sub_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+fn launch_sub_vec<F: Float + CubeElement>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
 ) {
     let n = out.len();
     if n == 0 {
@@ -346,7 +338,7 @@ fn launch_sub_vec<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        sub_vec_kernel::launch_unchecked::<F, R>(
+        sub_vec_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -358,12 +350,12 @@ fn launch_sub_vec<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-fn launch_sum3_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    c: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+fn launch_sum3_vec<F: Float + CubeElement>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    c: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
 ) {
     let n = out.len();
     if n == 0 {
@@ -371,7 +363,7 @@ fn launch_sum3_vec<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        sum3_vec_kernel::launch_unchecked::<F, R>(
+        sum3_vec_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -539,13 +531,13 @@ pub struct AdmmQpReport {
 ///
 /// Holds the unscaled GPU-resident primal variables, constraint slacks, dual multipliers, and
 /// solver convergence report.
-pub struct AdmmQpSolution<R: Runtime, F: Float> {
+pub struct AdmmQpSolution<F: Float> {
     /// Optimal primal solution `x ∈ ℝⁿ` (unscaled, GPU-resident).
-    pub x: DeviceVec<R, F>,
+    pub x: DeviceVec<F>,
     /// Optimal slack vector `z ≈ A x ∈ ℝᵐ` satisfying `l ≤ z ≤ u` (unscaled, GPU-resident).
-    pub z: DeviceVec<R, F>,
+    pub z: DeviceVec<F>,
     /// Optimal dual multiplier vector `y ∈ ℝᵐ` (unscaled, GPU-resident).
-    pub y: DeviceVec<R, F>,
+    pub y: DeviceVec<F>,
     /// Termination status, objective value, and primal/dual residual diagnostics.
     pub report: AdmmQpReport,
 }
@@ -570,9 +562,9 @@ struct HostCsr {
 }
 
 impl HostCsr {
-    fn from_device<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-        client: &ComputeClient<R>,
-        mat: &CsrMatrix<R, F>,
+    fn from_device<F: Float + CubeElement + num_traits::Float>(
+        client: &Client,
+        mat: &CsrMatrix<F>,
     ) -> Result<Self> {
         let (rp, ci, vs) = mat.to_host(client)?;
         let row_ptr = rp.into_iter().map(|v| v as usize).collect();
@@ -656,12 +648,12 @@ fn canonicalize_symmetric_p(p: &HostCsr) -> HostCsr {
 /// `K_base = [[P_bar + sigma*I, A_bar^T], [A_bar, 0*I_m]]`
 /// with explicit diagonal entries on all `n + m` rows so `SparseLdlt::factorize_shifted_diag`
 /// can set `-1 / rho_i` on the bottom-right block with zero reanalysis.
-fn build_kkt_base_csr<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn build_kkt_base_csr<F: Float + CubeElement>(
+    client: &Client,
     p_bar: &HostCsr,
     a_bar: &HostCsr,
     sigma: f64,
-) -> Result<CsrMatrix<R, F>> {
+) -> Result<CsrMatrix<F>> {
     let n = p_bar.nrows;
     let m = a_bar.nrows;
     let dim = n + m;
@@ -870,14 +862,14 @@ fn classify_constraints(l: &[f64], u: &[f64]) -> Result<Vec<ConstraintType>> {
     Ok(types)
 }
 
-fn build_rho_vectors<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn build_rho_vectors<F: Float + CubeElement>(
+    client: &Client,
     base_rho: f64,
     rho_min: f64,
     rho_max: f64,
     ctypes: &[ConstraintType],
     n: usize,
-) -> (DeviceVec<R, F>, DeviceVec<R, F>, DeviceVec<R, F>) {
+) -> (DeviceVec<F>, DeviceVec<F>, DeviceVec<F>) {
     let m = ctypes.len();
     let mut rho_h = Vec::with_capacity(m);
     let mut rho_inv_h = Vec::with_capacity(m);
@@ -913,63 +905,63 @@ fn build_rho_vectors<R: Runtime, F: Float + CubeElement>(
 /// warm-starting ([`Self::warm_start`]) and zero-refactorization parametric updates
 /// ([`Self::update_q`], [`Self::update_bounds`]) for rolling-horizon MPC, robotics trajectory
 /// optimization, portfolio optimization, and Sequential Quadratic Programming (SQP).
-pub struct AdmmQpSolver<R: Runtime, F: Float + CubeElement> {
+pub struct AdmmQpSolver<F: Float + CubeElement> {
     n: usize,
     m: usize,
     config: AdmmQpConfig,
     /// Original unscaled matrices on GPU (used for unscaled residual evaluation & objective).
-    p_orig: CsrMatrix<R, F>,
-    a_orig: CsrMatrix<R, F>,
-    at_orig: CsrMatrix<R, F>,
+    p_orig: CsrMatrix<F>,
+    a_orig: CsrMatrix<F>,
+    at_orig: CsrMatrix<F>,
     /// Original unscaled host copies (for active-set KKT polishing if enabled).
     p_orig_host: HostCsr,
     a_orig_host: HostCsr,
     /// Unscaled vectors on GPU and host bounds.
-    q_orig: DeviceVec<R, F>,
+    q_orig: DeviceVec<F>,
     l_orig_host: Vec<f64>,
     u_orig_host: Vec<f64>,
     /// Equilibration scaling vectors `D, D⁻¹ ∈ ℝⁿ`, `E, E⁻¹ ∈ ℝᵐ`, and cost scalar `c`.
-    d_dev: DeviceVec<R, F>,
-    d_inv_dev: DeviceVec<R, F>,
-    e_dev: DeviceVec<R, F>,
-    e_inv_dev: DeviceVec<R, F>,
+    d_dev: DeviceVec<F>,
+    d_inv_dev: DeviceVec<F>,
+    e_dev: DeviceVec<F>,
+    e_inv_dev: DeviceVec<F>,
     c_scale: f64,
     c_inv_scale: f64,
     /// Scaled linear cost and bounds on GPU.
-    q_bar: DeviceVec<R, F>,
-    l_bar: DeviceVec<R, F>,
-    u_bar: DeviceVec<R, F>,
+    q_bar: DeviceVec<F>,
+    l_bar: DeviceVec<F>,
+    u_bar: DeviceVec<F>,
     /// Base KKT matrix `[[P_bar + sigma I, A_bar^T], [A_bar, 0]]` + persistent `SparseLdlt`.
-    kkt_base: CsrMatrix<R, F>,
-    kkt_solver: SparseLdlt<R, F>,
+    kkt_base: CsrMatrix<F>,
+    kkt_solver: SparseLdlt<F>,
     /// Per-constraint classification & current `ρ` schedule.
     ctypes: Vec<ConstraintType>,
     rho_scalar: f64,
-    rho_vec: DeviceVec<R, F>,
-    rho_inv_vec: DeviceVec<R, F>,
-    diag_shift: DeviceVec<R, F>,
+    rho_vec: DeviceVec<F>,
+    rho_inv_vec: DeviceVec<F>,
+    diag_shift: DeviceVec<F>,
     /// Persistent scaled ADMM state `(x̄, z̄, ȳ)` enabling warm-starting.
-    x_bar: DeviceVec<R, F>,
-    z_bar: DeviceVec<R, F>,
-    y_bar: DeviceVec<R, F>,
+    x_bar: DeviceVec<F>,
+    z_bar: DeviceVec<F>,
+    y_bar: DeviceVec<F>,
     /// Reusable GPU work buffers (zero allocations during ADMM loop).
-    kkt_rhs: DeviceVec<R, F>,
-    kkt_sol: DeviceVec<R, F>,
-    x_unscaled: DeviceVec<R, F>,
-    z_unscaled: DeviceVec<R, F>,
-    y_unscaled: DeviceVec<R, F>,
-    x_prev_unscaled: DeviceVec<R, F>,
-    y_prev_unscaled: DeviceVec<R, F>,
-    delta_x: DeviceVec<R, F>,
-    delta_y: DeviceVec<R, F>,
-    ax_buf: DeviceVec<R, F>,
-    px_buf: DeviceVec<R, F>,
-    aty_buf: DeviceVec<R, F>,
-    r_prim_buf: DeviceVec<R, F>,
-    r_dual_buf: DeviceVec<R, F>,
+    kkt_rhs: DeviceVec<F>,
+    kkt_sol: DeviceVec<F>,
+    x_unscaled: DeviceVec<F>,
+    z_unscaled: DeviceVec<F>,
+    y_unscaled: DeviceVec<F>,
+    x_prev_unscaled: DeviceVec<F>,
+    y_prev_unscaled: DeviceVec<F>,
+    delta_x: DeviceVec<F>,
+    delta_y: DeviceVec<F>,
+    ax_buf: DeviceVec<F>,
+    px_buf: DeviceVec<F>,
+    aty_buf: DeviceVec<F>,
+    r_prim_buf: DeviceVec<F>,
+    r_dual_buf: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
     /// Set up a GPU ADMM QP solver for `min ½ xᵀ P x + qᵀ x` subject to `l ≤ A x ≤ u`.
     ///
     /// Canonicalizes `P` to full symmetric CSR (accepting full symmetric or upper/lower
@@ -1009,12 +1001,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     /// - D. Ruiz (2001), *A Scaling Algorithm to Equilibrate Both Rows and Columns Norms in
     ///   Matrices*, Technical Report RAL-TR-2001-034.
     pub fn setup(
-        client: &ComputeClient<R>,
-        p: &CsrMatrix<R, F>,
-        q: &DeviceVec<R, F>,
-        a: &CsrMatrix<R, F>,
-        l: &DeviceVec<R, F>,
-        u: &DeviceVec<R, F>,
+        client: &Client,
+        p: &CsrMatrix<F>,
+        q: &DeviceVec<F>,
+        a: &CsrMatrix<F>,
+        l: &DeviceVec<F>,
+        u: &DeviceVec<F>,
         config: AdmmQpConfig,
     ) -> Result<Self> {
         config.validate()?;
@@ -1116,10 +1108,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
                 .collect::<Vec<F>>(),
         );
 
-        let mut q_orig = DeviceVec::<R, F>::zeros(client, n);
+        let mut q_orig = DeviceVec::<F>::zeros(client, n);
         q_orig.copy_from(client, q)?;
 
-        let mut q_bar = DeviceVec::<R, F>::zeros(client, n);
+        let mut q_bar = DeviceVec::<F>::zeros(client, n);
         launch_scaled_mul_vec(
             client,
             &d_dev,
@@ -1128,34 +1120,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             f_from_f64::<F>(c_scale),
         );
 
-        let l_bar = DeviceVec::<R, F>::zeros(client, m);
-        let u_bar = DeviceVec::<R, F>::zeros(client, m);
+        let l_bar = DeviceVec::<F>::zeros(client, m);
+        let u_bar = DeviceVec::<F>::zeros(client, m);
         if m > 0 {
             let (cc1, cd1) = launch_config_1d(m);
             let (cc2, cd2) = launch_config_1d(m);
             let inf_thresh = f_from_f64::<F>(QP_INFTY);
             let inf_clamp = f_from_f64::<F>(1e30);
             unsafe {
-                scale_bounds_kernel::launch_unchecked::<F, R>(
+                scale_bounds_kernel::launch_unchecked::<F>(
                     client,
                     cc1,
                     cd1,
                     e_dev.as_array_arg(),
                     l.as_array_arg(),
                     l_bar.as_array_arg(),
-                    inf_thresh,
-                    inf_clamp,
+                    InputScalar::new(inf_thresh, F::elem_type_native()),
+                    InputScalar::new(inf_clamp, F::elem_type_native()),
                     m as u32,
                 );
-                scale_bounds_kernel::launch_unchecked::<F, R>(
+                scale_bounds_kernel::launch_unchecked::<F>(
                     client,
                     cc2,
                     cd2,
                     e_dev.as_array_arg(),
                     u.as_array_arg(),
                     u_bar.as_array_arg(),
-                    inf_thresh,
-                    inf_clamp,
+                    InputScalar::new(inf_thresh, F::elem_type_native()),
+                    InputScalar::new(inf_clamp, F::elem_type_native()),
                     m as u32,
                 );
             }
@@ -1272,9 +1264,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     /// - Propagates any GPU SpMV error when computing `A x₀`.
     pub fn warm_start(
         &mut self,
-        client: &ComputeClient<R>,
-        x0: Option<&DeviceVec<R, F>>,
-        y0: Option<&DeviceVec<R, F>>,
+        client: &Client,
+        x0: Option<&DeviceVec<F>>,
+        y0: Option<&DeviceVec<F>>,
     ) -> Result<()> {
         if let Some(x) = x0 {
             if x.len() != self.n {
@@ -1327,7 +1319,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     ///
     /// # Parameters
     /// - `client`: Active CubeCL compute client.
-    pub fn reset_state(&mut self, client: &ComputeClient<R>) {
+    pub fn reset_state(&mut self, client: &Client) {
         self.x_bar.fill_zero(client);
         self.z_bar.fill_zero(client);
         self.y_bar.fill_zero(client);
@@ -1348,7 +1340,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `new_q.len() != self.num_vars()`.
     /// - Propagates any GPU device-copy error.
-    pub fn update_q(&mut self, client: &ComputeClient<R>, new_q: &DeviceVec<R, F>) -> Result<()> {
+    pub fn update_q(&mut self, client: &Client, new_q: &DeviceVec<F>) -> Result<()> {
         if new_q.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AdmmQpSolver::update_q",
@@ -1389,9 +1381,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     /// - Propagates any [`SparseLdlt`] numeric refactorization or GPU transfer error.
     pub fn update_bounds(
         &mut self,
-        client: &ComputeClient<R>,
-        new_l: &DeviceVec<R, F>,
-        new_u: &DeviceVec<R, F>,
+        client: &Client,
+        new_l: &DeviceVec<F>,
+        new_u: &DeviceVec<F>,
     ) -> Result<()> {
         if new_l.len() != self.m || new_u.len() != self.m {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1410,26 +1402,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             let inf_thresh = f_from_f64::<F>(QP_INFTY);
             let inf_clamp = f_from_f64::<F>(1e30);
             unsafe {
-                scale_bounds_kernel::launch_unchecked::<F, R>(
+                scale_bounds_kernel::launch_unchecked::<F>(
                     client,
                     cc1,
                     cd1,
                     self.e_dev.as_array_arg(),
                     new_l.as_array_arg(),
                     self.l_bar.as_array_arg(),
-                    inf_thresh,
-                    inf_clamp,
+                    InputScalar::new(inf_thresh, F::elem_type_native()),
+                    InputScalar::new(inf_clamp, F::elem_type_native()),
                     self.m as u32,
                 );
-                scale_bounds_kernel::launch_unchecked::<F, R>(
+                scale_bounds_kernel::launch_unchecked::<F>(
                     client,
                     cc2,
                     cd2,
                     self.e_dev.as_array_arg(),
                     new_u.as_array_arg(),
                     self.u_bar.as_array_arg(),
-                    inf_thresh,
-                    inf_clamp,
+                    InputScalar::new(inf_thresh, F::elem_type_native()),
+                    InputScalar::new(inf_clamp, F::elem_type_native()),
                     self.m as u32,
                 );
             }
@@ -1496,7 +1488,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     /// - G. Banjac, P. Goulart, B. Stellato & S. Boyd (2019), *Infeasibility Detection in the
     ///   Alternating Direction Method of Multipliers for Convex Optimization*, Journal of
     ///   Optimization Theory and Applications 183, 490–519.
-    pub fn solve(&mut self, client: &ComputeClient<R>) -> Result<AdmmQpSolution<R, F>> {
+    pub fn solve(&mut self, client: &Client) -> Result<AdmmQpSolution<F>> {
         if self.n == 0 {
             return Ok(AdmmQpSolution {
                 x: DeviceVec::zeros(client, 0),
@@ -1550,14 +1542,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             {
                 let (cc, cd) = launch_config_1d(self.n);
                 unsafe {
-                    admm_build_rhs_x_kernel::launch_unchecked::<F, R>(
+                    admm_build_rhs_x_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         self.x_bar.as_array_arg(),
                         self.q_bar.as_array_arg(),
                         self.kkt_rhs.as_array_arg(),
-                        sigma,
+                        InputScalar::new(sigma, F::elem_type_native()),
                         self.n as u32,
                     );
                 }
@@ -1565,7 +1557,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             if self.m > 0 {
                 let (cc, cd) = launch_config_1d(self.m);
                 unsafe {
-                    admm_build_rhs_z_kernel::launch_unchecked::<F, R>(
+                    admm_build_rhs_z_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -1587,14 +1579,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             {
                 let (cc, cd) = launch_config_1d(self.n);
                 unsafe {
-                    admm_update_x_kernel::launch_unchecked::<F, R>(
+                    admm_update_x_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         self.kkt_sol.as_array_arg(),
                         self.x_bar.as_array_arg(),
-                        alpha,
-                        one_minus_alpha,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(one_minus_alpha, F::elem_type_native()),
                         self.n as u32,
                     );
                 }
@@ -1602,7 +1594,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             if self.m > 0 {
                 let (cc, cd) = launch_config_1d(self.m);
                 unsafe {
-                    admm_update_zy_kernel::launch_unchecked::<F, R>(
+                    admm_update_zy_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -1612,8 +1604,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
                         self.u_bar.as_array_arg(),
                         self.z_bar.as_array_arg(),
                         self.y_bar.as_array_arg(),
-                        alpha,
-                        one_minus_alpha,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(one_minus_alpha, F::elem_type_native()),
                         self.n as u32,
                         self.m as u32,
                     );
@@ -1682,9 +1674,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         }
 
         // Compute final unscaled solution & objective.
-        let mut x_out = DeviceVec::<R, F>::zeros(client, self.n);
-        let mut z_out = DeviceVec::<R, F>::zeros(client, self.m);
-        let mut y_out = DeviceVec::<R, F>::zeros(client, self.m);
+        let mut x_out = DeviceVec::<F>::zeros(client, self.n);
+        let mut z_out = DeviceVec::<F>::zeros(client, self.m);
+        let mut y_out = DeviceVec::<F>::zeros(client, self.m);
         x_out.copy_from(client, &self.x_unscaled)?;
         z_out.copy_from(client, &self.z_unscaled)?;
         y_out.copy_from(client, &self.y_unscaled)?;
@@ -1735,7 +1727,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
 
     fn eval_unscaled_residuals(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
     ) -> Result<(f64, f64, f64, f64, f64, f64)> {
         // x = D x_bar, z = E^{-1} z_bar, y = c^{-1} E y_bar
         launch_mul_vec(client, &self.d_dev, &self.x_bar, &mut self.x_unscaled);
@@ -1813,7 +1805,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         Ok((prim_res, dual_res, eps_p, eps_d, prim_scale, dual_scale))
     }
 
-    fn eval_objective(&mut self, client: &ComputeClient<R>, x: &DeviceVec<R, F>) -> Result<f64> {
+    fn eval_objective(&mut self, client: &Client, x: &DeviceVec<F>) -> Result<f64> {
         csr_spmv_op(
             client,
             Transpose::NoTrans,
@@ -1829,7 +1821,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     }
 
     /// Farkas primal infeasibility certificate check on `δy = y^k - y^(k-1)`.
-    fn check_primal_infeasibility(&mut self, client: &ComputeClient<R>) -> Result<bool> {
+    fn check_primal_infeasibility(&mut self, client: &Client) -> Result<bool> {
         if self.m == 0 {
             return Ok(false);
         }
@@ -1883,7 +1875,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     }
 
     /// Farkas dual infeasibility certificate check on δx = x^(k) − x^(k−1).
-    fn check_dual_infeasibility(&mut self, client: &ComputeClient<R>) -> Result<bool> {
+    fn check_dual_infeasibility(&mut self, client: &Client) -> Result<bool> {
         launch_sub_vec(
             client,
             &self.x_unscaled,
@@ -1947,12 +1939,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     #[allow(clippy::type_complexity)]
     fn try_polish(
         &mut self,
-        client: &ComputeClient<R>,
-        x_admm: &DeviceVec<R, F>,
-        y_admm: &DeviceVec<R, F>,
+        client: &Client,
+        x_admm: &DeviceVec<F>,
+        y_admm: &DeviceVec<F>,
         admm_prim_res: f64,
         admm_dual_res: f64,
-    ) -> Result<Option<(DeviceVec<R, F>, DeviceVec<R, F>, DeviceVec<R, F>, f64, f64)>> {
+    ) -> Result<Option<(DeviceVec<F>, DeviceVec<F>, DeviceVec<F>, f64, f64)>> {
         let y_host: Vec<f64> = y_admm.to_vec(client)?.into_iter().map(f_to_f64).collect();
         let q_host: Vec<f64> = self
             .q_orig
@@ -2041,8 +2033,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             rp.push(ci.len() as i32);
         }
 
-        let k_exact = CsrMatrix::<R, F>::from_host(client, dim, dim, &rp, &ci, &vals_exact)?;
-        let k_reg = CsrMatrix::<R, F>::from_host(client, dim, dim, &rp, &ci, &vals_reg)?;
+        let k_exact = CsrMatrix::<F>::from_host(client, dim, dim, &rp, &ci, &vals_exact)?;
+        let k_reg = CsrMatrix::<F>::from_host(client, dim, dim, &rp, &ci, &vals_reg)?;
 
         let mut rhs_h = Vec::with_capacity(dim);
         for &qv in &q_host {
@@ -2052,7 +2044,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             rhs_h.push(f_from_f64::<F>(bv));
         }
         let rhs_dev = DeviceVec::from_slice(client, &rhs_h);
-        let mut sol_dev = DeviceVec::<R, F>::zeros(client, dim);
+        let mut sol_dev = DeviceVec::<F>::zeros(client, dim);
 
         let ldlt_cfg = LdltConfig {
             zero_pivot_tol: 1e-12,
@@ -2107,7 +2099,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         );
 
         // Compute z_pol = A x_pol and check box feasibility & KKT residuals.
-        let mut ax_pol = DeviceVec::<R, F>::zeros(client, self.m);
+        let mut ax_pol = DeviceVec::<F>::zeros(client, self.m);
         if self.m > 0 {
             csr_spmv_op(
                 client,

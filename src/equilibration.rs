@@ -588,9 +588,9 @@ pub fn mc64_matching(
 /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
 /// - [`LibreSparseError::InvalidCsr`] if the downloaded CSR structure fails validation.
 /// - [`LibreSparseError::DeviceError`] if reading `a` back from the device fails.
-pub fn mc64_matching_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+pub fn mc64_matching_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
 ) -> Result<Mc64Result> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -619,12 +619,12 @@ pub fn mc64_matching_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>
 /// Zero float atomics; 100% WebGPU/WGSL portable.
 #[cube(launch_unchecked)]
 fn equil_row_step_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    d_row: &mut Array<F>,
-    d_col: &Array<F>,
-    imbalance: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    d_row: &mut [F],
+    d_col: &[F],
+    imbalance: &mut [F],
     nrows_u32: u32,
     norm_kind: u32,
     use_sqrt: u32,
@@ -672,12 +672,12 @@ fn equil_row_step_kernel<F: Float>(
 /// double-buffered `d_in -> d_out` write to stay 100% race-free).
 #[cube(launch_unchecked)]
 fn equil_sym_step_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    d_in: &Array<F>,
-    d_out: &mut Array<F>,
-    imbalance: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    d_in: &[F],
+    d_out: &mut [F],
+    imbalance: &mut [F],
     nrows_u32: u32,
     norm_kind: u32,
 ) {
@@ -724,12 +724,12 @@ fn equil_sym_step_kernel<F: Float>(
 /// `max_row_imbalance` / `max_col_imbalance`.
 #[cube(launch_unchecked)]
 fn equil_eval_imbalance_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    d_row: &Array<F>,
-    d_col: &Array<F>,
-    imbalance: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    d_row: &[F],
+    d_col: &[F],
+    imbalance: &mut [F],
     nrows_u32: u32,
     norm_kind: u32,
 ) {
@@ -773,12 +773,12 @@ fn equil_eval_imbalance_kernel<F: Float>(
 /// Fused GPU CSR scaling kernel: `dst[k] = d_row[row] * src[k] * d_col[col_ind[k]]`.
 #[cube(launch_unchecked)]
 fn scale_csr_values_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    src_vals: &Array<F>,
-    d_row: &Array<F>,
-    d_col: &Array<F>,
-    dst_vals: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    src_vals: &[F],
+    d_row: &[F],
+    d_col: &[F],
+    dst_vals: &mut [F],
     nrows_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -800,7 +800,7 @@ fn scale_csr_values_kernel<F: Float>(
 
 /// Elementwise vector product: `out[i] = scale[i] * inp[i]`.
 #[cube(launch_unchecked)]
-fn vec_hadamard_kernel<F: Float>(scale: &Array<F>, inp: &Array<F>, out: &mut Array<F>, n_u32: u32) {
+fn vec_hadamard_kernel<F: Float>(scale: &[F], inp: &[F], out: &mut [F], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -813,10 +813,10 @@ fn vec_hadamard_kernel<F: Float>(scale: &Array<F>, inp: &Array<F>, out: &mut Arr
 /// Permuted + scaled vector gather: `out[i] = scale[perm[i]] * inp[perm[i]]`.
 #[cube(launch_unchecked)]
 fn vec_perm_scale_kernel<F: Float>(
-    scale: &Array<F>,
-    perm: &Array<u32>,
-    inp: &Array<F>,
-    out: &mut Array<F>,
+    scale: &[F],
+    perm: &[u32],
+    inp: &[F],
+    out: &mut [F],
     n_u32: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -832,9 +832,9 @@ fn vec_perm_scale_kernel<F: Float>(
 /// Matrix-columnwise scaling: `out[r + c * ld_out] = scale[r] * inp[r + c * ld_in]`.
 #[cube(launch_unchecked)]
 fn mat_scale_rows_kernel<F: Float>(
-    scale: &Array<F>,
-    inp: &Array<F>,
-    out: &mut Array<F>,
+    scale: &[F],
+    inp: &[F],
+    out: &mut [F],
     nrows_u32: u32,
     ncols_u32: u32,
     ld_in_u32: u32,
@@ -864,11 +864,11 @@ fn mat_scale_rows_kernel<F: Float>(
 /// 2. Solve `Ã x̃ = b̃` with a direct or iterative solver on the scaled matrix from
 ///    [`Self::scale_csr`].
 /// 3. Recover the original solution via [`Self::unscale_solution`] (`x = D_c x̃`).
-pub struct EquilibrationResult<R: Runtime, F: Float> {
+pub struct EquilibrationResult<F: Float> {
     /// Device row scaling vector `D_r` indexed by original row `0..nrows`.
-    pub row_scale: DeviceVec<R, F>,
+    pub row_scale: DeviceVec<F>,
     /// Device column scaling vector `D_c` indexed by original column `0..ncols`.
-    pub col_scale: DeviceVec<R, F>,
+    pub col_scale: DeviceVec<F>,
     /// Optional MC64 row permutation `row_perm[j] = orig_row` (present for
     /// [`EquilibrationMethod::Mc64`] and [`EquilibrationMethod::Mc64Ruiz`] when
     /// `symmetric == false`; `None` otherwise).
@@ -886,7 +886,7 @@ pub struct EquilibrationResult<R: Runtime, F: Float> {
     pub max_col_imbalance: f64,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> EquilibrationResult<F> {
     /// Scale a device [`CsrMatrix`] into `D_r A D_c` on the GPU without permuting rows.
     ///
     /// Preserves the exact CSR sparsity pattern, sort flag, and pattern identity of `a` with zero
@@ -906,11 +906,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != self.row_scale.len()` or
     ///   `a.ncols() != self.col_scale.len()`.
-    pub fn scale_csr_in_pattern(
-        &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<CsrMatrix<R, F>> {
+    pub fn scale_csr_in_pattern(&self, client: &Client, a: &CsrMatrix<F>) -> Result<CsrMatrix<F>> {
         let nrows = a.nrows();
         let ncols = a.ncols();
         if self.row_scale.len() != nrows || self.col_scale.len() != ncols {
@@ -925,7 +921,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
         if nrows > 0 && nnz > 0 {
             let (cc, cd) = launch_config_1d(nrows);
             unsafe {
-                scale_csr_values_kernel::launch_unchecked::<F, R>(
+                scale_csr_values_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -934,7 +930,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
                     a.values_arg(),
                     self.row_scale.as_array_arg(),
                     self.col_scale.as_array_arg(),
-                    ArrayArg::from_raw_parts(dst_vals.clone(), nnz),
+                    BufferArg::from_raw_parts(dst_vals.clone(), nnz),
                     nrows as u32,
                 );
             }
@@ -943,12 +939,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
         let rp_copy = client.empty((nrows + 1) * size_of::<i32>());
         let ci_copy = client.empty(nnz.max(1) * size_of::<i32>());
         {
-            let rp_src = DeviceVec::<R, i32>::from_handle(a.row_ptr_handle().clone(), nrows + 1);
-            let mut rp_dst = DeviceVec::<R, i32>::from_handle(rp_copy.clone(), nrows + 1);
+            let rp_src = DeviceVec::<i32>::from_handle(a.row_ptr_handle().clone(), nrows + 1);
+            let mut rp_dst = DeviceVec::<i32>::from_handle(rp_copy.clone(), nrows + 1);
             rp_dst.copy_from(client, &rp_src)?;
             if nnz > 0 {
-                let ci_src = DeviceVec::<R, i32>::from_handle(a.col_ind_handle().clone(), nnz);
-                let mut ci_dst = DeviceVec::<R, i32>::from_handle(ci_copy.clone(), nnz);
+                let ci_src = DeviceVec::<i32>::from_handle(a.col_ind_handle().clone(), nnz);
+                let mut ci_dst = DeviceVec::<i32>::from_handle(ci_copy.clone(), nnz);
                 ci_dst.copy_from(client, &ci_src)?;
             }
         }
@@ -984,11 +980,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
     /// - [`LibreSparseError::InvalidConfig`] if `row_perm` is not a valid permutation.
     /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to host for row permutation
     ///   fails.
-    pub fn scale_csr(
-        &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<CsrMatrix<R, F>> {
+    pub fn scale_csr(&self, client: &Client, a: &CsrMatrix<F>) -> Result<CsrMatrix<F>> {
         let scaled = self.scale_csr_in_pattern(client, a)?;
         if let Some(ref rp) = self.row_perm {
             let id: Vec<usize> = (0..a.ncols()).collect();
@@ -1007,13 +999,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
                 let map_h = client.create_from_slice(i32::as_bytes(&src_map));
                 let (cc, cd) = launch_config_1d(nnz);
                 unsafe {
-                    gather_scaled_values_kernel::launch_unchecked::<F, R>(
+                    gather_scaled_values_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         scaled.values_arg(),
-                        ArrayArg::from_raw_parts(map_h, nnz),
-                        ArrayArg::from_raw_parts(val_h.clone(), nnz),
+                        BufferArg::from_raw_parts(map_h, nnz),
+                        BufferArg::from_raw_parts(val_h.clone(), nnz),
                         nnz as u32,
                     );
                 }
@@ -1051,9 +1043,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
     ///   `self.row_scale.len()`.
     pub fn scale_rhs(
         &self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        b_scaled: &mut DeviceVec<R, F>,
+        client: &Client,
+        b: &DeviceVec<F>,
+        b_scaled: &mut DeviceVec<F>,
     ) -> Result<()> {
         let n = self.row_scale.len();
         if b.len() != n || b_scaled.len() != n {
@@ -1075,12 +1067,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
             let rp_u32: Vec<u32> = rp.iter().map(|&v| v as u32).collect();
             let rp_h = client.create_from_slice(u32::as_bytes(&rp_u32));
             unsafe {
-                vec_perm_scale_kernel::launch_unchecked::<F, R>(
+                vec_perm_scale_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     self.row_scale.as_array_arg(),
-                    ArrayArg::from_raw_parts(rp_h, n),
+                    BufferArg::from_raw_parts(rp_h, n),
                     b.as_array_arg(),
                     b_scaled.as_array_arg(),
                     n as u32,
@@ -1088,7 +1080,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
             }
         } else {
             unsafe {
-                vec_hadamard_kernel::launch_unchecked::<F, R>(
+                vec_hadamard_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1121,9 +1113,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
     ///   `self.row_scale.len()`.
     pub fn scale_rhs_no_perm(
         &self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        b_scaled: &mut DeviceVec<R, F>,
+        client: &Client,
+        b: &DeviceVec<F>,
+        b_scaled: &mut DeviceVec<F>,
     ) -> Result<()> {
         scale_vec_with_device_factors(client, &self.row_scale, b, b_scaled)
     }
@@ -1145,9 +1137,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
     ///   `self.col_scale.len()`.
     pub fn unscale_solution(
         &self,
-        client: &ComputeClient<R>,
-        x_scaled: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        x_scaled: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
     ) -> Result<()> {
         scale_vec_with_device_factors(client, &self.col_scale, x_scaled, x)
     }
@@ -1155,9 +1147,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
 
 #[cube(launch_unchecked)]
 fn gather_scaled_values_kernel<F: Float>(
-    src_vals: &Array<F>,
-    src_map: &Array<i32>,
-    dst_vals: &mut Array<F>,
+    src_vals: &[F],
+    src_map: &[i32],
+    dst_vals: &mut [F],
     nnz_u32: u32,
 ) {
     let mut k = ABSOLUTE_POS;
@@ -1171,11 +1163,11 @@ fn gather_scaled_values_kernel<F: Float>(
 }
 
 /// Helper: elementwise `out[i] = factors[i] * inp[i]` on GPU.
-pub(crate) fn scale_vec_with_device_factors<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    factors: &DeviceVec<R, F>,
-    inp: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+pub(crate) fn scale_vec_with_device_factors<F: Float + CubeElement>(
+    client: &Client,
+    factors: &DeviceVec<F>,
+    inp: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
 ) -> Result<()> {
     let n = factors.len();
     if inp.len() != n || out.len() != n {
@@ -1190,7 +1182,7 @@ pub(crate) fn scale_vec_with_device_factors<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        vec_hadamard_kernel::launch_unchecked::<F, R>(
+        vec_hadamard_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1205,9 +1197,9 @@ pub(crate) fn scale_vec_with_device_factors<R: Runtime, F: Float + CubeElement>(
 
 /// Helper: scale every column of a dense matrix handle by row factors on GPU.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scale_raw_mat_rows<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    factors: &DeviceVec<R, F>,
+pub(crate) fn scale_raw_mat_rows<F: Float + CubeElement>(
+    client: &Client,
+    factors: &DeviceVec<F>,
     inp: &cubecl::server::Handle,
     ld_in: usize,
     out: &cubecl::server::Handle,
@@ -1221,13 +1213,13 @@ pub(crate) fn scale_raw_mat_rows<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        mat_scale_rows_kernel::launch_unchecked::<F, R>(
+        mat_scale_rows_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             factors.as_array_arg(),
-            ArrayArg::from_raw_parts(inp.clone(), (ld_in * ncols).max(1)),
-            ArrayArg::from_raw_parts(out.clone(), (ld_out * ncols).max(1)),
+            BufferArg::from_raw_parts(inp.clone(), (ld_in * ncols).max(1)),
+            BufferArg::from_raw_parts(out.clone(), (ld_out * ncols).max(1)),
             nrows as u32,
             ncols as u32,
             ld_in as u32,
@@ -1238,11 +1230,11 @@ pub(crate) fn scale_raw_mat_rows<R: Runtime, F: Float + CubeElement>(
 
 /// Scale `a.values` into a preallocated `dst_vals` handle using `d_row` and `d_col` on GPU
 /// (zero allocations, zero host sync).
-pub(crate) fn scale_csr_values_into_handle<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    d_row: &DeviceVec<R, F>,
-    d_col: &DeviceVec<R, F>,
+pub(crate) fn scale_csr_values_into_handle<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    d_row: &DeviceVec<F>,
+    d_col: &DeviceVec<F>,
     dst_vals: &cubecl::server::Handle,
 ) {
     let nrows = a.nrows();
@@ -1252,7 +1244,7 @@ pub(crate) fn scale_csr_values_into_handle<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(nrows);
     unsafe {
-        scale_csr_values_kernel::launch_unchecked::<F, R>(
+        scale_csr_values_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1261,7 +1253,7 @@ pub(crate) fn scale_csr_values_into_handle<R: Runtime, F: Float + CubeElement>(
             a.values_arg(),
             d_row.as_array_arg(),
             d_col.as_array_arg(),
-            ArrayArg::from_raw_parts(dst_vals.clone(), nnz),
+            BufferArg::from_raw_parts(dst_vals.clone(), nnz),
             nrows as u32,
         );
     }
@@ -1312,11 +1304,11 @@ pub(crate) fn scale_csr_values_into_handle<R: Runtime, F: Float + CubeElement>(
 ///   [`EquilibrationMethod::Mc64Ruiz`].
 /// - [`LibreSparseError::InvalidCsr`] if MC64 CSR pattern validation fails.
 /// - [`LibreSparseError::DeviceError`] if a device-to-host norm or pattern read fails.
-pub fn equilibrate_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+pub fn equilibrate_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     config: &EquilibrationConfig,
-) -> Result<EquilibrationResult<R, F>> {
+) -> Result<EquilibrationResult<F>> {
     let nrows = a.nrows();
     let ncols = a.ncols();
     if config.symmetric && nrows != ncols {
@@ -1409,19 +1401,19 @@ pub fn equilibrate_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         None
     };
 
-    let imb_r = DeviceVec::<R, F>::zeros(client, nrows);
-    let imb_c = DeviceVec::<R, F>::zeros(client, ncols);
+    let imb_r = DeviceVec::<F>::zeros(client, nrows);
+    let imb_c = DeviceVec::<F>::zeros(client, ncols);
     let mut iterations = 0usize;
 
     if run_iterative && a.nnz() > 0 {
         let max_it = config.max_iters.max(1);
         let tol = config.tol.max(0.0);
         if config.symmetric {
-            let mut d_alt = DeviceVec::<R, F>::zeros(client, nrows);
+            let mut d_alt = DeviceVec::<F>::zeros(client, nrows);
             let (cc, cd) = launch_config_1d(nrows);
             for it in 0..max_it {
                 unsafe {
-                    equil_sym_step_kernel::launch_unchecked::<F, R>(
+                    equil_sym_step_kernel::launch_unchecked::<F>(
                         client,
                         cc.clone(),
                         cd,
@@ -1450,7 +1442,7 @@ pub fn equilibrate_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let (cc_c, cd_c) = launch_config_1d(ncols);
             for it in 0..max_it {
                 unsafe {
-                    equil_row_step_kernel::launch_unchecked::<F, R>(
+                    equil_row_step_kernel::launch_unchecked::<F>(
                         client,
                         cc_r.clone(),
                         cd_r,
@@ -1466,7 +1458,7 @@ pub fn equilibrate_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     );
                 }
                 unsafe {
-                    equil_row_step_kernel::launch_unchecked::<F, R>(
+                    equil_row_step_kernel::launch_unchecked::<F>(
                         client,
                         cc_c.clone(),
                         cd_c,
@@ -1499,7 +1491,7 @@ pub fn equilibrate_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     } else {
         let (cc_r, cd_r) = launch_config_1d(nrows);
         unsafe {
-            equil_eval_imbalance_kernel::launch_unchecked::<F, R>(
+            equil_eval_imbalance_kernel::launch_unchecked::<F>(
                 client,
                 cc_r,
                 cd_r,
@@ -1521,7 +1513,7 @@ pub fn equilibrate_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let at = at_opt.as_ref().unwrap();
             let (cc_c, cd_c) = launch_config_1d(ncols);
             unsafe {
-                equil_eval_imbalance_kernel::launch_unchecked::<F, R>(
+                equil_eval_imbalance_kernel::launch_unchecked::<F>(
                     client,
                     cc_c,
                     cd_c,

@@ -77,14 +77,14 @@ mod suite {
 
     /// Build a 2D 5-point anisotropic / variable-coefficient SPD Poisson CSR matrix on an `nx x ny`
     /// grid (Dirichlet boundary conditions).
-    fn build_2d_poisson<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn build_2d_poisson<F: TestFloat>(
+        client: &Client,
         nx: usize,
         ny: usize,
         kx: f64,
         ky: f64,
         diag_shift: f64,
-    ) -> CsrMatrix<R, F> {
+    ) -> CsrMatrix<F> {
         let n = nx * ny;
         let mut rp = Vec::with_capacity(n + 1);
         let mut ci = Vec::with_capacity(5 * n);
@@ -120,12 +120,12 @@ mod suite {
     }
 
     /// Build a 3D 7-point SPD Poisson CSR matrix on an `nx x ny x nz` grid.
-    fn build_3d_poisson<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn build_3d_poisson<F: TestFloat>(
+        client: &Client,
         nx: usize,
         ny: usize,
         nz: usize,
-    ) -> CsrMatrix<R, F> {
+    ) -> CsrMatrix<F> {
         let n = nx * ny * nz;
         let mut rp = Vec::with_capacity(n + 1);
         let mut ci = Vec::with_capacity(7 * n);
@@ -170,13 +170,13 @@ mod suite {
 
     /// Build a coupled multi-DOF 2D block-SPD BSR matrix (e.g., 2D vector PDE / elasticity stencil)
     /// with `nx x ny` nodes and `b x b` blocks per node.
-    fn build_block_2d_spd<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn build_block_2d_spd<F: TestFloat>(
+        client: &Client,
         nx: usize,
         ny: usize,
         b: usize,
         scale: f64,
-    ) -> BsrMatrix<R, F> {
+    ) -> BsrMatrix<F> {
         let mb = nx * ny;
         let b2 = b * b;
         let mut rp = Vec::with_capacity(mb + 1);
@@ -240,13 +240,13 @@ mod suite {
     }
 
     /// Build a non-symmetric block-structured 2D convection-diffusion BSR matrix.
-    fn build_block_2d_nonsym<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn build_block_2d_nonsym<F: TestFloat>(
+        client: &Client,
         nx: usize,
         ny: usize,
         b: usize,
         conv: f64,
-    ) -> BsrMatrix<R, F> {
+    ) -> BsrMatrix<F> {
         let mb = nx * ny;
         let mut rp = Vec::with_capacity(mb + 1);
         let mut ci = Vec::new();
@@ -295,11 +295,11 @@ mod suite {
         BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap()
     }
 
-    fn build_rhs_from_true<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+    fn build_rhs_from_true<F: TestFloat>(
+        client: &Client,
+        a: &CsrMatrix<F>,
         seed: u64,
-    ) -> (Vec<F>, DeviceVec<R, F>) {
+    ) -> (Vec<F>, DeviceVec<F>) {
         let n = a.nrows();
         let x_true_host: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(det_val(seed + i as u64)))
@@ -314,9 +314,9 @@ mod suite {
     // 1. GPU Graph Multi-Coloring & Spectral Radius Tests
     // ============================================================================
 
-    fn check_graph_coloring_and_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_graph_coloring_and_spectral<F: TestFloat>(client: &Client) {
         // 2D 5-point grid
-        let a2d = build_2d_poisson::<R, F>(client, 24, 24, 1.0, 1.0, 0.0);
+        let a2d = build_2d_poisson::<F>(client, 24, 24, 1.0, 1.0, 0.0);
         let c2d = gpu_graph_coloring(client, &a2d).unwrap();
         assert_eq!(c2d.len(), 24 * 24);
         assert!(
@@ -340,7 +340,7 @@ mod suite {
         }
 
         // 3D 7-point grid
-        let a3d = build_3d_poisson::<R, F>(client, 8, 8, 8);
+        let a3d = build_3d_poisson::<F>(client, 8, 8, 8);
         let c3d = gpu_graph_coloring(client, &a3d).unwrap();
         assert!(
             c3d.num_colors() >= 2 && c3d.num_colors() <= 12,
@@ -358,7 +358,7 @@ mod suite {
         }
 
         // Non-symmetric CSR pattern (should auto-symmetrize A + A^T)
-        let ns = CsrMatrix::<R, F>::from_host(
+        let ns = CsrMatrix::<F>::from_host(
             client,
             4,
             4,
@@ -391,8 +391,8 @@ mod suite {
     // 2. GPU-Native Smoothers Tests (L1-Jacobi, Chebyshev, Multicolor GS/SOR)
     // ============================================================================
 
-    fn check_smoothers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        let a = build_2d_poisson::<R, F>(client, 20, 20, 1.0, 1.0, 0.0);
+    fn check_smoothers<F: TestFloat>(client: &Client) {
+        let a = build_2d_poisson::<F>(client, 20, 20, 1.0, 1.0, 0.0);
         let (x_true, b) = build_rhs_from_true(client, &a, 100);
         let b_norm = nrm2(client, &b).unwrap().to_f64_val();
         let tol = if F::is_f64() { 1e-8 } else { 1e-4 };
@@ -405,14 +405,14 @@ mod suite {
 
         // --- L1-Jacobi ---
         let mut l1 = L1JacobiSmoother::from_csr(client, &a).unwrap();
-        let mut x = DeviceVec::<R, F>::zeros(client, a.nrows());
+        let mut x = DeviceVec::<F>::zeros(client, a.nrows());
         l1.smooth(client, &a, &b, &mut x, 5, true, SweepDirection::Forward)
             .unwrap();
         let mut r = b.clone_device(client);
         csr_spmv(client, F::new(-1.0), &a, &x, F::new(1.0), &mut r).unwrap();
         assert!(nrm2(client, &r).unwrap().to_f64_val() < b_norm);
 
-        let mut x_pcg = DeviceVec::<R, F>::zeros(client, a.nrows());
+        let mut x_pcg = DeviceVec::<F>::zeros(client, a.nrows());
         let rep_l1 = pcg_solve(client, &a, &l1, &b, &mut x_pcg, &cfg).unwrap();
         assert!(rep_l1.converged, "L1-Jacobi PCG did not converge");
         assert!(rel_err(&x_pcg.to_vec(client).unwrap(), &x_true) < tol * 50.0);
@@ -431,14 +431,14 @@ mod suite {
         .unwrap();
         assert!(cheb.lambda_max() > 1.8 && cheb.lambda_max() < 2.1);
 
-        let mut x_c = DeviceVec::<R, F>::zeros(client, a.nrows());
+        let mut x_c = DeviceVec::<F>::zeros(client, a.nrows());
         cheb.smooth(client, &a, &b, &mut x_c, 2, true, SweepDirection::Symmetric)
             .unwrap();
         let mut r_c = b.clone_device(client);
         csr_spmv(client, F::new(-1.0), &a, &x_c, F::new(1.0), &mut r_c).unwrap();
         assert!(nrm2(client, &r_c).unwrap().to_f64_val() < 0.7 * b_norm);
 
-        let mut x_cheb_pcg = DeviceVec::<R, F>::zeros(client, a.nrows());
+        let mut x_cheb_pcg = DeviceVec::<F>::zeros(client, a.nrows());
         let rep_cheb = pcg_solve(client, &a, &cheb, &b, &mut x_cheb_pcg, &cfg).unwrap();
         assert!(rep_cheb.converged, "Chebyshev PCG did not converge");
         assert!(
@@ -463,7 +463,7 @@ mod suite {
         .unwrap();
         assert!(mcgs.num_colors() >= 2 && mcgs.num_colors() <= 8);
 
-        let mut x_gs = DeviceVec::<R, F>::zeros(client, a.nrows());
+        let mut x_gs = DeviceVec::<F>::zeros(client, a.nrows());
         let rep_gs = pcg_solve(client, &a, &mcgs, &b, &mut x_gs, &cfg).unwrap();
         assert!(rep_gs.converged, "Multicolor SSOR PCG did not converge");
         assert!(
@@ -480,7 +480,7 @@ mod suite {
     // 3. Smoothed-Aggregation AMG Tests (Mesh Independence, Cycles, Smoothers, Refactorize)
     // ============================================================================
 
-    fn check_amg_smoothed_aggregation<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_amg_smoothed_aggregation<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-8 } else { 1e-4 };
         let pcg_cfg = IterativeConfig {
             max_iters: 120,
@@ -492,7 +492,7 @@ mod suite {
         // Mesh-independence test across 24x24, 48x48, and 64x64 2D Poisson grids.
         let mut iters_by_grid = Vec::new();
         for &(nx, ny) in &[(24usize, 24usize), (48, 48), (64, 64)] {
-            let a = build_2d_poisson::<R, F>(client, nx, ny, 1.0, 1.0, 0.0);
+            let a = build_2d_poisson::<F>(client, nx, ny, 1.0, 1.0, 0.0);
             let (x_true, b) = build_rhs_from_true(client, &a, 200 + nx as u64);
 
             let amg = AmgPreconditioner::from_csr(client, &a).unwrap();
@@ -506,7 +506,7 @@ mod suite {
                 amg.stats().operator_complexity
             );
 
-            let mut x = DeviceVec::<R, F>::zeros(client, a.nrows());
+            let mut x = DeviceVec::<F>::zeros(client, a.nrows());
             let rep = pcg_solve(client, &a, &amg, &b, &mut x, &pcg_cfg).unwrap();
             assert!(
                 rep.converged,
@@ -524,7 +524,7 @@ mod suite {
         );
 
         // 3D Poisson 12x12x12 with L1-Jacobi, Multicolor-GS, and SparseCholesky coarse solver.
-        let a3d = build_3d_poisson::<R, F>(client, 12, 12, 12);
+        let a3d = build_3d_poisson::<F>(client, 12, 12, 12);
         let (x3_true, b3) = build_rhs_from_true(client, &a3d, 333);
 
         for smoother in [
@@ -540,14 +540,14 @@ mod suite {
                 ..AmgConfig::smoothed_aggregation()
             };
             let amg = AmgPreconditioner::from_csr_with_config(client, &a3d, cfg).unwrap();
-            let mut x = DeviceVec::<R, F>::zeros(client, a3d.nrows());
+            let mut x = DeviceVec::<F>::zeros(client, a3d.nrows());
             let rep = pcg_solve(client, &a3d, &amg, &b3, &mut x, &pcg_cfg).unwrap();
             assert!(rep.converged, "3D SA-AMG ({smoother:?}) failed");
             assert!(rel_err(&x.to_vec(client).unwrap(), &x3_true) < tol * 200.0);
         }
 
         // W-cycle (PCG) and K-cycle (FCG + FGMRES, with unsmoothed aggregation).
-        let a_aniso = build_2d_poisson::<R, F>(client, 40, 40, 1.0, 10.0, 0.0);
+        let a_aniso = build_2d_poisson::<F>(client, 40, 40, 1.0, 10.0, 0.0);
         let (xa_true, ba) = build_rhs_from_true(client, &a_aniso, 404);
 
         let amg_w = AmgPreconditioner::from_csr_with_config(
@@ -560,7 +560,7 @@ mod suite {
             },
         )
         .unwrap();
-        let mut xw = DeviceVec::<R, F>::zeros(client, a_aniso.nrows());
+        let mut xw = DeviceVec::<F>::zeros(client, a_aniso.nrows());
         let rep_w = pcg_solve(client, &a_aniso, &amg_w, &ba, &mut xw, &pcg_cfg).unwrap();
         assert!(
             rep_w.converged,
@@ -579,7 +579,7 @@ mod suite {
             },
         )
         .unwrap();
-        let mut xk = DeviceVec::<R, F>::zeros(client, a_aniso.nrows());
+        let mut xk = DeviceVec::<F>::zeros(client, a_aniso.nrows());
         let rep_k = fcg_solve(
             client,
             &a_aniso,
@@ -597,7 +597,7 @@ mod suite {
         assert!(rep_k.converged, "SA-AMG K-cycle FCG failed");
         assert!(rel_err(&xk.to_vec(client).unwrap(), &xa_true) < tol * 300.0);
 
-        let mut xkf = DeviceVec::<R, F>::zeros(client, a_aniso.nrows());
+        let mut xkf = DeviceVec::<F>::zeros(client, a_aniso.nrows());
         let rep_kf = fgmres_solve(
             client,
             &a_aniso,
@@ -617,7 +617,7 @@ mod suite {
         assert!(rel_err(&xkf.to_vec(client).unwrap(), &xa_true) < tol * 300.0);
 
         // SparseCholesky coarse solver path + refactorize test.
-        let a1 = build_2d_poisson::<R, F>(client, 32, 32, 1.0, 1.0, 0.0);
+        let a1 = build_2d_poisson::<F>(client, 32, 32, 1.0, 1.0, 0.0);
         let mut amg_sp = AmgPreconditioner::from_csr_with_config(
             client,
             &a1,
@@ -634,24 +634,24 @@ mod suite {
         );
 
         // Refactorize with shifted/scaled coefficients on the same sparsity pattern.
-        let a2 = build_2d_poisson::<R, F>(client, 32, 32, 1.5, 2.5, 0.1);
+        let a2 = build_2d_poisson::<F>(client, 32, 32, 1.5, 2.5, 0.1);
         let (x2_true, b2) = build_rhs_from_true(client, &a2, 505);
         amg_sp.refactorize(client, &a2).unwrap();
-        let mut x2 = DeviceVec::<R, F>::zeros(client, a2.nrows());
+        let mut x2 = DeviceVec::<F>::zeros(client, a2.nrows());
         let rep2 = pcg_solve(client, &a2, &amg_sp, &b2, &mut x2, &pcg_cfg).unwrap();
         assert!(rep2.converged, "SA-AMG refactorize PCG failed");
         assert!(rel_err(&x2.to_vec(client).unwrap(), &x2_true) < tol * 200.0);
 
         // Edge cases: tiny 4x4 matrix, diagonal matrix, non-square error.
-        let a_tiny = build_2d_poisson::<R, F>(client, 2, 2, 1.0, 1.0, 0.0);
+        let a_tiny = build_2d_poisson::<F>(client, 2, 2, 1.0, 1.0, 0.0);
         let amg_tiny = AmgPreconditioner::from_csr(client, &a_tiny).unwrap();
         assert_eq!(amg_tiny.num_levels(), 1);
         let (xt, bt) = build_rhs_from_true(client, &a_tiny, 606);
-        let mut x_out = DeviceVec::<R, F>::zeros(client, 4);
+        let mut x_out = DeviceVec::<F>::zeros(client, 4);
         amg_tiny.apply(client, &bt, &mut x_out).unwrap();
         assert!(rel_err(&x_out.to_vec(client).unwrap(), &xt) < tol * 10.0);
 
-        let rect = CsrMatrix::<R, F>::from_host(
+        let rect = CsrMatrix::<F>::from_host(
             client,
             2,
             3,
@@ -670,7 +670,7 @@ mod suite {
     // 4. Classical Ruge–Stüben PMIS AMG Tests
     // ============================================================================
 
-    fn check_amg_classical<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_amg_classical<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-8 } else { 1e-4 };
         let pcg_cfg = IterativeConfig {
             max_iters: 120,
@@ -679,7 +679,7 @@ mod suite {
             check_interval: 2,
         };
 
-        let a2d = build_2d_poisson::<R, F>(client, 48, 48, 1.0, 1.0, 0.0);
+        let a2d = build_2d_poisson::<F>(client, 48, 48, 1.0, 1.0, 0.0);
         let (x_true, b) = build_rhs_from_true(client, &a2d, 707);
 
         let mut amg =
@@ -688,7 +688,7 @@ mod suite {
             amg.num_levels() >= 2,
             "Classical PMIS should build >= 2 levels"
         );
-        let mut x = DeviceVec::<R, F>::zeros(client, a2d.nrows());
+        let mut x = DeviceVec::<F>::zeros(client, a2d.nrows());
         let rep = pcg_solve(client, &a2d, &amg, &b, &mut x, &pcg_cfg).unwrap();
         assert!(
             rep.converged && rep.iterations <= 40,
@@ -699,16 +699,16 @@ mod suite {
         assert!(rel_err(&x.to_vec(client).unwrap(), &x_true) < tol * 200.0);
 
         // Refactorize classical AMG on updated values.
-        let a2d_mod = build_2d_poisson::<R, F>(client, 48, 48, 2.0, 1.5, 0.05);
+        let a2d_mod = build_2d_poisson::<F>(client, 48, 48, 2.0, 1.5, 0.05);
         let (xm_true, bm) = build_rhs_from_true(client, &a2d_mod, 708);
         amg.refactorize(client, &a2d_mod).unwrap();
-        let mut xm = DeviceVec::<R, F>::zeros(client, a2d_mod.nrows());
+        let mut xm = DeviceVec::<F>::zeros(client, a2d_mod.nrows());
         let repm = pcg_solve(client, &a2d_mod, &amg, &bm, &mut xm, &pcg_cfg).unwrap();
         assert!(repm.converged, "Classical PMIS refactorize failed");
         assert!(rel_err(&xm.to_vec(client).unwrap(), &xm_true) < tol * 200.0);
 
         // Classical AMG + MulticolorGs on 3D Poisson 10x10x10.
-        let a3d = build_3d_poisson::<R, F>(client, 10, 10, 10);
+        let a3d = build_3d_poisson::<F>(client, 10, 10, 10);
         let (x3_true, b3) = build_rhs_from_true(client, &a3d, 709);
         let amg3 = AmgPreconditioner::from_csr_with_config(
             client,
@@ -719,23 +719,23 @@ mod suite {
             },
         )
         .unwrap();
-        let mut x3 = DeviceVec::<R, F>::zeros(client, a3d.nrows());
+        let mut x3 = DeviceVec::<F>::zeros(client, a3d.nrows());
         let rep3 = pcg_solve(client, &a3d, &amg3, &b3, &mut x3, &pcg_cfg).unwrap();
         assert!(rep3.converged, "3D Classical PMIS + MulticolorGs failed");
         assert!(rel_err(&x3.to_vec(client).unwrap(), &x3_true) < tol * 200.0);
     }
 
-    pub fn check_coloring<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_graph_coloring_and_spectral::<R, F>(client);
+    pub fn check_coloring<F: TestFloat>(client: &Client) {
+        check_graph_coloring_and_spectral::<F>(client);
     }
-    pub fn check_sm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_smoothers::<R, F>(client);
+    pub fn check_sm<F: TestFloat>(client: &Client) {
+        check_smoothers::<F>(client);
     }
-    pub fn check_sa<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_amg_smoothed_aggregation::<R, F>(client);
+    pub fn check_sa<F: TestFloat>(client: &Client) {
+        check_amg_smoothed_aggregation::<F>(client);
     }
-    pub fn check_pmis<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_amg_classical::<R, F>(client);
+    pub fn check_pmis<F: TestFloat>(client: &Client) {
+        check_amg_classical::<F>(client);
     }
 }
 
@@ -744,30 +744,30 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn graph_coloring_and_spectral() {
                 let client = $get_client;
-                suite::check_coloring::<$runtime, $float>(&client);
+                suite::check_coloring::<$float>(&client);
             }
 
             #[test]
             fn smoothers_standalone_and_pcg() {
                 let client = $get_client;
-                suite::check_sm::<$runtime, $float>(&client);
+                suite::check_sm::<$float>(&client);
             }
 
             #[test]
             fn amg_smoothed_aggregation() {
                 let client = $get_client;
-                suite::check_sa::<$runtime, $float>(&client);
+                suite::check_sa::<$float>(&client);
             }
 
             #[test]
             fn amg_classical_pmis() {
                 let client = $get_client;
-                suite::check_pmis::<$runtime, $float>(&client);
+                suite::check_pmis::<$float>(&client);
             }
         }
     };
@@ -777,7 +777,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -785,7 +785,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

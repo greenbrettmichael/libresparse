@@ -72,7 +72,7 @@ fn reduce_blocks_scalar(n: usize) -> u32 {
 }
 
 #[inline]
-pub(crate) fn plane_reduce_params<R: Runtime>(client: &ComputeClient<R>) -> (bool, usize) {
+pub(crate) fn plane_reduce_params(client: &Client) -> (bool, usize) {
     match plane_reduction_dim(client) {
         Some(p) => (true, (REDUCE_BLOCK_SIZE / p) as usize),
         None => (false, 1),
@@ -97,7 +97,7 @@ pub(crate) fn block_reduce_sum<F: Float>(
         let warp_sum = plane_sum(acc);
         let lane = UNIT_POS_PLANE as usize;
         let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
-        let mut smem = SharedMemory::<F>::new(num_warps);
+        let mut smem = Shared::<[F]>::new_slice(num_warps);
         if lane == 0 {
             smem[warp_id] = warp_sum;
         }
@@ -114,7 +114,7 @@ pub(crate) fn block_reduce_sum<F: Float>(
         res
     } else {
         let tid = UNIT_POS_X as usize;
-        let mut sdata = SharedMemory::<F>::new(block_size);
+        let mut sdata = Shared::<[F]>::new_slice(block_size);
         sdata[tid] = acc;
         sync_cube();
 
@@ -146,7 +146,7 @@ pub(crate) fn block_reduce_max<F: Float>(
         let warp_max = plane_max(acc);
         let lane = UNIT_POS_PLANE as usize;
         let warp_id = (UNIT_POS_X / PLANE_DIM) as usize;
-        let mut smem = SharedMemory::<F>::new(num_warps);
+        let mut smem = Shared::<[F]>::new_slice(num_warps);
         if lane == 0 {
             smem[warp_id] = warp_max;
         }
@@ -163,7 +163,7 @@ pub(crate) fn block_reduce_max<F: Float>(
         res
     } else {
         let tid = UNIT_POS_X as usize;
-        let mut sdata = SharedMemory::<F>::new(block_size);
+        let mut sdata = Shared::<[F]>::new_slice(block_size);
         sdata[tid] = acc;
         sync_cube();
 
@@ -187,10 +187,11 @@ pub(crate) fn block_reduce_max<F: Float>(
 
 #[cube(launch_unchecked)]
 fn scal_kernel<F: Float + CubeElement, N: Size>(
-    x: &mut Array<Vector<F, N>>,
-    alpha: F,
+    x: &mut [Vector<F, N>],
+    alpha: InputScalar,
     n_vecs: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let a = Vector::<F, N>::new(alpha);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -202,11 +203,7 @@ fn scal_kernel<F: Float + CubeElement, N: Size>(
 }
 
 #[cube(launch_unchecked)]
-fn scal_device_kernel<F: Float, N: Size>(
-    x: &mut Array<Vector<F, N>>,
-    alpha: &Array<F>,
-    n_vecs: u32,
-) {
+fn scal_device_kernel<F: Float, N: Size>(x: &mut [Vector<F, N>], alpha: &[F], n_vecs: u32) {
     let a = Vector::<F, N>::new(alpha[0]);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -219,11 +216,12 @@ fn scal_device_kernel<F: Float, N: Size>(
 
 #[cube(launch_unchecked)]
 fn axpy_kernel<F: Float + CubeElement, N: Size>(
-    x: &Array<Vector<F, N>>,
-    y: &mut Array<Vector<F, N>>,
-    alpha: F,
+    x: &[Vector<F, N>],
+    y: &mut [Vector<F, N>],
+    alpha: InputScalar,
     n_vecs: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let a = Vector::<F, N>::new(alpha);
     let dim = CUBE_DIM_X as usize;
     let dim2 = dim * 2;
@@ -260,9 +258,9 @@ fn axpy_kernel<F: Float + CubeElement, N: Size>(
 
 #[cube(launch_unchecked)]
 fn axpy_device_kernel<F: Float, N: Size>(
-    x: &Array<Vector<F, N>>,
-    y: &mut Array<Vector<F, N>>,
-    alpha: &Array<F>,
+    x: &[Vector<F, N>],
+    y: &mut [Vector<F, N>],
+    alpha: &[F],
     n_vecs: u32,
 ) {
     let a = Vector::<F, N>::new(alpha[0]);
@@ -301,9 +299,9 @@ fn axpy_device_kernel<F: Float, N: Size>(
 
 #[cube(launch_unchecked)]
 fn hadamard_mul_kernel<F: Float, N: Size>(
-    a: &Array<Vector<F, N>>,
-    b: &Array<Vector<F, N>>,
-    out: &mut Array<Vector<F, N>>,
+    a: &[Vector<F, N>],
+    b: &[Vector<F, N>],
+    out: &mut [Vector<F, N>],
     n_vecs: u32,
 ) {
     let dim = CUBE_DIM_X as usize;
@@ -345,9 +343,9 @@ fn hadamard_mul_kernel<F: Float, N: Size>(
 
 #[cube(launch_unchecked)]
 fn dot_stage1_kernel<F: Float, N: Size>(
-    x: &Array<Vector<F, N>>,
-    y: &Array<Vector<F, N>>,
-    out: &mut Array<F>,
+    x: &[Vector<F, N>],
+    y: &[Vector<F, N>],
+    out: &mut [F],
     n_vecs: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -386,7 +384,7 @@ fn dot_stage1_kernel<F: Float, N: Size>(
     let mut acc = F::new(0.0);
     #[unroll]
     for k in 0..N::value() {
-        acc += acc_vec[k];
+        acc += acc_vec.extract(k);
     }
 
     let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
@@ -397,8 +395,8 @@ fn dot_stage1_kernel<F: Float, N: Size>(
 
 #[cube(launch_unchecked)]
 fn reduce_sum_stage_kernel<F: Float>(
-    input: &Array<F>,
-    out: &mut Array<F>,
+    input: &[F],
+    out: &mut [F],
     n: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -422,10 +420,10 @@ fn reduce_sum_stage_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn reduce_sum_dual_stage_kernel<F: Float>(
-    in_a: &Array<F>,
-    in_b: &Array<F>,
-    out_a: &mut Array<F>,
-    out_b: &mut Array<F>,
+    in_a: &[F],
+    in_b: &[F],
+    out_a: &mut [F],
+    out_b: &mut [F],
     n: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -453,8 +451,8 @@ fn reduce_sum_dual_stage_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn inf_norm_stage1_kernel<F: Float, N: Size>(
-    x: &Array<Vector<F, N>>,
-    out: &mut Array<F>,
+    x: &[Vector<F, N>],
+    out: &mut [F],
     n_vecs: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -477,8 +475,20 @@ fn inf_norm_stage1_kernel<F: Float, N: Size>(
         let v3 = x[base + dim3];
         #[unroll]
         for k in 0..N::value() {
-            best0[k] = F::max(best0[k], F::max(F::abs(v0[k]), F::abs(v2[k])));
-            best1[k] = F::max(best1[k], F::max(F::abs(v1[k]), F::abs(v3[k])));
+            best0.insert(
+                k,
+                F::max(
+                    best0.extract(k),
+                    F::max(F::abs(v0.extract(k)), F::abs(v2.extract(k))),
+                ),
+            );
+            best1.insert(
+                k,
+                F::max(
+                    best1.extract(k),
+                    F::max(F::abs(v1.extract(k)), F::abs(v3.extract(k))),
+                ),
+            );
         }
         base += grid_step;
     }
@@ -486,19 +496,19 @@ fn inf_norm_stage1_kernel<F: Float, N: Size>(
         let v0 = x[base];
         #[unroll]
         for k in 0..N::value() {
-            best0[k] = F::max(best0[k], F::abs(v0[k]));
+            best0.insert(k, F::max(best0.extract(k), F::abs(v0.extract(k))));
         }
         if base + dim < limit {
             let v1 = x[base + dim];
             #[unroll]
             for k in 0..N::value() {
-                best1[k] = F::max(best1[k], F::abs(v1[k]));
+                best1.insert(k, F::max(best1.extract(k), F::abs(v1.extract(k))));
             }
             if base + dim2 < limit {
                 let v2 = x[base + dim2];
                 #[unroll]
                 for k in 0..N::value() {
-                    best0[k] = F::max(best0[k], F::abs(v2[k]));
+                    best0.insert(k, F::max(best0.extract(k), F::abs(v2.extract(k))));
                 }
             }
         }
@@ -507,7 +517,7 @@ fn inf_norm_stage1_kernel<F: Float, N: Size>(
     let mut best = F::new(0.0);
     #[unroll]
     for k in 0..N::value() {
-        best = F::max(best, F::max(best0[k], best1[k]));
+        best = F::max(best, F::max(best0.extract(k), best1.extract(k)));
     }
 
     let total = block_reduce_max::<F>(best, block_size, use_plane, num_warps);
@@ -518,8 +528,8 @@ fn inf_norm_stage1_kernel<F: Float, N: Size>(
 
 #[cube(launch_unchecked)]
 fn reduce_max_stage_kernel<F: Float>(
-    input: &Array<F>,
-    out: &mut Array<F>,
+    input: &[F],
+    out: &mut [F],
     n: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -547,8 +557,8 @@ fn reduce_max_stage_kernel<F: Float>(
 fn block_reduce_argmax_write<F: Float>(
     best_val: F,
     best_idx: u32,
-    out_vals: &mut Array<F>,
-    out_idxs: &mut Array<u32>,
+    out_vals: &mut [F],
+    out_idxs: &mut [u32],
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
@@ -563,8 +573,8 @@ fn block_reduce_argmax_write<F: Float>(
         }
         let w_idx = plane_min(cand_idx);
 
-        let mut svals = SharedMemory::<F>::new(num_warps);
-        let mut sidxs = SharedMemory::<u32>::new(num_warps);
+        let mut svals = Shared::<[F]>::new_slice(num_warps);
+        let mut sidxs = Shared::<[u32]>::new_slice(num_warps);
         if lane == 0 {
             svals[warp_id] = w_max;
             sidxs[warp_id] = w_idx;
@@ -591,8 +601,8 @@ fn block_reduce_argmax_write<F: Float>(
         }
     } else {
         let tid = UNIT_POS_X as usize;
-        let mut svals = SharedMemory::<F>::new(block_size);
-        let mut sidxs = SharedMemory::<u32>::new(block_size);
+        let mut svals = Shared::<[F]>::new_slice(block_size);
+        let mut sidxs = Shared::<[u32]>::new_slice(block_size);
         svals[tid] = best_val;
         sidxs[tid] = best_idx;
         sync_cube();
@@ -623,9 +633,9 @@ fn block_reduce_argmax_write<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn iamax_stage1_kernel<F: Float, N: Size>(
-    x: &Array<Vector<F, N>>,
-    out_vals: &mut Array<F>,
-    out_idxs: &mut Array<u32>,
+    x: &[Vector<F, N>],
+    out_vals: &mut [F],
+    out_idxs: &mut [u32],
     n_vecs: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -643,18 +653,18 @@ fn iamax_stage1_kernel<F: Float, N: Size>(
     while base_i + dim < limit {
         let v0 = x[base_i];
         let v1 = x[base_i + dim];
-        let mut m0 = F::abs(v0[0]);
-        let mut m1 = F::abs(v1[0]);
+        let mut m0 = F::abs(v0.extract(0usize));
+        let mut m1 = F::abs(v1.extract(0usize));
         #[unroll]
         for k in 1..N::value() {
-            m0 = F::max(m0, F::abs(v0[k]));
-            m1 = F::max(m1, F::abs(v1[k]));
+            m0 = F::max(m0, F::abs(v0.extract(k)));
+            m1 = F::max(m1, F::abs(v1.extract(k)));
         }
         if m0 >= best_val {
             let base = (base_i * N::value()) as u32;
             #[unroll]
             for k in 0..N::value() {
-                let av = F::abs(v0[k]);
+                let av = F::abs(v0.extract(k));
                 let idx = base + (k as u32);
                 if av > best_val || (av == best_val && idx < best_idx) {
                     best_val = av;
@@ -666,7 +676,7 @@ fn iamax_stage1_kernel<F: Float, N: Size>(
             let base = ((base_i + dim) * N::value()) as u32;
             #[unroll]
             for k in 0..N::value() {
-                let av = F::abs(v1[k]);
+                let av = F::abs(v1.extract(k));
                 let idx = base + (k as u32);
                 if av > best_val || (av == best_val && idx < best_idx) {
                     best_val = av;
@@ -678,16 +688,16 @@ fn iamax_stage1_kernel<F: Float, N: Size>(
     }
     if base_i < limit {
         let v = x[base_i];
-        let mut mv = F::abs(v[0]);
+        let mut mv = F::abs(v.extract(0usize));
         #[unroll]
         for k in 1..N::value() {
-            mv = F::max(mv, F::abs(v[k]));
+            mv = F::max(mv, F::abs(v.extract(k)));
         }
         if mv >= best_val {
             let base = (base_i * N::value()) as u32;
             #[unroll]
             for k in 0..N::value() {
-                let av = F::abs(v[k]);
+                let av = F::abs(v.extract(k));
                 let idx = base + (k as u32);
                 if av > best_val || (av == best_val && idx < best_idx) {
                     best_val = av;
@@ -705,10 +715,10 @@ fn iamax_stage1_kernel<F: Float, N: Size>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn iamax_stage2_kernel<F: Float>(
-    in_vals: &Array<F>,
-    in_idxs: &Array<u32>,
-    out_vals: &mut Array<F>,
-    out_idxs: &mut Array<u32>,
+    in_vals: &[F],
+    in_idxs: &[u32],
+    out_vals: &mut [F],
+    out_idxs: &mut [u32],
     n: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -741,7 +751,7 @@ fn iamax_stage2_kernel<F: Float>(
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn compute_alpha_kernel<F: Float>(rho: &Array<F>, pap: &Array<F>, alpha: &mut Array<F>) {
+fn compute_alpha_kernel<F: Float>(rho: &[F], pap: &[F], alpha: &mut [F]) {
     if ABSOLUTE_POS == 0 {
         let r = rho[0];
         let d = pap[0];
@@ -755,7 +765,7 @@ fn compute_alpha_kernel<F: Float>(rho: &Array<F>, pap: &Array<F>, alpha: &mut Ar
 }
 
 #[cube(launch_unchecked)]
-fn compute_beta_kernel<F: Float>(rho_new: &Array<F>, rho_old: &Array<F>, beta: &mut Array<F>) {
+fn compute_beta_kernel<F: Float>(rho_new: &[F], rho_old: &[F], beta: &mut [F]) {
     if ABSOLUTE_POS == 0 {
         let r_new = rho_new[0];
         let r_old = rho_old[0];
@@ -770,11 +780,11 @@ fn compute_beta_kernel<F: Float>(rho_new: &Array<F>, rho_old: &Array<F>, beta: &
 
 #[cube(launch_unchecked)]
 fn pcg_update_x_r_kernel<F: Float, N: Size>(
-    alpha: &Array<F>,
-    p: &Array<Vector<F, N>>,
-    ap: &Array<Vector<F, N>>,
-    x: &mut Array<Vector<F, N>>,
-    r: &mut Array<Vector<F, N>>,
+    alpha: &[F],
+    p: &[Vector<F, N>],
+    ap: &[Vector<F, N>],
+    x: &mut [Vector<F, N>],
+    r: &mut [Vector<F, N>],
     n_vecs: u32,
 ) {
     let a = Vector::<F, N>::new(alpha[0]);
@@ -790,13 +800,13 @@ fn pcg_update_x_r_kernel<F: Float, N: Size>(
 
 #[cube(launch_unchecked)]
 fn pcg_update_x_r_from_scalars_kernel<F: Float, N: Size>(
-    rho: &Array<F>,
-    pap: &Array<F>,
-    breakdown: &mut Array<u32>,
-    p: &Array<Vector<F, N>>,
-    ap: &Array<Vector<F, N>>,
-    x: &mut Array<Vector<F, N>>,
-    r: &mut Array<Vector<F, N>>,
+    rho: &[F],
+    pap: &[F],
+    breakdown: &mut [u32],
+    p: &[Vector<F, N>],
+    ap: &[Vector<F, N>],
+    x: &mut [Vector<F, N>],
+    r: &mut [Vector<F, N>],
     n_vecs: u32,
 ) {
     let r0 = rho[0];
@@ -826,9 +836,9 @@ fn pcg_update_x_r_from_scalars_kernel<F: Float, N: Size>(
 
 #[cube(launch_unchecked)]
 fn pcg_update_p_kernel<F: Float, N: Size>(
-    beta: &Array<F>,
-    z: &Array<Vector<F, N>>,
-    p: &mut Array<Vector<F, N>>,
+    beta: &[F],
+    z: &[Vector<F, N>],
+    p: &mut [Vector<F, N>],
     n_vecs: u32,
 ) {
     let b = Vector::<F, N>::new(beta[0]);
@@ -843,10 +853,10 @@ fn pcg_update_p_kernel<F: Float, N: Size>(
 
 #[cube(launch_unchecked)]
 fn pcg_update_p_from_rho_kernel<F: Float, N: Size>(
-    rho_new: &Array<F>,
-    rho_old: &Array<F>,
-    z: &Array<Vector<F, N>>,
-    p: &mut Array<Vector<F, N>>,
+    rho_new: &[F],
+    rho_old: &[F],
+    z: &[Vector<F, N>],
+    p: &mut [Vector<F, N>],
     n_vecs: u32,
 ) {
     let r_old = rho_old[0];
@@ -872,17 +882,17 @@ fn pcg_update_p_from_rho_kernel<F: Float, N: Size>(
 /// `<r, z>` (plus `<r, r>` when `compute_rr` is true) in a single pass.
 #[cube(launch_unchecked)]
 fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
-    rho: &Array<F>,
-    pap: &Array<F>,
-    breakdown: &mut Array<u32>,
-    p: &Array<Vector<F, N>>,
-    ap: &Array<Vector<F, N>>,
-    inv_diag: &Array<Vector<F, N>>,
-    x: &mut Array<Vector<F, N>>,
-    r: &mut Array<Vector<F, N>>,
-    z: &mut Array<Vector<F, N>>,
-    out_rz: &mut Array<F>,
-    out_rr: &mut Array<F>,
+    rho: &[F],
+    pap: &[F],
+    breakdown: &mut [u32],
+    p: &[Vector<F, N>],
+    ap: &[Vector<F, N>],
+    inv_diag: &[Vector<F, N>],
+    x: &mut [Vector<F, N>],
+    r: &mut [Vector<F, N>],
+    z: &mut [Vector<F, N>],
+    out_rz: &mut [F],
+    out_rr: &mut [F],
     n_vecs: u32,
     #[comptime] compute_rr: bool,
     #[comptime] block_size: usize,
@@ -930,7 +940,7 @@ fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
     let mut sum_rz = F::new(0.0);
     #[unroll]
     for k in 0..N::value() {
-        sum_rz += acc_rz[k];
+        sum_rz += acc_rz.extract(k);
     }
     let block_rz = block_reduce_sum::<F>(sum_rz, block_size, use_plane, num_warps);
     if UNIT_POS_X == 0 {
@@ -941,7 +951,7 @@ fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
         let mut sum_rr = F::new(0.0);
         #[unroll]
         for k in 0..N::value() {
-            sum_rr += acc_rr[k];
+            sum_rr += acc_rr.extract(k);
         }
         let block_rr = block_reduce_sum::<F>(sum_rr, block_size, use_plane, num_warps);
         if UNIT_POS_X == 0 {
@@ -954,15 +964,15 @@ fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
 /// and reduces `<r, r>` once (providing both `rho_new` and `||r||^2`).
 #[cube(launch_unchecked)]
 fn pcg_update_x_r_identity_dot_kernel<F: Float, N: Size>(
-    rho: &Array<F>,
-    pap: &Array<F>,
-    breakdown: &mut Array<u32>,
-    p: &Array<Vector<F, N>>,
-    ap: &Array<Vector<F, N>>,
-    x: &mut Array<Vector<F, N>>,
-    r: &mut Array<Vector<F, N>>,
-    z: &mut Array<Vector<F, N>>,
-    out_rr: &mut Array<F>,
+    rho: &[F],
+    pap: &[F],
+    breakdown: &mut [u32],
+    p: &[Vector<F, N>],
+    ap: &[Vector<F, N>],
+    x: &mut [Vector<F, N>],
+    r: &mut [Vector<F, N>],
+    z: &mut [Vector<F, N>],
+    out_rr: &mut [F],
     n_vecs: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -1001,7 +1011,7 @@ fn pcg_update_x_r_identity_dot_kernel<F: Float, N: Size>(
     let mut sum_rr = F::new(0.0);
     #[unroll]
     for k in 0..N::value() {
-        sum_rr += acc_rr[k];
+        sum_rr += acc_rr.extract(k);
     }
     let block_rr = block_reduce_sum::<F>(sum_rr, block_size, use_plane, num_warps);
     if UNIT_POS_X == 0 {
@@ -1022,14 +1032,14 @@ fn pcg_update_x_r_identity_dot_kernel<F: Float, N: Size>(
 /// Internally holds ping-pong partial-sum buffers sized to the maximum number of workgroups
 /// launched in stage 1 (up to 1024 blocks) and automatically grows if later passed a larger
 /// vector.
-pub struct DotScratch<R: Runtime, F: Float> {
-    pub(crate) buf_a: DeviceVec<R, F>,
-    pub(crate) buf_b: DeviceVec<R, F>,
-    pub(crate) rr_buf_a: DeviceVec<R, F>,
-    pub(crate) rr_buf_b: DeviceVec<R, F>,
+pub struct DotScratch<F: Float> {
+    pub(crate) buf_a: DeviceVec<F>,
+    pub(crate) buf_b: DeviceVec<F>,
+    pub(crate) rr_buf_a: DeviceVec<F>,
+    pub(crate) rr_buf_b: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> DotScratch<R, F> {
+impl<F: Float + CubeElement> DotScratch<F> {
     /// Allocate reduction scratch buffers sized for vectors of length `n`.
     ///
     /// # Parameters
@@ -1040,7 +1050,7 @@ impl<R: Runtime, F: Float + CubeElement> DotScratch<R, F> {
     /// # Returns
     /// A newly allocated [`DotScratch`] workspace ready for repeated calls to
     /// [`dot_into_with_scratch`].
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         let blocks = reduce_blocks_scalar(n).max(1) as usize;
         let second = reduce_blocks_scalar(blocks).max(1) as usize;
         Self {
@@ -1052,7 +1062,7 @@ impl<R: Runtime, F: Float + CubeElement> DotScratch<R, F> {
     }
 
     #[inline]
-    pub(crate) fn ensure_capacity(&mut self, client: &ComputeClient<R>, blocks: usize) {
+    pub(crate) fn ensure_capacity(&mut self, client: &Client, blocks: usize) {
         if self.buf_a.len() < blocks {
             self.buf_a = DeviceVec::uninit(client, blocks);
         }
@@ -1064,11 +1074,11 @@ impl<R: Runtime, F: Float + CubeElement> DotScratch<R, F> {
 
 /// Complete a multi-stage sum reduction starting from `cur_n` partial block sums already stored
 /// in `scratch.buf_a`.
-pub(crate) fn finish_reduce_sum<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub(crate) fn finish_reduce_sum<F: Float + CubeElement>(
+    client: &Client,
     mut cur_n: usize,
-    out: &mut DeviceScalar<R, F>,
-    scratch: &mut DotScratch<R, F>,
+    out: &mut DeviceScalar<F>,
+    scratch: &mut DotScratch<F>,
 ) {
     let block_size = REDUCE_BLOCK_SIZE as usize;
     let (use_plane, num_warps) = plane_reduce_params(client);
@@ -1083,7 +1093,7 @@ pub(crate) fn finish_reduce_sum<R: Runtime, F: Float + CubeElement>(
                 scratch.buf_b.as_array_arg()
             };
             unsafe {
-                reduce_sum_stage_kernel::launch_unchecked::<F, R>(
+                reduce_sum_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1103,7 +1113,7 @@ pub(crate) fn finish_reduce_sum<R: Runtime, F: Float + CubeElement>(
                 scratch.buf_b = DeviceVec::uninit(client, next_blocks as usize);
             }
             unsafe {
-                reduce_sum_stage_kernel::launch_unchecked::<F, R>(
+                reduce_sum_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(next_blocks, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1120,7 +1130,7 @@ pub(crate) fn finish_reduce_sum<R: Runtime, F: Float + CubeElement>(
                 scratch.buf_a = DeviceVec::uninit(client, next_blocks as usize);
             }
             unsafe {
-                reduce_sum_stage_kernel::launch_unchecked::<F, R>(
+                reduce_sum_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(next_blocks, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1140,12 +1150,12 @@ pub(crate) fn finish_reduce_sum<R: Runtime, F: Float + CubeElement>(
 
 /// Complete two parallel multi-stage sum reductions from `scratch.buf_a` and `scratch.rr_buf_a`
 /// in fused dual-reduction launches.
-pub(crate) fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub(crate) fn finish_reduce_sum_dual<F: Float + CubeElement>(
+    client: &Client,
     mut cur_n: usize,
-    out_a: &mut DeviceScalar<R, F>,
-    out_b: &mut DeviceScalar<R, F>,
-    scratch: &mut DotScratch<R, F>,
+    out_a: &mut DeviceScalar<F>,
+    out_b: &mut DeviceScalar<F>,
+    scratch: &mut DotScratch<F>,
 ) {
     let block_size = REDUCE_BLOCK_SIZE as usize;
     let (use_plane, num_warps) = plane_reduce_params(client);
@@ -1166,7 +1176,7 @@ pub(crate) fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
                 )
             };
             unsafe {
-                reduce_sum_dual_stage_kernel::launch_unchecked::<F, R>(
+                reduce_sum_dual_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1191,7 +1201,7 @@ pub(crate) fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
                 scratch.rr_buf_b = DeviceVec::uninit(client, next_blocks as usize);
             }
             unsafe {
-                reduce_sum_dual_stage_kernel::launch_unchecked::<F, R>(
+                reduce_sum_dual_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(next_blocks, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1213,7 +1223,7 @@ pub(crate) fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
                 scratch.rr_buf_a = DeviceVec::uninit(client, next_blocks as usize);
             }
             unsafe {
-                reduce_sum_dual_stage_kernel::launch_unchecked::<F, R>(
+                reduce_sum_dual_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(next_blocks, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1256,11 +1266,7 @@ pub(crate) fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn scal<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    alpha: F,
-    x: &mut DeviceVec<R, F>,
-) -> Result<()> {
+pub fn scal<F: Float + CubeElement>(client: &Client, alpha: F, x: &mut DeviceVec<F>) -> Result<()> {
     if x.is_empty() {
         return Ok(());
     }
@@ -1268,13 +1274,13 @@ pub fn scal<R: Runtime, F: Float + CubeElement>(
     let n_vecs = x.len() / vec_size;
     let (cube_count, cube_dim) = launch_config_1d(n_vecs);
     unsafe {
-        scal_kernel::launch_unchecked::<F, R>(
+        scal_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
             vec_size,
             x.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             n_vecs as u32,
         );
     }
@@ -1300,10 +1306,10 @@ pub fn scal<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn scal_device<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    alpha: &DeviceScalar<R, F>,
-    x: &mut DeviceVec<R, F>,
+pub fn scal_device<F: Float + CubeElement>(
+    client: &Client,
+    alpha: &DeviceScalar<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     if x.is_empty() {
         return Ok(());
@@ -1312,7 +1318,7 @@ pub fn scal_device<R: Runtime, F: Float + CubeElement>(
     let n_vecs = x.len() / vec_size;
     let (cube_count, cube_dim) = launch_config_1d(n_vecs);
     unsafe {
-        scal_device_kernel::launch_unchecked::<F, R>(
+        scal_device_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -1345,11 +1351,11 @@ pub fn scal_device<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn axpy<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn axpy<F: Float + CubeElement>(
+    client: &Client,
     alpha: F,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1365,14 +1371,14 @@ pub fn axpy<R: Runtime, F: Float + CubeElement>(
     let n_vecs = x.len() / vec_size;
     let (cube_count, cube_dim) = launch_config_stream_1d(n_vecs);
     unsafe {
-        axpy_kernel::launch_unchecked::<F, R>(
+        axpy_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
             vec_size,
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             n_vecs as u32,
         );
     }
@@ -1399,11 +1405,11 @@ pub fn axpy<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn axpy_device<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    alpha: &DeviceScalar<R, F>,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
+pub fn axpy_device<F: Float + CubeElement>(
+    client: &Client,
+    alpha: &DeviceScalar<F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1419,7 +1425,7 @@ pub fn axpy_device<R: Runtime, F: Float + CubeElement>(
     let n_vecs = x.len() / vec_size;
     let (cube_count, cube_dim) = launch_config_stream_1d(n_vecs);
     unsafe {
-        axpy_device_kernel::launch_unchecked::<F, R>(
+        axpy_device_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -1453,11 +1459,11 @@ pub fn axpy_device<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
 ///   University Press.
-pub fn hadamard_mul<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+pub fn hadamard_mul<F: Float + CubeElement>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
 ) -> Result<()> {
     if a.len() != b.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1480,7 +1486,7 @@ pub fn hadamard_mul<R: Runtime, F: Float + CubeElement>(
     let n_vecs = a.len() / vec_size;
     let (cube_count, cube_dim) = launch_config_stream_1d(n_vecs);
     unsafe {
-        hadamard_mul_kernel::launch_unchecked::<F, R>(
+        hadamard_mul_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -1519,12 +1525,12 @@ pub fn hadamard_mul<R: Runtime, F: Float + CubeElement>(
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
 ///   University Press.
-pub fn dot_into_with_scratch<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-    y: &DeviceVec<R, F>,
-    out: &mut DeviceScalar<R, F>,
-    scratch: &mut DotScratch<R, F>,
+pub fn dot_into_with_scratch<F: Float + CubeElement>(
+    client: &Client,
+    x: &DeviceVec<F>,
+    y: &DeviceVec<F>,
+    out: &mut DeviceScalar<F>,
+    scratch: &mut DotScratch<F>,
 ) -> Result<()> {
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1547,7 +1553,7 @@ pub fn dot_into_with_scratch<R: Runtime, F: Float + CubeElement>(
 
     if blocks1 == 1 {
         unsafe {
-            dot_stage1_kernel::launch_unchecked::<F, R>(
+            dot_stage1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1567,7 +1573,7 @@ pub fn dot_into_with_scratch<R: Runtime, F: Float + CubeElement>(
     scratch.ensure_capacity(client, blocks1 as usize);
 
     unsafe {
-        dot_stage1_kernel::launch_unchecked::<F, R>(
+        dot_stage1_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks1, 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1607,11 +1613,11 @@ pub fn dot_into_with_scratch<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn dot_into<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-    y: &DeviceVec<R, F>,
-    out: &mut DeviceScalar<R, F>,
+pub fn dot_into<F: Float + CubeElement>(
+    client: &Client,
+    x: &DeviceVec<F>,
+    y: &DeviceVec<F>,
+    out: &mut DeviceScalar<F>,
 ) -> Result<()> {
     let mut scratch = DotScratch::new(client, x.len());
     dot_into_with_scratch(client, x, y, out, &mut scratch)
@@ -1637,21 +1643,21 @@ pub fn dot_into<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn dot<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-    y: &DeviceVec<R, F>,
-) -> Result<DeviceScalar<R, F>> {
+pub fn dot<F: Float + CubeElement>(
+    client: &Client,
+    x: &DeviceVec<F>,
+    y: &DeviceVec<F>,
+) -> Result<DeviceScalar<F>> {
     let mut out = DeviceScalar::uninit(client);
     dot_into(client, x, y, &mut out)?;
     Ok(out)
 }
 
 /// Helper running multi-stage `(max_abs, argmax)` reduction into device buffers of length 1.
-fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-    out_val: &mut DeviceScalar<R, F>,
+fn iamax_reduce_device<F: Float + CubeElement>(
+    client: &Client,
+    x: &DeviceVec<F>,
+    out_val: &mut DeviceScalar<F>,
     out_idx: &Handle,
 ) {
     let n = x.len();
@@ -1661,11 +1667,11 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
     let block_size = REDUCE_BLOCK_SIZE as usize;
     let (use_plane, num_warps) = plane_reduce_params(client);
 
-    let out_idx_arg = || unsafe { ArrayArg::from_raw_parts(out_idx.clone(), 1) };
+    let out_idx_arg = || unsafe { BufferArg::from_raw_parts(out_idx.clone(), 1) };
 
     if blocks1 == 1 {
         unsafe {
-            iamax_stage1_kernel::launch_unchecked::<F, R>(
+            iamax_stage1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1682,19 +1688,19 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
         return;
     }
 
-    let mut vals_a = DeviceVec::<R, F>::uninit(client, blocks1 as usize);
+    let mut vals_a = DeviceVec::<F>::uninit(client, blocks1 as usize);
     let mut idxs_a = client.empty((blocks1 as usize) * size_of::<u32>());
     let mut idxs_a_len = blocks1 as usize;
 
     unsafe {
-        iamax_stage1_kernel::launch_unchecked::<F, R>(
+        iamax_stage1_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks1, 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
             vec_size,
             x.as_array_arg(),
             vals_a.as_array_arg(),
-            ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
+            BufferArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
             n_vecs as u32,
             block_size,
             use_plane,
@@ -1703,7 +1709,7 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
     }
 
     let mut cur_n = blocks1 as usize;
-    let mut vals_b: Option<DeviceVec<R, F>> = None;
+    let mut vals_b: Option<DeviceVec<F>> = None;
     let mut idxs_b: Option<(Handle, usize)> = None;
     let mut read_from_a = true;
 
@@ -1712,17 +1718,17 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
         if next_blocks == 1 {
             let (src_vals, src_idxs) = if read_from_a {
                 (vals_a.as_array_arg(), unsafe {
-                    ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len)
+                    BufferArg::from_raw_parts(idxs_a.clone(), idxs_a_len)
                 })
             } else {
                 let vb = vals_b.as_ref().expect("vals_b initialized");
                 let (ib, ib_len) = idxs_b.as_ref().expect("idxs_b initialized");
                 (vb.as_array_arg(), unsafe {
-                    ArrayArg::from_raw_parts(ib.clone(), *ib_len)
+                    BufferArg::from_raw_parts(ib.clone(), *ib_len)
                 })
             };
             unsafe {
-                iamax_stage2_kernel::launch_unchecked::<F, R>(
+                iamax_stage2_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1748,14 +1754,14 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
                 )
             });
             unsafe {
-                iamax_stage2_kernel::launch_unchecked::<F, R>(
+                iamax_stage2_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(next_blocks, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                     vals_a.as_array_arg(),
-                    ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
+                    BufferArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
                     vb.as_array_arg(),
-                    ArrayArg::from_raw_parts(ib.clone(), *ib_len),
+                    BufferArg::from_raw_parts(ib.clone(), *ib_len),
                     cur_n as u32,
                     block_size,
                     use_plane,
@@ -1771,14 +1777,14 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
             let vb = vals_b.as_ref().expect("vals_b initialized");
             let (ib, ib_len) = idxs_b.as_ref().expect("idxs_b initialized");
             unsafe {
-                iamax_stage2_kernel::launch_unchecked::<F, R>(
+                iamax_stage2_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(next_blocks, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                     vb.as_array_arg(),
-                    ArrayArg::from_raw_parts(ib.clone(), *ib_len),
+                    BufferArg::from_raw_parts(ib.clone(), *ib_len),
                     vals_a.as_array_arg(),
-                    ArrayArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
+                    BufferArg::from_raw_parts(idxs_a.clone(), idxs_a_len),
                     cur_n as u32,
                     block_size,
                     use_plane,
@@ -1812,10 +1818,10 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
 ///   University Press.
-pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-    out: &mut DeviceScalar<R, F>,
+pub fn inf_norm_into<F: Float + CubeElement>(
+    client: &Client,
+    x: &DeviceVec<F>,
+    out: &mut DeviceScalar<F>,
 ) -> Result<()> {
     let n = x.len();
     if n == 0 {
@@ -1831,7 +1837,7 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
 
     if blocks1 == 1 {
         unsafe {
-            inf_norm_stage1_kernel::launch_unchecked::<F, R>(
+            inf_norm_stage1_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1847,9 +1853,9 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
         return Ok(());
     }
 
-    let mut buf_a = DeviceVec::<R, F>::uninit(client, blocks1 as usize);
+    let mut buf_a = DeviceVec::<F>::uninit(client, blocks1 as usize);
     unsafe {
-        inf_norm_stage1_kernel::launch_unchecked::<F, R>(
+        inf_norm_stage1_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks1, 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1864,7 +1870,7 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
     }
 
     let mut cur_n = blocks1 as usize;
-    let mut buf_b: Option<DeviceVec<R, F>> = None;
+    let mut buf_b: Option<DeviceVec<F>> = None;
     let mut read_from_a = true;
 
     while cur_n > 1 {
@@ -1876,7 +1882,7 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
                 buf_b.as_ref().expect("buf_b initialized").as_array_arg()
             };
             unsafe {
-                reduce_max_stage_kernel::launch_unchecked::<F, R>(
+                reduce_max_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1894,7 +1900,7 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
         if read_from_a {
             let b = buf_b.get_or_insert_with(|| DeviceVec::uninit(client, next_blocks as usize));
             unsafe {
-                reduce_max_stage_kernel::launch_unchecked::<F, R>(
+                reduce_max_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(next_blocks, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1912,7 +1918,7 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
             }
             let b = buf_b.as_ref().expect("buf_b initialized");
             unsafe {
-                reduce_max_stage_kernel::launch_unchecked::<F, R>(
+                reduce_max_stage_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(next_blocks, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
@@ -1950,10 +1956,10 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
 ///   University Press.
-pub fn inf_norm<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-) -> Result<DeviceScalar<R, F>> {
+pub fn inf_norm<F: Float + CubeElement>(
+    client: &Client,
+    x: &DeviceVec<F>,
+) -> Result<DeviceScalar<F>> {
     let mut out = DeviceScalar::uninit(client);
     inf_norm_into(client, x, &mut out)?;
     Ok(out)
@@ -1981,10 +1987,7 @@ pub fn inf_norm<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn iamax<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-) -> Result<(usize, F)> {
+pub fn iamax<F: Float + CubeElement>(client: &Client, x: &DeviceVec<F>) -> Result<(usize, F)> {
     if x.is_empty() {
         return Err(LibreSparseError::EmptyInput("iamax"));
     }
@@ -2022,14 +2025,14 @@ pub fn iamax<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §11.5.
-pub fn compute_alpha<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    rho: &DeviceScalar<R, F>,
-    pap: &DeviceScalar<R, F>,
-    alpha: &mut DeviceScalar<R, F>,
+pub fn compute_alpha<F: Float + CubeElement>(
+    client: &Client,
+    rho: &DeviceScalar<F>,
+    pap: &DeviceScalar<F>,
+    alpha: &mut DeviceScalar<F>,
 ) {
     unsafe {
-        compute_alpha_kernel::launch_unchecked::<F, R>(
+        compute_alpha_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
@@ -2054,14 +2057,14 @@ pub fn compute_alpha<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §11.5.
-pub fn compute_beta<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    rho_new: &DeviceScalar<R, F>,
-    rho_old: &DeviceScalar<R, F>,
-    beta: &mut DeviceScalar<R, F>,
+pub fn compute_beta<F: Float + CubeElement>(
+    client: &Client,
+    rho_new: &DeviceScalar<F>,
+    rho_old: &DeviceScalar<F>,
+    beta: &mut DeviceScalar<F>,
 ) {
     unsafe {
-        compute_beta_kernel::launch_unchecked::<F, R>(
+        compute_beta_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
@@ -2095,13 +2098,13 @@ pub fn compute_beta<R: Runtime, F: Float + CubeElement>(
 ///
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
-pub fn pcg_update_x_r<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    alpha: &DeviceScalar<R, F>,
-    p: &DeviceVec<R, F>,
-    ap: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
-    r: &mut DeviceVec<R, F>,
+pub fn pcg_update_x_r<F: Float + CubeElement>(
+    client: &Client,
+    alpha: &DeviceScalar<F>,
+    p: &DeviceVec<F>,
+    ap: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
+    r: &mut DeviceVec<F>,
 ) -> Result<()> {
     let n = x.len();
     if p.len() != n || ap.len() != n || r.len() != n {
@@ -2124,7 +2127,7 @@ pub fn pcg_update_x_r<R: Runtime, F: Float + CubeElement>(
     let n_vecs = n / vec_size;
     let (cube_count, cube_dim) = launch_config_1d(n_vecs);
     unsafe {
-        pcg_update_x_r_kernel::launch_unchecked::<F, R>(
+        pcg_update_x_r_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -2142,15 +2145,15 @@ pub fn pcg_update_x_r<R: Runtime, F: Float + CubeElement>(
 
 /// Fused PCG iterate/residual update computing `alpha = rho / pap` and breakdown check in-kernel.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pcg_update_x_r_from_scalars<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    rho: &DeviceScalar<R, F>,
-    pap: &DeviceScalar<R, F>,
+pub(crate) fn pcg_update_x_r_from_scalars<F: Float + CubeElement>(
+    client: &Client,
+    rho: &DeviceScalar<F>,
+    pap: &DeviceScalar<F>,
     breakdown: &Handle,
-    p: &DeviceVec<R, F>,
-    ap: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
-    r: &mut DeviceVec<R, F>,
+    p: &DeviceVec<F>,
+    ap: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
+    r: &mut DeviceVec<F>,
 ) -> Result<()> {
     let n = x.len();
     if n == 0 {
@@ -2160,14 +2163,14 @@ pub(crate) fn pcg_update_x_r_from_scalars<R: Runtime, F: Float + CubeElement>(
     let n_vecs = n / vec_size;
     let (cube_count, cube_dim) = launch_config_1d(n_vecs);
     unsafe {
-        pcg_update_x_r_from_scalars_kernel::launch_unchecked::<F, R>(
+        pcg_update_x_r_from_scalars_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
             vec_size,
             rho.as_array_arg(),
             pap.as_array_arg(),
-            ArrayArg::from_raw_parts(breakdown.clone(), 1),
+            BufferArg::from_raw_parts(breakdown.clone(), 1),
             p.as_array_arg(),
             ap.as_array_arg(),
             x.as_array_arg(),
@@ -2197,11 +2200,11 @@ pub(crate) fn pcg_update_x_r_from_scalars<R: Runtime, F: Float + CubeElement>(
 ///
 /// # References
 /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
-pub fn pcg_update_p<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    beta: &DeviceScalar<R, F>,
-    z: &DeviceVec<R, F>,
-    p: &mut DeviceVec<R, F>,
+pub fn pcg_update_p<F: Float + CubeElement>(
+    client: &Client,
+    beta: &DeviceScalar<F>,
+    z: &DeviceVec<F>,
+    p: &mut DeviceVec<F>,
 ) -> Result<()> {
     let n = p.len();
     if z.len() != n {
@@ -2218,7 +2221,7 @@ pub fn pcg_update_p<R: Runtime, F: Float + CubeElement>(
     let n_vecs = n / vec_size;
     let (cube_count, cube_dim) = launch_config_1d(n_vecs);
     unsafe {
-        pcg_update_p_kernel::launch_unchecked::<F, R>(
+        pcg_update_p_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -2233,12 +2236,12 @@ pub fn pcg_update_p<R: Runtime, F: Float + CubeElement>(
 }
 
 /// Fused PCG search-direction update computing `beta = rho_new / rho_old` in-kernel.
-pub(crate) fn pcg_update_p_from_rho<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    rho_new: &DeviceScalar<R, F>,
-    rho_old: &DeviceScalar<R, F>,
-    z: &DeviceVec<R, F>,
-    p: &mut DeviceVec<R, F>,
+pub(crate) fn pcg_update_p_from_rho<F: Float + CubeElement>(
+    client: &Client,
+    rho_new: &DeviceScalar<F>,
+    rho_old: &DeviceScalar<F>,
+    z: &DeviceVec<F>,
+    p: &mut DeviceVec<F>,
 ) -> Result<()> {
     let n = p.len();
     if n == 0 {
@@ -2248,7 +2251,7 @@ pub(crate) fn pcg_update_p_from_rho<R: Runtime, F: Float + CubeElement>(
     let n_vecs = n / vec_size;
     let (cube_count, cube_dim) = launch_config_1d(n_vecs);
     unsafe {
-        pcg_update_p_from_rho_kernel::launch_unchecked::<F, R>(
+        pcg_update_p_from_rho_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
@@ -2266,20 +2269,20 @@ pub(crate) fn pcg_update_p_from_rho<R: Runtime, F: Float + CubeElement>(
 /// Single-pass fused Jacobi-PCG update: computes `alpha = rho / pap`, updates `x`, `r`,
 /// `z = inv_diag * r`, and reduces `rho_new = <r, z>` (plus `rr = <r, r>` if requested).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pcg_update_x_r_jacobi_dot<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    rho: &DeviceScalar<R, F>,
-    pap: &DeviceScalar<R, F>,
+pub(crate) fn pcg_update_x_r_jacobi_dot<F: Float + CubeElement>(
+    client: &Client,
+    rho: &DeviceScalar<F>,
+    pap: &DeviceScalar<F>,
     breakdown: &Handle,
-    p: &DeviceVec<R, F>,
-    ap: &DeviceVec<R, F>,
-    inv_diag: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
-    r: &mut DeviceVec<R, F>,
-    z: &mut DeviceVec<R, F>,
-    rho_new: &mut DeviceScalar<R, F>,
-    rr_out: Option<&mut DeviceScalar<R, F>>,
-    scratch: &mut DotScratch<R, F>,
+    p: &DeviceVec<F>,
+    ap: &DeviceVec<F>,
+    inv_diag: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
+    r: &mut DeviceVec<F>,
+    z: &mut DeviceVec<F>,
+    rho_new: &mut DeviceScalar<F>,
+    rr_out: Option<&mut DeviceScalar<F>>,
+    scratch: &mut DotScratch<F>,
 ) -> Result<()> {
     let n = x.len();
     if n == 0 {
@@ -2298,14 +2301,14 @@ pub(crate) fn pcg_update_x_r_jacobi_dot<R: Runtime, F: Float + CubeElement>(
             None => scratch.rr_buf_a.as_array_arg(),
         };
         unsafe {
-            pcg_update_x_r_jacobi_dot_kernel::launch_unchecked::<F, R>(
+            pcg_update_x_r_jacobi_dot_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                 vec_size,
                 rho.as_array_arg(),
                 pap.as_array_arg(),
-                ArrayArg::from_raw_parts(breakdown.clone(), 1),
+                BufferArg::from_raw_parts(breakdown.clone(), 1),
                 p.as_array_arg(),
                 ap.as_array_arg(),
                 inv_diag.as_array_arg(),
@@ -2327,14 +2330,14 @@ pub(crate) fn pcg_update_x_r_jacobi_dot<R: Runtime, F: Float + CubeElement>(
     scratch.ensure_capacity(client, blocks1 as usize);
 
     unsafe {
-        pcg_update_x_r_jacobi_dot_kernel::launch_unchecked::<F, R>(
+        pcg_update_x_r_jacobi_dot_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(blocks1, 1, 1),
             CubeDim::new_1d(REDUCE_BLOCK_SIZE),
             vec_size,
             rho.as_array_arg(),
             pap.as_array_arg(),
-            ArrayArg::from_raw_parts(breakdown.clone(), 1),
+            BufferArg::from_raw_parts(breakdown.clone(), 1),
             p.as_array_arg(),
             ap.as_array_arg(),
             inv_diag.as_array_arg(),
@@ -2362,19 +2365,19 @@ pub(crate) fn pcg_update_x_r_jacobi_dot<R: Runtime, F: Float + CubeElement>(
 /// Single-pass fused Identity-PCG update: computes `alpha = rho / pap`, updates `x`, `r`, `z = r`,
 /// and reduces `<r, r>` once into `rho_new` (and copies to `rr_out` if requested).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pcg_update_x_r_identity_dot<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    rho: &DeviceScalar<R, F>,
-    pap: &DeviceScalar<R, F>,
+pub(crate) fn pcg_update_x_r_identity_dot<F: Float + CubeElement>(
+    client: &Client,
+    rho: &DeviceScalar<F>,
+    pap: &DeviceScalar<F>,
     breakdown: &Handle,
-    p: &DeviceVec<R, F>,
-    ap: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
-    r: &mut DeviceVec<R, F>,
-    z: &mut DeviceVec<R, F>,
-    rho_new: &mut DeviceScalar<R, F>,
-    rr_out: Option<&mut DeviceScalar<R, F>>,
-    scratch: &mut DotScratch<R, F>,
+    p: &DeviceVec<F>,
+    ap: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
+    r: &mut DeviceVec<F>,
+    z: &mut DeviceVec<F>,
+    rho_new: &mut DeviceScalar<F>,
+    rr_out: Option<&mut DeviceScalar<F>>,
+    scratch: &mut DotScratch<F>,
 ) -> Result<()> {
     let n = x.len();
     if n == 0 {
@@ -2388,14 +2391,14 @@ pub(crate) fn pcg_update_x_r_identity_dot<R: Runtime, F: Float + CubeElement>(
 
     if blocks1 == 1 {
         unsafe {
-            pcg_update_x_r_identity_dot_kernel::launch_unchecked::<F, R>(
+            pcg_update_x_r_identity_dot_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                 vec_size,
                 rho.as_array_arg(),
                 pap.as_array_arg(),
-                ArrayArg::from_raw_parts(breakdown.clone(), 1),
+                BufferArg::from_raw_parts(breakdown.clone(), 1),
                 p.as_array_arg(),
                 ap.as_array_arg(),
                 x.as_array_arg(),
@@ -2411,14 +2414,14 @@ pub(crate) fn pcg_update_x_r_identity_dot<R: Runtime, F: Float + CubeElement>(
     } else {
         scratch.ensure_capacity(client, blocks1 as usize);
         unsafe {
-            pcg_update_x_r_identity_dot_kernel::launch_unchecked::<F, R>(
+            pcg_update_x_r_identity_dot_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(blocks1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                 vec_size,
                 rho.as_array_arg(),
                 pap.as_array_arg(),
-                ArrayArg::from_raw_parts(breakdown.clone(), 1),
+                BufferArg::from_raw_parts(breakdown.clone(), 1),
                 p.as_array_arg(),
                 ap.as_array_arg(),
                 x.as_array_arg(),
@@ -2446,13 +2449,15 @@ pub(crate) fn pcg_update_x_r_identity_dot<R: Runtime, F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn axpby_kernel<F: Float + CubeElement, N: Size>(
-    x: &Array<Vector<F, N>>,
-    y: &mut Array<Vector<F, N>>,
-    alpha: F,
-    beta: F,
+    x: &[Vector<F, N>],
+    y: &mut [Vector<F, N>],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_vecs: u32,
     #[comptime] beta_is_zero: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let va = Vector::<F, N>::new(alpha);
     let vb = Vector::<F, N>::new(beta);
     let mut i = ABSOLUTE_POS;
@@ -2469,14 +2474,14 @@ fn axpby_kernel<F: Float + CubeElement, N: Size>(
 }
 
 #[cube(launch_unchecked)]
-fn scalar_sqrt_kernel<F: Float>(x: &mut Array<F>) {
+fn scalar_sqrt_kernel<F: Float>(x: &mut [F]) {
     if ABSOLUTE_POS == 0 {
         x[0] = F::sqrt(x[0]);
     }
 }
 
 #[cube(launch_unchecked)]
-fn cast_vec_kernel<Src: Float, Dst: Float>(src: &Array<Src>, dst: &mut Array<Dst>, n_u32: u32) {
+fn cast_vec_kernel<Src: Float, Dst: Float>(src: &[Src], dst: &mut [Dst], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n_u32 as usize;
@@ -2488,9 +2493,9 @@ fn cast_vec_kernel<Src: Float, Dst: Float>(src: &Array<Src>, dst: &mut Array<Dst
 
 #[cube(launch_unchecked)]
 fn add_diag_sq_mul_kernel<F: Float, N: Size>(
-    d: &Array<Vector<F, N>>,
-    x: &Array<Vector<F, N>>,
-    y: &mut Array<Vector<F, N>>,
+    d: &[Vector<F, N>],
+    x: &[Vector<F, N>],
+    y: &mut [Vector<F, N>],
     n_vecs: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -2526,12 +2531,12 @@ fn add_diag_sq_mul_kernel<F: Float, N: Size>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn axpby<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     alpha: F,
-    x: &DeviceVec<R, F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2548,15 +2553,15 @@ pub fn axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let (cube_count, cube_dim) = launch_config_1d(n_vecs);
     let beta_is_zero = beta == <F as num_traits::Zero>::zero();
     unsafe {
-        axpby_kernel::launch_unchecked::<F, R>(
+        axpby_kernel::launch_unchecked::<F>(
             client,
             cube_count,
             cube_dim,
             vec_size,
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             n_vecs as u32,
             beta_is_zero,
         );
@@ -2584,14 +2589,14 @@ pub fn axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn nrm2_into<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
-    out: &mut DeviceScalar<R, F>,
+pub fn nrm2_into<F: Float + CubeElement>(
+    client: &Client,
+    x: &DeviceVec<F>,
+    out: &mut DeviceScalar<F>,
 ) -> Result<()> {
     dot_into(client, x, x, out)?;
     unsafe {
-        scalar_sqrt_kernel::launch_unchecked::<F, R>(
+        scalar_sqrt_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
@@ -2619,9 +2624,9 @@ pub fn nrm2_into<R: Runtime, F: Float + CubeElement>(
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
-pub fn nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    x: &DeviceVec<R, F>,
+pub fn nrm2<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    x: &DeviceVec<F>,
 ) -> Result<F> {
     if x.is_empty() {
         return Ok(<F as num_traits::Zero>::zero());
@@ -2650,10 +2655,10 @@ pub fn nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///
 /// # References
 /// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.). SIAM.
-pub fn cast_vec_into<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DeviceVec<R, Src>,
-    dst: &mut DeviceVec<R, Dst>,
+pub fn cast_vec_into<Src: Float + CubeElement, Dst: Float + CubeElement>(
+    client: &Client,
+    src: &DeviceVec<Src>,
+    dst: &mut DeviceVec<Dst>,
 ) -> Result<()> {
     if src.len() != dst.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2667,7 +2672,7 @@ pub fn cast_vec_into<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElem
     }
     let (cc, cd) = launch_config_1d(src.len());
     unsafe {
-        cast_vec_kernel::launch_unchecked::<Src, Dst, R>(
+        cast_vec_kernel::launch_unchecked::<Src, Dst>(
             client,
             cc,
             cd,
@@ -2694,11 +2699,11 @@ pub fn cast_vec_into<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElem
 ///
 /// # References
 /// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.). SIAM.
-pub fn cast_vec<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DeviceVec<R, Src>,
-) -> DeviceVec<R, Dst> {
-    let mut dst = DeviceVec::<R, Dst>::uninit(client, src.len());
+pub fn cast_vec<Src: Float + CubeElement, Dst: Float + CubeElement>(
+    client: &Client,
+    src: &DeviceVec<Src>,
+) -> DeviceVec<Dst> {
+    let mut dst = DeviceVec::<Dst>::uninit(client, src.len());
     let _ = cast_vec_into(client, src, &mut dst);
     dst
 }
@@ -2725,11 +2730,11 @@ pub fn cast_vec<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
 /// # References
 /// - Nocedal, J., & Wright, S. J. (2006). *Numerical Optimization* (2nd ed.), §10.3
 ///   (Levenberg-Marquardt method). Springer.
-pub fn add_diag_sq_mul<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    d: &DeviceVec<R, F>,
-    x: &DeviceVec<R, F>,
-    y: &mut DeviceVec<R, F>,
+pub fn add_diag_sq_mul<F: Float + CubeElement>(
+    client: &Client,
+    d: &DeviceVec<F>,
+    x: &DeviceVec<F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     if d.len() != x.len() || x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2745,7 +2750,7 @@ pub fn add_diag_sq_mul<R: Runtime, F: Float + CubeElement>(
     let n_vecs = x.len() / vec_size;
     let (cc, cd) = launch_config_1d(n_vecs);
     unsafe {
-        add_diag_sq_mul_kernel::launch_unchecked::<F, R>(
+        add_diag_sq_mul_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,

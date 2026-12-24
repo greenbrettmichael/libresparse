@@ -103,20 +103,20 @@ impl RsvdConfig {
 /// Used for large-scale truncated PCA / latent semantic analysis (LSA), recommender system
 /// matrix factorization, data compression, and low-rank operator approximation where computing a
 /// full dense SVD is prohibitive.
-pub struct TruncatedSvdResult<R: Runtime, F: Float> {
+pub struct TruncatedSvdResult<F: Float> {
     /// Top `k` approximate singular values on device in descending non-negative order
     /// (`σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0`).
-    pub singular_values: DeviceVec<R, F>,
+    pub singular_values: DeviceVec<F>,
     /// Approximate left singular vectors `U` (`m × k`, column-major with orthonormal columns
     /// `Uᵀ U = Iₖ`) on device.
-    pub u: DenseMatrix<R, F>,
+    pub u: DenseMatrix<F>,
     /// Transposed approximate right singular vectors `Vᵀ` (`k × n`, column-major with orthonormal
     /// rows `Vᵀ V = Iₖ`) on device.
-    pub vt: DenseMatrix<R, F>,
+    pub vt: DenseMatrix<F>,
 }
 
 #[cube(launch_unchecked)]
-fn copy_prefix_vec_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, len_u32: u32) {
+fn copy_prefix_vec_kernel<F: Float>(src: &[F], dst: &mut [F], len_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
@@ -126,16 +126,16 @@ fn copy_prefix_vec_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, len_u32:
     }
 }
 
-fn slice_prefix_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DeviceVec<R, F>,
+fn slice_prefix_vec<F: Float + CubeElement>(
+    client: &Client,
+    src: &DeviceVec<F>,
     k: usize,
-) -> DeviceVec<R, F> {
-    let dst = DeviceVec::<R, F>::uninit(client, k);
+) -> DeviceVec<F> {
+    let dst = DeviceVec::<F>::uninit(client, k);
     if k > 0 {
         let (cc, cd) = launch_config_1d(k);
         unsafe {
-            copy_prefix_vec_kernel::launch_unchecked::<F, R>(
+            copy_prefix_vec_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -153,8 +153,8 @@ struct TransposedRectOp<'a, O: ?Sized> {
     inner: &'a O,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float, O: RectangularOperator<R, F> + ?Sized>
-    RectangularOperator<R, F> for TransposedRectOp<'_, O>
+impl<F: Float + CubeElement + num_traits::Float, O: RectangularOperator<F> + ?Sized>
+    RectangularOperator<F> for TransposedRectOp<'_, O>
 {
     fn nrows(&self) -> usize {
         self.inner.ncols()
@@ -164,52 +164,40 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float, O: RectangularOpera
         self.inner.nrows()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         self.inner.apply_transpose(client, x, y)
     }
 
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         self.inner.apply(client, x, y)
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
         self.inner.apply_transpose_mat(client, x, y)
     }
 
     fn apply_transpose_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
+        client: &Client,
+        x: &DenseMatrix<F>,
+        y: &mut DenseMatrix<F>,
     ) -> Result<()> {
         self.inner.apply_mat(client, x, y)
     }
 }
 
 /// Borrowed `(A, A^T)` CSR operator avoiding cloning `A` in [`rsvd_csr`].
-struct BorrowedCsrPair<'a, R: Runtime, F: Float> {
-    a: &'a CsrMatrix<R, F>,
-    a_t: CsrMatrix<R, F>,
+struct BorrowedCsrPair<'a, F: Float> {
+    a: &'a CsrMatrix<F>,
+    a_t: CsrMatrix<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator<R, F>
-    for BorrowedCsrPair<'_, R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for BorrowedCsrPair<'_, F> {
     fn nrows(&self) -> usize {
         self.a.nrows()
     }
@@ -218,30 +206,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         self.a.ncols()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         csr_spmv(client, F::new(1.0), self.a, x, F::new(0.0), y)
     }
 
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> Result<()> {
         csr_spmv(client, F::new(1.0), &self.a_t, x, F::new(0.0), y)
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
         csr_spmm(
             client,
             Transpose::NoTrans,
@@ -255,9 +233,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
 
     fn apply_transpose_mat(
         &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
+        client: &Client,
+        x: &DenseMatrix<F>,
+        y: &mut DenseMatrix<F>,
     ) -> Result<()> {
         csr_spmm(
             client,
@@ -273,17 +251,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
 
 /// Core HMT randomized SVD for tall-or-square operators (`m >= n >= l >= k`).
 fn rsvd_tall_core<
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    O: RectangularOperator<R, F> + ?Sized,
+    O: RectangularOperator<F> + ?Sized,
 >(
-    client: &ComputeClient<R>,
+    client: &Client,
     op: &O,
     k: usize,
     l: usize,
     power_iters: usize,
     seed: u64,
-) -> Result<TruncatedSvdResult<R, F>> {
+) -> Result<TruncatedSvdResult<F>> {
     let m = op.nrows();
     let n = op.ncols();
 
@@ -293,12 +270,12 @@ fn rsvd_tall_core<
     // `thin_qr_orthonormalize_host_r` with vec4 BLAS-3 GEMM to minimize memory passes.
     let sketch_bytes = m.saturating_mul(l).saturating_mul(size_of::<F>());
     let async_attempt = if n >= 4 * l && l <= ASYNC_CHOL_MAX_K && sketch_bytes <= 4 * 1024 * 1024 {
-        let omega = random_gaussian_matrix::<R, F>(client, n, l, seed);
-        let mut y = DenseMatrix::<R, F>::uninit(client, m, l);
-        let mut q = DenseMatrix::<R, F>::uninit(client, m, l);
-        let mut z = DenseMatrix::<R, F>::uninit(client, n, l);
-        let mut q_z = DenseMatrix::<R, F>::uninit(client, n, l);
-        let ws = AsyncCholQrWorkspace::<R, F>::new(client, m, l);
+        let omega = random_gaussian_matrix::<F>(client, n, l, seed);
+        let mut y = DenseMatrix::<F>::uninit(client, m, l);
+        let mut q = DenseMatrix::<F>::uninit(client, m, l);
+        let mut z = DenseMatrix::<F>::uninit(client, n, l);
+        let mut q_z = DenseMatrix::<F>::uninit(client, n, l);
+        let ws = AsyncCholQrWorkspace::<F>::new(client, m, l);
 
         // 1. Initial sample Y = A * Omega (m x l). `omega` is then free as n x l scratch.
         op.apply_mat(client, &omega, &mut y)?;
@@ -341,13 +318,13 @@ fn rsvd_tall_core<
         res
     } else {
         // General / rank-deficient fallback path with Householder QR safety.
-        let omega = random_gaussian_matrix::<R, F>(client, n, l, seed);
-        let mut y = DenseMatrix::<R, F>::uninit(client, m, l);
+        let omega = random_gaussian_matrix::<F>(client, n, l, seed);
+        let mut y = DenseMatrix::<F>::uninit(client, m, l);
         op.apply_mat(client, &omega, &mut y)?;
 
         let (mut q, _) = thin_qr_orthonormalize_host_r(client, &mut y, false, power_iters == 0)?;
 
-        let mut z = DenseMatrix::<R, F>::uninit(client, n, l);
+        let mut z = DenseMatrix::<F>::uninit(client, n, l);
         for pi in 0..power_iters {
             let is_last = pi + 1 == power_iters;
             op.apply_transpose_mat(client, &q, &mut z)?;
@@ -380,7 +357,7 @@ fn rsvd_tall_core<
             .collect();
         let singular_values = DeviceVec::from_slice(client, &sv_vals);
 
-        let u_hat_k = f64_col_major_to_dense::<R, F>(client, l, k, &u_host[..(l * k)])?;
+        let u_hat_k = f64_col_major_to_dense::<F>(client, l, k, &u_host[..(l * k)])?;
 
         // Extract top k rows of vt_host (l x l col-major) into k x l col-major.
         let mut vt_k_host = vec![0.0f64; k * l];
@@ -389,7 +366,7 @@ fn rsvd_tall_core<
                 vt_k_host[row + col * k] = vt_host[row + col * l];
             }
         }
-        let vt_hat_k = f64_col_major_to_dense::<R, F>(client, k, l, &vt_k_host)?;
+        let vt_hat_k = f64_col_major_to_dense::<F>(client, k, l, &vt_k_host)?;
         (singular_values, u_hat_k, vt_hat_k)
     } else {
         let mut r_b_t_host = vec![0.0f64; l * l];
@@ -398,7 +375,7 @@ fn rsvd_tall_core<
                 r_b_t_host[col + row * l] = r_b_host[row + col * l];
             }
         }
-        let r_b_t = f64_col_major_to_dense::<R, F>(client, l, l, &r_b_t_host)?;
+        let r_b_t = f64_col_major_to_dense::<F>(client, l, l, &r_b_t_host)?;
         let small_svd = gesvd(client, SvdJob::Thin, &r_b_t)?;
         let u_hat = small_svd.u.expect("SvdJob::Thin produces U");
         let vt_hat = small_svd.vt.expect("SvdJob::Thin produces Vt");
@@ -410,7 +387,7 @@ fn rsvd_tall_core<
 
     // 6. Lift truncated factors back to ambient dimensions via BLAS-3 GEMM.
     //    U = Q (m x l) * U_hat[:, 0..k] (l x k)
-    let mut u = DenseMatrix::<R, F>::uninit(client, m, k);
+    let mut u = DenseMatrix::<F>::uninit(client, m, k);
     gemm(
         client,
         Transpose::NoTrans,
@@ -423,7 +400,7 @@ fn rsvd_tall_core<
     )?;
 
     //    Vt = Vt_hat[0..k, :] (k x l) * Q_B^T (l x n) directly — avoids V buffer & transpose!
-    let mut vt = DenseMatrix::<R, F>::uninit(client, k, n);
+    let mut vt = DenseMatrix::<F>::uninit(client, k, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -483,14 +460,13 @@ fn rsvd_tall_core<
 ///   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
 ///   53(2), 217–288.
 pub fn rsvd_operator<
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    O: RectangularOperator<R, F> + ?Sized,
+    O: RectangularOperator<F> + ?Sized,
 >(
-    client: &ComputeClient<R>,
+    client: &Client,
     op: &O,
     config: &RsvdConfig,
-) -> Result<TruncatedSvdResult<R, F>> {
+) -> Result<TruncatedSvdResult<F>> {
     let m = op.nrows();
     let n = op.ncols();
     let l = config.validate(m, n)?;
@@ -543,11 +519,11 @@ pub fn rsvd_operator<
 /// - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
 ///   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
 ///   53(2), 217–288.
-pub fn rsvd_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+pub fn rsvd_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     config: &RsvdConfig,
-) -> Result<TruncatedSvdResult<R, F>> {
+) -> Result<TruncatedSvdResult<F>> {
     let _ = config.validate(a.nrows(), a.ncols())?;
     let a_t = csr_transpose(client, a)?;
     let pair = BorrowedCsrPair { a, a_t };
@@ -577,11 +553,11 @@ pub fn rsvd_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
 ///   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
 ///   53(2), 217–288.
-pub fn rsvd_csr_pair<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    pair: &CsrTransposePair<R, F>,
+pub fn rsvd_csr_pair<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    pair: &CsrTransposePair<F>,
     config: &RsvdConfig,
-) -> Result<TruncatedSvdResult<R, F>> {
+) -> Result<TruncatedSvdResult<F>> {
     rsvd_operator(client, pair, config)
 }
 
@@ -608,10 +584,10 @@ pub fn rsvd_csr_pair<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
 ///   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
 ///   53(2), 217–288.
-pub fn rsvd_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+pub fn rsvd_dense<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
     config: &RsvdConfig,
-) -> Result<TruncatedSvdResult<R, F>> {
+) -> Result<TruncatedSvdResult<F>> {
     rsvd_operator(client, a, config)
 }

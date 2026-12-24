@@ -87,10 +87,7 @@ mod suite {
             .fold(0.0_f64, f64::max)
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -98,10 +95,7 @@ mod suite {
             .collect()
     }
 
-    fn dense_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        m: &DenseMatrix<R, F>,
-    ) -> Vec<f64> {
+    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
         m.to_col_major_vec(client)
             .unwrap()
             .into_iter()
@@ -224,7 +218,7 @@ mod suite {
     // Pillar 3: GPU Banded Direct Solvers (Tridiagonal + Pentadiagonal)
     // ============================================================================
 
-    fn check_pillar3_banded_solvers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar3_banded_solvers<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
         let mut seed = 0x1503_u64;
 
@@ -708,8 +702,8 @@ mod suite {
         }
     }
 
-    pub fn check_banded<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar3_banded_solvers::<R, F>(client);
+    pub fn check_banded<F: TestFloat>(client: &Client) {
+        check_pillar3_banded_solvers::<F>(client);
     }
 }
 
@@ -718,12 +712,12 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn banded_tridiagonal_and_pentadiagonal() {
                 let client = $get_client;
-                suite::check_banded::<$runtime, $float>(&client);
+                suite::check_banded::<$float>(&client);
             }
         }
     };
@@ -733,7 +727,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -741,7 +735,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

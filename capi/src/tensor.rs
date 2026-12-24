@@ -25,43 +25,43 @@ use crate::types::{
 // ============================================================================
 
 fn tensor_zeros_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     shape: &[usize],
 ) -> FfiResult<LsTensor>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
-    Ok(LsTensor::from_typed(DenseTensor::<R, F>::zeros(
+    Ok(LsTensor::from_typed(DenseTensor::<F>::zeros(
         ctx.client(),
         shape,
     )?))
 }
 
 fn tensor_from_slice_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     shape: &[usize],
     data: &[F],
     row_major: bool,
 ) -> FfiResult<LsTensor>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let t = if row_major {
-        DenseTensor::<R, F>::from_row_major_slice(ctx.client(), shape, data)?
+        DenseTensor::<F>::from_row_major_slice(ctx.client(), shape, data)?
     } else {
-        DenseTensor::<R, F>::from_slice(ctx.client(), shape, data)?
+        DenseTensor::<F>::from_slice(ctx.client(), shape, data)?
     };
     Ok(LsTensor::from_typed(t))
 }
 
 fn tensor_to_slice_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
     out: &mut [F],
     row_major: bool,
 ) -> FfiResult<()>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let t = tensor.borrow_typed("ls_tensor_to")?;
     if out.len() != t.numel() {
@@ -81,30 +81,30 @@ where
 }
 
 fn tensor_unfold_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
     mode: usize,
 ) -> FfiResult<LsDense>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let t = tensor.borrow_typed("ls_tensor_unfold")?;
     Ok(LsDense::from_typed(t.unfold(ctx.client(), mode)?))
 }
 
 fn tensor_fold_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     mat: &LsDense,
     mode: usize,
     shape: &[usize],
 ) -> FfiResult<LsTensor>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let m = mat.borrow_typed("ls_tensor_fold")?;
-    Ok(LsTensor::from_typed(DenseTensor::<R, F>::fold(
+    Ok(LsTensor::from_typed(DenseTensor::<F>::fold(
         ctx.client(),
         m,
         mode,
@@ -113,15 +113,15 @@ where
 }
 
 fn tensor_ttm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
     mode: usize,
     mat: &LsDense,
     trans: Transpose,
 ) -> FfiResult<LsTensor>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let t = tensor.borrow_typed("ls_tensor_ttm")?;
     let m = mat.borrow_typed("ls_tensor_ttm")?;
@@ -129,23 +129,23 @@ where
 }
 
 fn tensor_frob_norm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
 ) -> FfiResult<f64>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let t = tensor.borrow_typed("ls_tensor_frobenius_norm")?;
     Ok(t.frobenius_norm(ctx.client())?)
 }
 
 fn tensor_rel_err_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsTensor,
     b: &LsTensor,
 ) -> FfiResult<f64>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let ta = a.borrow_typed("ls_tensor_relative_error")?;
     let tb = b.borrow_typed("ls_tensor_relative_error")?;
@@ -539,13 +539,13 @@ pub unsafe extern "C" fn ls_tensor_destroy(tensor: *mut LsTensor) {
 // ============================================================================
 
 fn hosvd_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
     cfg: &TuckerConfig,
 ) -> FfiResult<LsTucker>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
-    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
+    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<F>>,
 {
     let t = tensor.borrow_typed("ls_hosvd")?;
     Ok(LsTucker::from_typed(hosvd_with_config(
@@ -556,50 +556,50 @@ where
 }
 
 fn tucker_hooi_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
     cfg: &TuckerConfig,
 ) -> FfiResult<LsTucker>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
-    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
+    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<F>>,
 {
     let t = tensor.borrow_typed("ls_tucker_hooi")?;
     Ok(LsTucker::from_typed(tucker_hooi(ctx.client(), t, cfg)?))
 }
 
 fn tucker_reconstruct_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tucker: &LsTucker,
 ) -> FfiResult<LsTensor>
 where
-    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<R, F>>,
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let td = tucker.borrow_typed("ls_tucker_reconstruct")?;
     Ok(LsTensor::from_typed(td.reconstruct(ctx.client())?))
 }
 
 fn tucker_core_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tucker: &LsTucker,
 ) -> FfiResult<LsTensor>
 where
-    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<R, F>>,
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let td = tucker.borrow_typed("ls_tucker_core")?;
     Ok(LsTensor::from_typed(td.core.clone_device(ctx.client())))
 }
 
 fn tucker_factor_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tucker: &LsTucker,
     mode: usize,
 ) -> FfiResult<LsDense>
 where
-    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsTucker: TypedRef<R, F, Target = TuckerDecomposition<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let td = tucker.borrow_typed("ls_tucker_factor")?;
     let f = td.factors.get(mode).ok_or_else(|| {
@@ -788,14 +788,14 @@ pub unsafe extern "C" fn ls_tucker_destroy(tucker: *mut LsTucker) {
 // ============================================================================
 
 fn mttkrp_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
     factors: &[&LsDense],
     mode: usize,
 ) -> FfiResult<LsDense>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let t = tensor.borrow_typed("ls_mttkrp")?;
     let mut owned = Vec::with_capacity(factors.len());
@@ -807,47 +807,44 @@ where
 }
 
 fn cp_als_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
     cfg: &CpConfig,
 ) -> FfiResult<LsCp>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
-    LsCp: TypedRef<R, F, Target = CpDecomposition<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
+    LsCp: TypedRef<R, F, Target = CpDecomposition<F>>,
 {
     let t = tensor.borrow_typed("ls_cp_als")?;
     Ok(LsCp::from_typed(cp_als(ctx.client(), t, cfg)?))
 }
 
-fn cp_reconstruct_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    cp: &LsCp,
-) -> FfiResult<LsTensor>
+fn cp_reconstruct_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, cp: &LsCp) -> FfiResult<LsTensor>
 where
-    LsCp: TypedRef<R, F, Target = CpDecomposition<R, F>>,
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsCp: TypedRef<R, F, Target = CpDecomposition<F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let c = cp.borrow_typed("ls_cp_reconstruct")?;
     Ok(LsTensor::from_typed(c.reconstruct(ctx.client())?))
 }
 
-fn cp_weights_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, cp: &LsCp) -> FfiResult<LsVec>
+fn cp_weights_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, cp: &LsCp) -> FfiResult<LsVec>
 where
-    LsCp: TypedRef<R, F, Target = CpDecomposition<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCp: TypedRef<R, F, Target = CpDecomposition<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let c = cp.borrow_typed("ls_cp_weights")?;
     Ok(LsVec::from_typed(c.weights.clone_device(ctx.client())))
 }
 
 fn cp_factor_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     cp: &LsCp,
     mode: usize,
 ) -> FfiResult<LsDense>
 where
-    LsCp: TypedRef<R, F, Target = CpDecomposition<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCp: TypedRef<R, F, Target = CpDecomposition<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let c = cp.borrow_typed("ls_cp_factor")?;
     let f = c.factors.get(mode).ok_or_else(|| {
@@ -992,53 +989,50 @@ pub unsafe extern "C" fn ls_cp_destroy(cp: *mut LsCp) {
 // ============================================================================
 
 fn tt_svd_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tensor: &LsTensor,
     cfg: &TtConfig,
 ) -> FfiResult<LsTt>
 where
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
-    LsTt: TypedRef<R, F, Target = TtTensor<R, F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
+    LsTt: TypedRef<R, F, Target = TtTensor<F>>,
 {
     let t = tensor.borrow_typed("ls_tt_svd")?;
     Ok(LsTt::from_typed(tt_svd(ctx.client(), t, cfg)?))
 }
 
 fn tt_round_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tt: &LsTt,
     cfg: &TtConfig,
 ) -> FfiResult<LsTt>
 where
-    LsTt: TypedRef<R, F, Target = TtTensor<R, F>>,
+    LsTt: TypedRef<R, F, Target = TtTensor<F>>,
 {
     let t = tt.borrow_typed("ls_tt_round")?;
     Ok(LsTt::from_typed(tt_round(ctx.client(), t, cfg)?))
 }
 
-fn tt_reconstruct_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    tt: &LsTt,
-) -> FfiResult<LsTensor>
+fn tt_reconstruct_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, tt: &LsTt) -> FfiResult<LsTensor>
 where
-    LsTt: TypedRef<R, F, Target = TtTensor<R, F>>,
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTt: TypedRef<R, F, Target = TtTensor<F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let t = tt.borrow_typed("ls_tt_reconstruct")?;
     Ok(LsTensor::from_typed(t.reconstruct(ctx.client())?))
 }
 
-fn tt_frob_norm_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, tt: &LsTt) -> FfiResult<f64>
+fn tt_frob_norm_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, tt: &LsTt) -> FfiResult<f64>
 where
-    LsTt: TypedRef<R, F, Target = TtTensor<R, F>>,
+    LsTt: TypedRef<R, F, Target = TtTensor<F>>,
 {
     let t = tt.borrow_typed("ls_tt_frobenius_norm")?;
     Ok(t.frobenius_norm(ctx.client())?)
 }
 
-fn tt_dot_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, a: &LsTt, b: &LsTt) -> FfiResult<f64>
+fn tt_dot_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, a: &LsTt, b: &LsTt) -> FfiResult<f64>
 where
-    LsTt: TypedRef<R, F, Target = TtTensor<R, F>>,
+    LsTt: TypedRef<R, F, Target = TtTensor<F>>,
 {
     let ta = a.borrow_typed("ls_tt_dot")?;
     let tb = b.borrow_typed("ls_tt_dot")?;
@@ -1046,13 +1040,13 @@ where
 }
 
 fn tt_core_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     tt: &LsTt,
     mode: usize,
 ) -> FfiResult<LsTensor>
 where
-    LsTt: TypedRef<R, F, Target = TtTensor<R, F>>,
-    LsTensor: TypedRef<R, F, Target = DenseTensor<R, F>>,
+    LsTt: TypedRef<R, F, Target = TtTensor<F>>,
+    LsTensor: TypedRef<R, F, Target = DenseTensor<F>>,
 {
     let t = tt.borrow_typed("ls_tt_core")?;
     let c = t.cores.get(mode).ok_or_else(|| {

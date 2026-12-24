@@ -60,13 +60,13 @@ use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn scatter_complex_a_to_l_kernel<F: Float>(
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    src_idx: &Array<u32>,
-    dst_idx: &Array<u32>,
-    conj_flag: &Array<u32>,
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
+    val_re: &[F],
+    val_im: &[F],
+    src_idx: &[u32],
+    dst_idx: &[u32],
+    conj_flag: &[u32],
+    l_re: &mut [F],
+    l_im: &mut [F],
     count_u32: u32,
     #[comptime] apply_conj: bool,
 ) {
@@ -86,12 +86,12 @@ fn scatter_complex_a_to_l_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn scatter_complex_raw_kernel<F: Float>(
-    val_re: &Array<F>,
-    val_im: &Array<F>,
-    src_idx: &Array<u32>,
-    dst_idx: &Array<u32>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
+    val_re: &[F],
+    val_im: &[F],
+    src_idx: &[u32],
+    dst_idx: &[u32],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
     count_u32: u32,
 ) {
     let tid = ABSOLUTE_POS;
@@ -109,11 +109,11 @@ fn scatter_complex_raw_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn permute_complex_rows_kernel<F: Float>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
-    perm: &Array<u32>,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
+    perm: &[u32],
     n_u32: u32,
     nrhs_u32: u32,
     src_ld_u32: u32,
@@ -144,13 +144,13 @@ fn permute_complex_rows_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn level_fwd_gather_sub_complex_kernel<F: Float>(
-    target_rows: &Array<u32>,
-    row_ptr: &Array<u32>,
-    src_indices: &Array<u32>,
-    fwd_re: &Array<F>,
-    fwd_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
+    target_rows: &[u32],
+    row_ptr: &[u32],
+    src_indices: &[u32],
+    fwd_re: &[F],
+    fwd_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
     num_targets_u32: u32,
     nrhs_u32: u32,
     work_ld_u32: u32,
@@ -185,11 +185,11 @@ fn level_fwd_gather_sub_complex_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gather_snode_rows_complex_kernel<F: Float>(
-    snode_rows: &Array<u32>,
-    y_re: &Array<F>,
-    y_im: &Array<F>,
-    work_re: &mut Array<F>,
-    work_im: &mut Array<F>,
+    snode_rows: &[u32],
+    y_re: &[F],
+    y_im: &[F],
+    work_re: &mut [F],
+    work_im: &mut [F],
     row_off_u32: u32,
     m_off_u32: u32,
     nrhs_u32: u32,
@@ -253,10 +253,10 @@ fn zinv_im<F: Float>(ar: F, ai: F) -> F {
 /// `snode_meta` layout (stride `meta_stride`): `[..., nrows at +2, ncols at +1, cb_offset at cb_off_field]`.
 #[cube(launch_unchecked)]
 fn batched_zero_complex_cb_kernel<F: Float>(
-    cb_re: &mut Array<F>,
-    cb_im: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     base_idx_u32: u32,
     #[comptime] meta_stride: usize,
     #[comptime] cb_off_field: usize,
@@ -282,14 +282,14 @@ fn batched_zero_complex_cb_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_extend_add_hermitian_cb_kernel<F: Float>(
-    cb_re: &mut Array<F>,
-    cb_im: &mut Array<F>,
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
-    rel_maps: &Array<u32>,
-    snode_meta: &Array<u32>,
-    children: &Array<u32>,
-    parents: &Array<u32>,
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    l_re: &mut [F],
+    l_im: &mut [F],
+    rel_maps: &[u32],
+    snode_meta: &[u32],
+    children: &[u32],
+    parents: &[u32],
     base_idx_u32: u32,
     #[comptime] is_herm: bool,
 ) {
@@ -351,13 +351,13 @@ fn batched_extend_add_hermitian_cb_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zchol_small_snode_kernel<F: Float>(
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
-    cb_re: &mut Array<F>,
-    cb_im: &mut Array<F>,
-    info: &mut Array<u32>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_re: &mut [F],
+    l_im: &mut [F],
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     base_idx_u32: u32,
 ) {
     let s = snode_ids[base_idx_u32 as usize + CUBE_POS_X as usize] as usize;
@@ -373,9 +373,9 @@ fn batched_zchol_small_snode_kernel<F: Float>(
     let stride = CUBE_DIM_X as usize;
 
     // Padded 24x25 SMEM for L_11 + reciprocal real diagonal.
-    let mut s_re = SharedMemory::<F>::new(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE);
-    let mut s_im = SharedMemory::<F>::new(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE);
-    let mut inv_d = SharedMemory::<F>::new(SMALL_CHOL_FACTOR_K);
+    let mut s_re = Shared::<[F]>::new_slice(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE);
+    let mut s_im = Shared::<[F]>::new_slice(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE);
+    let mut inv_d = Shared::<[F]>::new_slice(SMALL_CHOL_FACTOR_K);
 
     // 1. Load lower triangle of L_11 into SMEM.
     let kk = k_s * k_s;
@@ -529,14 +529,14 @@ fn batched_zchol_small_snode_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zchol_fwd_snode_kernel<F: Float>(
-    l_re: &Array<F>,
-    l_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    fw_re: &mut Array<F>,
-    fw_im: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_re: &[F],
+    l_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    fw_re: &mut [F],
+    fw_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     base_idx_u32: u32,
     n_u32: u32,
     work_ld_u32: u32,
@@ -555,8 +555,8 @@ fn batched_zchol_fwd_snode_kernel<F: Float>(
     let stride = CUBE_DIM_X as usize;
     let y_base = col_start + rhs * (n_u32 as usize);
 
-    let mut sy_re = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut sy_im = SharedMemory::<F>::new(SMALL_SOLVE_K);
+    let mut sy_re = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut sy_im = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
 
     if tid < k_s {
         sy_re[tid] = y_re[y_base + tid];
@@ -620,13 +620,13 @@ fn batched_zchol_fwd_snode_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zchol_bwd_snode_kernel<F: Float>(
-    l_re: &Array<F>,
-    l_im: &Array<F>,
-    snode_rows: &Array<u32>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_re: &[F],
+    l_im: &[F],
+    snode_rows: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     base_idx_u32: u32,
     n_u32: u32,
 ) {
@@ -644,10 +644,10 @@ fn batched_zchol_bwd_snode_kernel<F: Float>(
     let y_col_off = rhs * (n_u32 as usize);
     let y_base = col_start + y_col_off;
 
-    let mut sy_re = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut sy_im = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut s_re = SharedMemory::<F>::new(256usize);
-    let mut s_im = SharedMemory::<F>::new(256usize);
+    let mut sy_re = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut sy_im = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut s_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_im = Shared::<[F]>::new_slice(256usize);
 
     // 1. Subtract L_21^H * y_off directly (4 threads/col if k_s <= 64, 1 thread/col if 64 < k_s <= 256).
     let mut acc_r = F::new(0.0);
@@ -766,45 +766,45 @@ fn batched_zchol_bwd_snode_kernel<F: Float>(
 ///   supernodal sparse Cholesky factorization and update/downdate*, ACM Trans. Math. Softw.
 ///   35(3), Article 22.
 /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-pub struct ComplexSparseCholesky<R: Runtime, F: Float> {
+pub struct ComplexSparseCholesky<F: Float> {
     symbolic: SymbolicCholesky,
     pattern_id: Option<u64>,
     factorized: bool,
 
     // Numeric factor & contribution-block workspaces (SoA).
-    l_re: DeviceVec<R, F>,
-    l_im: DeviceVec<R, F>,
-    cb_re: DeviceVec<R, F>,
-    cb_im: DeviceVec<R, F>,
-    info_dev: DeviceVec<R, u32>,
+    l_re: DeviceVec<F>,
+    l_im: DeviceVec<F>,
+    cb_re: DeviceVec<F>,
+    cb_im: DeviceVec<F>,
+    info_dev: DeviceVec<u32>,
 
     // Static symbolic & level-batch tables on device.
-    snode_meta_dev: DeviceVec<R, u32>,
-    snode_rows_dev: DeviceVec<R, u32>,
-    rel_maps_dev: DeviceVec<R, u32>,
-    perm_dev: DeviceVec<R, u32>,
-    a_to_l_src_dev: DeviceVec<R, u32>,
-    a_to_l_dst_dev: DeviceVec<R, u32>,
-    a_to_l_conj_dev: DeviceVec<R, u32>,
-    level_gathers_dev: Vec<GatherTriple<R>>,
-    level_zero_cb_dev: Vec<(DeviceVec<R, u32>, usize)>,
-    level_extend_dev: LevelExtendBatches<R>,
-    level_small_factor_dev: Vec<(DeviceVec<R, u32>, usize)>,
+    snode_meta_dev: DeviceVec<u32>,
+    snode_rows_dev: DeviceVec<u32>,
+    rel_maps_dev: DeviceVec<u32>,
+    perm_dev: DeviceVec<u32>,
+    a_to_l_src_dev: DeviceVec<u32>,
+    a_to_l_dst_dev: DeviceVec<u32>,
+    a_to_l_conj_dev: DeviceVec<u32>,
+    level_gathers_dev: Vec<GatherTriple>,
+    level_zero_cb_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_extend_dev: LevelExtendBatches,
+    level_small_factor_dev: Vec<(DeviceVec<u32>, usize)>,
     level_large_factor: Vec<Vec<usize>>,
-    level_small_solve_dev: Vec<(DeviceVec<R, u32>, usize)>,
+    level_small_solve_dev: Vec<(DeviceVec<u32>, usize)>,
     level_large_solve: Vec<Vec<usize>>,
 
     // Preallocated single-RHS solve scratch (zero allocations during solve()).
-    solve_y_re: DeviceVec<R, F>,
-    solve_y_im: DeviceVec<R, F>,
-    solve_fw_re: DeviceVec<R, F>,
-    solve_fw_im: DeviceVec<R, F>,
+    solve_y_re: DeviceVec<F>,
+    solve_y_im: DeviceVec<F>,
+    solve_fw_re: DeviceVec<F>,
+    solve_fw_im: DeviceVec<F>,
 }
 
-type GatherTriple<R> = (DeviceVec<R, u32>, DeviceVec<R, u32>, DeviceVec<R, u32>);
-type LevelExtendBatches<R> = Vec<Vec<(DeviceVec<R, u32>, DeviceVec<R, u32>, usize)>>;
+type GatherTriple = (DeviceVec<u32>, DeviceVec<u32>, DeviceVec<u32>);
+type LevelExtendBatches = Vec<Vec<(DeviceVec<u32>, DeviceVec<u32>, usize)>>;
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
     /// Run symbolic Cholesky analysis on a square 0-based CSR sparsity pattern
     /// `(n, row_ptr, col_ind)` and preallocate all GPU workspaces.
     ///
@@ -840,7 +840,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     ///   ACM Trans. Math. Softw. 35(3), Article 22.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -879,8 +879,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     ///   ACM Trans. Math. Softw. 35(3), Article 22.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         if a.nrows() != a.ncols() {
@@ -911,14 +911,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     /// # Returns
     ///
     /// An unfactorized [`ComplexSparseCholesky`] solver ready for [`factorize`](Self::factorize).
-    pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicCholesky) -> Self {
+    pub fn from_symbolic(client: &Client, symbolic: SymbolicCholesky) -> Self {
         let l_len = symbolic.l_total_elems.max(1);
         let cb_len = symbolic.cb_workspace_elems.max(1);
-        let l_re = DeviceVec::<R, F>::zeros(client, l_len);
-        let l_im = DeviceVec::<R, F>::zeros(client, l_len);
-        let cb_re = DeviceVec::<R, F>::zeros(client, cb_len);
-        let cb_im = DeviceVec::<R, F>::zeros(client, cb_len);
-        let info_dev = DeviceVec::<R, u32>::from_slice(client, &[0u32]);
+        let l_re = DeviceVec::<F>::zeros(client, l_len);
+        let l_im = DeviceVec::<F>::zeros(client, l_len);
+        let cb_re = DeviceVec::<F>::zeros(client, cb_len);
+        let cb_im = DeviceVec::<F>::zeros(client, cb_len);
+        let info_dev = DeviceVec::<u32>::from_slice(client, &[0u32]);
 
         let mut snode_meta = Vec::with_capacity(symbolic.snodes.len() * CHOL_META_STRIDE);
         for m in &symbolic.snodes {
@@ -1022,10 +1022,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
 
         let n_len = symbolic.n.max(1);
         let fw_len = symbolic.max_fwd_work_len.max(1);
-        let solve_y_re = DeviceVec::<R, F>::zeros(client, n_len);
-        let solve_y_im = DeviceVec::<R, F>::zeros(client, n_len);
-        let solve_fw_re = DeviceVec::<R, F>::zeros(client, fw_len);
-        let solve_fw_im = DeviceVec::<R, F>::zeros(client, fw_len);
+        let solve_y_re = DeviceVec::<F>::zeros(client, n_len);
+        let solve_y_im = DeviceVec::<F>::zeros(client, n_len);
+        let solve_fw_re = DeviceVec::<F>::zeros(client, fw_len);
+        let solve_fw_im = DeviceVec::<F>::zeros(client, fw_len);
 
         Self {
             symbolic,
@@ -1090,8 +1090,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     ///   ACM Trans. Math. Softw. 35(3), Article 22.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         let mut solver = Self::analyze_csr(client, a, ordering)?;
@@ -1153,11 +1153,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     /// - Y. Chen, T. A. Davis, W. W. Hager, & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
     ///   ACM Trans. Math. Softw. 35(3), Article 22.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.symbolic.n || a.ncols() != self.symbolic.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseCholesky::factorize",
@@ -1185,7 +1181,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         if map_len > 0 {
             let (cc, cd) = launch_config_1d(map_len);
             unsafe {
-                scatter_complex_a_to_l_kernel::launch_unchecked::<F, R>(
+                scatter_complex_a_to_l_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1222,7 +1218,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
             while base < zcb_n {
                 let chunk = (zcb_n - base).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zero_complex_cb_kernel::launch_unchecked::<F, R>(
+                    batched_zero_complex_cb_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, 1, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1244,7 +1240,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
                 while eb < cnt {
                     let chunk = (cnt - eb).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_extend_add_hermitian_cb_kernel::launch_unchecked::<F, R>(
+                        batched_extend_add_hermitian_cb_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, 1, 1),
                             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1270,7 +1266,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
             while sb < sf_n {
                 let chunk = (sf_n - sb).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zchol_small_snode_kernel::launch_unchecked::<F, R>(
+                    batched_zchol_small_snode_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, 1, 1),
                         CubeDim::new_1d(64),
@@ -1294,7 +1290,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
                 let nrows = meta.nrows;
                 let m_off = nrows - k_s;
 
-                zpotrf_submatrix_device_status::<R, F>(
+                zpotrf_submatrix_device_status::<F>(
                     client,
                     Uplo::Lower,
                     k_s,
@@ -1359,7 +1355,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     #[allow(clippy::too_many_arguments)]
     fn solve_raw(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         nrhs: usize,
         b_re: RawBuf<'_>,
         b_im: RawBuf<'_>,
@@ -1380,12 +1376,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
 
         let work_ld = self.symbolic.max_fwd_work_len.max(1);
         let y_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, n, nrhs))
+            Some(ComplexDenseMatrix::<F>::uninit(client, n, nrhs))
         } else {
             None
         };
         let fw_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, work_ld, nrhs))
+            Some(ComplexDenseMatrix::<F>::uninit(client, work_ld, nrhs))
         } else {
             None
         };
@@ -1414,7 +1410,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         // 1. Permute y = P b.
         let (cc_p, cd_p) = launch_config_1d(n * nrhs);
         unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F, R>(
+            permute_complex_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc_p.clone(),
                 cd_p,
@@ -1438,7 +1434,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
             while sb < ss_n {
                 let chunk = (ss_n - sb).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zchol_fwd_snode_kernel::launch_unchecked::<F, R>(
+                    batched_zchol_fwd_snode_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, nrhs as u32, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1510,7 +1506,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
                 let (ref t_dev, ref rp_dev, ref src_dev) = self.level_gathers_dev[lvl];
                 let (cc, cd) = launch_config_1d(nt * nrhs);
                 unsafe {
-                    level_fwd_gather_sub_complex_kernel::launch_unchecked::<F, R>(
+                    level_fwd_gather_sub_complex_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -1537,7 +1533,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
             while sb < ss_n {
                 let chunk = (ss_n - sb).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zchol_bwd_snode_kernel::launch_unchecked::<F, R>(
+                    batched_zchol_bwd_snode_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, nrhs as u32, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1562,7 +1558,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
                 if m_off > 0 {
                     let (cc, cd) = launch_config_1d(m_off * nrhs);
                     unsafe {
-                        gather_snode_rows_complex_kernel::launch_unchecked::<F, R>(
+                        gather_snode_rows_complex_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
@@ -1625,7 +1621,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
 
         // 4. Unpermute x = P^T z.
         unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F, R>(
+            permute_complex_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc_p,
                 cd_p,
@@ -1675,9 +1671,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         if b.len() != self.symbolic.n || x.len() != self.symbolic.n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1730,9 +1726,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve_mat(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDenseMatrix<R, F>,
-        x: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        b: &ComplexDenseMatrix<F>,
+        x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         if b.nrows() != self.symbolic.n || x.nrows() != self.symbolic.n || x.ncols() != b.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1760,9 +1756,9 @@ const SMALL_LDLT_SMEM_STRIDE: usize = SMALL_LDLT_FACTOR_K + 1;
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn smem_z_sym_swap<F: Float>(
-    s_re: &mut SharedMemory<F>,
-    s_im: &mut SharedMemory<F>,
-    s_perm: &mut SharedMemory<u32>,
+    s_re: &mut Shared<[F]>,
+    s_im: &mut Shared<[F]>,
+    s_perm: &mut Shared<[u32]>,
     a: usize,
     b: usize,
     k: usize,
@@ -1832,9 +1828,9 @@ fn smem_z_sym_swap<F: Float>(
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn global_z_sym_swap<F: Float>(
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
-    p_meta: &mut Array<u32>,
+    l_re: &mut [F],
+    l_im: &mut [F],
+    p_meta: &mut [u32],
     val_off: usize,
     nrows: usize,
     col_start: usize,
@@ -1917,20 +1913,23 @@ fn global_z_sym_swap<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
-    cb_re: &mut Array<F>,
-    cb_im: &mut Array<F>,
-    d_data: &mut Array<F>,   // [4*col + 0..4] = [d_re, d_im, sub_re, sub_im]
-    p_meta: &mut Array<u32>, // [2*col + 0..2] = [d_type, local_perm]
-    inertia: &mut Array<Atomic<u32>>, // [pos, neg, zero]
-    snode_plan: &Array<u32>, // [0..8*ns] = snode_meta, [ids_off..] = batch snode IDs
+    l_re: &mut [F],
+    l_im: &mut [F],
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    d_data: &mut [F],            // [4*col + 0..4] = [d_re, d_im, sub_re, sub_im]
+    p_meta: &mut [u32],          // [2*col + 0..2] = [d_type, local_perm]
+    inertia: &mut [Atomic<u32>], // [pos, neg, zero]
+    snode_plan: &[u32],          // [0..8*ns] = snode_meta, [ids_off..] = batch snode IDs
     ids_off_u32: u32,
-    alpha: F,
-    zero_tol: F,
-    static_reg: F,
+    alpha: InputScalar,
+    zero_tol: InputScalar,
+    static_reg: InputScalar,
     #[comptime] is_herm: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let zero_tol = zero_tol.get::<F>();
+    let static_reg = static_reg.get::<F>();
     let s = snode_plan[ids_off_u32 as usize + CUBE_POS_X as usize] as usize;
     let m = s * 8usize;
     let col_start = snode_plan[m] as usize;
@@ -1942,18 +1941,18 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
 
     let tid = UNIT_POS_X as usize; // 0..32
 
-    let mut s_re = SharedMemory::<F>::new(SMALL_LDLT_FACTOR_K * SMALL_LDLT_SMEM_STRIDE);
-    let mut s_im = SharedMemory::<F>::new(SMALL_LDLT_FACTOR_K * SMALL_LDLT_SMEM_STRIDE);
-    let mut s_row_re = SharedMemory::<F>::new(32usize * SMALL_LDLT_FACTOR_K);
-    let mut s_row_im = SharedMemory::<F>::new(32usize * SMALL_LDLT_FACTOR_K);
-    let mut s_d_re = SharedMemory::<F>::new(SMALL_LDLT_FACTOR_K);
-    let mut s_d_im = SharedMemory::<F>::new(SMALL_LDLT_FACTOR_K);
-    let mut s_sub_re = SharedMemory::<F>::new(SMALL_LDLT_FACTOR_K);
-    let mut s_sub_im = SharedMemory::<F>::new(SMALL_LDLT_FACTOR_K);
-    let mut s_perm = SharedMemory::<u32>::new(SMALL_LDLT_FACTOR_K);
-    let mut s_dtype = SharedMemory::<u32>::new(SMALL_LDLT_FACTOR_K);
+    let mut s_re = Shared::<[F]>::new_slice(SMALL_LDLT_FACTOR_K * SMALL_LDLT_SMEM_STRIDE);
+    let mut s_im = Shared::<[F]>::new_slice(SMALL_LDLT_FACTOR_K * SMALL_LDLT_SMEM_STRIDE);
+    let mut s_row_re = Shared::<[F]>::new_slice(32usize * SMALL_LDLT_FACTOR_K);
+    let mut s_row_im = Shared::<[F]>::new_slice(32usize * SMALL_LDLT_FACTOR_K);
+    let mut s_d_re = Shared::<[F]>::new_slice(SMALL_LDLT_FACTOR_K);
+    let mut s_d_im = Shared::<[F]>::new_slice(SMALL_LDLT_FACTOR_K);
+    let mut s_sub_re = Shared::<[F]>::new_slice(SMALL_LDLT_FACTOR_K);
+    let mut s_sub_im = Shared::<[F]>::new_slice(SMALL_LDLT_FACTOR_K);
+    let mut s_perm = Shared::<[u32]>::new_slice(SMALL_LDLT_FACTOR_K);
+    let mut s_dtype = Shared::<[u32]>::new_slice(SMALL_LDLT_FACTOR_K);
     // [0]=mode (0=zero, 1=1x1, 2=2x2), [1]=sw_a, [2]=sw_b, [3]=pos, [4]=neg, [5]=zero
-    let mut s_ctrl = SharedMemory::<u32>::new(6usize);
+    let mut s_ctrl = Shared::<[u32]>::new_slice(6usize);
 
     // 1. Load lower triangle of F_00 into padded 16x17 SMEM.
     if tid < k_s {
@@ -2549,18 +2548,21 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
-    d_data: &mut Array<F>,
-    p_meta: &mut Array<u32>,
-    inertia: &mut Array<Atomic<u32>>,
-    snode_plan: &Array<u32>,
+    l_re: &mut [F],
+    l_im: &mut [F],
+    d_data: &mut [F],
+    p_meta: &mut [u32],
+    inertia: &mut [Atomic<u32>],
+    snode_plan: &[u32],
     ids_off_u32: u32,
-    alpha: F,
-    zero_tol: F,
-    static_reg: F,
+    alpha: InputScalar,
+    zero_tol: InputScalar,
+    static_reg: InputScalar,
     #[comptime] is_herm: bool,
 ) {
+    let alpha = alpha.get::<F>();
+    let zero_tol = zero_tol.get::<F>();
+    let static_reg = static_reg.get::<F>();
     let s = snode_plan[ids_off_u32 as usize + CUBE_POS_X as usize] as usize;
     let m = s * 8usize;
     let col_start = snode_plan[m] as usize;
@@ -2573,15 +2575,15 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
     let warp = tid >> 5usize; // 0..8
     let lane = tid & 31usize; // 0..32
 
-    let mut s_max_val = SharedMemory::<F>::new(256usize);
-    let mut s_max_idx = SharedMemory::<u32>::new(256usize);
+    let mut s_max_val = Shared::<[F]>::new_slice(256usize);
+    let mut s_max_idx = Shared::<[u32]>::new_slice(256usize);
     // [0]=mode, [1]=sw_a, [2]=sw_b, [3]=pos, [4]=neg, [5]=zero, [6]=need_r, [7]=r_idx
-    let mut s_ctrl = SharedMemory::<u32>::new(8usize);
+    let mut s_ctrl = Shared::<[u32]>::new_slice(8usize);
     // Pivot-column SMEM cache for rem <= 256 (8 KB f64, total 11.1 KB <= 16 KB WGSL limit).
-    let mut s_l0_re = SharedMemory::<F>::new(256usize);
-    let mut s_l0_im = SharedMemory::<F>::new(256usize);
-    let mut s_l1_re = SharedMemory::<F>::new(256usize);
-    let mut s_l1_im = SharedMemory::<F>::new(256usize);
+    let mut s_l0_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_l0_im = Shared::<[F]>::new_slice(256usize);
+    let mut s_l1_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_l1_im = Shared::<[F]>::new_slice(256usize);
 
     // Initialize local_perm[0..k_s] = 0..k_s and zero diag imag in Hermitian mode.
     let mut ii = tid;
@@ -3119,11 +3121,11 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zldlt_perm_f21_to_w_kernel<F: Float>(
-    l_re: &Array<F>,
-    l_im: &Array<F>,
-    w_re: &mut Array<F>,
-    w_im: &mut Array<F>,
-    p_meta: &Array<u32>,
+    l_re: &[F],
+    l_im: &[F],
+    w_re: &mut [F],
+    w_im: &mut [F],
+    p_meta: &[u32],
     val_off_u32: u32,
     nrows_u32: u32,
     k_s_u32: u32,
@@ -3149,12 +3151,12 @@ fn zldlt_perm_f21_to_w_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zldlt_scale_w_to_l_kernel<F: Float>(
-    w_re: &mut Array<F>,
-    w_im: &mut Array<F>,
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
-    d_data: &Array<F>,
-    p_meta: &Array<u32>,
+    w_re: &mut [F],
+    w_im: &mut [F],
+    l_re: &mut [F],
+    l_im: &mut [F],
+    d_data: &[F],
+    p_meta: &[u32],
     val_off_u32: u32,
     nrows_u32: u32,
     k_s_u32: u32,
@@ -3246,14 +3248,14 @@ fn zldlt_scale_w_to_l_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zldlt_fwd_snode_kernel<F: Float>(
-    l_re: &Array<F>,
-    l_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    fw_re: &mut Array<F>,
-    fw_im: &mut Array<F>,
-    p_meta: &Array<u32>,
-    snode_plan: &Array<u32>,
+    l_re: &[F],
+    l_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    fw_re: &mut [F],
+    fw_im: &mut [F],
+    p_meta: &[u32],
+    snode_plan: &[u32],
     ids_off_u32: u32,
     n_u32: u32,
     work_ld_u32: u32,
@@ -3272,8 +3274,8 @@ fn batched_zldlt_fwd_snode_kernel<F: Float>(
     let stride = CUBE_DIM_X as usize;
     let y_base = col_start + rhs * (n_u32 as usize);
 
-    let mut sy_re = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut sy_im = SharedMemory::<F>::new(SMALL_SOLVE_K);
+    let mut sy_re = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut sy_im = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
 
     // Gather y with intra-supernode permutation P_s.
     if tid < k_s {
@@ -3334,10 +3336,10 @@ fn batched_zldlt_fwd_snode_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zldlt_diag_solve_kernel<F: Float>(
-    d_data: &Array<F>,
-    p_meta: &Array<u32>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
+    d_data: &[F],
+    p_meta: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
     n_u32: u32,
     nrhs_u32: u32,
     #[comptime] is_herm: bool,
@@ -3422,13 +3424,13 @@ fn zldlt_diag_solve_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zldlt_bwd_snode_kernel<F: Float>(
-    l_re: &Array<F>,
-    l_im: &Array<F>,
-    snode_rows: &Array<u32>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    p_meta: &Array<u32>,
-    snode_plan: &Array<u32>,
+    l_re: &[F],
+    l_im: &[F],
+    snode_rows: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    p_meta: &[u32],
+    snode_plan: &[u32],
     ids_off_u32: u32,
     n_u32: u32,
     #[comptime] is_herm: bool,
@@ -3447,10 +3449,10 @@ fn batched_zldlt_bwd_snode_kernel<F: Float>(
     let y_col_off = rhs * (n_u32 as usize);
     let y_base = col_start + y_col_off;
 
-    let mut sy_re = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut sy_im = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut s_re = SharedMemory::<F>::new(256usize);
-    let mut s_im = SharedMemory::<F>::new(256usize);
+    let mut sy_re = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut sy_im = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut s_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_im = Shared::<[F]>::new_slice(256usize);
 
     let mut acc_r = F::new(0.0);
     let mut acc_i = F::new(0.0);
@@ -3541,11 +3543,11 @@ fn batched_zldlt_bwd_snode_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zldlt_perm_y_block_kernel<F: Float>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
-    p_meta: &Array<u32>,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
+    p_meta: &[u32],
     col_start_u32: u32,
     k_s_u32: u32,
     nrhs_u32: u32,
@@ -3575,10 +3577,10 @@ fn zldlt_perm_y_block_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn zldlt_copy_block_kernel<F: Float>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
     k_s_u32: u32,
     nrhs_u32: u32,
     src_off_u32: u32,
@@ -3609,38 +3611,38 @@ struct LdltLevelPlan {
     large_solve: Vec<usize>,
 }
 
-struct LdltGpuState<R: Runtime, F: Float> {
-    l_re: DeviceVec<R, F>,
-    l_im: DeviceVec<R, F>,
-    cb_re: DeviceVec<R, F>,
-    cb_im: DeviceVec<R, F>,
-    w_re: DeviceVec<R, F>,
-    w_im: DeviceVec<R, F>,
-    d_data: DeviceVec<R, F>,
-    p_meta: DeviceVec<R, u32>,
-    inertia_dev: DeviceVec<R, u32>,
+struct LdltGpuState<F: Float> {
+    l_re: DeviceVec<F>,
+    l_im: DeviceVec<F>,
+    cb_re: DeviceVec<F>,
+    cb_im: DeviceVec<F>,
+    w_re: DeviceVec<F>,
+    w_im: DeviceVec<F>,
+    d_data: DeviceVec<F>,
+    p_meta: DeviceVec<u32>,
+    inertia_dev: DeviceVec<u32>,
 
-    snode_plan_dev: DeviceVec<R, u32>,
-    snode_rows_dev: DeviceVec<R, u32>,
-    rel_maps_dev: DeviceVec<R, u32>,
-    perm_dev: DeviceVec<R, u32>,
-    a_to_l_src_dev: DeviceVec<R, u32>,
-    a_to_l_dst_dev: DeviceVec<R, u32>,
-    a_to_l_conj_dev: DeviceVec<R, u32>,
-    level_gathers_dev: Vec<GatherTriple<R>>,
-    level_zero_cb_dev: Vec<(DeviceVec<R, u32>, usize)>,
-    level_extend_dev: LevelExtendBatches<R>,
+    snode_plan_dev: DeviceVec<u32>,
+    snode_rows_dev: DeviceVec<u32>,
+    rel_maps_dev: DeviceVec<u32>,
+    perm_dev: DeviceVec<u32>,
+    a_to_l_src_dev: DeviceVec<u32>,
+    a_to_l_dst_dev: DeviceVec<u32>,
+    a_to_l_conj_dev: DeviceVec<u32>,
+    level_gathers_dev: Vec<GatherTriple>,
+    level_zero_cb_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_extend_dev: LevelExtendBatches,
     level_plans: Vec<LdltLevelPlan>,
 
     // Preallocated single-RHS solve scratch (zero allocations during solve()).
-    solve_y_re: DeviceVec<R, F>,
-    solve_y_im: DeviceVec<R, F>,
-    solve_fw_re: DeviceVec<R, F>,
-    solve_fw_im: DeviceVec<R, F>,
+    solve_y_re: DeviceVec<F>,
+    solve_y_im: DeviceVec<F>,
+    solve_fw_re: DeviceVec<F>,
+    solve_fw_im: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LdltGpuState<R, F> {
-    fn new(client: &ComputeClient<R>, symbolic: &SymbolicCholesky) -> Self {
+impl<F: Float + CubeElement + num_traits::Float> LdltGpuState<F> {
+    fn new(client: &Client, symbolic: &SymbolicCholesky) -> Self {
         let n = symbolic.n;
         let l_len = symbolic.l_total_elems.max(1);
         let cb_len = symbolic.cb_workspace_elems.max(1);
@@ -3656,15 +3658,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LdltGpuState<R, F> 
             .unwrap_or(1)
             .max(1);
 
-        let l_re = DeviceVec::<R, F>::zeros(client, l_len);
-        let l_im = DeviceVec::<R, F>::zeros(client, l_len);
-        let cb_re = DeviceVec::<R, F>::zeros(client, cb_len);
-        let cb_im = DeviceVec::<R, F>::zeros(client, cb_len);
-        let w_re = DeviceVec::<R, F>::zeros(client, max_large_w);
-        let w_im = DeviceVec::<R, F>::zeros(client, max_large_w);
-        let d_data = DeviceVec::<R, F>::zeros(client, (n * 4).max(4));
-        let p_meta = DeviceVec::<R, u32>::zeros(client, (n * 2).max(2));
-        let inertia_dev = DeviceVec::<R, u32>::from_slice(client, &[0u32, 0u32, 0u32]);
+        let l_re = DeviceVec::<F>::zeros(client, l_len);
+        let l_im = DeviceVec::<F>::zeros(client, l_len);
+        let cb_re = DeviceVec::<F>::zeros(client, cb_len);
+        let cb_im = DeviceVec::<F>::zeros(client, cb_len);
+        let w_re = DeviceVec::<F>::zeros(client, max_large_w);
+        let w_im = DeviceVec::<F>::zeros(client, max_large_w);
+        let d_data = DeviceVec::<F>::zeros(client, (n * 4).max(4));
+        let p_meta = DeviceVec::<u32>::zeros(client, (n * 2).max(2));
+        let inertia_dev = DeviceVec::<u32>::from_slice(client, &[0u32, 0u32, 0u32]);
 
         // Pack snode_meta + all level batch IDs into one flat snode_plan buffer.
         let mut snode_plan = Vec::with_capacity(symbolic.snodes.len() * CHOL_META_STRIDE + 64);
@@ -3787,10 +3789,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LdltGpuState<R, F> 
 
         let n_len = n.max(1);
         let fw_len = symbolic.max_fwd_work_len.max(1);
-        let solve_y_re = DeviceVec::<R, F>::zeros(client, n_len);
-        let solve_y_im = DeviceVec::<R, F>::zeros(client, n_len);
-        let solve_fw_re = DeviceVec::<R, F>::zeros(client, fw_len);
-        let solve_fw_im = DeviceVec::<R, F>::zeros(client, fw_len);
+        let solve_y_re = DeviceVec::<F>::zeros(client, n_len);
+        let solve_y_im = DeviceVec::<F>::zeros(client, n_len);
+        let solve_fw_re = DeviceVec::<F>::zeros(client, fw_len);
+        let solve_fw_im = DeviceVec::<F>::zeros(client, fw_len);
 
         Self {
             l_re,
@@ -3860,17 +3862,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LdltGpuState<R, F> 
 /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
 ///   practice*, SIAM Review 34(1), 82–109.
 /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-pub struct ComplexSparseLdlt<R: Runtime, F: Float> {
+pub struct ComplexSparseLdlt<F: Float> {
     symbolic: SymbolicCholesky,
     symmetry: ComplexSymmetry,
     config: LdltConfig,
-    gpu: Option<LdltGpuState<R, F>>,
+    gpu: Option<LdltGpuState<F>>,
     inertia: Option<Inertia>,
     factorized: bool,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<F> {
     /// Run symbolic analysis on a square 0-based CSR sparsity pattern `(n, row_ptr, col_ind)`
     /// without touching the GPU (GPU workspaces are lazily allocated on the first
     /// [`factorize`](Self::factorize) call).
@@ -3946,8 +3948,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
     /// - I. S. Duff (2004), *MA57—A code for the solution of sparse symmetric definite and
     ///   indefinite systems*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn analyze_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         symmetry: ComplexSymmetry,
         ordering: Ordering,
         config: LdltConfig,
@@ -4029,8 +4031,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
     /// - I. S. Duff & J. K. Reid (1983), *MA27*, ACM Trans. Math. Softw. 9(3), 302–325.
     /// - I. S. Duff (2004), *MA57*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn factorize_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         symmetry: ComplexSymmetry,
         ordering: Ordering,
         config: LdltConfig,
@@ -4112,11 +4114,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
     /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
     ///   practice*, SIAM Review 34(1), 82–109.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
         let n = self.symbolic.n;
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4160,7 +4158,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         if map_len > 0 {
             let (cc, cd) = launch_config_1d(map_len);
             unsafe {
-                scatter_complex_a_to_l_kernel::launch_unchecked::<F, R>(
+                scatter_complex_a_to_l_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -4207,7 +4205,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
             while base < zcb_n {
                 let chunk = (zcb_n - base).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zero_complex_cb_kernel::launch_unchecked::<F, R>(
+                    batched_zero_complex_cb_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, 1, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -4229,7 +4227,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 while eb < cnt {
                     let chunk = (cnt - eb).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_extend_add_hermitian_cb_kernel::launch_unchecked::<F, R>(
+                        batched_extend_add_hermitian_cb_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, 1, 1),
                             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -4257,7 +4255,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 while sb < plan.small_factor_len {
                     let chunk = (plan.small_factor_len - sb).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_zldlt_small_snode_kernel::launch_unchecked::<F, R>(
+                        batched_zldlt_small_snode_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, 1, 1),
                             CubeDim::new_1d(32),
@@ -4270,9 +4268,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                             gpu.inertia_dev.as_arg(),
                             gpu.snode_plan_dev.as_arg(),
                             (plan.small_factor_off + sb) as u32,
-                            alpha,
-                            zero_tol,
-                            static_reg,
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
                             is_herm,
                         );
                     }
@@ -4286,7 +4284,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 while lb < plan.large_diag_len {
                     let chunk = (plan.large_diag_len - lb).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_zldlt_large_diag_kernel::launch_unchecked::<F, R>(
+                        batched_zldlt_large_diag_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, 1, 1),
                             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -4297,9 +4295,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                             gpu.inertia_dev.as_arg(),
                             gpu.snode_plan_dev.as_arg(),
                             (plan.large_diag_off + lb) as u32,
-                            alpha,
-                            zero_tol,
-                            static_reg,
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
                             is_herm,
                         );
                     }
@@ -4316,7 +4314,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
 
                 let (cc_w, cd_w) = launch_config_1d(m_off * k_s);
                 unsafe {
-                    zldlt_perm_f21_to_w_kernel::launch_unchecked::<F, R>(
+                    zldlt_perm_f21_to_w_kernel::launch_unchecked::<F>(
                         client,
                         cc_w.clone(),
                         cd_w,
@@ -4355,7 +4353,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
 
                 // L_21 = W D^{-1} (keeping W intact for CB += W L_21^*).
                 unsafe {
-                    zldlt_scale_w_to_l_kernel::launch_unchecked::<F, R>(
+                    zldlt_scale_w_to_l_kernel::launch_unchecked::<F>(
                         client,
                         cc_w,
                         cd_w,
@@ -4418,7 +4416,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
     #[allow(clippy::too_many_arguments)]
     fn solve_raw(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         nrhs: usize,
         b_re: RawBuf<'_>,
         b_im: RawBuf<'_>,
@@ -4447,12 +4445,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
 
         let work_ld = self.symbolic.max_fwd_work_len.max(1);
         let y_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, n, nrhs))
+            Some(ComplexDenseMatrix::<F>::uninit(client, n, nrhs))
         } else {
             None
         };
         let fw_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, work_ld, nrhs))
+            Some(ComplexDenseMatrix::<F>::uninit(client, work_ld, nrhs))
         } else {
             None
         };
@@ -4487,11 +4485,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
             .max()
             .unwrap_or(0);
         let perm_tmp = if max_large_k > 0 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(
-                client,
-                max_large_k,
-                nrhs,
-            ))
+            Some(ComplexDenseMatrix::<F>::uninit(client, max_large_k, nrhs))
         } else {
             None
         };
@@ -4499,7 +4493,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         // 1. Permute y = P_amd b.
         let (cc_p, cd_p) = launch_config_1d(n * nrhs);
         unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F, R>(
+            permute_complex_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc_p.clone(),
                 cd_p,
@@ -4524,7 +4518,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 while sb < plan.small_solve_len {
                     let chunk = (plan.small_solve_len - sb).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_zldlt_fwd_snode_kernel::launch_unchecked::<F, R>(
+                        batched_zldlt_fwd_snode_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, nrhs as u32, 1),
                             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -4552,7 +4546,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 let (pt_re, pt_im) = perm_tmp.as_ref().unwrap().raw_bufs();
                 let (cc_k, cd_k) = launch_config_1d(k_s * nrhs);
                 unsafe {
-                    zldlt_perm_y_block_kernel::launch_unchecked::<F, R>(
+                    zldlt_perm_y_block_kernel::launch_unchecked::<F>(
                         client,
                         cc_k.clone(),
                         cd_k,
@@ -4570,7 +4564,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                         max_large_k as u32,
                         false,
                     );
-                    zldlt_copy_block_kernel::launch_unchecked::<F, R>(
+                    zldlt_copy_block_kernel::launch_unchecked::<F>(
                         client,
                         cc_k,
                         cd_k,
@@ -4634,7 +4628,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 let (ref t_dev, ref rp_dev, ref src_dev) = gpu.level_gathers_dev[lvl];
                 let (cc, cd) = launch_config_1d(nt * nrhs);
                 unsafe {
-                    level_fwd_gather_sub_complex_kernel::launch_unchecked::<F, R>(
+                    level_fwd_gather_sub_complex_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -4656,7 +4650,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
 
         // 3. Block-diagonal solve D w = y in a single launch.
         unsafe {
-            zldlt_diag_solve_kernel::launch_unchecked::<F, R>(
+            zldlt_diag_solve_kernel::launch_unchecked::<F>(
                 client,
                 cc_p.clone(),
                 cd_p,
@@ -4678,7 +4672,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 while sb < plan.small_solve_len {
                     let chunk = (plan.small_solve_len - sb).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_zldlt_bwd_snode_kernel::launch_unchecked::<F, R>(
+                        batched_zldlt_bwd_snode_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, nrhs as u32, 1),
                             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -4705,7 +4699,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 if m_off > 0 {
                     let (cc, cd) = launch_config_1d(m_off * nrhs);
                     unsafe {
-                        gather_snode_rows_complex_kernel::launch_unchecked::<F, R>(
+                        gather_snode_rows_complex_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
@@ -4766,7 +4760,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                 let (pt_re, pt_im) = perm_tmp.as_ref().unwrap().raw_bufs();
                 let (cc_k, cd_k) = launch_config_1d(k_s * nrhs);
                 unsafe {
-                    zldlt_copy_block_kernel::launch_unchecked::<F, R>(
+                    zldlt_copy_block_kernel::launch_unchecked::<F>(
                         client,
                         cc_k.clone(),
                         cd_k,
@@ -4781,7 +4775,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
                         0u32,
                         max_large_k as u32,
                     );
-                    zldlt_perm_y_block_kernel::launch_unchecked::<F, R>(
+                    zldlt_perm_y_block_kernel::launch_unchecked::<F>(
                         client,
                         cc_k,
                         cd_k,
@@ -4805,7 +4799,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
 
         // 5. Unpermute x = P_amd^T z.
         unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F, R>(
+            permute_complex_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc_p,
                 cd_p,
@@ -4856,9 +4850,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
     /// - I. S. Duff (2004), *MA57*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn solve(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         let n = self.symbolic.n;
         if b.len() != n || x.len() != n {
@@ -4902,9 +4896,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
     /// - I. S. Duff (2004), *MA57*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn solve_mat(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDenseMatrix<R, F>,
-        x: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        b: &ComplexDenseMatrix<F>,
+        x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         let n = self.symbolic.n;
         if b.nrows() != n || x.nrows() != n || x.ncols() != b.ncols() {
@@ -4934,16 +4928,16 @@ const SMALL_LU_SMEM_STRIDE: usize = SMALL_LU_FACTOR_K + 1;
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_extend_add_lu_cb_kernel<F: Float>(
-    cb_re: &mut Array<F>,
-    cb_im: &mut Array<F>,
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
-    u_re: &mut Array<F>,
-    u_im: &mut Array<F>,
-    rel_maps: &Array<u32>,
-    snode_meta: &Array<u32>,
-    children: &Array<u32>,
-    parents: &Array<u32>,
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    l_re: &mut [F],
+    l_im: &mut [F],
+    u_re: &mut [F],
+    u_im: &mut [F],
+    rel_maps: &[u32],
+    snode_meta: &[u32],
+    children: &[u32],
+    parents: &[u32],
     base_idx_u32: u32,
 ) {
     let pair = base_idx_u32 as usize + CUBE_POS_X as usize;
@@ -5000,16 +4994,16 @@ fn batched_extend_add_lu_cb_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zlu_small_snode_kernel<F: Float>(
-    l_re: &mut Array<F>,
-    l_im: &mut Array<F>,
-    u_re: &mut Array<F>,
-    u_im: &mut Array<F>,
-    cb_re: &mut Array<F>,
-    cb_im: &mut Array<F>,
-    pivots: &mut Array<i32>,
-    info: &mut Array<u32>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_re: &mut [F],
+    l_im: &mut [F],
+    u_re: &mut [F],
+    u_im: &mut [F],
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    pivots: &mut [i32],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     base_idx_u32: u32,
 ) {
     let s = snode_ids[base_idx_u32 as usize + CUBE_POS_X as usize] as usize;
@@ -5025,11 +5019,11 @@ fn batched_zlu_small_snode_kernel<F: Float>(
     let tid = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
 
-    let mut s_re = SharedMemory::<F>::new(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE);
-    let mut s_im = SharedMemory::<F>::new(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE);
-    let mut inv_re = SharedMemory::<F>::new(SMALL_LU_FACTOR_K);
-    let mut inv_im = SharedMemory::<F>::new(SMALL_LU_FACTOR_K);
-    let mut spiv = SharedMemory::<u32>::new(SMALL_LU_FACTOR_K);
+    let mut s_re = Shared::<[F]>::new_slice(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE);
+    let mut s_im = Shared::<[F]>::new_slice(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE);
+    let mut inv_re = Shared::<[F]>::new_slice(SMALL_LU_FACTOR_K);
+    let mut inv_im = Shared::<[F]>::new_slice(SMALL_LU_FACTOR_K);
+    let mut spiv = Shared::<[u32]>::new_slice(SMALL_LU_FACTOR_K);
 
     // 1. Load diagonal block A_11 (k_s x k_s) into padded SMEM.
     let kk = k_s * k_s;
@@ -5232,17 +5226,17 @@ fn batched_zlu_small_snode_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zlu_fwd_snode_kernel<F: Float>(
-    l_re: &Array<F>,
-    l_im: &Array<F>,
-    u_re: &Array<F>,
-    u_im: &Array<F>,
-    pivots: &Array<i32>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    fw_re: &mut Array<F>,
-    fw_im: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &[F],
+    u_im: &[F],
+    pivots: &[i32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    fw_re: &mut [F],
+    fw_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     base_idx_u32: u32,
     n_u32: u32,
     work_ld_u32: u32,
@@ -5263,8 +5257,8 @@ fn batched_zlu_fwd_snode_kernel<F: Float>(
     let stride = CUBE_DIM_X as usize;
     let y_base = col_start + rhs * (n_u32 as usize);
 
-    let mut sy_re = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut sy_im = SharedMemory::<F>::new(SMALL_SOLVE_K);
+    let mut sy_re = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut sy_im = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
 
     if tid < k_s {
         sy_re[tid] = y_re[y_base + tid];
@@ -5391,16 +5385,16 @@ fn batched_zlu_fwd_snode_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zlu_bwd_snode_kernel<F: Float>(
-    l_re: &Array<F>,
-    l_im: &Array<F>,
-    u_re: &Array<F>,
-    u_im: &Array<F>,
-    pivots: &Array<i32>,
-    snode_rows: &Array<u32>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    snode_meta: &Array<u32>,
-    snode_ids: &Array<u32>,
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &[F],
+    u_im: &[F],
+    pivots: &[i32],
+    snode_rows: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
     base_idx_u32: u32,
     n_u32: u32,
     #[comptime] op_mode: u32,
@@ -5420,10 +5414,10 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
     let y_col_off = rhs * (n_u32 as usize);
     let y_base = col_start + y_col_off;
 
-    let mut sy_re = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut sy_im = SharedMemory::<F>::new(SMALL_SOLVE_K);
-    let mut s_re = SharedMemory::<F>::new(256usize);
-    let mut s_im = SharedMemory::<F>::new(256usize);
+    let mut sy_re = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut sy_im = Shared::<[F]>::new_slice(SMALL_SOLVE_K);
+    let mut s_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_im = Shared::<[F]>::new_slice(256usize);
 
     // 1. Subtract off-diagonal block * y_off directly (4 threads/row if k_s <= 64, 1 thread/row if 64 < k_s <= 256).
     let mut acc_r = F::new(0.0);
@@ -5608,44 +5602,44 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
 /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
 ///   practice*, SIAM Review 34(1), 82–109.
 /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-pub struct ComplexSparseLu<R: Runtime, F: Float> {
+pub struct ComplexSparseLu<F: Float> {
     symbolic: SymbolicLu,
     factorized: bool,
 
-    l_re: DeviceVec<R, F>,
-    l_im: DeviceVec<R, F>,
-    u_re: DeviceVec<R, F>,
-    u_im: DeviceVec<R, F>,
-    cb_re: DeviceVec<R, F>,
-    cb_im: DeviceVec<R, F>,
-    pivots_dev: DeviceVec<R, i32>,
-    info_dev: DeviceVec<R, u32>,
+    l_re: DeviceVec<F>,
+    l_im: DeviceVec<F>,
+    u_re: DeviceVec<F>,
+    u_im: DeviceVec<F>,
+    cb_re: DeviceVec<F>,
+    cb_im: DeviceVec<F>,
+    pivots_dev: DeviceVec<i32>,
+    info_dev: DeviceVec<u32>,
 
-    snode_meta_dev: DeviceVec<R, u32>,
-    snode_rows_dev: DeviceVec<R, u32>,
-    rel_maps_dev: DeviceVec<R, u32>,
-    row_perm_dev: DeviceVec<R, u32>,
-    col_perm_dev: DeviceVec<R, u32>,
-    a_to_l_src_dev: DeviceVec<R, u32>,
-    a_to_l_dst_dev: DeviceVec<R, u32>,
-    a_to_u_src_dev: DeviceVec<R, u32>,
-    a_to_u_dst_dev: DeviceVec<R, u32>,
-    level_gathers_dev: Vec<GatherTriple<R>>,
-    level_zero_cb_dev: Vec<(DeviceVec<R, u32>, usize)>,
-    level_extend_dev: LevelExtendBatches<R>,
-    level_small_factor_dev: Vec<(DeviceVec<R, u32>, usize)>,
+    snode_meta_dev: DeviceVec<u32>,
+    snode_rows_dev: DeviceVec<u32>,
+    rel_maps_dev: DeviceVec<u32>,
+    row_perm_dev: DeviceVec<u32>,
+    col_perm_dev: DeviceVec<u32>,
+    a_to_l_src_dev: DeviceVec<u32>,
+    a_to_l_dst_dev: DeviceVec<u32>,
+    a_to_u_src_dev: DeviceVec<u32>,
+    a_to_u_dst_dev: DeviceVec<u32>,
+    level_gathers_dev: Vec<GatherTriple>,
+    level_zero_cb_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_extend_dev: LevelExtendBatches,
+    level_small_factor_dev: Vec<(DeviceVec<u32>, usize)>,
     level_large_factor: Vec<Vec<usize>>,
-    level_small_solve_dev: Vec<(DeviceVec<R, u32>, usize)>,
+    level_small_solve_dev: Vec<(DeviceVec<u32>, usize)>,
     level_large_solve: Vec<Vec<usize>>,
 
     // Preallocated single-RHS solve workspace (avoids per-solve GPU allocations).
-    solve_y_re: DeviceVec<R, F>,
-    solve_y_im: DeviceVec<R, F>,
-    solve_fw_re: DeviceVec<R, F>,
-    solve_fw_im: DeviceVec<R, F>,
+    solve_y_re: DeviceVec<F>,
+    solve_y_im: DeviceVec<F>,
+    solve_fw_re: DeviceVec<F>,
+    solve_fw_im: DeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
     /// Run symbolic LU analysis on a square 0-based CSR sparsity pattern
     /// `(n, row_ptr, col_ind)` and preallocate GPU workspaces.
     ///
@@ -5677,7 +5671,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -5718,8 +5712,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         if a.nrows() != a.ncols() {
@@ -5746,20 +5740,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     /// # Returns
     ///
     /// An unfactorized [`ComplexSparseLu`] solver ready for [`factorize`](Self::factorize).
-    pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicLu) -> Self {
+    pub fn from_symbolic(client: &Client, symbolic: SymbolicLu) -> Self {
         let l_len = symbolic.sym.l_total_elems.max(1);
         let u_len = symbolic.u_total_elems.max(1);
         let cb_len = symbolic.sym.cb_workspace_elems.max(1);
         let piv_len = symbolic.sym.n.max(1);
 
-        let l_re = DeviceVec::<R, F>::zeros(client, l_len);
-        let l_im = DeviceVec::<R, F>::zeros(client, l_len);
-        let u_re = DeviceVec::<R, F>::zeros(client, u_len);
-        let u_im = DeviceVec::<R, F>::zeros(client, u_len);
-        let cb_re = DeviceVec::<R, F>::zeros(client, cb_len);
-        let cb_im = DeviceVec::<R, F>::zeros(client, cb_len);
-        let pivots_dev = DeviceVec::<R, i32>::zeros(client, piv_len);
-        let info_dev = DeviceVec::<R, u32>::from_slice(client, &[0u32]);
+        let l_re = DeviceVec::<F>::zeros(client, l_len);
+        let l_im = DeviceVec::<F>::zeros(client, l_len);
+        let u_re = DeviceVec::<F>::zeros(client, u_len);
+        let u_im = DeviceVec::<F>::zeros(client, u_len);
+        let cb_re = DeviceVec::<F>::zeros(client, cb_len);
+        let cb_im = DeviceVec::<F>::zeros(client, cb_len);
+        let pivots_dev = DeviceVec::<i32>::zeros(client, piv_len);
+        let info_dev = DeviceVec::<u32>::from_slice(client, &[0u32]);
 
         let mut snode_meta = Vec::with_capacity(symbolic.sym.snodes.len() * LU_META_STRIDE);
         for (s, m) in symbolic.sym.snodes.iter().enumerate() {
@@ -5869,10 +5863,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
 
         let y_len = symbolic.sym.n.max(1);
         let fw_len = symbolic.sym.max_fwd_work_len.max(1);
-        let solve_y_re = DeviceVec::<R, F>::uninit(client, y_len);
-        let solve_y_im = DeviceVec::<R, F>::uninit(client, y_len);
-        let solve_fw_re = DeviceVec::<R, F>::uninit(client, fw_len);
-        let solve_fw_im = DeviceVec::<R, F>::uninit(client, fw_len);
+        let solve_y_re = DeviceVec::<F>::uninit(client, y_len);
+        let solve_y_im = DeviceVec::<F>::uninit(client, y_len);
+        let solve_fw_re = DeviceVec::<F>::uninit(client, fw_len);
+        let solve_fw_im = DeviceVec::<F>::uninit(client, fw_len);
 
         Self {
             symbolic,
@@ -5942,8 +5936,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         let mut solver = Self::analyze_csr(client, a, ordering)?;
@@ -6003,11 +5997,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
     ///   practice*, SIAM Review 34(1), 82–109.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
         let n = self.symbolic.sym.n;
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -6031,7 +6021,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         if l_cnt > 0 {
             let (cc, cd) = launch_config_1d(l_cnt);
             unsafe {
-                scatter_complex_raw_kernel::launch_unchecked::<F, R>(
+                scatter_complex_raw_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -6049,7 +6039,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         if u_cnt > 0 {
             let (cc, cd) = launch_config_1d(u_cnt);
             unsafe {
-                scatter_complex_raw_kernel::launch_unchecked::<F, R>(
+                scatter_complex_raw_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -6087,7 +6077,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
             while base < zcb_n {
                 let chunk = (zcb_n - base).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zero_complex_cb_kernel::launch_unchecked::<F, R>(
+                    batched_zero_complex_cb_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, 1, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -6109,7 +6099,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
                 while eb < cnt {
                     let chunk = (cnt - eb).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_extend_add_lu_cb_kernel::launch_unchecked::<F, R>(
+                        batched_extend_add_lu_cb_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, 1, 1),
                             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -6136,7 +6126,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
             while sb < sf_n {
                 let chunk = (sf_n - sb).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zlu_small_snode_kernel::launch_unchecked::<F, R>(
+                    batched_zlu_small_snode_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, 1, 1),
                         CubeDim::new_1d(64),
@@ -6164,7 +6154,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
                 let m_off = nrows - k_s;
                 let u_off = self.symbolic.u_offsets[s];
 
-                zgetrf_submatrix_device_status::<R, F>(
+                zgetrf_submatrix_device_status::<F>(
                     client,
                     k_s,
                     k_s,
@@ -6179,7 +6169,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
                 );
 
                 if m_off > 0 {
-                    zlaswp_submatrix_raw::<R, F>(
+                    zlaswp_submatrix_raw::<F>(
                         client,
                         u_re_buf,
                         u_im_buf,
@@ -6267,7 +6257,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     #[allow(clippy::too_many_arguments)]
     fn solve_raw(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: ComplexOp,
         nrhs: usize,
         b_re: RawBuf<'_>,
@@ -6287,12 +6277,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
 
         let work_ld = self.symbolic.sym.max_fwd_work_len.max(1);
         let y_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, n, nrhs))
+            Some(ComplexDenseMatrix::<F>::uninit(client, n, nrhs))
         } else {
             None
         };
         let fw_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, work_ld, nrhs))
+            Some(ComplexDenseMatrix::<F>::uninit(client, work_ld, nrhs))
         } else {
             None
         };
@@ -6336,7 +6326,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
             &self.col_perm_dev
         };
         unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F, R>(
+            permute_complex_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc_p.clone(),
                 cd_p,
@@ -6360,7 +6350,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
             while sb < ss_n {
                 let chunk = (ss_n - sb).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zlu_fwd_snode_kernel::launch_unchecked::<F, R>(
+                    batched_zlu_fwd_snode_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, nrhs as u32, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -6390,7 +6380,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
                 let m_off = nrows - k_s;
                 let u_off = self.symbolic.u_offsets[s];
                 if op_mode == 0 {
-                    zlaswp_submatrix_raw::<R, F>(
+                    zlaswp_submatrix_raw::<F>(
                         client,
                         y_re,
                         y_im,
@@ -6495,7 +6485,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
                 let (ref t_dev, ref rp_dev, ref src_dev) = self.level_gathers_dev[lvl];
                 let (cc, cd) = launch_config_1d(nt * nrhs);
                 unsafe {
-                    level_fwd_gather_sub_complex_kernel::launch_unchecked::<F, R>(
+                    level_fwd_gather_sub_complex_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -6522,7 +6512,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
             while sb < ss_n {
                 let chunk = (ss_n - sb).min(MAX_BATCH_GRID_X);
                 unsafe {
-                    batched_zlu_bwd_snode_kernel::launch_unchecked::<F, R>(
+                    batched_zlu_bwd_snode_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(chunk as u32, nrhs as u32, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -6552,7 +6542,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
                 if m_off > 0 {
                     let (cc, cd) = launch_config_1d(m_off * nrhs);
                     unsafe {
-                        gather_snode_rows_complex_kernel::launch_unchecked::<F, R>(
+                        gather_snode_rows_complex_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
@@ -6655,7 +6645,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
                         meta.col_start,
                         n,
                     );
-                    zlaswp_submatrix_raw::<R, F>(
+                    zlaswp_submatrix_raw::<F>(
                         client,
                         y_re,
                         y_im,
@@ -6679,7 +6669,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
             &self.row_perm_dev
         };
         unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F, R>(
+            permute_complex_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc_p,
                 cd_p,
@@ -6726,9 +6716,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
     pub fn solve(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         self.solve_op(client, ComplexOp::NoTrans, b, x)
     }
@@ -6767,10 +6757,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve_op(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: ComplexOp,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         let n = self.symbolic.sym.n;
         if b.len() != n || x.len() != n {
@@ -6813,9 +6803,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
     pub fn solve_mat(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDenseMatrix<R, F>,
-        x: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        b: &ComplexDenseMatrix<F>,
+        x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         self.solve_mat_op(client, ComplexOp::NoTrans, b, x)
     }
@@ -6853,10 +6843,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve_mat_op(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: ComplexOp,
-        b: &ComplexDenseMatrix<R, F>,
-        x: &mut ComplexDenseMatrix<R, F>,
+        b: &ComplexDenseMatrix<F>,
+        x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         let n = self.symbolic.sym.n;
         if b.nrows() != n || x.nrows() != n || x.ncols() != b.ncols() {
@@ -6895,7 +6885,7 @@ const SMALL_QR_BWD_K: usize = 256;
 
 /// Single-launch zero fill of a complex raw buffer pair `(re, im)` of length `len`.
 #[cube(launch_unchecked)]
-fn zero_complex_raw_kernel<F: Float>(re: &mut Array<F>, im: &mut Array<F>, len_u32: u32) {
+fn zero_complex_raw_kernel<F: Float>(re: &mut [F], im: &mut [F], len_u32: u32) {
     let tid = ABSOLUTE_POS;
     if tid < len_u32 as usize {
         re[tid] = F::new(0.0);
@@ -6908,12 +6898,12 @@ fn zero_complex_raw_kernel<F: Float>(re: &mut Array<F>, im: &mut Array<F>, len_u
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn scatter_qr_rhs_orig_flat_kernel<F: Float>(
-    orig_src: &Array<u32>,
-    orig_dst: &Array<u32>,
-    b_re: &Array<F>,
-    b_im: &Array<F>,
-    rhs_re: &mut Array<F>,
-    rhs_im: &mut Array<F>,
+    orig_src: &[u32],
+    orig_dst: &[u32],
+    b_re: &[F],
+    b_im: &[F],
+    rhs_re: &mut [F],
+    rhs_im: &mut [F],
     count_u32: u32,
     nrhs_u32: u32,
     ldb_u32: u32,
@@ -6940,13 +6930,13 @@ fn scatter_qr_rhs_orig_flat_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zqr_small_front_kernel<F: Float>(
-    front_re: &mut Array<F>,
-    front_im: &mut Array<F>,
-    tau_re: &mut Array<F>,
-    tau_im: &mut Array<F>,
-    rel_maps: &Array<u32>,
-    front_meta: &Array<u32>,
-    batch_snodes: &Array<u32>,
+    front_re: &mut [F],
+    front_im: &mut [F],
+    tau_re: &mut [F],
+    tau_im: &mut [F],
+    rel_maps: &[u32],
+    front_meta: &[u32],
+    batch_snodes: &[u32],
     base_idx_u32: u32,
 ) {
     let s = batch_snodes[base_idx_u32 as usize + CUBE_POS_X as usize] as usize;
@@ -6968,11 +6958,11 @@ fn batched_zqr_small_front_kernel<F: Float>(
     let lane = tid & 3usize; // 0..4
     let g_base = col_grp * 4usize;
 
-    let mut s_re = SharedMemory::<F>::new(256usize);
-    let mut s_im = SharedMemory::<F>::new(256usize);
-    let mut s_vr = SharedMemory::<F>::new(SMALL_QR_FACTOR_H);
-    let mut s_vi = SharedMemory::<F>::new(SMALL_QR_FACTOR_H);
-    let mut s_scalars = SharedMemory::<F>::new(4usize);
+    let mut s_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_im = Shared::<[F]>::new_slice(256usize);
+    let mut s_vr = Shared::<[F]>::new_slice(SMALL_QR_FACTOR_H);
+    let mut s_vi = Shared::<[F]>::new_slice(SMALL_QR_FACTOR_H);
+    let mut s_scalars = Shared::<[F]>::new_slice(4usize);
 
     let mut k = 0usize;
     while k < p_s {
@@ -7140,14 +7130,14 @@ fn batched_zqr_small_front_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zqr_apply_qh_small_kernel<F: Float>(
-    front_re: &Array<F>,
-    front_im: &Array<F>,
-    tau_re: &Array<F>,
-    tau_im: &Array<F>,
-    rhs_re: &mut Array<F>,
-    rhs_im: &mut Array<F>,
-    front_meta: &Array<u32>,
-    batch_snodes: &Array<u32>,
+    front_re: &[F],
+    front_im: &[F],
+    tau_re: &[F],
+    tau_im: &[F],
+    rhs_re: &mut [F],
+    rhs_im: &mut [F],
+    front_meta: &[u32],
+    batch_snodes: &[u32],
     base_idx_u32: u32,
     rhs_ld_u32: u32,
 ) {
@@ -7167,10 +7157,10 @@ fn batched_zqr_apply_qh_small_kernel<F: Float>(
     let p_rhs_off = front_meta[m_base + 14usize] as usize;
 
     let tid = UNIT_POS_X as usize;
-    let mut sx_re = SharedMemory::<F>::new(SMALL_QR_APPLY_H);
-    let mut sx_im = SharedMemory::<F>::new(SMALL_QR_APPLY_H);
-    let mut s_re = SharedMemory::<F>::new(256usize);
-    let mut s_im = SharedMemory::<F>::new(256usize);
+    let mut sx_re = Shared::<[F]>::new_slice(SMALL_QR_APPLY_H);
+    let mut sx_im = Shared::<[F]>::new_slice(SMALL_QR_APPLY_H);
+    let mut s_re = Shared::<[F]>::new_slice(256usize);
+    let mut s_im = Shared::<[F]>::new_slice(256usize);
 
     let col_rhs = col * rhs_ld;
     let mut r = tid;
@@ -7263,15 +7253,15 @@ fn batched_zqr_apply_qh_small_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn batched_zqr_bwd_small_kernel<F: Float>(
-    front_re: &Array<F>,
-    front_im: &Array<F>,
-    rhs_re: &Array<F>,
-    rhs_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
-    snode_cols: &Array<u32>,
-    front_meta: &Array<u32>,
-    batch_snodes: &Array<u32>,
+    front_re: &[F],
+    front_im: &[F],
+    rhs_re: &[F],
+    rhs_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_cols: &[u32],
+    front_meta: &[u32],
+    batch_snodes: &[u32],
     base_idx_u32: u32,
     rhs_ld_u32: u32,
     ncols_u32: u32,
@@ -7292,8 +7282,8 @@ fn batched_zqr_bwd_small_kernel<F: Float>(
     let m_off = w_s - k_s;
 
     let tid = UNIT_POS_X as usize;
-    let mut sy_re = SharedMemory::<F>::new(SMALL_QR_BWD_K);
-    let mut sy_im = SharedMemory::<F>::new(SMALL_QR_BWD_K);
+    let mut sy_re = Shared::<[F]>::new_slice(SMALL_QR_BWD_K);
+    let mut sy_im = Shared::<[F]>::new_slice(SMALL_QR_BWD_K);
 
     let y_col_off = col * ncols;
     if tid < k_s {
@@ -7357,9 +7347,9 @@ fn batched_zqr_bwd_small_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn scatter_qr_cb_complex_kernel<F: Float>(
-    front_re: &mut Array<F>,
-    front_im: &mut Array<F>,
-    rel_maps: &Array<u32>,
+    front_re: &mut [F],
+    front_im: &mut [F],
+    rel_maps: &[u32],
     c_off_u32: u32,
     c_h_u32: u32,
     c_k_u32: u32,
@@ -7394,8 +7384,8 @@ fn scatter_qr_cb_complex_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn copy_qr_rhs_cb_kernel<F: Float>(
-    rhs_re: &mut Array<F>,
-    rhs_im: &mut Array<F>,
+    rhs_re: &mut [F],
+    rhs_im: &mut [F],
     src_off_u32: u32,
     dst_off_u32: u32,
     r_cb_u32: u32,
@@ -7419,10 +7409,10 @@ fn copy_qr_rhs_cb_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn copy_qr_rhs_to_y_kernel<F: Float>(
-    rhs_re: &Array<F>,
-    rhs_im: &Array<F>,
-    y_re: &mut Array<F>,
-    y_im: &mut Array<F>,
+    rhs_re: &[F],
+    rhs_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
     rhs_off_u32: u32,
     rhs_ld_u32: u32,
     y_off_u32: u32,
@@ -7505,43 +7495,43 @@ struct QrLevelPlan {
 ///   and practice*, SIAM Review 34(1), 82–109 (1992).
 /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM (2006),
 ///   Ch. 5 & Ch. 10.
-pub struct ComplexSparseQr<R: Runtime, F: Float> {
+pub struct ComplexSparseQr<F: Float> {
     symbolic: SymbolicQr,
     factorized: bool,
 
-    front_re: DeviceVec<R, F>,
-    front_im: DeviceVec<R, F>,
-    tau_re: DeviceVec<R, F>,
-    tau_im: DeviceVec<R, F>,
+    front_re: DeviceVec<F>,
+    front_im: DeviceVec<F>,
+    tau_re: DeviceVec<F>,
+    tau_im: DeviceVec<F>,
 
-    snode_cols_dev: DeviceVec<R, u32>,
-    rel_maps_dev: DeviceVec<R, u32>,
-    col_perm_dev: DeviceVec<R, u32>,
-    a_to_front_src_dev: DeviceVec<R, u32>,
-    a_to_front_dst_dev: DeviceVec<R, u32>,
-    orig_rhs_src_dev: DeviceVec<R, u32>,
-    orig_rhs_dst_dev: DeviceVec<R, u32>,
+    snode_cols_dev: DeviceVec<u32>,
+    rel_maps_dev: DeviceVec<u32>,
+    col_perm_dev: DeviceVec<u32>,
+    a_to_front_src_dev: DeviceVec<u32>,
+    a_to_front_dst_dev: DeviceVec<u32>,
+    orig_rhs_src_dev: DeviceVec<u32>,
+    orig_rhs_dst_dev: DeviceVec<u32>,
     orig_rhs_count: usize,
 
-    front_meta_dev: DeviceVec<R, u32>,
-    small_factor_snodes_dev: DeviceVec<R, u32>,
-    small_apply_snodes_dev: DeviceVec<R, u32>,
-    small_bwd_snodes_dev: DeviceVec<R, u32>,
+    front_meta_dev: DeviceVec<u32>,
+    small_factor_snodes_dev: DeviceVec<u32>,
+    small_apply_snodes_dev: DeviceVec<u32>,
+    small_bwd_snodes_dev: DeviceVec<u32>,
     level_plans: Vec<QrLevelPlan>,
 
     // Preallocated single-RHS solve workspace (avoids per-solve GPU allocations).
     max_moff: usize,
-    solve_rhs_re: DeviceVec<R, F>,
-    solve_rhs_im: DeviceVec<R, F>,
-    solve_y_re: DeviceVec<R, F>,
-    solve_y_im: DeviceVec<R, F>,
-    solve_off_re: DeviceVec<R, F>,
-    solve_off_im: DeviceVec<R, F>,
+    solve_rhs_re: DeviceVec<F>,
+    solve_rhs_im: DeviceVec<F>,
+    solve_y_re: DeviceVec<F>,
+    solve_y_im: DeviceVec<F>,
+    solve_off_re: DeviceVec<F>,
+    solve_off_im: DeviceVec<F>,
     // Preallocated large-front zgeqrf workspace (zero allocations during factorize()).
-    qr_ws: Option<ZgeqrfWorkspace<R, F>>,
+    qr_ws: Option<ZgeqrfWorkspace<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
     /// Run symbolic QR analysis on a rectangular (`nrows >= ncols`) 0-based CSR
     /// sparsity pattern using default supernode settings and allocate all GPU
     /// buffers.
@@ -7583,7 +7573,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     /// - T. A. Davis, *Algorithm 915, SuiteSparseQR*, ACM Trans. Math. Softw.
     ///   38(1), Article 8 (2011).
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i32],
@@ -7632,7 +7622,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     /// - T. A. Davis, *Algorithm 915, SuiteSparseQR*, ACM Trans. Math. Softw.
     ///   38(1), Article 8 (2011).
     pub fn analyze_with_config(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i32],
@@ -7673,8 +7663,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     ///   [`LibreSparseError::InvalidCsr`], or
     ///   [`LibreSparseError::InvalidConfig`] propagated from [`Self::analyze`].
     pub fn analyze_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         let (rp, ci) = a.pattern_to_host(client)?;
@@ -7705,13 +7695,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     ///
     /// An unfactorized [`ComplexSparseQr`] instance ready for
     /// [`Self::factorize`].
-    pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicQr) -> Self {
+    pub fn from_symbolic(client: &Client, symbolic: SymbolicQr) -> Self {
         let f_len = symbolic.total_front_elems.max(1);
         let t_len = symbolic.total_tau_elems.max(1);
-        let front_re = DeviceVec::<R, F>::zeros(client, f_len);
-        let front_im = DeviceVec::<R, F>::zeros(client, f_len);
-        let tau_re = DeviceVec::<R, F>::zeros(client, t_len);
-        let tau_im = DeviceVec::<R, F>::zeros(client, t_len);
+        let front_re = DeviceVec::<F>::zeros(client, f_len);
+        let front_im = DeviceVec::<F>::zeros(client, f_len);
+        let tau_re = DeviceVec::<F>::zeros(client, t_len);
+        let tau_im = DeviceVec::<F>::zeros(client, t_len);
 
         let col_perm_u32: Vec<u32> = symbolic.col_perm.iter().map(|&p| p as u32).collect();
         let snode_cols_dev = DeviceVec::from_slice(client, &symbolic.snode_cols_flat);
@@ -7848,12 +7838,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         } else {
             1
         };
-        let solve_rhs_re = DeviceVec::<R, F>::uninit(client, rhs_ld);
-        let solve_rhs_im = DeviceVec::<R, F>::uninit(client, rhs_ld);
-        let solve_y_re = DeviceVec::<R, F>::uninit(client, y_len);
-        let solve_y_im = DeviceVec::<R, F>::uninit(client, y_len);
-        let solve_off_re = DeviceVec::<R, F>::uninit(client, max_moff);
-        let solve_off_im = DeviceVec::<R, F>::uninit(client, max_moff);
+        let solve_rhs_re = DeviceVec::<F>::uninit(client, rhs_ld);
+        let solve_rhs_im = DeviceVec::<F>::uninit(client, rhs_ld);
+        let solve_y_re = DeviceVec::<F>::uninit(client, y_len);
+        let solve_y_im = DeviceVec::<F>::uninit(client, y_len);
+        let solve_off_re = DeviceVec::<F>::uninit(client, max_moff);
+        let solve_off_im = DeviceVec::<F>::uninit(client, max_moff);
 
         let mut max_large_h = 0usize;
         let mut max_large_w = 0usize;
@@ -7865,11 +7855,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
             }
         }
         let qr_ws = if max_large_h > 0 && max_large_w > 0 {
-            Some(ZgeqrfWorkspace::<R, F>::new(
-                client,
-                max_large_h,
-                max_large_w,
-            ))
+            Some(ZgeqrfWorkspace::<F>::new(client, max_large_h, max_large_w))
         } else {
             None
         };
@@ -7934,8 +7920,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`]
     ///   propagated from symbolic analysis.
     pub fn factorize_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
+        client: &Client,
+        a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
         let mut solver = Self::analyze_csr(client, a, ordering)?;
@@ -7999,11 +7985,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     ///   Article 8 (2011).
     /// - J. W. H. Liu, *The multifrontal method for sparse matrix solution:
     ///   Theory and practice*, SIAM Review 34(1), 82–109 (1992).
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.symbolic.nrows || a.ncols() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseQr::factorize",
@@ -8025,7 +8007,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         if cnt > 0 {
             let (cc, cd) = launch_config_1d(cnt);
             unsafe {
-                scatter_complex_raw_kernel::launch_unchecked::<F, R>(
+                scatter_complex_raw_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -8056,7 +8038,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
                 while done < plan.small_factor_len {
                     let chunk = (plan.small_factor_len - done).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_zqr_small_front_kernel::launch_unchecked::<F, R>(
+                        batched_zqr_small_front_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, 1, 1),
                             CubeDim::new_1d(256),
@@ -8078,7 +8060,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
             if let Some(ws) = self.qr_ws.as_ref() {
                 for &s in &plan.large_factor {
                     let f = &self.symbolic.fronts[s];
-                    zgeqrf_submatrix_with_ws::<R, F>(
+                    zgeqrf_submatrix_with_ws::<F>(
                         client,
                         f.front_height,
                         f.front_width,
@@ -8096,7 +8078,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
                         let p = &self.symbolic.fronts[f.parent];
                         let (cc, cd) = launch_config_1d(f.r_cb * m_off);
                         unsafe {
-                            scatter_qr_cb_complex_kernel::launch_unchecked::<F, R>(
+                            scatter_qr_cb_complex_kernel::launch_unchecked::<F>(
                                 client,
                                 cc,
                                 cd,
@@ -8126,7 +8108,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     #[allow(clippy::too_many_arguments)]
     fn solve_raw(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         nrhs: usize,
         b_re: RawBuf<'_>,
         b_im: RawBuf<'_>,
@@ -8147,17 +8129,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         let max_moff = self.max_moff;
 
         let rhs_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::zeros(client, rhs_ld, nrhs))
+            Some(ComplexDenseMatrix::<F>::zeros(client, rhs_ld, nrhs))
         } else {
             None
         };
         let y_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, ncols, nrhs))
+            Some(ComplexDenseMatrix::<F>::uninit(client, ncols, nrhs))
         } else {
             None
         };
         let off_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, max_moff, nrhs))
+            Some(ComplexDenseMatrix::<F>::uninit(client, max_moff, nrhs))
         } else {
             None
         };
@@ -8169,7 +8151,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
                 let im = RawBuf::new(self.solve_rhs_im.handle(), self.solve_rhs_im.len());
                 let (cc, cd) = launch_config_1d(rhs_ld);
                 unsafe {
-                    zero_complex_raw_kernel::launch_unchecked::<F, R>(
+                    zero_complex_raw_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -8208,7 +8190,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         if self.orig_rhs_count > 0 {
             let (cc, cd) = launch_config_1d(self.orig_rhs_count * nrhs);
             unsafe {
-                scatter_qr_rhs_orig_flat_kernel::launch_unchecked::<F, R>(
+                scatter_qr_rhs_orig_flat_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -8233,7 +8215,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
                 while done < plan.small_apply_len {
                     let chunk = (plan.small_apply_len - done).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_zqr_apply_qh_small_kernel::launch_unchecked::<F, R>(
+                        batched_zqr_apply_qh_small_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, nrhs as u32, 1),
                             CubeDim::new_1d(256),
@@ -8255,7 +8237,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
             for &s in &plan.large_apply {
                 let f = &self.symbolic.fronts[s];
                 if f.num_reflectors > 0 {
-                    zunmqr_submatrix::<R, F>(
+                    zunmqr_submatrix::<F>(
                         client,
                         Side::Left,
                         ComplexOp::ConjTrans,
@@ -8279,7 +8261,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
                     let p = &self.symbolic.fronts[f.parent];
                     let (cc, cd) = launch_config_1d(f.r_cb * nrhs);
                     unsafe {
-                        copy_qr_rhs_cb_kernel::launch_unchecked::<F, R>(
+                        copy_qr_rhs_cb_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
@@ -8305,7 +8287,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
                 while done < plan.small_bwd_len {
                     let chunk = (plan.small_bwd_len - done).min(MAX_BATCH_GRID_X);
                     unsafe {
-                        batched_zqr_bwd_small_kernel::launch_unchecked::<F, R>(
+                        batched_zqr_bwd_small_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(chunk as u32, nrhs as u32, 1),
                             CubeDim::new_1d(256),
@@ -8332,7 +8314,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
                 let m_off = f.front_width - k_s;
                 let (cc_c, cd_c) = launch_config_1d(k_s * nrhs);
                 unsafe {
-                    copy_qr_rhs_to_y_kernel::launch_unchecked::<F, R>(
+                    copy_qr_rhs_to_y_kernel::launch_unchecked::<F>(
                         client,
                         cc_c,
                         cd_c,
@@ -8351,7 +8333,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
                 if m_off > 0 {
                     let (cc_g, cd_g) = launch_config_1d(m_off * nrhs);
                     unsafe {
-                        gather_snode_rows_complex_kernel::launch_unchecked::<F, R>(
+                        gather_snode_rows_complex_kernel::launch_unchecked::<F>(
                             client,
                             cc_g,
                             cd_g,
@@ -8415,7 +8397,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         // 4. Unpermute x = P_c y.
         let (cc_p, cd_p) = launch_config_1d(ncols * nrhs);
         unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F, R>(
+            permute_complex_rows_kernel::launch_unchecked::<F>(
                 client,
                 cc_p,
                 cd_p,
@@ -8475,9 +8457,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     ///   38(1), Article 8 (2011).
     pub fn solve(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         if b.len() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
@@ -8544,9 +8526,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
     ///   38(1), Article 8 (2011).
     pub fn solve_mat(
         &self,
-        client: &ComputeClient<R>,
-        b: &ComplexDenseMatrix<R, F>,
-        x: &mut ComplexDenseMatrix<R, F>,
+        client: &Client,
+        b: &ComplexDenseMatrix<F>,
+        x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
         if b.nrows() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {

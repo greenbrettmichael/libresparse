@@ -66,7 +66,7 @@ pub(crate) enum WavefrontGroup {
 /// - Liu, Li, Lu & Vinter (2016), *A Synchronization-Free Algorithm for Parallel Sparse Triangular
 ///   Solves*, Euro-Par 2016.
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub struct CsrTriangularAnalysis<R: Runtime> {
+pub struct CsrTriangularAnalysis {
     pub(crate) n: usize,
     pub(crate) uplo: Uplo,
     pub(crate) sorted: bool,
@@ -75,10 +75,10 @@ pub struct CsrTriangularAnalysis<R: Runtime> {
     pub(crate) level_rows: Handle,
     pub(crate) level_offsets_dev: Handle,
     pub(crate) groups: Vec<WavefrontGroup>,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> CsrTriangularAnalysis<R> {
+impl CsrTriangularAnalysis {
     /// Analyze a device-resident square [`CsrMatrix`] for a lower (`L x = b`) or upper
     /// (`U x = b`) sparse triangular solve.
     ///
@@ -112,8 +112,8 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
     /// - Liu, Li, Lu & Vinter (2016), *A Synchronization-Free Algorithm for Parallel Sparse
     ///   Triangular Solves*, Euro-Par 2016.
     pub fn analyze_csr<F: Float + CubeElement>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         uplo: Uplo,
     ) -> Result<Self> {
         if a.nrows() != a.ncols() {
@@ -169,7 +169,7 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
     /// - Liu, Li, Lu & Vinter (2016), *A Synchronization-Free Algorithm for Parallel Sparse
     ///   Triangular Solves*, Euro-Par 2016.
     pub fn analyze(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -377,11 +377,11 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn solve_sptrsv_row<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    b: &Array<F>,
-    x: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    b: &[F],
+    x: &mut [F],
     row: usize,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
@@ -448,13 +448,13 @@ fn solve_sptrsv_row<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn csr_sptrsv_fused_levels_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    level_rows: &Array<i32>,
-    level_offsets: &Array<u32>,
-    b: &Array<F>,
-    x: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    b: &[F],
+    x: &mut [F],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
     #[comptime] is_lower: bool,
@@ -487,12 +487,12 @@ fn csr_sptrsv_fused_levels_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn csr_sptrsv_level_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    level_rows: &Array<i32>,
-    b: &Array<F>,
-    x: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    level_rows: &[i32],
+    b: &[F],
+    x: &mut [F],
     level_start_u32: u32,
     level_count_u32: u32,
     #[comptime] is_lower: bool,
@@ -556,13 +556,13 @@ fn csr_sptrsv_level_kernel<F: Float>(
 /// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter (2016), *A Synchronization-Free
 ///   Algorithm for Parallel Sparse Triangular Solves*, Euro-Par 2016.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
-pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    analysis: &CsrTriangularAnalysis<R>,
+pub fn csr_sptrsv<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    analysis: &CsrTriangularAnalysis,
     diag: Diag,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     let n = analysis.dim();
     if let Some(expected_id) = analysis.expected_pattern_id
@@ -609,15 +609,15 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
                 lvl_end,
                 threads,
             } => unsafe {
-                csr_sptrsv_fused_levels_kernel::launch_unchecked::<F, R>(
+                csr_sptrsv_fused_levels_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(threads),
                     a.row_ptr_arg(),
                     a.col_ind_arg(),
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
-                    ArrayArg::from_raw_parts(analysis.level_offsets_dev.clone(), offsets_len),
+                    BufferArg::from_raw_parts(analysis.level_rows.clone(), n),
+                    BufferArg::from_raw_parts(analysis.level_offsets_dev.clone(), offsets_len),
                     b.as_array_arg(),
                     x.as_array_arg(),
                     lvl_start as u32,
@@ -630,14 +630,14 @@ pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
             WavefrontGroup::Wide { start, count } => {
                 let (cc, cd) = launch_config_1d(count);
                 unsafe {
-                    csr_sptrsv_level_kernel::launch_unchecked::<F, R>(
+                    csr_sptrsv_level_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
                         a.row_ptr_arg(),
                         a.col_ind_arg(),
                         a.values_arg(),
-                        ArrayArg::from_raw_parts(analysis.level_rows.clone(), n),
+                        BufferArg::from_raw_parts(analysis.level_rows.clone(), n),
                         b.as_array_arg(),
                         x.as_array_arg(),
                         start as u32,
@@ -679,12 +679,7 @@ enum PackedWaveGroup {
 
 /// Gather `dst[i] = src[perm[i]]` across `n` elements (100% coalesced writes).
 #[cube(launch_unchecked)]
-fn gather_perm_vec_kernel<F: Float>(
-    src: &Array<F>,
-    perm: &Array<u32>,
-    dst: &mut Array<F>,
-    n_u32: u32,
-) {
+fn gather_perm_vec_kernel<F: Float>(src: &[F], perm: &[u32], dst: &mut [F], n_u32: u32) {
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -696,8 +691,8 @@ fn gather_perm_vec_kernel<F: Float>(
 }
 
 /// Gather `dst[i] = src[perm[i]]` for device handles (`perm.len() == dst_len`).
-pub(crate) fn gather_perm_vec<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub(crate) fn gather_perm_vec<F: Float + CubeElement>(
+    client: &Client,
     src: &Handle,
     src_len: usize,
     perm: &Handle,
@@ -709,13 +704,13 @@ pub(crate) fn gather_perm_vec<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(dst_len);
     unsafe {
-        gather_perm_vec_kernel::launch_unchecked::<F, R>(
+        gather_perm_vec_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
-            ArrayArg::from_raw_parts(src.clone(), src_len.max(1)),
-            ArrayArg::from_raw_parts(perm.clone(), dst_len),
-            ArrayArg::from_raw_parts(dst.clone(), dst_len),
+            BufferArg::from_raw_parts(src.clone(), src_len.max(1)),
+            BufferArg::from_raw_parts(perm.clone(), dst_len),
+            BufferArg::from_raw_parts(dst.clone(), dst_len),
             dst_len as u32,
         );
     }
@@ -727,19 +722,19 @@ pub(crate) fn gather_perm_vec<R: Runtime, F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn sptrsv_packed_fused_ring_kernel<F: Float>(
-    row_ptr: &Array<u32>,
-    col_pos: &Array<u32>,
-    values: &Array<F>,
-    inv_diag: &Array<F>,
-    level_offsets: &Array<u32>,
-    b_perm: &Array<F>,
-    x_perm: &mut Array<F>,
+    row_ptr: &[u32],
+    col_pos: &[u32],
+    values: &[F],
+    inv_diag: &[F],
+    level_offsets: &[u32],
+    b_perm: &[F],
+    x_perm: &mut [F],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
     #[comptime] is_unit: bool,
     #[comptime] ring_cap: usize,
 ) {
-    let mut ring = SharedMemory::<F>::new(ring_cap);
+    let mut ring = Shared::<[F]>::new_slice(ring_cap);
     let mask = comptime!(ring_cap - 1usize);
     let tid0 = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
@@ -781,13 +776,13 @@ fn sptrsv_packed_fused_ring_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn sptrsv_packed_fused_global_kernel<F: Float>(
-    row_ptr: &Array<u32>,
-    col_pos: &Array<u32>,
-    values: &Array<F>,
-    inv_diag: &Array<F>,
-    level_offsets: &Array<u32>,
-    b_perm: &Array<F>,
-    x_perm: &mut Array<F>,
+    row_ptr: &[u32],
+    col_pos: &[u32],
+    values: &[F],
+    inv_diag: &[F],
+    level_offsets: &[u32],
+    b_perm: &[F],
+    x_perm: &mut [F],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
     #[comptime] is_unit: bool,
@@ -831,12 +826,12 @@ fn sptrsv_packed_fused_global_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn sptrsv_packed_wide_kernel<F: Float>(
-    row_ptr: &Array<u32>,
-    col_pos: &Array<u32>,
-    values: &Array<F>,
-    inv_diag: &Array<F>,
-    b_perm: &Array<F>,
-    x_perm: &mut Array<F>,
+    row_ptr: &[u32],
+    col_pos: &[u32],
+    values: &[F],
+    inv_diag: &[F],
+    b_perm: &[F],
+    x_perm: &mut [F],
     level_start_u32: u32,
     level_count_u32: u32,
     #[comptime] is_unit: bool,
@@ -872,7 +867,7 @@ fn sptrsv_packed_wide_kernel<F: Float>(
 /// RHS reads, and solution writes are unit-stride within every level. When dependencies stay
 /// within an 8 KB circular SMEM window (`2048` for `f32`, `1024` for `f64`), fused runs execute
 /// entirely out of shared memory with `sync_cube()` (zero global fences).
-pub(crate) struct LevelPackedTriangular<R: Runtime, F: Float> {
+pub(crate) struct LevelPackedTriangular<F: Float> {
     n: usize,
     nnz_strict: usize,
     is_unit: bool,
@@ -888,12 +883,12 @@ pub(crate) struct LevelPackedTriangular<R: Runtime, F: Float> {
     level_offsets_dev: Handle,
     num_levels: usize,
     groups: Vec<PackedWaveGroup>,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
+impl<F: Float + CubeElement> LevelPackedTriangular<F> {
     pub(crate) fn from_csr_pattern(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -1151,13 +1146,13 @@ impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
     /// without host roundtrips or allocations.
     pub(crate) fn update_values(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         src_vals: &Handle,
         src_nnz: usize,
         src_inv_diag: Option<&Handle>,
     ) {
         if self.nnz_strict > 0 {
-            gather_perm_vec::<R, F>(
+            gather_perm_vec::<F>(
                 client,
                 src_vals,
                 src_nnz,
@@ -1170,17 +1165,12 @@ impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
             && let Some(id_h) = src_inv_diag
             && self.n > 0
         {
-            gather_perm_vec::<R, F>(client, id_h, self.n, &self.perm_dev, &self.inv_diag, self.n);
+            gather_perm_vec::<F>(client, id_h, self.n, &self.perm_dev, &self.inv_diag, self.n);
         }
     }
 
     /// Solve `T_perm * x_perm = b_perm` where both vectors are already in this factor's level order.
-    pub(crate) fn solve_permuted(
-        &self,
-        client: &ComputeClient<R>,
-        b_perm: &Handle,
-        x_perm: &Handle,
-    ) {
+    pub(crate) fn solve_permuted(&self, client: &Client, b_perm: &Handle, x_perm: &Handle) {
         if self.n == 0 {
             return;
         }
@@ -1195,17 +1185,17 @@ impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
                     threads,
                     ring_cap,
                 } => unsafe {
-                    sptrsv_packed_fused_ring_kernel::launch_unchecked::<F, R>(
+                    sptrsv_packed_fused_ring_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(self.row_ptr.clone(), n + 1),
-                        ArrayArg::from_raw_parts(self.col_pos.clone(), nnz),
-                        ArrayArg::from_raw_parts(self.values.clone(), nnz),
-                        ArrayArg::from_raw_parts(self.inv_diag.clone(), n),
-                        ArrayArg::from_raw_parts(self.level_offsets_dev.clone(), offsets_len),
-                        ArrayArg::from_raw_parts(b_perm.clone(), n),
-                        ArrayArg::from_raw_parts(x_perm.clone(), n),
+                        BufferArg::from_raw_parts(self.row_ptr.clone(), n + 1),
+                        BufferArg::from_raw_parts(self.col_pos.clone(), nnz),
+                        BufferArg::from_raw_parts(self.values.clone(), nnz),
+                        BufferArg::from_raw_parts(self.inv_diag.clone(), n),
+                        BufferArg::from_raw_parts(self.level_offsets_dev.clone(), offsets_len),
+                        BufferArg::from_raw_parts(b_perm.clone(), n),
+                        BufferArg::from_raw_parts(x_perm.clone(), n),
                         lvl_start as u32,
                         lvl_end as u32,
                         self.is_unit,
@@ -1217,17 +1207,17 @@ impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
                     lvl_end,
                     threads,
                 } => unsafe {
-                    sptrsv_packed_fused_global_kernel::launch_unchecked::<F, R>(
+                    sptrsv_packed_fused_global_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(threads),
-                        ArrayArg::from_raw_parts(self.row_ptr.clone(), n + 1),
-                        ArrayArg::from_raw_parts(self.col_pos.clone(), nnz),
-                        ArrayArg::from_raw_parts(self.values.clone(), nnz),
-                        ArrayArg::from_raw_parts(self.inv_diag.clone(), n),
-                        ArrayArg::from_raw_parts(self.level_offsets_dev.clone(), offsets_len),
-                        ArrayArg::from_raw_parts(b_perm.clone(), n),
-                        ArrayArg::from_raw_parts(x_perm.clone(), n),
+                        BufferArg::from_raw_parts(self.row_ptr.clone(), n + 1),
+                        BufferArg::from_raw_parts(self.col_pos.clone(), nnz),
+                        BufferArg::from_raw_parts(self.values.clone(), nnz),
+                        BufferArg::from_raw_parts(self.inv_diag.clone(), n),
+                        BufferArg::from_raw_parts(self.level_offsets_dev.clone(), offsets_len),
+                        BufferArg::from_raw_parts(b_perm.clone(), n),
+                        BufferArg::from_raw_parts(x_perm.clone(), n),
                         lvl_start as u32,
                         lvl_end as u32,
                         self.is_unit,
@@ -1236,16 +1226,16 @@ impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
                 PackedWaveGroup::Wide { start, count } => {
                     let (cc, cd) = launch_config_1d(count);
                     unsafe {
-                        sptrsv_packed_wide_kernel::launch_unchecked::<F, R>(
+                        sptrsv_packed_wide_kernel::launch_unchecked::<F>(
                             client,
                             cc,
                             cd,
-                            ArrayArg::from_raw_parts(self.row_ptr.clone(), n + 1),
-                            ArrayArg::from_raw_parts(self.col_pos.clone(), nnz),
-                            ArrayArg::from_raw_parts(self.values.clone(), nnz),
-                            ArrayArg::from_raw_parts(self.inv_diag.clone(), n),
-                            ArrayArg::from_raw_parts(b_perm.clone(), n),
-                            ArrayArg::from_raw_parts(x_perm.clone(), n),
+                            BufferArg::from_raw_parts(self.row_ptr.clone(), n + 1),
+                            BufferArg::from_raw_parts(self.col_pos.clone(), nnz),
+                            BufferArg::from_raw_parts(self.values.clone(), nnz),
+                            BufferArg::from_raw_parts(self.inv_diag.clone(), n),
+                            BufferArg::from_raw_parts(b_perm.clone(), n),
+                            BufferArg::from_raw_parts(x_perm.clone(), n),
                             start as u32,
                             count as u32,
                             self.is_unit,

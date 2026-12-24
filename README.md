@@ -63,7 +63,7 @@ libresparse = { git = "https://github.com/greenbrettmichael/libresparse", featur
 ```rust
 use libresparse::prelude::*;
 
-fn solve_spd<R: Backend>(ctx: &GpuContext<R>) -> libresparse::Result<Vec<f64>> {
+fn solve_spd(ctx: &GpuContext) -> libresparse::Result<Vec<f64>> {
     let a = ctx.csr_from_host(2, 2, &[0, 2, 4], &[0, 1, 0, 1], &[4.0_f64, 1.0, 1.0, 3.0])?;
     let b = ctx.vec_from_slice(&[1.0_f64, 2.0]);
     let mut x = ctx.zeros::<f64>(2);

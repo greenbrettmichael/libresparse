@@ -54,14 +54,14 @@ use crate::pcg::{IdentityPreconditioner, IterativeConfig};
 use crate::traits::{LinearOperator, Preconditioner};
 use crate::types::{DeviceVec, launch_config_1d};
 
-fn gemv_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn gemv_view<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
     alpha: F,
-    a: DenseView<'_, R, F>,
-    x: &DeviceVec<R, F>,
+    a: DenseView<'_, F>,
+    x: &DeviceVec<F>,
     beta: F,
-    y: &mut DeviceVec<R, F>,
+    y: &mut DeviceVec<F>,
 ) -> Result<()> {
     gemv_submatrix(
         client,
@@ -103,12 +103,13 @@ fn machine_eps<F: num_traits::Float>() -> f64 {
 /// Elementwise `out[i] = a[i] + alpha * b[i]`.
 #[cube(launch_unchecked)]
 fn linear_comb_1d_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
-    alpha: F,
+    a: &[F],
+    b: &[F],
+    out: &mut [F],
+    alpha: InputScalar,
     n_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -121,12 +122,13 @@ fn linear_comb_1d_kernel<F: Float + CubeElement>(
 /// Elementwise `out[i] = inv_denom * (hi[i] - lo[i])`.
 #[cube(launch_unchecked)]
 fn fd_diff_1d_kernel<F: Float + CubeElement>(
-    hi: &Array<F>,
-    lo: &Array<F>,
-    out: &mut Array<F>,
-    inv_denom: F,
+    hi: &[F],
+    lo: &[F],
+    out: &mut [F],
+    inv_denom: InputScalar,
     n_u32: u32,
 ) {
+    let inv_denom = inv_denom.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -139,13 +141,15 @@ fn fd_diff_1d_kernel<F: Float + CubeElement>(
 /// Elementwise `out[i] = alpha * a[i] + beta * b[i]`.
 #[cube(launch_unchecked)]
 fn axpby_into_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    a: &[F],
+    b: &[F],
+    out: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     n_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -158,11 +162,12 @@ fn axpby_into_kernel<F: Float + CubeElement>(
 /// Elementwise `out[i] = scale * src[i]`.
 #[cube(launch_unchecked)]
 fn scale_copy_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    out: &mut Array<F>,
-    scale: F,
+    src: &[F],
+    out: &mut [F],
+    scale: InputScalar,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -176,12 +181,13 @@ fn scale_copy_kernel<F: Float + CubeElement>(
 /// matrix `mat` with leading dimension `ld`.
 #[cube(launch_unchecked)]
 fn write_col_scaled_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    mat: &mut Array<F>,
-    scale: F,
+    src: &[F],
+    mat: &mut [F],
+    scale: InputScalar,
     col_offset_u32: u32,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
     let n = n_u32 as usize;
     let off = col_offset_u32 as usize;
     let mut i = ABSOLUTE_POS;
@@ -196,8 +202,8 @@ fn write_col_scaled_kernel<F: Float + CubeElement>(
 /// dense buffers with leading dimension `ld`.
 #[cube(launch_unchecked)]
 fn shift_cols_left_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     n_u32: u32,
     ld_u32: u32,
     dst_ncols_u32: u32,
@@ -215,11 +221,11 @@ fn shift_cols_left_kernel<F: Float + CubeElement>(
     }
 }
 
-fn launch_linear_comb<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+fn launch_linear_comb<F: Float + CubeElement>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
     alpha: F,
 ) {
     let n = out.len();
@@ -228,24 +234,24 @@ fn launch_linear_comb<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        linear_comb_1d_kernel::launch_unchecked::<F, R>(
+        linear_comb_1d_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             a.as_array_arg(),
             b.as_array_arg(),
             out.as_array_arg(),
-            alpha,
+            InputScalar::new(alpha, F::elem_type_native()),
             n as u32,
         );
     }
 }
 
-fn launch_fd_diff<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    hi: &DeviceVec<R, F>,
-    lo: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+fn launch_fd_diff<F: Float + CubeElement>(
+    client: &Client,
+    hi: &DeviceVec<F>,
+    lo: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
     inv_denom: F,
 ) {
     let n = out.len();
@@ -254,24 +260,24 @@ fn launch_fd_diff<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        fd_diff_1d_kernel::launch_unchecked::<F, R>(
+        fd_diff_1d_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             hi.as_array_arg(),
             lo.as_array_arg(),
             out.as_array_arg(),
-            inv_denom,
+            InputScalar::new(inv_denom, F::elem_type_native()),
             n as u32,
         );
     }
 }
 
-fn launch_axpby_into<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &DeviceVec<R, F>,
-    b: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+fn launch_axpby_into<F: Float + CubeElement>(
+    client: &Client,
+    a: &DeviceVec<F>,
+    b: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
     alpha: F,
     beta: F,
 ) {
@@ -281,24 +287,24 @@ fn launch_axpby_into<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        axpby_into_kernel::launch_unchecked::<F, R>(
+        axpby_into_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             a.as_array_arg(),
             b.as_array_arg(),
             out.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             n as u32,
         );
     }
 }
 
-fn launch_scale_copy<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DeviceVec<R, F>,
-    out: &mut DeviceVec<R, F>,
+fn launch_scale_copy<F: Float + CubeElement>(
+    client: &Client,
+    src: &DeviceVec<F>,
+    out: &mut DeviceVec<F>,
     scale: F,
 ) {
     let n = out.len();
@@ -307,22 +313,22 @@ fn launch_scale_copy<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        scale_copy_kernel::launch_unchecked::<F, R>(
+        scale_copy_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             src.as_array_arg(),
             out.as_array_arg(),
-            scale,
+            InputScalar::new(scale, F::elem_type_native()),
             n as u32,
         );
     }
 }
 
-fn write_col_scaled<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    src: &DeviceVec<R, F>,
-    mat: &mut DenseMatrix<R, F>,
+fn write_col_scaled<F: Float + CubeElement>(
+    client: &Client,
+    src: &DeviceVec<F>,
+    mat: &mut DenseMatrix<F>,
     col: usize,
     scale: F,
 ) {
@@ -333,23 +339,23 @@ fn write_col_scaled<R: Runtime, F: Float + CubeElement>(
     let off = col * mat.ld();
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        write_col_scaled_kernel::launch_unchecked::<F, R>(
+        write_col_scaled_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             src.as_array_arg(),
             mat.as_array_arg(),
-            scale,
+            InputScalar::new(scale, F::elem_type_native()),
             off as u32,
             n as u32,
         );
     }
 }
 
-fn shift_cols_left<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    mat: &mut DenseMatrix<R, F>,
-    scratch: &mut DenseMatrix<R, F>,
+fn shift_cols_left<F: Float + CubeElement>(
+    client: &Client,
+    mat: &mut DenseMatrix<F>,
+    scratch: &mut DenseMatrix<F>,
     ncols_before: usize,
 ) -> Result<()> {
     if ncols_before <= 1 {
@@ -363,7 +369,7 @@ fn shift_cols_left<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        shift_cols_left_kernel::launch_unchecked::<F, R>(
+        shift_cols_left_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -391,7 +397,7 @@ fn shift_cols_left<R: Runtime, F: Float + CubeElement>(
 /// hook (`update_preconditioner`). Commonly used for steady and implicit-time PDEs
 /// (Navier–Stokes, reactive transport, hyperelasticity, phase-field models) and large-scale
 /// multiphysics equilibrium problems.
-pub trait NonlinearSystem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
+pub trait NonlinearSystem<F: Float + CubeElement + num_traits::Float> {
     /// Return the state and residual vector dimension `n` (`x, F(x) ∈ ℝⁿ`).
     ///
     /// # Returns
@@ -412,9 +418,9 @@ pub trait NonlinearSystem<R: Runtime, F: Float + CubeElement + num_traits::Float
     /// Propagates any user-defined or GPU execution error encountered during evaluation.
     fn eval_residual(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        f_out: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        f_out: &mut DeviceVec<F>,
     ) -> Result<()>;
 
     /// Optional analytic Jacobian–vector product `J(x) v` evaluated on GPU.
@@ -437,10 +443,10 @@ pub trait NonlinearSystem<R: Runtime, F: Float + CubeElement + num_traits::Float
     /// Propagates any user-defined or GPU execution error.
     fn eval_jvp(
         &mut self,
-        _client: &ComputeClient<R>,
-        _x: &DeviceVec<R, F>,
-        _v: &DeviceVec<R, F>,
-        _jv_out: &mut DeviceVec<R, F>,
+        _client: &Client,
+        _x: &DeviceVec<F>,
+        _v: &DeviceVec<F>,
+        _jv_out: &mut DeviceVec<F>,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -464,9 +470,9 @@ pub trait NonlinearSystem<R: Runtime, F: Float + CubeElement + num_traits::Float
     /// Propagates any preconditioner assembly or factorization error.
     fn update_preconditioner(
         &mut self,
-        _client: &ComputeClient<R>,
-        _x: &DeviceVec<R, F>,
-        _f: &DeviceVec<R, F>,
+        _client: &Client,
+        _x: &DeviceVec<F>,
+        _f: &DeviceVec<F>,
         _iter: usize,
     ) -> Result<()> {
         Ok(())
@@ -670,41 +676,35 @@ pub struct JfnkReport {
 }
 
 /// Internal matrix-free [`LinearOperator`] wrapping a [`NonlinearSystem`] at a fixed point `x`.
-struct FiniteDiffJvpOp<'a, R: Runtime, F: Float + CubeElement + num_traits::Float, S> {
+struct FiniteDiffJvpOp<'a, F: Float + CubeElement + num_traits::Float, S> {
     n: usize,
-    x: &'a DeviceVec<R, F>,
+    x: &'a DeviceVec<F>,
     x_norm: f64,
-    f_x: &'a DeviceVec<R, F>,
+    f_x: &'a DeviceVec<F>,
     scheme: FiniteDiffScheme,
     fd_eps: Option<f64>,
-    state: RefCell<JvpScratch<'a, R, F, S>>,
+    state: RefCell<JvpScratch<'a, F, S>>,
 }
 
-struct JvpScratch<'a, R: Runtime, F: Float + CubeElement + num_traits::Float, S> {
+struct JvpScratch<'a, F: Float + CubeElement + num_traits::Float, S> {
     system: &'a mut S,
-    x_pert: &'a mut DeviceVec<R, F>,
-    f_plus: &'a mut DeviceVec<R, F>,
-    f_minus: Option<&'a mut DeviceVec<R, F>>,
+    x_pert: &'a mut DeviceVec<F>,
+    f_plus: &'a mut DeviceVec<F>,
+    f_minus: Option<&'a mut DeviceVec<F>>,
     function_evals: usize,
     jvp_evals: usize,
 }
 
-impl<'a, R, F, S> LinearOperator<R, F> for FiniteDiffJvpOp<'a, R, F, S>
+impl<'a, F, S> LinearOperator<F> for FiniteDiffJvpOp<'a, F, S>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    S: NonlinearSystem<R, F>,
+    S: NonlinearSystem<F>,
 {
     fn nrows(&self) -> usize {
         self.n
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, v: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         let mut st = self.state.borrow_mut();
         st.jvp_evals += 1;
 
@@ -820,18 +820,17 @@ impl JfnkSolver {
     ///   Newton Method*, SIAM Journal on Scientific Computing 17(1), 16–32.
     /// - M. Pernice & H. F. Walker (1998), *NITSOL: A Newton Iterative Solver for Nonlinear
     ///   Systems*, SIAM Journal on Scientific Computing 19(1), 302–318.
-    pub fn solve<R, F, S, P>(
-        client: &ComputeClient<R>,
+    pub fn solve<F, S, P>(
+        client: &Client,
         system: &mut S,
         precond: &P,
-        x: &mut DeviceVec<R, F>,
+        x: &mut DeviceVec<F>,
         config: &JfnkConfig,
     ) -> Result<JfnkReport>
     where
-        R: Runtime,
         F: Float + CubeElement + num_traits::Float,
-        S: NonlinearSystem<R, F>,
-        P: Preconditioner<R, F>,
+        S: NonlinearSystem<F>,
+        P: Preconditioner<F>,
     {
         config.validate()?;
         let n = system.dim();
@@ -855,15 +854,15 @@ impl JfnkSolver {
             });
         }
 
-        let mut f = DeviceVec::<R, F>::zeros(client, n);
-        let mut rhs = DeviceVec::<R, F>::zeros(client, n);
-        let mut step = DeviceVec::<R, F>::zeros(client, n);
-        let mut x_trial = DeviceVec::<R, F>::zeros(client, n);
-        let mut f_trial = DeviceVec::<R, F>::zeros(client, n);
-        let mut x_pert = DeviceVec::<R, F>::uninit(client, n);
-        let mut f_plus = DeviceVec::<R, F>::uninit(client, n);
+        let mut f = DeviceVec::<F>::zeros(client, n);
+        let mut rhs = DeviceVec::<F>::zeros(client, n);
+        let mut step = DeviceVec::<F>::zeros(client, n);
+        let mut x_trial = DeviceVec::<F>::zeros(client, n);
+        let mut f_trial = DeviceVec::<F>::zeros(client, n);
+        let mut x_pert = DeviceVec::<F>::uninit(client, n);
+        let mut f_plus = DeviceVec::<F>::uninit(client, n);
         let mut f_minus = if config.fd_scheme == FiniteDiffScheme::Central {
-            Some(DeviceVec::<R, F>::uninit(client, n))
+            Some(DeviceVec::<F>::uninit(client, n))
         } else {
             None
         };
@@ -896,19 +895,19 @@ impl JfnkSolver {
         let mut gmres_ws = match config.krylov {
             JfnkKrylovMethod::Gmres { restart } => {
                 let m = restart.max(1).min(n).min(config.max_krylov_iters);
-                Some(GmresSolver::<R, F>::new(client, n, m))
+                Some(GmresSolver::<F>::new(client, n, m))
             }
             _ => None,
         };
         let mut fgmres_ws = match config.krylov {
             JfnkKrylovMethod::Fgmres { restart } => {
                 let m = restart.max(1).min(n).min(config.max_krylov_iters);
-                Some(FgmresSolver::<R, F>::new(client, n, m))
+                Some(FgmresSolver::<F>::new(client, n, m))
             }
             _ => None,
         };
         let mut bicg_ws = match config.krylov {
-            JfnkKrylovMethod::BiCgStab => Some(BiCgStabSolver::<R, F>::new(client, n)),
+            JfnkKrylovMethod::BiCgStab => Some(BiCgStabSolver::<F>::new(client, n)),
             _ => None,
         };
 
@@ -1139,16 +1138,15 @@ impl JfnkSolver {
     /// # References
     /// - D. A. Knoll & D. E. Keyes (2004), *Jacobian-Free Newton–Krylov Methods: A Survey of
     ///   Approaches and Applications*, Journal of Computational Physics 193(2), 357–397.
-    pub fn solve_unpreconditioned<R, F, S>(
-        client: &ComputeClient<R>,
+    pub fn solve_unpreconditioned<F, S>(
+        client: &Client,
         system: &mut S,
-        x: &mut DeviceVec<R, F>,
+        x: &mut DeviceVec<F>,
         config: &JfnkConfig,
     ) -> Result<JfnkReport>
     where
-        R: Runtime,
         F: Float + CubeElement + num_traits::Float,
-        S: NonlinearSystem<R, F>,
+        S: NonlinearSystem<F>,
     {
         let id = IdentityPreconditioner;
         Self::solve(client, system, &id, x, config)
@@ -1373,7 +1371,7 @@ pub struct AndersonReport {
 ///   SIAM Journal on Numerical Analysis 49(4), 1715–1735.
 /// - A. Toth and C. T. Kelley (2015), *Convergence Analysis for Anderson Acceleration*,
 ///   SIAM Journal on Numerical Analysis 53(2), 805–819.
-pub struct AndersonAccelerator<R: Runtime, F: Float> {
+pub struct AndersonAccelerator<F: Float> {
     n: usize,
     config: AndersonConfig,
     /// Active history column count `0 <= depth <= m`.
@@ -1382,29 +1380,29 @@ pub struct AndersonAccelerator<R: Runtime, F: Float> {
     step_count: usize,
     /// Whether a previous iterate `x_{k−1}` has been recorded (`true` after the first step).
     has_prev: bool,
-    x_prev: DeviceVec<R, F>,
-    f_prev: DeviceVec<R, F>,
-    g_prev: DeviceVec<R, F>,
+    x_prev: DeviceVec<F>,
+    f_prev: DeviceVec<F>,
+    g_prev: DeviceVec<F>,
     /// Column-major history of `ΔF` (`n × m`, active cols `0..depth`).
-    df_hist: DenseMatrix<R, F>,
+    df_hist: DenseMatrix<F>,
     /// Column-major history of `ΔG` (`n × m`, active cols `0..depth`).
-    dg_hist: DenseMatrix<R, F>,
+    dg_hist: DenseMatrix<F>,
     /// Orthonormal basis `Q` of `ΔF = Q R` (`n × m`, active cols `0..depth`).
-    q_df: DenseMatrix<R, F>,
+    q_df: DenseMatrix<F>,
     /// Scratch matrix (`n × m`) for Givens `Q * U` updates and column shifts.
-    mat_scratch: DenseMatrix<R, F>,
+    mat_scratch: DenseMatrix<F>,
     /// Host `f64` upper-triangular factor `R` stored column-major with leading dimension `m`.
     r_host: Vec<f64>,
     /// Reusable device scratch vectors.
-    f_curr: DeviceVec<R, F>,
-    delta_f: DeviceVec<R, F>,
-    delta_g: DeviceVec<R, F>,
-    q_work: DeviceVec<R, F>,
+    f_curr: DeviceVec<F>,
+    delta_f: DeviceVec<F>,
+    delta_g: DeviceVec<F>,
+    q_work: DeviceVec<F>,
     /// Small device vector of length `m` for `Qᵀ v` / `γ` transfers.
-    small_vec: DeviceVec<R, F>,
-    small_vec2: DeviceVec<R, F>,
+    small_vec: DeviceVec<F>,
+    small_vec2: DeviceVec<F>,
     /// Small device matrix (`m × m`) for Givens orthogonal rotation `U`.
-    rot_mat: DenseMatrix<R, F>,
+    rot_mat: DenseMatrix<F>,
     /// Best residual norm seen so far (for safeguarding).
     best_res: f64,
     /// Diagnostic counters.
@@ -1412,7 +1410,7 @@ pub struct AndersonAccelerator<R: Runtime, F: Float> {
     safeguard_fallbacks: usize,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> AndersonAccelerator<F> {
     /// Allocate a GPU-resident Anderson accelerator for fixed-point vectors of dimension `n`.
     ///
     /// Pre-allocates the `n × max(history, 1)` GPU history matrices (`ΔF`, `ΔG`, `Q`, and
@@ -1440,7 +1438,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
     ///
     /// - H. F. Walker and P. Ni (2011), *Anderson Acceleration for Fixed-Point Iterations*,
     ///   SIAM Journal on Numerical Analysis 49(4), 1715–1735.
-    pub fn new(client: &ComputeClient<R>, n: usize, config: AndersonConfig) -> Result<Self> {
+    pub fn new(client: &Client, n: usize, config: AndersonConfig) -> Result<Self> {
         config.validate()?;
         let m = config.history.max(1);
         Ok(Self {
@@ -1534,10 +1532,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
     ///   SIAM Journal on Numerical Analysis 53(2), 805–819.
     pub fn step(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        g_x: &DeviceVec<R, F>,
-        x_next: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        g_x: &DeviceVec<F>,
+        x_next: &mut DeviceVec<F>,
     ) -> Result<f64> {
         if x.len() != self.n || g_x.len() != self.n || x_next.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1657,7 +1655,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
         // Project f_curr onto Q_df[:, 0..k]: c = Q^T f_curr (single GPU gemv).
         let q_view = self.q_df.submatrix(0, 0, self.n, k)?;
         let c_host = {
-            let mut c_sub = DeviceVec::<R, F>::zeros(client, k);
+            let mut c_sub = DeviceVec::<F>::zeros(client, k);
             gemv_view(
                 client,
                 Transpose::Trans,
@@ -1680,7 +1678,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
             self.config.reg,
         );
 
-        let gamma_dev = DeviceVec::<R, F>::from_slice(
+        let gamma_dev = DeviceVec::<F>::from_slice(
             client,
             &gamma
                 .iter()
@@ -1783,12 +1781,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
     ///   SIAM Journal on Numerical Analysis 49(4), 1715–1735.
     pub fn solve<G>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         mut g_map: G,
-        x: &mut DeviceVec<R, F>,
+        x: &mut DeviceVec<F>,
     ) -> Result<AndersonReport>
     where
-        G: FnMut(&ComputeClient<R>, &DeviceVec<R, F>, &mut DeviceVec<R, F>) -> Result<()>,
+        G: FnMut(&Client, &DeviceVec<F>, &mut DeviceVec<F>) -> Result<()>,
     {
         if x.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1813,8 +1811,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
             });
         }
 
-        let mut g_x = DeviceVec::<R, F>::zeros(client, self.n);
-        let mut x_next = DeviceVec::<R, F>::zeros(client, self.n);
+        let mut g_x = DeviceVec::<F>::zeros(client, self.n);
+        let mut x_next = DeviceVec::<F>::zeros(client, self.n);
 
         let mut initial_residual = 0.0;
         let mut final_residual = 0.0;
@@ -1856,7 +1854,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
 
     /// Append `self.delta_f` and `self.delta_g` at column `k = self.depth`, updating `Q_df` and
     /// `R_host` via Classical Gram–Schmidt with reorthogonalization (CGS2) on GPU.
-    fn append_column_qr(&mut self, client: &ComputeClient<R>) -> Result<()> {
+    fn append_column_qr(&mut self, client: &Client) -> Result<()> {
         let k = self.depth;
         let ld_r = self.config.history.max(1);
 
@@ -1872,8 +1870,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
 
         if k > 0 {
             let q_view = self.q_df.submatrix(0, 0, self.n, k)?;
-            let mut h1 = DeviceVec::<R, F>::zeros(client, k);
-            let mut h2 = DeviceVec::<R, F>::zeros(client, k);
+            let mut h1 = DeviceVec::<F>::zeros(client, k);
+            let mut h2 = DeviceVec::<F>::zeros(client, k);
 
             // Pass 1
             gemv_view(
@@ -1942,7 +1940,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
 
     /// Delete the oldest column (column 0) from `df_hist`, `dg_hist`, `q_df`, and `r_host`
     /// using Givens rotations (`qr_delete_col`) to maintain `ΔF = Q R` cleanly.
-    fn delete_oldest_column(&mut self, client: &ComputeClient<R>) -> Result<()> {
+    fn delete_oldest_column(&mut self, client: &Client) -> Result<()> {
         let k = self.depth;
         if k == 0 {
             return Ok(());
@@ -2018,7 +2016,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
                 u_trunc.push(f_from_f64::<F>(u[row + col * k]));
             }
         }
-        let u_dev = DenseMatrix::<R, F>::from_col_major(client, k, new_k, &u_trunc)?;
+        let u_dev = DenseMatrix::<F>::from_col_major(client, k, new_k, &u_trunc)?;
 
         let q_old_view = self.q_df.submatrix(0, 0, self.n, k)?;
         let mut q_tmp_view = self.mat_scratch.submatrix_mut(0, 0, self.n, new_k)?;

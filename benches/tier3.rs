@@ -50,7 +50,7 @@ fn median_secs(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -100,7 +100,7 @@ fn build_poisson_2d_csr<F: BenchFloat>(
     (n, row_ptr, col_ind, values)
 }
 
-fn bench_radix_sort<R: Runtime>(label: &str, client: &ComputeClient<R>) {
+fn bench_radix_sort(label: &str, client: &Client) {
     println!("\n=== GPU Backend: {label} (u32 Radix Sort) ===");
     for &n in &[100_000usize, 1_000_000, 4_000_000] {
         let keys: Vec<u32> = (0..n).map(|i| splitmix64(i as u64) as u32).collect();
@@ -133,7 +133,7 @@ fn bench_radix_sort<R: Runtime>(label: &str, client: &ComputeClient<R>) {
     }
 }
 
-fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) {
+fn bench_gpu_suite<F: BenchFloat>(label: &str, client: &Client) {
     println!("\n=== GPU Backend: {label} ({}) ===", F::NAME);
     let elem = size_of::<F>() as f64;
 
@@ -164,14 +164,14 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let v_d = DeviceVec::from_slice(client, &coo_v);
 
         for _ in 0..2 {
-            let _ = coo_to_csr_device::<R, F>(client, n, n, &r_d, &c_d, &v_d).unwrap();
+            let _ = coo_to_csr_device::<F>(client, n, n, &r_d, &c_d, &v_d).unwrap();
         }
         sync_device(client);
 
         let mut samples = Vec::with_capacity(5);
         for _ in 0..5 {
             let t0 = Instant::now();
-            let _ = coo_to_csr_device::<R, F>(client, n, n, &r_d, &c_d, &v_d).unwrap();
+            let _ = coo_to_csr_device::<F>(client, n, n, &r_d, &c_d, &v_d).unwrap();
             sync_device(client);
             samples.push(t0.elapsed().as_secs_f64());
         }
@@ -237,7 +237,7 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let n_lvls = sym.num_levels();
         let max_front = sym.max_front_size();
 
-        let mut solver = SparseCholesky::<R, F>::from_symbolic(client, sym);
+        let mut solver = SparseCholesky::<F>::from_symbolic(client, sym);
 
         // Warmup numeric factorization + verify SPD once.
         solver.factorize(client, &a).unwrap();
@@ -320,27 +320,27 @@ fn main() {
     #[cfg(feature = "cuda")]
     {
         use cubecl::cuda::{CudaDevice, CudaRuntime};
-        let client = CudaRuntime::client(&CudaDevice::new(0));
-        bench_radix_sort::<CudaRuntime>("CUDA", &client);
-        bench_gpu_suite::<CudaRuntime, f64>("CUDA", &client);
-        bench_gpu_suite::<CudaRuntime, f32>("CUDA", &client);
+        let client = libresparse::GpuContext::cuda_default().into_client();
+        bench_radix_sort("CUDA", &client);
+        bench_gpu_suite::<f64>("CUDA", &client);
+        bench_gpu_suite::<f32>("CUDA", &client);
     }
 
     #[cfg(feature = "wgpu-spirv")]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        bench_radix_sort::<WgpuRuntime>("WGPU-SPIRV", &client);
-        bench_gpu_suite::<WgpuRuntime, f64>("WGPU-SPIRV", &client);
-        bench_gpu_suite::<WgpuRuntime, f32>("WGPU-SPIRV", &client);
+        let client = libresparse::GpuContext::wgpu().into_client();
+        bench_radix_sort("WGPU-SPIRV", &client);
+        bench_gpu_suite::<f64>("WGPU-SPIRV", &client);
+        bench_gpu_suite::<f32>("WGPU-SPIRV", &client);
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
     {
         use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = WgpuRuntime::client(&WgpuDevice::default());
-        bench_radix_sort::<WgpuRuntime>("WGPU", &client);
-        bench_gpu_suite::<WgpuRuntime, f32>("WGPU", &client);
+        let client = libresparse::GpuContext::wgpu().into_client();
+        bench_radix_sort("WGPU", &client);
+        bench_gpu_suite::<f32>("WGPU", &client);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]

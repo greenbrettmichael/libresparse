@@ -18,6 +18,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -56,12 +58,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn bench_gpu<R: Runtime, F: FnMut()>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: F,
-) -> f64 {
+fn bench_gpu<F: FnMut()>(client: &Client, warmup: usize, iters: usize, mut f: F) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -111,10 +108,7 @@ fn build_rbf_kernel<F: BenchFloat>(n: usize, dim: usize, sigma: f64) -> Vec<F> {
 }
 
 /// Build a 2D 5-point Dirichlet Laplacian on an `nx x nx` grid (SPD CSR).
-fn build_2d_laplacian_csr<R: Backend, F: BenchFloat>(
-    client: &ComputeClient<R>,
-    nx: usize,
-) -> CsrMatrix<R, F> {
+fn build_2d_laplacian_csr<F: BenchFloat>(client: &Client, nx: usize) -> CsrMatrix<F> {
     let n = nx * nx;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_idx = Vec::with_capacity(5 * n);
@@ -149,24 +143,19 @@ fn build_2d_laplacian_csr<R: Backend, F: BenchFloat>(
 
 /// Matrix-free SPD operator `A x = L x + V (V^T x)` representing a sparse prior
 /// plus a strong low-rank dense data-misfit Hessian (`V` has shape `n x r`).
-struct SpikedLaplacianOp<R: Backend, F: Scalar> {
-    laplacian: CsrMatrix<R, F>,
-    v: DenseMatrix<R, F>,
+struct SpikedLaplacianOp<F: Scalar> {
+    laplacian: CsrMatrix<F>,
+    v: DenseMatrix<F>,
 }
 
-impl<R: Backend, F: Scalar> LinearOperator<R, F> for SpikedLaplacianOp<R, F> {
+impl<F: Scalar> LinearOperator<F> for SpikedLaplacianOp<F> {
     fn nrows(&self) -> usize {
         self.laplacian.nrows()
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> LsResult<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> LsResult<()> {
         let r = self.v.ncols();
-        let mut t = DeviceVec::<R, F>::zeros(client, r);
+        let mut t = DeviceVec::<F>::zeros(client, r);
         csr_spmv(client, F::one(), &self.laplacian, x, F::zero(), y)?;
         gemv(
             client,
@@ -190,8 +179,8 @@ impl<R: Backend, F: Scalar> LinearOperator<R, F> for SpikedLaplacianOp<R, F> {
     }
 }
 
-fn bench_rbf_krr<R: Backend, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn bench_rbf_krr<F: BenchFloat>(
+    client: &Client,
     backend_label: &str,
     n: usize,
     rank: usize,
@@ -208,7 +197,7 @@ fn bench_rbf_krr<R: Backend, F: BenchFloat>(
     let mut st = 0x1234_5678_9ABC_DEF0u64;
     let b_host: Vec<F> = (0..n).map(|_| F::from_f64_lossy(lcg(&mut st))).collect();
     let b_gpu = DeviceVec::from_slice(client, &b_host);
-    let zeros = DeviceVec::<R, F>::zeros(client, n);
+    let zeros = DeviceVec::<F>::zeros(client, n);
 
     let shifted = ShiftedOperator::new(&k_gpu, mu);
     let pcg_cfg = IterativeConfig {
@@ -219,7 +208,7 @@ fn bench_rbf_krr<R: Backend, F: BenchFloat>(
 
     // 1. Unpreconditioned PCG baseline
     let id = IdentityPreconditioner;
-    let mut x_unp = DeviceVec::<R, F>::zeros(client, n);
+    let mut x_unp = DeviceVec::<F>::zeros(client, n);
     let mut unp_rep = None;
     let unp_ms = bench_gpu(client, 1, 3, || {
         x_unp.copy_from(client, &zeros).unwrap();
@@ -249,7 +238,7 @@ fn bench_rbf_krr<R: Backend, F: BenchFloat>(
         let d_eff = approx.effective_dimension(mu);
         let precond = approx.into_preconditioner(client, mu).unwrap();
 
-        let mut x_nys = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_nys = DeviceVec::<F>::zeros(client, n);
         let mut nys_rep = None;
         let solve_ms = bench_gpu(client, 1, 5, || {
             x_nys.copy_from(client, &zeros).unwrap();
@@ -287,8 +276,8 @@ fn bench_rbf_krr<R: Backend, F: BenchFloat>(
     }
 }
 
-fn bench_spiked_laplacian<R: Backend, F: BenchFloat>(
-    client: &ComputeClient<R>,
+fn bench_spiked_laplacian<F: BenchFloat>(
+    client: &Client,
     backend_label: &str,
     nx: usize,
     spike_rank: usize,
@@ -298,7 +287,7 @@ fn bench_spiked_laplacian<R: Backend, F: BenchFloat>(
     let rtol = if is_f64 { 1e-8 } else { 1e-4 };
     let n = nx * nx;
 
-    let lap = build_2d_laplacian_csr::<R, F>(client, nx);
+    let lap = build_2d_laplacian_csr::<F>(client, nx);
 
     // Construct V (n x spike_rank) with large spike amplitudes (~5e4) modeling a strong low-rank data-misfit Hessian
     let mut st = 0xCAFE_BABE_DEAD_BEEFu64;
@@ -318,7 +307,7 @@ fn bench_spiked_laplacian<R: Backend, F: BenchFloat>(
 
     let b_host: Vec<F> = (0..n).map(|_| F::from_f64_lossy(lcg(&mut st))).collect();
     let b_gpu = DeviceVec::from_slice(client, &b_host);
-    let zeros = DeviceVec::<R, F>::zeros(client, n);
+    let zeros = DeviceVec::<F>::zeros(client, n);
     let mu = 1e-2;
     let shifted = ShiftedOperator::new(&op, mu);
     let pcg_cfg = IterativeConfig {
@@ -328,7 +317,7 @@ fn bench_spiked_laplacian<R: Backend, F: BenchFloat>(
     };
 
     let id = IdentityPreconditioner;
-    let mut x = DeviceVec::<R, F>::zeros(client, n);
+    let mut x = DeviceVec::<F>::zeros(client, n);
     let mut unp_rep = None;
     let unp_ms = bench_gpu(client, 1, 3, || {
         x.copy_from(client, &zeros).unwrap();
@@ -358,35 +347,35 @@ fn bench_spiked_laplacian<R: Backend, F: BenchFloat>(
     );
 }
 
-fn run_suite<R: Backend, F: BenchFloat>(client: &ComputeClient<R>, backend_label: &str) {
+fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
     println!(
         "\n=== Randomized Nystrom & Nystrom-PCG Benchmark ({backend_label} / {}) ===",
         F::NAME
     );
-    bench_rbf_krr::<R, F>(client, backend_label, 2048, 64, 16, 1e-4);
-    bench_rbf_krr::<R, F>(client, backend_label, 4096, 64, 16, 1e-4);
-    bench_spiked_laplacian::<R, F>(client, backend_label, 64, 24);
+    bench_rbf_krr::<F>(client, backend_label, 2048, 64, 16, 1e-4);
+    bench_rbf_krr::<F>(client, backend_label, 4096, 64, 16, 1e-4);
+    bench_spiked_laplacian::<F>(client, backend_label, 64, 24);
 }
 
 fn main() {
     #[cfg(feature = "cuda")]
     {
         let client = libresparse::CudaRuntime::client(&libresparse::CudaDevice::new(0));
-        run_suite::<libresparse::CudaRuntime, f32>(&client, "CUDA");
-        run_suite::<libresparse::CudaRuntime, f64>(&client, "CUDA");
+        run_suite::<f32>(&client, "CUDA");
+        run_suite::<f64>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         let client = libresparse::WgpuRuntime::client(&libresparse::WgpuDevice::default());
-        run_suite::<libresparse::WgpuRuntime, f32>(&client, "WGPU-SPIRV");
-        run_suite::<libresparse::WgpuRuntime, f64>(&client, "WGPU-SPIRV");
+        run_suite::<f32>(&client, "WGPU-SPIRV");
+        run_suite::<f64>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         let client = libresparse::WgpuRuntime::client(&libresparse::WgpuDevice::default());
-        run_suite::<libresparse::WgpuRuntime, f32>(&client, "WGPU (WGSL)");
+        run_suite::<f32>(&client, "WGPU (WGSL)");
     }
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]

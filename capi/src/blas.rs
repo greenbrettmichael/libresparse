@@ -18,13 +18,9 @@ use crate::types::{
 // BLAS Level 1
 // ============================================================================
 
-fn scal_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    alpha: f64,
-    x: &mut LsVec,
-) -> FfiResult<()>
+fn scal_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, alpha: f64, x: &mut LsVec) -> FfiResult<()>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let xv = x.borrow_typed_mut("ls_scal")?;
     scal(ctx, F::from_f64_val(alpha), xv)?;
@@ -32,13 +28,13 @@ where
 }
 
 fn axpy_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     alpha: f64,
     x: &LsVec,
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let xv = x.borrow_typed("ls_axpy")?;
     let yv = y.borrow_typed_mut("ls_axpy")?;
@@ -47,14 +43,14 @@ where
 }
 
 fn axpby_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     alpha: f64,
     x: &LsVec,
     beta: f64,
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let xv = x.borrow_typed("ls_axpby")?;
     let yv = y.borrow_typed_mut("ls_axpby")?;
@@ -62,9 +58,9 @@ where
     Ok(())
 }
 
-fn dot_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, x: &LsVec, y: &LsVec) -> FfiResult<f64>
+fn dot_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, x: &LsVec, y: &LsVec) -> FfiResult<f64>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let xv = x.borrow_typed("ls_dot")?;
     let yv = y.borrow_typed("ls_dot")?;
@@ -72,26 +68,26 @@ where
     Ok(ds.to_host(ctx)?.to_f64_val())
 }
 
-fn nrm2_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, x: &LsVec) -> FfiResult<f64>
+fn nrm2_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, x: &LsVec) -> FfiResult<f64>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let xv = x.borrow_typed("ls_nrm2")?;
     Ok(nrm2(ctx, xv)?.to_f64_val())
 }
 
-fn inf_norm_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, x: &LsVec) -> FfiResult<f64>
+fn inf_norm_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, x: &LsVec) -> FfiResult<f64>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let xv = x.borrow_typed("ls_inf_norm")?;
     let ds = inf_norm(ctx, xv)?;
     Ok(ds.to_host(ctx)?.to_f64_val())
 }
 
-fn iamax_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, x: &LsVec) -> FfiResult<(usize, f64)>
+fn iamax_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, x: &LsVec) -> FfiResult<(usize, f64)>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let xv = x.borrow_typed("ls_iamax")?;
     let (idx, val) = iamax(ctx, xv)?;
@@ -214,7 +210,7 @@ pub unsafe extern "C" fn ls_iamax(
 // ============================================================================
 
 fn gemv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     alpha: f64,
     a: &LsDense,
@@ -223,8 +219,8 @@ fn gemv_impl<R: Backend, F: FfiScalar>(
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_gemv")?;
     let xv = x.borrow_typed("ls_gemv")?;
@@ -242,7 +238,7 @@ where
 }
 
 fn trsv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: libresparse_core::Uplo,
     trans: Transpose,
     diag: libresparse_core::Diag,
@@ -250,8 +246,8 @@ fn trsv_impl<R: Backend, F: FfiScalar>(
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_trsv")?;
     let xv = x.borrow_typed_mut("ls_trsv")?;
@@ -305,7 +301,7 @@ pub unsafe extern "C" fn ls_trsv(
 
 #[allow(clippy::too_many_arguments)]
 fn gemm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f64,
@@ -315,7 +311,7 @@ fn gemm_impl<R: Backend, F: FfiScalar>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_gemm")?;
     let bm = b.borrow_typed("ls_gemm")?;
@@ -334,7 +330,7 @@ where
 }
 
 fn syrk_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: libresparse_core::Uplo,
     trans: Transpose,
     alpha: f64,
@@ -343,7 +339,7 @@ fn syrk_impl<R: Backend, F: FfiScalar>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_syrk")?;
     let cm = c.borrow_typed_mut("ls_syrk")?;
@@ -361,7 +357,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn trsm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     side: libresparse_core::Side,
     uplo: libresparse_core::Uplo,
     trans: Transpose,
@@ -371,7 +367,7 @@ fn trsm_impl<R: Backend, F: FfiScalar>(
     b: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_trsm")?;
     let bm = b.borrow_typed_mut("ls_trsm")?;
@@ -449,7 +445,7 @@ pub unsafe extern "C" fn ls_trsm(
 // ============================================================================
 
 fn csr_spmv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     alpha: f64,
     a: &LsCsr,
@@ -458,8 +454,8 @@ fn csr_spmv_impl<R: Backend, F: FfiScalar>(
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_csr_spmv")?;
     let xv = x.borrow_typed("ls_csr_spmv")?;
@@ -491,7 +487,7 @@ where
 }
 
 fn csr_spmm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans_a: Transpose,
     alpha: f64,
     a: &LsCsr,
@@ -500,8 +496,8 @@ fn csr_spmm_impl<R: Backend, F: FfiScalar>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_csr_spmm")?;
     let bm = b.borrow_typed("ls_csr_spmm")?;
@@ -518,23 +514,23 @@ where
     Ok(())
 }
 
-fn csr_transpose_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, a: &LsCsr) -> FfiResult<LsCsr>
+fn csr_transpose_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, a: &LsCsr) -> FfiResult<LsCsr>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_csr_transpose")?;
     Ok(LsCsr::from_typed(csr_transpose(ctx, am)?))
 }
 
 fn csr_geam_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     alpha: f64,
     a: &LsCsr,
     beta: f64,
     b: &LsCsr,
 ) -> FfiResult<LsCsr>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_csr_geam")?;
     let bm = b.borrow_typed("ls_csr_geam")?;
@@ -548,21 +544,21 @@ where
 }
 
 fn csr_spgemm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     b: &LsCsr,
 ) -> FfiResult<LsCsr>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_csr_spgemm")?;
     let bm = b.borrow_typed("ls_csr_spgemm")?;
     Ok(LsCsr::from_typed(csr_spgemm(ctx, am, bm)?))
 }
 
-fn csr_gram_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, a: &LsCsr) -> FfiResult<LsCsr>
+fn csr_gram_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, a: &LsCsr) -> FfiResult<LsCsr>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_csr_gram")?;
     Ok(LsCsr::from_typed(csr_gram(ctx, am)?))

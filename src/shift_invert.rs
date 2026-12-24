@@ -47,10 +47,7 @@ use crate::traits::LinearOperator;
 use crate::types::{CsrMatrix, DeviceVec};
 
 /// Construct an `n x n` sparse identity matrix on GPU in sorted CSR format.
-fn sparse_identity<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    n: usize,
-) -> Result<CsrMatrix<R, F>> {
+fn sparse_identity<F: Float + CubeElement>(client: &Client, n: usize) -> Result<CsrMatrix<F>> {
     let row_ptr: Vec<i32> = (0..=n).map(|i| i as i32).collect();
     let col_ind: Vec<i32> = (0..n).map(|i| i as i32).collect();
     let values = vec![F::new(1.0); n];
@@ -58,12 +55,12 @@ fn sparse_identity<R: Runtime, F: Float + CubeElement>(
 }
 
 /// Build the shifted sparse CSR matrix `A - sigma * B` (or `A - sigma * I` when `b` is `None`).
-fn build_shifted_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: Option<&CsrMatrix<R, F>>,
+fn build_shifted_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: Option<&CsrMatrix<F>>,
     sigma: f64,
-) -> Result<CsrMatrix<R, F>> {
+) -> Result<CsrMatrix<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -82,10 +79,10 @@ fn build_shifted_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         csr_geam(client, F::new(1.0), a, f64_to_scalar(-sigma), b_mat)
     } else if sigma == 0.0 {
-        let eye = sparse_identity::<R, F>(client, n)?;
+        let eye = sparse_identity::<F>(client, n)?;
         csr_geam(client, F::new(1.0), a, F::new(0.0), &eye)
     } else {
-        let eye = sparse_identity::<R, F>(client, n)?;
+        let eye = sparse_identity::<F>(client, n)?;
         csr_geam(client, F::new(1.0), a, f64_to_scalar(-sigma), &eye)
     }
 }
@@ -145,15 +142,15 @@ impl Default for ShiftInvertSymConfig {
 /// so it can be passed directly to [`shift_invert_sym_eig_with_operator`], [`lanczos_eig_b_inner`],
 /// or custom iterative pipelines. Also exposes exact Sylvester [`Inertia`] of `(A - σ B)` for
 /// spectrum slicing (counting how many eigenvalues lie in any interval `[σ₁, σ₂]`).
-pub struct ShiftInvertSymOperator<'a, R: Runtime, F: Float + CubeElement> {
+pub struct ShiftInvertSymOperator<'a, F: Float + CubeElement> {
     n: usize,
     sigma: f64,
-    b: Option<&'a CsrMatrix<R, F>>,
-    solver: Mutex<SparseLdlt<R, F>>,
+    b: Option<&'a CsrMatrix<F>>,
+    solver: Mutex<SparseLdlt<F>>,
     inertia: Inertia,
 }
 
-impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> ShiftInvertSymOperator<'a, R, F> {
+impl<'a, F: Float + CubeElement + num_traits::Float> ShiftInvertSymOperator<'a, F> {
     /// Form the shifted sparse matrix `(A - σ B)` (or `(A - σ I)` when `b` is `None`), perform
     /// symbolic fill-reducing analysis, and compute its GPU symmetric indefinite `L D Lᵀ`
     /// factorization.
@@ -182,9 +179,9 @@ impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> ShiftInvertSymO
     /// - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method.
     ///   *Mathematics of Computation*, 35(152), 1251–1268.
     pub fn new(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: Option<&'a CsrMatrix<R, F>>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: Option<&'a CsrMatrix<F>>,
         sigma: f64,
         ordering: Ordering,
         ldlt_config: LdltConfig,
@@ -221,25 +218,20 @@ impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> ShiftInvertSymO
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for ShiftInvertSymOperator<'_, R, F>
+impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F>
+    for ShiftInvertSymOperator<'_, F>
 {
     fn nrows(&self) -> usize {
         self.n
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         let mut solver = self
             .solver
             .lock()
             .map_err(|_| LibreSparseError::InvalidConfig("SparseLdlt mutex poisoned".into()))?;
         if let Some(b_mat) = self.b {
-            let mut tmp = DeviceVec::<R, F>::zeros(client, self.n);
+            let mut tmp = DeviceVec::<F>::zeros(client, self.n);
             csr_spmv(client, F::new(1.0), b_mat, x, F::new(0.0), &mut tmp)?;
             solver.solve(client, &tmp, y)
         } else {
@@ -247,18 +239,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
         }
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
         let mut solver = self
             .solver
             .lock()
             .map_err(|_| LibreSparseError::InvalidConfig("SparseLdlt mutex poisoned".into()))?;
         if let Some(b_mat) = self.b {
-            let mut tmp = DenseMatrix::<R, F>::zeros(client, self.n, x.ncols());
+            let mut tmp = DenseMatrix::<F>::zeros(client, self.n, x.ncols());
             csr_spmm(
                 client,
                 Transpose::NoTrans,
@@ -317,12 +304,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
 ///   numerical solution of large sparse generalized symmetric eigenvalue problems. *Mathematics
 ///   of Computation*, 35(152), 1251–1268.
 /// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
-pub fn shift_invert_sym_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: Option<&CsrMatrix<R, F>>,
+pub fn shift_invert_sym_eig<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: Option<&CsrMatrix<F>>,
     config: &ShiftInvertSymConfig,
-) -> Result<SparseEigenResult<R, F>> {
+) -> Result<SparseEigenResult<F>> {
     let op = ShiftInvertSymOperator::new(
         client,
         a,
@@ -371,16 +358,13 @@ pub fn shift_invert_sym_eig<R: Runtime, F: Float + CubeElement + num_traits::Flo
 /// - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method.
 ///   *Mathematics of Computation*, 35(152), 1251–1268.
 /// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
-pub fn shift_invert_sym_eig_with_operator<
-    R: Runtime,
-    F: Float + CubeElement + num_traits::Float,
->(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: Option<&CsrMatrix<R, F>>,
-    op: &ShiftInvertSymOperator<'_, R, F>,
+pub fn shift_invert_sym_eig_with_operator<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: Option<&CsrMatrix<F>>,
+    op: &ShiftInvertSymOperator<'_, F>,
     config: &ShiftInvertSymConfig,
-) -> Result<SparseEigenResult<R, F>> {
+) -> Result<SparseEigenResult<F>> {
     let n = a.nrows();
     let k = config.num_eigenvalues;
     let sigma = op.sigma();
@@ -398,14 +382,14 @@ pub fn shift_invert_sym_eig_with_operator<
         max_restarts: config.max_restarts,
         seed: config.seed,
     };
-    let b_dyn: Option<&dyn LinearOperator<R, F>> = b.map(|m| m as &dyn LinearOperator<R, F>);
+    let b_dyn: Option<&dyn LinearOperator<F>> = b.map(|m| m as &dyn LinearOperator<F>);
     let res = lanczos_eig_b_inner(client, op, b_dyn, &lanczos_cfg)?;
 
     // Back-transform eigenvalues via exact Rayleigh quotient (x^T A x) / (x^T B x) (falling back
     // to sigma + 1/mu if needed) and evaluate exact original-problem residuals ||A x - lambda B x||_2.
-    let mut cur_x = DeviceVec::<R, F>::zeros(client, n);
-    let mut ax = DeviceVec::<R, F>::zeros(client, n);
-    let mut bx = DeviceVec::<R, F>::zeros(client, n);
+    let mut cur_x = DeviceVec::<F>::zeros(client, n);
+    let mut ax = DeviceVec::<F>::zeros(client, n);
+    let mut bx = DeviceVec::<F>::zeros(client, n);
 
     let mut raw_evals = Vec::with_capacity(k);
     let mut raw_res = Vec::with_capacity(k);
@@ -527,16 +511,14 @@ impl Default for ShiftInvertNonSymConfig {
 /// (including BLAS-3 [`LinearOperator::apply_mat`] via [`SparseLu::solve_mat`]) so the sparse LU
 /// factorization can be reused across [`shift_invert_nonsym_eig_with_operator`], [`arnoldi_eig`],
 /// or custom iterative solvers.
-pub struct ShiftInvertNonSymOperator<'a, R: Runtime, F: Float + CubeElement> {
+pub struct ShiftInvertNonSymOperator<'a, F: Float + CubeElement> {
     n: usize,
     sigma: f64,
-    b: Option<&'a CsrMatrix<R, F>>,
-    solver: Mutex<SparseLu<R, F>>,
+    b: Option<&'a CsrMatrix<F>>,
+    solver: Mutex<SparseLu<F>>,
 }
 
-impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float>
-    ShiftInvertNonSymOperator<'a, R, F>
-{
+impl<'a, F: Float + CubeElement + num_traits::Float> ShiftInvertNonSymOperator<'a, F> {
     /// Form the shifted sparse matrix `(A - σ B)` (or `(A - σ I)` when `b` is `None`), perform
     /// symbolic fill-reducing analysis, and compute its GPU sparse `L U` factorization.
     ///
@@ -561,9 +543,9 @@ impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float>
     /// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
     /// - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
     pub fn new(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: Option<&'a CsrMatrix<R, F>>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: Option<&'a CsrMatrix<F>>,
         sigma: f64,
         lu_config: &SparseLuConfig,
     ) -> Result<Self> {
@@ -585,25 +567,20 @@ impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float>
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F>
-    for ShiftInvertNonSymOperator<'_, R, F>
+impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F>
+    for ShiftInvertNonSymOperator<'_, F>
 {
     fn nrows(&self) -> usize {
         self.n
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
         let mut solver = self
             .solver
             .lock()
             .map_err(|_| LibreSparseError::InvalidConfig("SparseLu mutex poisoned".into()))?;
         if let Some(b_mat) = self.b {
-            let mut tmp = DeviceVec::<R, F>::zeros(client, self.n);
+            let mut tmp = DeviceVec::<F>::zeros(client, self.n);
             csr_spmv(client, F::new(1.0), b_mat, x, F::new(0.0), &mut tmp)?;
             solver.solve(client, &tmp, y)
         } else {
@@ -611,18 +588,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
         }
     }
 
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DenseMatrix<R, F>,
-        y: &mut DenseMatrix<R, F>,
-    ) -> Result<()> {
+    fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
         let mut solver = self
             .solver
             .lock()
             .map_err(|_| LibreSparseError::InvalidConfig("SparseLu mutex poisoned".into()))?;
         if let Some(b_mat) = self.b {
-            let mut tmp = DenseMatrix::<R, F>::zeros(client, self.n, x.ncols());
+            let mut tmp = DenseMatrix::<F>::zeros(client, self.n, x.ncols());
             csr_spmm(
                 client,
                 Transpose::NoTrans,
@@ -681,12 +653,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
 /// - Stewart, G. W. (2001). A Krylov–Schur algorithm for large eigenproblems. *SIAM Journal on
 ///   Matrix Analysis and Applications*, 23(3), 601–614.
 /// - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
-pub fn shift_invert_nonsym_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: Option<&CsrMatrix<R, F>>,
+pub fn shift_invert_nonsym_eig<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: Option<&CsrMatrix<F>>,
     config: &ShiftInvertNonSymConfig,
-) -> Result<NonSymEigenResult<R, F>> {
+) -> Result<NonSymEigenResult<F>> {
     let op = ShiftInvertNonSymOperator::new(client, a, b, config.sigma, &config.lu_config)?;
     shift_invert_nonsym_eig_with_operator(client, a, b, &op, config)
 }
@@ -728,16 +700,13 @@ pub fn shift_invert_nonsym_eig<R: Runtime, F: Float + CubeElement + num_traits::
 /// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
 /// - Stewart, G. W. (2001). A Krylov–Schur algorithm for large eigenproblems. *SIAM Journal on
 ///   Matrix Analysis and Applications*, 23(3), 601–614.
-pub fn shift_invert_nonsym_eig_with_operator<
-    R: Runtime,
-    F: Float + CubeElement + num_traits::Float,
->(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    b: Option<&CsrMatrix<R, F>>,
-    op: &ShiftInvertNonSymOperator<'_, R, F>,
+pub fn shift_invert_nonsym_eig_with_operator<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    b: Option<&CsrMatrix<F>>,
+    op: &ShiftInvertNonSymOperator<'_, F>,
     config: &ShiftInvertNonSymConfig,
-) -> Result<NonSymEigenResult<R, F>> {
+) -> Result<NonSymEigenResult<F>> {
     let n = a.nrows();
     let sigma = op.sigma();
     let eps = scalar_eps::<F>();
@@ -760,7 +729,7 @@ pub fn shift_invert_nonsym_eig_with_operator<
     // so flipping the imaginary eigenvector column v_i -> -v_i preserves `im[j] > 0` LAPACK packing!
     let mut lam_re = vec![0.0f64; k_ret];
     let mut lam_im = vec![0.0f64; k_ret];
-    let mut tmp_col = DeviceVec::<R, F>::zeros(client, n);
+    let mut tmp_col = DeviceVec::<F>::zeros(client, n);
     let mut idx = 0usize;
     while idx < k_ret {
         let mr = res.eigenvalues_re[idx];
@@ -825,12 +794,12 @@ pub fn shift_invert_nonsym_eig_with_operator<
 
     // Evaluate exact original-problem residuals ||A x - lambda B x||_2.
     let mut residual_norms = vec![0.0f64; k_ret];
-    let mut xr = DeviceVec::<R, F>::zeros(client, n);
-    let mut xi = DeviceVec::<R, F>::zeros(client, n);
-    let mut axr = DeviceVec::<R, F>::zeros(client, n);
-    let mut axi = DeviceVec::<R, F>::zeros(client, n);
-    let mut bxr = DeviceVec::<R, F>::zeros(client, n);
-    let mut bxi = DeviceVec::<R, F>::zeros(client, n);
+    let mut xr = DeviceVec::<F>::zeros(client, n);
+    let mut xi = DeviceVec::<F>::zeros(client, n);
+    let mut axr = DeviceVec::<F>::zeros(client, n);
+    let mut axi = DeviceVec::<F>::zeros(client, n);
+    let mut bxr = DeviceVec::<F>::zeros(client, n);
+    let mut bxi = DeviceVec::<F>::zeros(client, n);
 
     let mut num_converged = 0usize;
     let mut i = 0usize;

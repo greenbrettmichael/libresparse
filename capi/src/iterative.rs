@@ -4,7 +4,7 @@
 use core::ffi::c_void;
 
 use libresparse_core::{
-    Backend, BlockJacobiPreconditioner, ComputeClient, CsrMatrix, CsrTransposePair, DeviceVec,
+    Backend, BlockJacobiPreconditioner, Client, CsrMatrix, CsrTransposePair, DeviceVec,
     GmresConfig, GpuContext, Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner,
     IterativeConfig, JacobiPreconditioner, LibreSparseError, LinearOperator, Preconditioner,
     RectangularOperator, Result as CoreResult, bicgstab_solve, cgnr_solve, csr_cast_values,
@@ -18,20 +18,21 @@ use crate::error::{
 use crate::types::{
     CallbackOp, ContextBuild, FfiScalar, LsApplyFn, LsContext, LsCsr, LsCsrTransposePair, LsDtype,
     LsGmresConfig, LsIterativeConfig, LsPrecond, LsSolveReport, LsVec, PrecondInner, TypedRef,
-    VecBorrowWrap,
+    VecBorrowWrap, is_cuda_backend,
 };
 
 // ============================================================================
 // Callback Operator Adapters (Zero-Copy Borrowed `LsVec` Stack Wrappers)
 // ============================================================================
 
-struct CallbackLinearOp {
+struct CallbackLinearOp<R> {
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
+    _marker: core::marker::PhantomData<R>,
 }
 
-impl<R, F> LinearOperator<R, F> for CallbackLinearOp
+impl<R, F> LinearOperator<F> for CallbackLinearOp<R>
 where
     R: Backend,
     F: FfiScalar,
@@ -42,12 +43,7 @@ where
         self.dim
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> CoreResult<()> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
         let mut y_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_mut(y);
@@ -67,15 +63,16 @@ where
     }
 }
 
-struct CallbackRectOp {
+struct CallbackRectOp<R> {
     nrows: usize,
     ncols: usize,
     apply_fn: LsApplyFn,
     apply_t_fn: LsApplyFn,
     user_data: *mut c_void,
+    _marker: core::marker::PhantomData<R>,
 }
 
-impl<R, F> RectangularOperator<R, F> for CallbackRectOp
+impl<R, F> RectangularOperator<F> for CallbackRectOp<R>
 where
     R: Backend,
     F: FfiScalar,
@@ -90,12 +87,7 @@ where
         self.ncols
     }
 
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
-    ) -> CoreResult<()> {
+    fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> CoreResult<()> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
         let mut y_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_mut(y);
@@ -116,9 +108,9 @@ where
 
     fn apply_transpose(
         &self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        y: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        y: &mut DeviceVec<F>,
     ) -> CoreResult<()> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
@@ -143,9 +135,9 @@ where
 // Preconditioners (`ls_precond_*`)
 // ============================================================================
 
-fn precond_identity_impl<R: Backend, F: FfiScalar>(_ctx: &GpuContext<R>) -> FfiResult<LsPrecond>
+fn precond_identity_impl<R: Backend, F: FfiScalar>(_ctx: &GpuContext) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     Ok(LsPrecond::from_typed(PrecondInner::Identity(
         IdentityPreconditioner,
@@ -153,12 +145,12 @@ where
 }
 
 fn precond_jacobi_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
 ) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_precond_jacobi_from_csr")?;
     Ok(LsPrecond::from_typed(PrecondInner::Jacobi(
@@ -167,12 +159,12 @@ where
 }
 
 fn precond_jacobi_diag_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     diag: &LsVec,
 ) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let dv = diag.borrow_typed("ls_precond_jacobi_from_diag")?;
     Ok(LsPrecond::from_typed(PrecondInner::Jacobi(
@@ -180,13 +172,10 @@ where
     )))
 }
 
-fn precond_ic0_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    a: &LsCsr,
-) -> FfiResult<LsPrecond>
+fn precond_ic0_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, a: &LsCsr) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_precond_ic0_from_csr")?;
     Ok(LsPrecond::from_typed(PrecondInner::Ic0(Box::new(
@@ -194,13 +183,10 @@ where
     ))))
 }
 
-fn precond_ilu0_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    a: &LsCsr,
-) -> FfiResult<LsPrecond>
+fn precond_ilu0_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext, a: &LsCsr) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_precond_ilu0_from_csr")?;
     Ok(LsPrecond::from_typed(PrecondInner::Ilu0(Box::new(
@@ -209,13 +195,13 @@ where
 }
 
 fn precond_block_jacobi_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     block_size: usize,
 ) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_precond_block_jacobi_from_csr")?;
     Ok(LsPrecond::from_typed(PrecondInner::BlockJacobi(
@@ -224,27 +210,28 @@ where
 }
 
 fn precond_callback_impl<R: Backend, F: FfiScalar>(
-    _ctx: &GpuContext<R>,
+    _ctx: &GpuContext,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
 ) -> FfiResult<LsPrecond>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     Ok(LsPrecond::from_typed(PrecondInner::Callback(CallbackOp {
         apply_fn,
         user_data,
+        is_cuda: is_cuda_backend::<R>(),
     })))
 }
 
 fn precond_refactorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     precond: &mut LsPrecond,
     a: &LsCsr,
 ) -> FfiResult<()>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let p = precond.borrow_typed_mut("ls_precond_refactorize")?;
     let am = a.borrow_typed("ls_precond_refactorize")?;
@@ -283,14 +270,14 @@ where
 }
 
 fn precond_apply_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     precond: &LsPrecond,
     r: &LsVec,
     z: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
     LsContext: ContextBuild<R>,
 {
     let p = precond.borrow_typed("ls_precond_apply")?;
@@ -440,28 +427,28 @@ pub unsafe extern "C" fn ls_precond_destroy(precond: *mut LsPrecond) {
 // ============================================================================
 
 fn pair_from_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
 ) -> FfiResult<LsCsrTransposePair>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsCsrTransposePair: TypedRef<R, F, Target = CsrTransposePair<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsCsrTransposePair: TypedRef<R, F, Target = CsrTransposePair<F>>,
 {
     let am = a.borrow_typed("ls_csr_transpose_pair_from_csr")?;
     // Clone values handle while reusing index structure cheaply via same-dtype cast
-    let owned = csr_cast_values::<R, F, F>(ctx, am);
+    let owned = csr_cast_values::<F, F>(ctx, am);
     Ok(LsCsrTransposePair::from_typed(CsrTransposePair::new(
         ctx, owned,
     )?))
 }
 
 fn pair_update_values_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     pair: &mut LsCsrTransposePair,
     values: &[F],
 ) -> FfiResult<()>
 where
-    LsCsrTransposePair: TypedRef<R, F, Target = CsrTransposePair<R, F>>,
+    LsCsrTransposePair: TypedRef<R, F, Target = CsrTransposePair<F>>,
 {
     let p = pair.borrow_typed_mut("ls_csr_transpose_pair_update_values")?;
     p.update_values(ctx, values)?;
@@ -469,13 +456,13 @@ where
 }
 
 fn pair_update_values_device_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     pair: &mut LsCsrTransposePair,
     values: &LsVec,
 ) -> FfiResult<()>
 where
-    LsCsrTransposePair: TypedRef<R, F, Target = CsrTransposePair<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsrTransposePair: TypedRef<R, F, Target = CsrTransposePair<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let p = pair.borrow_typed_mut("ls_csr_transpose_pair_update_values_device")?;
     let vv = values.borrow_typed("ls_csr_transpose_pair_update_values_device")?;
@@ -508,13 +495,9 @@ pub unsafe extern "C" fn ls_csr_transpose_pair_update_values_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let pair = unsafe { mut_or_err(pair, "pair") }?;
         let slice = unsafe { slice_or_err(values, nnz, "values") }?;
-        fn run<R: Backend>(
-            c: &GpuContext<R>,
-            p: &mut LsCsrTransposePair,
-            v: &[f64],
-        ) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, p: &mut LsCsrTransposePair, v: &[f64]) -> FfiResult<()>
         where
-            LsCsrTransposePair: TypedRef<R, f64, Target = CsrTransposePair<R, f64>>,
+            LsCsrTransposePair: TypedRef<R, f64, Target = CsrTransposePair<f64>>,
         {
             pair_update_values_impl::<R, f64>(c, p, v)
         }
@@ -533,13 +516,9 @@ pub unsafe extern "C" fn ls_csr_transpose_pair_update_values_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let pair = unsafe { mut_or_err(pair, "pair") }?;
         let slice = unsafe { slice_or_err(values, nnz, "values") }?;
-        fn run<R: Backend>(
-            c: &GpuContext<R>,
-            p: &mut LsCsrTransposePair,
-            v: &[f32],
-        ) -> FfiResult<()>
+        fn run<R: Backend>(c: &GpuContext, p: &mut LsCsrTransposePair, v: &[f32]) -> FfiResult<()>
         where
-            LsCsrTransposePair: TypedRef<R, f32, Target = CsrTransposePair<R, f32>>,
+            LsCsrTransposePair: TypedRef<R, f32, Target = CsrTransposePair<f32>>,
         {
             pair_update_values_impl::<R, f32>(c, p, v)
         }
@@ -595,11 +574,11 @@ fn read_gmres_cfg(config: *const LsGmresConfig) -> GmresConfig {
 fn opt_precond<'a, R, F>(
     precond: Option<&'a LsPrecond>,
     ctx_name: &str,
-) -> FfiResult<Option<&'a PrecondInner<R, F>>>
+) -> FfiResult<Option<&'a PrecondInner<F>>>
 where
     R: Backend,
     F: FfiScalar,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     match precond {
         Some(p) => Ok(Some(p.borrow_typed(ctx_name)?)),
@@ -610,7 +589,7 @@ where
 // --- PCG ---
 
 fn pcg_csr_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     precond: Option<&LsPrecond>,
     b: &LsVec,
@@ -621,9 +600,9 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let am = a.borrow_typed("ls_pcg_solve")?;
     let bv = b.borrow_typed("ls_pcg_solve")?;
@@ -637,7 +616,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn pcg_cb_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -650,13 +629,14 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let op = CallbackLinearOp {
         dim,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let bv = b.borrow_typed("ls_pcg_solve_callback")?;
     let xv = x.borrow_typed_mut("ls_pcg_solve_callback")?;
@@ -671,7 +651,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn cgnr_pair_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     pair: &LsCsrTransposePair,
     diag_damping: Option<&LsVec>,
     precond: Option<&LsPrecond>,
@@ -683,9 +663,9 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsCsrTransposePair: TypedRef<R, F, Target = CsrTransposePair<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsCsrTransposePair: TypedRef<R, F, Target = CsrTransposePair<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let op = pair.borrow_typed("ls_cgnr_solve")?;
     let damp = match diag_damping {
@@ -703,7 +683,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn cgnr_cb_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
     apply_fn: LsApplyFn,
@@ -719,8 +699,8 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let op = CallbackRectOp {
         nrows,
@@ -728,6 +708,7 @@ where
         apply_fn,
         apply_t_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let damp = match diag_damping {
         Some(d) => Some(d.borrow_typed("ls_cgnr_solve_callback")?),
@@ -745,7 +726,7 @@ where
 // --- BiCGSTAB ---
 
 fn bicgstab_csr_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     precond: Option<&LsPrecond>,
     b: &LsVec,
@@ -756,9 +737,9 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let am = a.borrow_typed("ls_bicgstab_solve")?;
     let bv = b.borrow_typed("ls_bicgstab_solve")?;
@@ -772,7 +753,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn bicgstab_cb_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -785,13 +766,14 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let op = CallbackLinearOp {
         dim,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let bv = b.borrow_typed("ls_bicgstab_solve_callback")?;
     let xv = x.borrow_typed_mut("ls_bicgstab_solve_callback")?;
@@ -805,7 +787,7 @@ where
 // --- GMRES ---
 
 fn gmres_csr_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     precond: Option<&LsPrecond>,
     b: &LsVec,
@@ -816,9 +798,9 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let am = a.borrow_typed("ls_gmres_solve")?;
     let bv = b.borrow_typed("ls_gmres_solve")?;
@@ -832,7 +814,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn gmres_cb_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -845,13 +827,14 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let op = CallbackLinearOp {
         dim,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let bv = b.borrow_typed("ls_gmres_solve_callback")?;
     let xv = x.borrow_typed_mut("ls_gmres_solve_callback")?;
@@ -865,7 +848,7 @@ where
 // --- MINRES ---
 
 fn minres_csr_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     precond: Option<&LsPrecond>,
     b: &LsVec,
@@ -876,9 +859,9 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let am = a.borrow_typed("ls_minres_solve")?;
     let bv = b.borrow_typed("ls_minres_solve")?;
@@ -892,7 +875,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn minres_cb_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     dim: usize,
     apply_fn: LsApplyFn,
     user_data: *mut c_void,
@@ -905,13 +888,14 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let op = CallbackLinearOp {
         dim,
         apply_fn,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let bv = b.borrow_typed("ls_minres_solve_callback")?;
     let xv = x.borrow_typed_mut("ls_minres_solve_callback")?;

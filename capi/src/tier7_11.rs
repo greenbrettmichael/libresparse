@@ -41,7 +41,7 @@ use crate::types::{
 // ============================================================================
 
 fn bsr_create_f32_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     num_block_rows: usize,
     num_block_cols: usize,
     block_size: usize,
@@ -50,9 +50,9 @@ fn bsr_create_f32_impl<R: Backend>(
     values: &[f32],
 ) -> FfiResult<LsBsr>
 where
-    LsBsr: TypedRef<R, f32, Target = BsrMatrix<R, f32>>,
+    LsBsr: TypedRef<R, f32, Target = BsrMatrix<f32>>,
 {
-    Ok(LsBsr::from_typed(BsrMatrix::<R, f32>::from_host(
+    Ok(LsBsr::from_typed(BsrMatrix::<f32>::from_host(
         ctx,
         num_block_rows,
         num_block_cols,
@@ -64,7 +64,7 @@ where
 }
 
 fn bsr_create_f64_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     num_block_rows: usize,
     num_block_cols: usize,
     block_size: usize,
@@ -73,9 +73,9 @@ fn bsr_create_f64_impl<R: Backend>(
     values: &[f64],
 ) -> FfiResult<LsBsr>
 where
-    LsBsr: TypedRef<R, f64, Target = BsrMatrix<R, f64>>,
+    LsBsr: TypedRef<R, f64, Target = BsrMatrix<f64>>,
 {
-    Ok(LsBsr::from_typed(BsrMatrix::<R, f64>::from_host(
+    Ok(LsBsr::from_typed(BsrMatrix::<f64>::from_host(
         ctx,
         num_block_rows,
         num_block_cols,
@@ -163,7 +163,7 @@ pub unsafe extern "C" fn ls_bsr_destroy(a: *mut LsBsr) {
 }
 
 fn bsr_spmv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     alpha: f64,
     a: &LsBsr,
@@ -172,8 +172,8 @@ fn bsr_spmv_impl<R: Backend, F: FfiScalar>(
     y: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsBsr: TypedRef<R, F, Target = BsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsBsr: TypedRef<R, F, Target = BsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_bsr_spmv")?;
     let xv = x.borrow_typed("ls_bsr_spmv")?;
@@ -211,7 +211,7 @@ pub unsafe extern "C" fn ls_bsr_spmv(
 }
 
 fn bsr_spmm_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     trans: Transpose,
     alpha: f64,
     a: &LsBsr,
@@ -220,8 +220,8 @@ fn bsr_spmm_impl<R: Backend, F: FfiScalar>(
     c: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsBsr: TypedRef<R, F, Target = BsrMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsBsr: TypedRef<R, F, Target = BsrMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_bsr_spmm")?;
     let bm = b.borrow_typed("ls_bsr_spmm")?;
@@ -259,13 +259,13 @@ pub unsafe extern "C" fn ls_bsr_spmm(
 }
 
 fn geqp3_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &mut LsDense,
     out_jpvt: &mut [usize],
 ) -> FfiResult<LsVec>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed_mut("ls_geqp3")?;
     let res = geqp3(ctx, am)?;
@@ -294,14 +294,14 @@ pub unsafe extern "C" fn ls_geqp3(
 }
 
 fn gelsd_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsVec,
     rcond: f64,
 ) -> FfiResult<(LsVec, LsVec, usize)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_gelsd")?;
     let bv = b.borrow_typed("ls_gelsd")?;
@@ -341,15 +341,15 @@ pub unsafe extern "C" fn ls_gelsd(
 }
 
 fn mp_dense_lu_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsVec,
     x: &mut LsVec,
     cfg: &RefinementConfig,
 ) -> FfiResult<LsRefinementReport>
 where
-    LsDense: TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
-    LsVec: TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+    LsDense: TypedRef<R, f64, Target = DenseMatrix<f64>>,
+    LsVec: TypedRef<R, f64, Target = DeviceVec<f64>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_dense_lu_solve")?;
     let bv = b.borrow_typed("ls_mixed_precision_dense_lu_solve")?;
@@ -391,16 +391,16 @@ pub unsafe extern "C" fn ls_mixed_precision_dense_lu_solve(
 // ============================================================================
 
 fn precond_amg_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: AmgConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_amg")?;
-    let p = AmgPreconditioner::<R, F>::from_csr_with_config(ctx, am, cfg)?;
+    let p = AmgPreconditioner::<F>::from_csr_with_config(ctx, am, cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::Amg(Box::new(p))))
 }
 
@@ -425,16 +425,16 @@ pub unsafe extern "C" fn ls_precond_amg(
 }
 
 fn precond_iluk_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: IlukConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_iluk")?;
-    let p = IlukPreconditioner::<R, F>::from_csr_with_config(ctx, am, &cfg)?;
+    let p = IlukPreconditioner::<F>::from_csr_with_config(ctx, am, &cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::Iluk(Box::new(p))))
 }
 
@@ -459,16 +459,16 @@ pub unsafe extern "C" fn ls_precond_iluk(
 }
 
 fn precond_ick_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: IckConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_ick")?;
-    let p = IckPreconditioner::<R, F>::from_csr_with_config(ctx, am, &cfg)?;
+    let p = IckPreconditioner::<F>::from_csr_with_config(ctx, am, &cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::Ick(Box::new(p))))
 }
 
@@ -493,16 +493,16 @@ pub unsafe extern "C" fn ls_precond_ick(
 }
 
 fn precond_ilut_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: IlutConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_ilut")?;
-    let p = IlutPreconditioner::<R, F>::from_csr_with_config(ctx, am, &cfg)?;
+    let p = IlutPreconditioner::<F>::from_csr_with_config(ctx, am, &cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::Ilut(Box::new(p))))
 }
 
@@ -527,16 +527,16 @@ pub unsafe extern "C" fn ls_precond_ilut(
 }
 
 fn precond_par_ilu0_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: ParIluConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_par_ilu0")?;
-    let p = ParIlu0Preconditioner::<R, F>::from_csr_with_config(ctx, am, &cfg)?;
+    let p = ParIlu0Preconditioner::<F>::from_csr_with_config(ctx, am, &cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::ParIlu0(Box::new(p))))
 }
 
@@ -561,16 +561,16 @@ pub unsafe extern "C" fn ls_precond_par_ilu0(
 }
 
 fn precond_par_ic0_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: ParIluConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_par_ic0")?;
-    let p = ParIc0Preconditioner::<R, F>::from_csr_with_config(ctx, am, &cfg)?;
+    let p = ParIc0Preconditioner::<F>::from_csr_with_config(ctx, am, &cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::ParIc0(Box::new(p))))
 }
 
@@ -595,16 +595,16 @@ pub unsafe extern "C" fn ls_precond_par_ic0(
 }
 
 fn precond_spai_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: SpaiConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_spai")?;
-    let p = SpaiPreconditioner::<R, F>::from_csr_with_config(ctx, am, &cfg)?;
+    let p = SpaiPreconditioner::<F>::from_csr_with_config(ctx, am, &cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::Spai(Box::new(p))))
 }
 
@@ -629,16 +629,16 @@ pub unsafe extern "C" fn ls_precond_spai(
 }
 
 fn precond_ainv_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: AinvConfig,
 ) -> FfiResult<LsPrecond>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let am = a.borrow_typed("ls_precond_ainv")?;
-    let p = AinvPreconditioner::<R, F>::from_csr_with_config(ctx, am, &cfg)?;
+    let p = AinvPreconditioner::<F>::from_csr_with_config(ctx, am, &cfg)?;
     Ok(LsPrecond::from_typed(PrecondInner::Ainv(Box::new(p))))
 }
 
@@ -667,7 +667,7 @@ pub unsafe extern "C" fn ls_precond_ainv(
 // ============================================================================
 
 fn fgmres_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     precond: Option<&LsPrecond>,
     b: &LsVec,
@@ -675,9 +675,9 @@ fn fgmres_solve_impl<R: Backend, F: FfiScalar>(
     cfg: &GmresConfig,
 ) -> FfiResult<LsSolveReport>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + crate::types::VecBorrowWrap<R, F>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + crate::types::VecBorrowWrap<R, F>,
     LsContext: crate::types::ContextBuild<R>,
 {
     let am = a.borrow_typed("ls_fgmres_solve")?;
@@ -733,7 +733,7 @@ pub unsafe extern "C" fn ls_fgmres_solve(
 }
 
 fn fcg_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     precond: Option<&LsPrecond>,
     b: &LsVec,
@@ -741,9 +741,9 @@ fn fcg_solve_impl<R: Backend, F: FfiScalar>(
     cfg: &FcgConfig,
 ) -> FfiResult<LsSolveReport>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + crate::types::VecBorrowWrap<R, F>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + crate::types::VecBorrowWrap<R, F>,
     LsContext: crate::types::ContextBuild<R>,
 {
     let am = a.borrow_typed("ls_fcg_solve")?;
@@ -799,7 +799,7 @@ pub unsafe extern "C" fn ls_fcg_solve(
 }
 
 fn idrs_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     precond: Option<&LsPrecond>,
     b: &LsVec,
@@ -807,9 +807,9 @@ fn idrs_solve_impl<R: Backend, F: FfiScalar>(
     cfg: &IdrsConfig,
 ) -> FfiResult<LsSolveReport>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + crate::types::VecBorrowWrap<R, F>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + crate::types::VecBorrowWrap<R, F>,
     LsContext: crate::types::ContextBuild<R>,
 {
     let am = a.borrow_typed("ls_idrs_solve")?;
@@ -869,16 +869,16 @@ pub unsafe extern "C" fn ls_idrs_solve(
 // ============================================================================
 
 fn lobpcg_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     precond: Option<&LsPrecond>,
     cfg: &LobpcgConfig,
     out_eigs: &mut [f64],
 ) -> FfiResult<(LsDense, usize, bool)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
     LsVec: crate::types::VecBorrowWrap<R, F>,
     LsContext: crate::types::ContextBuild<R>,
 {
@@ -939,14 +939,14 @@ pub unsafe extern "C" fn ls_lobpcg_solve(
 }
 
 fn lanczos_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &LanczosConfig,
     out_eigs: &mut [f64],
 ) -> FfiResult<(LsDense, bool)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_lanczos_eig")?;
     let res = lanczos_eig(ctx, am, cfg)?;
@@ -983,15 +983,15 @@ pub unsafe extern "C" fn ls_lanczos_eig(
 }
 
 fn arnoldi_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &ArnoldiConfig,
     out_re: &mut [f64],
     out_im: &mut [f64],
 ) -> FfiResult<(LsDense, usize, bool)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_arnoldi_eig")?;
     let res = arnoldi_eig(ctx, am, cfg)?;
@@ -1039,14 +1039,14 @@ pub unsafe extern "C" fn ls_arnoldi_eig(
 }
 
 fn rsvd_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &RsvdConfig,
 ) -> FfiResult<(LsDense, LsVec, LsDense)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_rsvd_csr")?;
     let res = rsvd_csr(ctx, am, cfg)?;
@@ -1078,13 +1078,13 @@ pub unsafe extern "C" fn ls_rsvd_csr(
 }
 
 fn rsvd_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     cfg: &RsvdConfig,
 ) -> FfiResult<(LsDense, LsVec, LsDense)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_rsvd_dense")?;
     let res = rsvd_dense(ctx, am, cfg)?;
@@ -1120,13 +1120,13 @@ pub unsafe extern "C" fn ls_rsvd_dense(
 // ============================================================================
 
 fn equilibrate_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &EquilibrationConfig,
 ) -> FfiResult<(LsVec, LsVec)>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_equilibrate_csr")?;
     let res = equilibrate_csr(ctx, am, cfg)?;
@@ -1184,12 +1184,12 @@ pub unsafe extern "C" fn ls_rcm_order_csr(
 // ============================================================================
 
 fn gehrd_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
 ) -> FfiResult<(LsDense, LsVec)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_gehrd")?;
     let res = gehrd(ctx, am)?;
@@ -1219,13 +1219,13 @@ pub unsafe extern "C" fn ls_gehrd(
 }
 
 fn gees_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     job: SchurJob,
 ) -> FfiResult<(LsDense, Option<LsDense>, LsVec, LsVec)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_gees")?;
     let res = gees(ctx, am, job)?;
@@ -1266,14 +1266,14 @@ pub unsafe extern "C" fn ls_gees(
 }
 
 fn geev_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     job_vl: GeevJob,
     job_vr: GeevJob,
 ) -> FfiResult<(LsVec, LsVec, Option<LsDense>, Option<LsDense>)>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let am = a.borrow_typed("ls_geev")?;
     let res = geev(ctx, am, job_vl, job_vr)?;
@@ -1323,16 +1323,16 @@ pub unsafe extern "C" fn ls_geev(
 }
 
 fn dense_ldlt_factor_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: Uplo,
     a: &LsDense,
 ) -> FfiResult<LsDenseLdlt>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsDenseLdlt: TypedRef<R, F, Target = DenseLdlt<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsDenseLdlt: TypedRef<R, F, Target = DenseLdlt<F>>,
 {
     let am = a.borrow_typed("ls_dense_ldlt_factor")?;
-    Ok(LsDenseLdlt::from_typed(DenseLdlt::<R, F>::factorize_new(
+    Ok(LsDenseLdlt::from_typed(DenseLdlt::<F>::factorize_new(
         ctx, uplo, am,
     )?))
 }
@@ -1354,14 +1354,14 @@ pub unsafe extern "C" fn ls_dense_ldlt_factor(
 }
 
 fn dense_ldlt_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsDenseLdlt,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsDenseLdlt: TypedRef<R, F, Target = DenseLdlt<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDenseLdlt: TypedRef<R, F, Target = DenseLdlt<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_dense_ldlt_solve")?;
     let bv = b.borrow_typed("ls_dense_ldlt_solve")?;
@@ -1417,15 +1417,15 @@ pub unsafe extern "C" fn ls_dense_ldlt_destroy(solver: *mut LsDenseLdlt) {
 }
 
 fn cholupdate_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: Uplo,
     factor: &mut LsDense,
     x: &LsVec,
     sign: UpdateSign,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let fm = factor.borrow_typed_mut("ls_cholupdate")?;
     let xv = x.borrow_typed("ls_cholupdate")?;
@@ -1452,15 +1452,15 @@ pub unsafe extern "C" fn ls_cholupdate(
 }
 
 fn qrupdate_rank1_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     q: &mut LsDense,
     r: &mut LsDense,
     u: &LsVec,
     v: &LsVec,
 ) -> FfiResult<()>
 where
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let qm = q.borrow_typed_mut("ls_qrupdate_rank1")?;
     let rm = r.borrow_typed_mut("ls_qrupdate_rank1")?;
@@ -1489,13 +1489,13 @@ pub unsafe extern "C" fn ls_qrupdate_rank1(
 }
 
 fn syevd_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     uplo: Uplo,
     job: EigJob,
     a: &LsBatched,
 ) -> FfiResult<(LsBatched, Option<LsBatched>)>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_syevd_strided_batched")?;
     let res = syevd_strided_batched(ctx, uplo, job, am)?;
@@ -1533,12 +1533,12 @@ pub unsafe extern "C" fn ls_syevd_strided_batched(
 }
 
 fn gesvd_batched_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     job: SvdJob,
     a: &LsBatched,
 ) -> FfiResult<(Option<LsBatched>, LsBatched, Option<LsBatched>)>
 where
-    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<R, F>>,
+    LsBatched: TypedRef<R, F, Target = BatchedDenseMatrix<F>>,
 {
     let am = a.borrow_typed("ls_gesvd_strided_batched")?;
     let res = gesvd_strided_batched(ctx, job, am)?;

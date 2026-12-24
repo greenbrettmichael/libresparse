@@ -69,7 +69,7 @@ pub enum SweepDirection {
 /// Unlike [`Preconditioner::apply`] (which always maps residual `r ↦ z ≈ A⁻¹ r` from a zero
 /// initial guess), [`Smoother::smooth`] updates an existing iterate `x` in place toward solving
 /// `A x = b`, supporting both zero-initial pre-smoothing and non-zero-initial post-smoothing.
-pub trait Smoother<R: Runtime, F: Float> {
+pub trait Smoother<F: Float> {
     /// Perform `sweeps` smoothing iterations on the linear system `A x = b`, updating `x` in place.
     ///
     /// When `zero_initial` is `true`, `x` is treated as identically zero on entry so smoothers can
@@ -96,10 +96,10 @@ pub trait Smoother<R: Runtime, F: Float> {
     #[allow(clippy::too_many_arguments)]
     fn smooth(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         sweeps: usize,
         zero_initial: bool,
         direction: SweepDirection,
@@ -112,9 +112,9 @@ pub trait Smoother<R: Runtime, F: Float> {
 
 #[cube(launch_unchecked)]
 fn extract_l1_inv_diag_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    values: &Array<F>,
-    inv_l1: &mut Array<F>,
+    row_ptr: &[i32],
+    values: &[F],
+    inv_l1: &mut [F],
     nrows_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -143,11 +143,11 @@ fn extract_l1_inv_diag_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 fn extract_safe_inv_diag_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    inv_diag: &mut Array<F>,
-    zero_flag: &mut Array<u32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    inv_diag: &mut [F],
+    zero_flag: &mut [u32],
     nrows_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -179,7 +179,7 @@ fn extract_safe_inv_diag_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn sqrt_abs_vec_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, n_u32: u32) {
+fn sqrt_abs_vec_kernel<F: Float>(src: &[F], dst: &mut [F], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -190,7 +190,7 @@ fn sqrt_abs_vec_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, n_u32: u32)
 }
 
 #[cube(launch_unchecked)]
-fn init_deterministic_vec_kernel<F: Float>(out: &mut Array<F>, n_u32: u32) {
+fn init_deterministic_vec_kernel<F: Float>(out: &mut [F], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -209,7 +209,7 @@ fn init_deterministic_vec_kernel<F: Float>(out: &mut Array<F>, n_u32: u32) {
 }
 
 #[cube(launch_unchecked)]
-fn vec_mul_kernel<F: Float>(a: &Array<F>, b: &Array<F>, out: &mut Array<F>, n_u32: u32) {
+fn vec_mul_kernel<F: Float>(a: &[F], b: &[F], out: &mut [F], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -220,7 +220,7 @@ fn vec_mul_kernel<F: Float>(a: &Array<F>, b: &Array<F>, out: &mut Array<F>, n_u3
 }
 
 #[cube(launch_unchecked)]
-pub(crate) fn zero_vec_in_place_kernel<F: Float>(x: &mut Array<F>, n_u32: u32) {
+pub(crate) fn zero_vec_in_place_kernel<F: Float>(x: &mut [F], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -231,23 +231,14 @@ pub(crate) fn zero_vec_in_place_kernel<F: Float>(x: &mut Array<F>, n_u32: u32) {
     }
 }
 
-pub(crate) fn zero_vec_in_place<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    x: &mut DeviceVec<R, F>,
-) {
+pub(crate) fn zero_vec_in_place<F: Float + CubeElement>(client: &Client, x: &mut DeviceVec<F>) {
     let n = x.len();
     if n == 0 {
         return;
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        zero_vec_in_place_kernel::launch_unchecked::<F, R>(
-            client,
-            cc,
-            cd,
-            x.as_array_arg(),
-            n as u32,
-        );
+        zero_vec_in_place_kernel::launch_unchecked::<F>(client, cc, cd, x.as_array_arg(), n as u32);
     }
 }
 
@@ -258,12 +249,13 @@ pub(crate) fn f64_to_f<F: num_traits::Float>(v: f64) -> F {
 
 #[cube(launch_unchecked)]
 fn scaled_hadamard_kernel<F: Float + CubeElement>(
-    inv_d: &Array<F>,
-    b: &Array<F>,
-    x: &mut Array<F>,
-    scale: F,
+    inv_d: &[F],
+    b: &[F],
+    x: &mut [F],
+    scale: InputScalar,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -276,13 +268,14 @@ fn scaled_hadamard_kernel<F: Float + CubeElement>(
 /// Fused Jacobi update: `x[i] += scale * inv_d[i] * (b[i] - ax[i])`.
 #[cube(launch_unchecked)]
 fn jacobi_update_kernel<F: Float + CubeElement>(
-    b: &Array<F>,
-    ax: &Array<F>,
-    inv_d: &Array<F>,
-    x: &mut Array<F>,
-    scale: F,
+    b: &[F],
+    ax: &[F],
+    inv_d: &[F],
+    x: &mut [F],
+    scale: InputScalar,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -295,13 +288,14 @@ fn jacobi_update_kernel<F: Float + CubeElement>(
 /// Fused Chebyshev step 0 (zero initial guess): `d[i] = c2 * inv_d[i] * b[i]; x[i] = d[i]`.
 #[cube(launch_unchecked)]
 fn chebyshev_step0_zero_kernel<F: Float + CubeElement>(
-    b: &Array<F>,
-    inv_d: &Array<F>,
-    d: &mut Array<F>,
-    x: &mut Array<F>,
-    c2: F,
+    b: &[F],
+    inv_d: &[F],
+    d: &mut [F],
+    x: &mut [F],
+    c2: InputScalar,
     n_u32: u32,
 ) {
+    let c2 = c2.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -317,14 +311,15 @@ fn chebyshev_step0_zero_kernel<F: Float + CubeElement>(
 /// `d[i] = c2 * inv_d[i] * (b[i] - ax[i]); x[i] += d[i]`.
 #[cube(launch_unchecked)]
 fn chebyshev_step0_kernel<F: Float + CubeElement>(
-    b: &Array<F>,
-    ax: &Array<F>,
-    inv_d: &Array<F>,
-    d: &mut Array<F>,
-    x: &mut Array<F>,
-    c2: F,
+    b: &[F],
+    ax: &[F],
+    inv_d: &[F],
+    d: &mut [F],
+    x: &mut [F],
+    c2: InputScalar,
     n_u32: u32,
 ) {
+    let c2 = c2.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -341,15 +336,17 @@ fn chebyshev_step0_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn chebyshev_step_k_kernel<F: Float + CubeElement>(
-    b: &Array<F>,
-    ax: &Array<F>,
-    inv_d: &Array<F>,
-    d: &mut Array<F>,
-    x: &mut Array<F>,
-    c1: F,
-    c2: F,
+    b: &[F],
+    ax: &[F],
+    inv_d: &[F],
+    d: &mut [F],
+    x: &mut [F],
+    c1: InputScalar,
+    c2: InputScalar,
     n_u32: u32,
 ) {
+    let c1 = c1.get::<F>();
+    let c2 = c2.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -366,11 +363,11 @@ fn chebyshev_step_k_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn jp_first_fit_color_kernel(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    colors_in: &Array<u32>,
-    colors_out: &mut Array<u32>,
-    remaining: &mut Array<Atomic<u32>>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    colors_in: &[u32],
+    colors_out: &mut [u32],
+    remaining: &mut [Atomic<u32>],
     n_u32: u32,
     fallback_color: u32,
 ) {
@@ -459,9 +456,9 @@ fn jp_first_fit_color_kernel(
 /// Check if CSR matrix has a symmetric sparsity pattern (`A[i,j] != 0 => A[j,i] != 0`).
 #[cube(launch_unchecked)]
 fn check_pattern_symmetric_kernel(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    nonsym_flag: &mut Array<u32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    nonsym_flag: &mut [u32],
     n_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -503,17 +500,18 @@ fn check_pattern_symmetric_kernel(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn multicolor_sor_color_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    inv_diag: &Array<F>,
-    b: &Array<F>,
-    x: &mut Array<F>,
-    color_rows: &Array<i32>,
-    omega: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    inv_diag: &[F],
+    b: &[F],
+    x: &mut [F],
+    color_rows: &[i32],
+    omega: InputScalar,
     start_u32: u32,
     count_u32: u32,
 ) {
+    let omega = omega.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let start_off = start_u32 as usize;
@@ -637,10 +635,10 @@ fn tridiag_max_eigenvalue(alpha: &[f64], beta: &[f64]) -> f64 {
 /// - M. Adams, M. Brezina, J. Hu, and R. Tuminaro, *Parallel Multigrid Smoothing: Polynomial
 ///   versus Gauss–Seidel*, J. Comput. Phys., 188(2):593–610, 2003.
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
-pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    inv_diag: &DeviceVec<R, F>,
+pub fn estimate_spectral_radius<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    inv_diag: &DeviceVec<F>,
     num_steps: usize,
 ) -> Result<f64> {
     let n = a.nrows();
@@ -666,9 +664,9 @@ pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits:
     let (cc, cd) = launch_config_1d(n);
 
     // s = sqrt(|inv_diag|)
-    let s = DeviceVec::<R, F>::uninit(client, n);
+    let s = DeviceVec::<F>::uninit(client, n);
     unsafe {
-        sqrt_abs_vec_kernel::launch_unchecked::<F, R>(
+        sqrt_abs_vec_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -678,14 +676,14 @@ pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits:
         );
     }
 
-    let mut q_cur = DeviceVec::<R, F>::uninit(client, n);
-    let mut q_prev = DeviceVec::<R, F>::zeros(client, n);
-    let mut w = DeviceVec::<R, F>::uninit(client, n);
-    let tmp = DeviceVec::<R, F>::uninit(client, n);
-    let mut aq = DeviceVec::<R, F>::uninit(client, n);
+    let mut q_cur = DeviceVec::<F>::uninit(client, n);
+    let mut q_prev = DeviceVec::<F>::zeros(client, n);
+    let mut w = DeviceVec::<F>::uninit(client, n);
+    let tmp = DeviceVec::<F>::uninit(client, n);
+    let mut aq = DeviceVec::<F>::uninit(client, n);
 
     unsafe {
-        init_deterministic_vec_kernel::launch_unchecked::<F, R>(
+        init_deterministic_vec_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -706,7 +704,7 @@ pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits:
     for k in 0..steps {
         // w = D^{-1/2} A D^{-1/2} q_cur
         unsafe {
-            vec_mul_kernel::launch_unchecked::<F, R>(
+            vec_mul_kernel::launch_unchecked::<F>(
                 client,
                 cc.clone(),
                 cd,
@@ -718,7 +716,7 @@ pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits:
         }
         csr_spmv(client, F::new(1.0), a, &tmp, F::new(0.0), &mut aq)?;
         unsafe {
-            vec_mul_kernel::launch_unchecked::<F, R>(
+            vec_mul_kernel::launch_unchecked::<F>(
                 client,
                 cc.clone(),
                 cd,
@@ -773,7 +771,7 @@ pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits:
 /// receive the same color. All rows belonging to a given color class can therefore be updated
 /// simultaneously on the GPU without write conflicts or atomic operations, as used by
 /// [`MulticolorGsSmoother`].
-pub struct GraphColoring<R: Runtime> {
+pub struct GraphColoring {
     n: usize,
     num_colors: usize,
     /// Host vector of 0-based color IDs (`0..num_colors`) per vertex.
@@ -782,10 +780,10 @@ pub struct GraphColoring<R: Runtime> {
     color_offsets: Vec<usize>,
     /// Device buffer of row indices grouped by color (`len == n`).
     color_rows: Handle,
-    _marker: PhantomData<R>,
+    _marker: PhantomData<()>,
 }
 
-impl<R: Runtime> GraphColoring<R> {
+impl GraphColoring {
     /// Returns the number of vertices (rows) in the colored graph.
     ///
     /// # Returns
@@ -859,8 +857,8 @@ impl<R: Runtime> GraphColoring<R> {
     }
 
     #[inline]
-    pub(crate) fn color_rows_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.color_rows.clone(), self.n.max(1)) }
+    pub(crate) fn color_rows_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.color_rows.clone(), self.n.max(1)) }
     }
 }
 
@@ -897,10 +895,10 @@ impl<R: Runtime> GraphColoring<R> {
 /// - M. T. Jones and P. E. Plassmann, "A Parallel Graph Coloring Heuristic," *SIAM Journal on
 ///   Scientific Computing*, 14(3):654–669, 1993.
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003, §12.4.
-pub fn gpu_graph_coloring<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> Result<GraphColoring<R>> {
+pub fn gpu_graph_coloring<F: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+) -> Result<GraphColoring> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -925,13 +923,13 @@ pub fn gpu_graph_coloring<R: Runtime, F: Float + CubeElement>(
     let nonsym_flag = client.create_from_slice(u32::as_bytes(&[0u32]));
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        check_pattern_symmetric_kernel::launch_unchecked::<R>(
+        check_pattern_symmetric_kernel::launch_unchecked(
             client,
             cc.clone(),
             cd,
             a.row_ptr_arg(),
             a.col_ind_arg(),
-            ArrayArg::from_raw_parts(nonsym_flag.clone(), 1),
+            BufferArg::from_raw_parts(nonsym_flag.clone(), 1),
             n as u32,
         );
     }
@@ -960,15 +958,15 @@ pub fn gpu_graph_coloring<R: Runtime, F: Float + CubeElement>(
         let zero_rem = client.create_from_slice(u32::as_bytes(&[0u32]));
         let fallback_color = 64u32 + pass;
         unsafe {
-            jp_first_fit_color_kernel::launch_unchecked::<R>(
+            jp_first_fit_color_kernel::launch_unchecked(
                 client,
                 cc.clone(),
                 cd,
                 adj.row_ptr_arg(),
                 adj.col_ind_arg(),
-                ArrayArg::from_raw_parts(colors_a.clone(), n),
-                ArrayArg::from_raw_parts(colors_b.clone(), n),
-                ArrayArg::from_raw_parts(zero_rem.clone(), 1),
+                BufferArg::from_raw_parts(colors_a.clone(), n),
+                BufferArg::from_raw_parts(colors_b.clone(), n),
+                BufferArg::from_raw_parts(zero_rem.clone(), 1),
                 n as u32,
                 fallback_color,
             );
@@ -1059,14 +1057,14 @@ pub fn gpu_graph_coloring<R: Runtime, F: Float + CubeElement>(
 ///
 /// - A. H. Baker, R. D. Falgout, T. V. Kolev, and U. M. Yang, "Multigrid Smoothers for
 ///   Ultrascale Computing," *SIAM Journal on Scientific Computing*, 33(5):2864–2887, 2011.
-pub struct L1JacobiSmoother<R: Runtime, F: Float> {
+pub struct L1JacobiSmoother<F: Float> {
     n: usize,
     damping: f64,
-    inv_l1_diag: DeviceVec<R, F>,
+    inv_l1_diag: DeviceVec<F>,
     scratch_ax: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<F> {
     /// Constructs an ℓ₁-Jacobi smoother and preconditioner from a square [`CsrMatrix`] with
     /// default damping `ω = 1.0`.
     ///
@@ -1082,7 +1080,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
     /// # Errors
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         Self::from_csr_with_damping(client, a, 1.0)
     }
 
@@ -1106,11 +1104,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
     /// - [`LibreSparseError::InvalidConfig`] if `damping` is not finite or `damping <= 0.0`.
-    pub fn from_csr_with_damping(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        damping: f64,
-    ) -> Result<Self> {
+    pub fn from_csr_with_damping(client: &Client, a: &CsrMatrix<F>, damping: f64) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "L1JacobiSmoother::from_csr (matrix must be square)",
@@ -1124,7 +1118,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
             )));
         }
         let n = a.nrows();
-        let inv_l1_diag = DeviceVec::<R, F>::uninit(client, n);
+        let inv_l1_diag = DeviceVec::<F>::uninit(client, n);
         let scratch_ax = client.empty(n.max(1) * size_of::<F>());
         let mut s = Self {
             n,
@@ -1151,7 +1145,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
     /// # Errors
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
-    pub fn update_values(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn update_values(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "L1JacobiSmoother::update_values",
@@ -1164,7 +1158,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
         }
         let (cc, cd) = launch_config_1d(self.n);
         unsafe {
-            extract_l1_inv_diag_kernel::launch_unchecked::<F, R>(
+            extract_l1_inv_diag_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1183,7 +1177,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
     ///
     /// Reference to the [`DeviceVec`] of length `n` storing `1 / ∑_j |A[i, j]|`.
     #[inline]
-    pub fn inv_l1_diagonal(&self) -> &DeviceVec<R, F> {
+    pub fn inv_l1_diagonal(&self) -> &DeviceVec<F> {
         &self.inv_l1_diag
     }
 
@@ -1198,9 +1192,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
-    for L1JacobiSmoother<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Smoother<F> for L1JacobiSmoother<F> {
     /// Applies `sweeps` damped ℓ₁-Jacobi smoothing iterations `x <- x + ω D_{ℓ₁}⁻¹ (b - A x)`.
     ///
     /// When `zero_initial` is `true`, the first sweep skips the SpMV and sets `x = ω D_{ℓ₁}⁻¹ b`
@@ -1212,10 +1204,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     ///   dimension `n`.
     fn smooth(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         sweeps: usize,
         zero_initial: bool,
         _direction: SweepDirection,
@@ -1232,26 +1224,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
         }
         let (cc, cd) = launch_config_1d(self.n);
         let omega = f64_to_f::<F>(self.damping);
-        let mut ax = DeviceVec::<R, F>::from_handle(self.scratch_ax.clone(), self.n);
+        let mut ax = DeviceVec::<F>::from_handle(self.scratch_ax.clone(), self.n);
 
         for s in 0..sweeps {
             if s == 0 && zero_initial {
                 unsafe {
-                    scaled_hadamard_kernel::launch_unchecked::<F, R>(
+                    scaled_hadamard_kernel::launch_unchecked::<F>(
                         client,
                         cc.clone(),
                         cd,
                         self.inv_l1_diag.as_array_arg(),
                         b.as_array_arg(),
                         x.as_array_arg(),
-                        omega,
+                        InputScalar::new(omega, F::elem_type_native()),
                         self.n as u32,
                     );
                 }
             } else {
                 csr_spmv(client, F::new(1.0), a, x, F::new(0.0), &mut ax)?;
                 unsafe {
-                    jacobi_update_kernel::launch_unchecked::<F, R>(
+                    jacobi_update_kernel::launch_unchecked::<F>(
                         client,
                         cc.clone(),
                         cd,
@@ -1259,7 +1251,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
                         ax.as_array_arg(),
                         self.inv_l1_diag.as_array_arg(),
                         x.as_array_arg(),
-                        omega,
+                        InputScalar::new(omega, F::elem_type_native()),
                         self.n as u32,
                     );
                 }
@@ -1269,20 +1261,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for L1JacobiSmoother<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for L1JacobiSmoother<F> {
     /// Applies one zero-initial ℓ₁-Jacobi step `z = ω D_{ℓ₁}⁻¹ r` as a diagonal SPD preconditioner.
     ///
     /// # Errors
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "L1JacobiSmoother::apply",
@@ -1295,14 +1280,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         }
         let (cc, cd) = launch_config_1d(self.n);
         unsafe {
-            scaled_hadamard_kernel::launch_unchecked::<F, R>(
+            scaled_hadamard_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 self.inv_l1_diag.as_array_arg(),
                 r.as_array_arg(),
                 z.as_array_arg(),
-                f64_to_f::<F>(self.damping),
+                InputScalar::new(f64_to_f::<F>(self.damping), F::elem_type_native()),
                 self.n as u32,
             );
         }
@@ -1400,17 +1385,17 @@ impl ChebyshevConfig {
 ///   versus Gauss–Seidel," *Journal of Computational Physics*, 188(2):593–610, 2003.
 /// - A. H. Baker, R. D. Falgout, T. V. Kolev, and U. M. Yang, "Multigrid Smoothers for
 ///   Ultrascale Computing," *SIAM Journal on Scientific Computing*, 33(5):2864–2887, 2011.
-pub struct ChebyshevSmoother<R: Runtime, F: Float> {
+pub struct ChebyshevSmoother<F: Float> {
     n: usize,
     config: ChebyshevConfig,
     lambda_max: f64,
-    a_clone: Option<CsrMatrix<R, F>>,
-    inv_diag: DeviceVec<R, F>,
+    a_clone: Option<CsrMatrix<F>>,
+    inv_diag: DeviceVec<F>,
     scratch_d: Handle,
     scratch_ax: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<F> {
     /// Constructs a Chebyshev smoother and preconditioner using the default [`ChebyshevConfig`].
     ///
     /// Retains a shallow device-buffer handle clone of `a` so the returned smoother can be used
@@ -1430,7 +1415,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
     /// - [`LibreSparseError::DeviceError`] if GPU readback during diagonal checking or Lanczos
     ///   spectral-radius estimation fails.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, ChebyshevConfig::default())
     }
 
@@ -1457,8 +1442,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
     /// - [`LibreSparseError::DeviceError`] if GPU readback fails during setup.
     pub fn from_csr_with_config(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: ChebyshevConfig,
     ) -> Result<Self> {
         Self::build_internal(client, a, config, true)
@@ -1467,16 +1452,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
     /// Build a lightweight Chebyshev smoother that does not retain a handle clone of `a`
     /// (for AMG levels that already own `a`).
     pub(crate) fn from_csr_for_amg(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: ChebyshevConfig,
     ) -> Result<Self> {
         Self::build_internal(client, a, config, false)
     }
 
     fn build_internal(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: ChebyshevConfig,
         retain_a: bool,
     ) -> Result<Self> {
@@ -1490,7 +1475,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
             });
         }
 
-        let inv_diag = DeviceVec::<R, F>::uninit(client, n);
+        let inv_diag = DeviceVec::<F>::uninit(client, n);
         let scratch_d = client.empty(n.max(1) * size_of::<F>());
         let scratch_ax = client.empty(n.max(1) * size_of::<F>());
         let a_clone = if retain_a {
@@ -1538,7 +1523,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
     /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
     /// - [`LibreSparseError::DeviceError`] if GPU readback fails during diagonal verification or
     ///   spectral-radius estimation.
-    pub fn update_values(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn update_values(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ChebyshevSmoother::update_values",
@@ -1553,7 +1538,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
         let (cc, cd) = launch_config_1d(self.n);
         if self.config.use_l1_diag {
             unsafe {
-                extract_l1_inv_diag_kernel::launch_unchecked::<F, R>(
+                extract_l1_inv_diag_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1566,7 +1551,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
         } else {
             let zero_flag = client.create_from_slice(u32::as_bytes(&[0u32]));
             unsafe {
-                extract_safe_inv_diag_kernel::launch_unchecked::<F, R>(
+                extract_safe_inv_diag_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -1574,7 +1559,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
                     a.col_ind_arg(),
                     a.values_arg(),
                     self.inv_diag.as_array_arg(),
-                    ArrayArg::from_raw_parts(zero_flag.clone(), 1),
+                    BufferArg::from_raw_parts(zero_flag.clone(), 1),
                     self.n as u32,
                 );
             }
@@ -1584,7 +1569,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
             if *u32::from_bytes(&zbytes).first().unwrap_or(&0) != 0 {
                 // Fall back to l1 diagonal if any zero diagonal entry is present.
                 unsafe {
-                    extract_l1_inv_diag_kernel::launch_unchecked::<F, R>(
+                    extract_l1_inv_diag_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -1636,10 +1621,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
     /// Execute one degree-`m` Chebyshev polynomial application on `A x = b`.
     fn apply_chebyshev_cycle(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         zero_initial: bool,
     ) -> Result<()> {
         let lam_hi = (self.config.upper_safety * self.lambda_max).max(1e-12);
@@ -1651,14 +1636,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
         let mut rho_prev = 1.0 / sigma1;
 
         let (cc, cd) = launch_config_1d(self.n);
-        let d = DeviceVec::<R, F>::from_handle(self.scratch_d.clone(), self.n);
-        let mut ax = DeviceVec::<R, F>::from_handle(self.scratch_ax.clone(), self.n);
+        let d = DeviceVec::<F>::from_handle(self.scratch_d.clone(), self.n);
+        let mut ax = DeviceVec::<F>::from_handle(self.scratch_ax.clone(), self.n);
 
         // k = 0: d_0 = (1 / theta) * D^{-1} * (b - A x_0), x_1 = x_0 + d_0
         let inv_theta = f64_to_f::<F>(1.0 / theta);
         if zero_initial {
             unsafe {
-                chebyshev_step0_zero_kernel::launch_unchecked::<F, R>(
+                chebyshev_step0_zero_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -1666,14 +1651,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
                     self.inv_diag.as_array_arg(),
                     d.as_array_arg(),
                     x.as_array_arg(),
-                    inv_theta,
+                    InputScalar::new(inv_theta, F::elem_type_native()),
                     self.n as u32,
                 );
             }
         } else {
             csr_spmv(client, F::new(1.0), a, x, F::new(0.0), &mut ax)?;
             unsafe {
-                chebyshev_step0_kernel::launch_unchecked::<F, R>(
+                chebyshev_step0_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -1682,7 +1667,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
                     self.inv_diag.as_array_arg(),
                     d.as_array_arg(),
                     x.as_array_arg(),
-                    inv_theta,
+                    InputScalar::new(inv_theta, F::elem_type_native()),
                     self.n as u32,
                 );
             }
@@ -1696,7 +1681,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
 
             csr_spmv(client, F::new(1.0), a, x, F::new(0.0), &mut ax)?;
             unsafe {
-                chebyshev_step_k_kernel::launch_unchecked::<F, R>(
+                chebyshev_step_k_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -1705,8 +1690,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
                     self.inv_diag.as_array_arg(),
                     d.as_array_arg(),
                     x.as_array_arg(),
-                    c1,
-                    c2,
+                    InputScalar::new(c1, F::elem_type_native()),
+                    InputScalar::new(c2, F::elem_type_native()),
                     self.n as u32,
                 );
             }
@@ -1716,9 +1701,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
-    for ChebyshevSmoother<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Smoother<F> for ChebyshevSmoother<F> {
     /// Applies `sweeps` degree-`m` 1st-kind Chebyshev polynomial smoothing cycles on `A x = b`.
     ///
     /// When `zero_initial` is `true`, the first step of the first sweep skips the initial SpMV.
@@ -1730,10 +1713,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     ///   dimension `n`.
     fn smooth(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         sweeps: usize,
         zero_initial: bool,
         _direction: SweepDirection,
@@ -1755,9 +1738,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for ChebyshevSmoother<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for ChebyshevSmoother<F> {
     /// Applies one zero-initial degree-`m` Chebyshev polynomial cycle `z = p_m(D⁻¹ A) D⁻¹ r`.
     ///
     /// # Errors
@@ -1765,12 +1746,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     /// - [`LibreSparseError::InvalidConfig`] if the smoother was created internally without a
     ///   retained handle to `A`.
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         let a = self.a_clone.as_ref().ok_or_else(|| {
             LibreSparseError::InvalidConfig(
                 "ChebyshevSmoother constructed without matrix reference cannot be used directly as Preconditioner".to_string(),
@@ -1855,15 +1831,15 @@ impl MulticolorGsConfig {
 /// - M. T. Jones and P. E. Plassmann, "A Parallel Graph Coloring Heuristic," *SIAM Journal on
 ///   Scientific Computing*, 14(3):654–669, 1993.
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003, §§4.1, 12.4.
-pub struct MulticolorGsSmoother<R: Runtime, F: Float> {
+pub struct MulticolorGsSmoother<F: Float> {
     n: usize,
     config: MulticolorGsConfig,
-    coloring: GraphColoring<R>,
-    inv_diag: DeviceVec<R, F>,
-    a_clone: Option<CsrMatrix<R, F>>,
+    coloring: GraphColoring,
+    inv_diag: DeviceVec<F>,
+    a_clone: Option<CsrMatrix<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoother<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> MulticolorGsSmoother<F> {
     /// Colors the adjacency graph of `a` on the GPU and constructs a Gauss-Seidel (`ω = 1.0`)
     /// smoother and symmetric SSOR preconditioner.
     ///
@@ -1883,7 +1859,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
     ///   entry.
     /// - [`LibreSparseError::DeviceError`] if GPU readback fails during graph coloring or diagonal
     ///   extraction.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, MulticolorGsConfig::default())
     }
 
@@ -1910,24 +1886,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
     /// - [`LibreSparseError::DeviceError`] if GPU readback fails during graph coloring or diagonal
     ///   extraction.
     pub fn from_csr_with_config(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: MulticolorGsConfig,
     ) -> Result<Self> {
         Self::build_internal(client, a, config, true)
     }
 
     pub(crate) fn from_csr_for_amg(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: MulticolorGsConfig,
     ) -> Result<Self> {
         Self::build_internal(client, a, config, false)
     }
 
     fn build_internal(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: MulticolorGsConfig,
         retain_a: bool,
     ) -> Result<Self> {
@@ -1941,7 +1917,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
             });
         }
         let coloring = gpu_graph_coloring(client, a)?;
-        let inv_diag = DeviceVec::<R, F>::uninit(client, n);
+        let inv_diag = DeviceVec::<F>::uninit(client, n);
         let a_clone = if retain_a {
             Some(CsrMatrix::from_raw_parts_unchecked(
                 a.nrows(),
@@ -1985,7 +1961,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
     /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
     /// - [`LibreSparseError::NumericalBreakdown`] if any diagonal entry of `a` is zero or missing.
     /// - [`LibreSparseError::DeviceError`] if reading back the zero-diagonal flag fails.
-    pub fn update_values(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn update_values(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "MulticolorGsSmoother::update_values",
@@ -1999,7 +1975,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
         let zero_flag = client.create_from_slice(u32::as_bytes(&[0u32]));
         let (cc, cd) = launch_config_1d(self.n);
         unsafe {
-            extract_safe_inv_diag_kernel::launch_unchecked::<F, R>(
+            extract_safe_inv_diag_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -2007,7 +1983,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
                 a.col_ind_arg(),
                 a.values_arg(),
                 self.inv_diag.as_array_arg(),
-                ArrayArg::from_raw_parts(zero_flag.clone(), 1),
+                BufferArg::from_raw_parts(zero_flag.clone(), 1),
                 self.n as u32,
             );
         }
@@ -2039,7 +2015,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
     ///
     /// Reference to the [`GraphColoring`] partitioning the rows into independent sets.
     #[inline]
-    pub fn coloring(&self) -> &GraphColoring<R> {
+    pub fn coloring(&self) -> &GraphColoring {
         &self.coloring
     }
 
@@ -2055,10 +2031,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
 
     fn run_color_sweep(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         reverse: bool,
     ) {
         let nc = self.coloring.num_colors();
@@ -2073,7 +2049,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
             }
             let (cc, cd) = launch_config_1d(count);
             unsafe {
-                multicolor_sor_color_kernel::launch_unchecked::<F, R>(
+                multicolor_sor_color_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -2084,7 +2060,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
                     b.as_array_arg(),
                     x.as_array_arg(),
                     self.coloring.color_rows_arg(),
-                    omega,
+                    InputScalar::new(omega, F::elem_type_native()),
                     start as u32,
                     count as u32,
                 );
@@ -2093,9 +2069,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
-    for MulticolorGsSmoother<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Smoother<F> for MulticolorGsSmoother<F> {
     /// Applies `sweeps` multicolored Gauss-Seidel / SOR / SSOR sweeps on `A x = b`.
     ///
     /// Traverses color classes in forward order (`0..C`), reverse order (`C-1..=0`), or symmetric
@@ -2108,10 +2082,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     ///   dimension `n`.
     fn smooth(
         &self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        b: &DeviceVec<F>,
+        x: &mut DeviceVec<F>,
         sweeps: usize,
         zero_initial: bool,
         direction: SweepDirection,
@@ -2143,9 +2117,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for MulticolorGsSmoother<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for MulticolorGsSmoother<F> {
     /// Applies `config.apply_sweeps` zero-initial multicolored SSOR (when `symmetric_apply` is
     /// `true`) or forward SOR (when `symmetric_apply` is `false`) sweeps to compute `z ≈ A⁻¹ r`.
     ///
@@ -2154,12 +2126,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     /// - [`LibreSparseError::InvalidConfig`] if the smoother was created internally without a
     ///   retained handle to `A`.
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         let a = self.a_clone.as_ref().ok_or_else(|| {
             LibreSparseError::InvalidConfig(
                 "MulticolorGsSmoother constructed without matrix reference cannot be used directly as Preconditioner".to_string(),

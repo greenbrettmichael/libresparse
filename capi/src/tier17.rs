@@ -5,9 +5,9 @@
 use core::ffi::c_void;
 
 use libresparse_core::{
-    AdmmQpConfig, AdmmQpSolver, AndersonAccelerator, AndersonConfig, Backend, ComputeClient,
-    CsrMatrix, DenseMatrix, DeviceVec, DoglegConfig, DoglegSolver, GpuContext, JfnkConfig,
-    JfnkSolver, LevenbergMarquardtSolver, LibreSparseError, LmConfig, NllsJacobian, NllsProblem,
+    AdmmQpConfig, AdmmQpSolver, AndersonAccelerator, AndersonConfig, Backend, Client, CsrMatrix,
+    DenseMatrix, DeviceVec, DoglegConfig, DoglegSolver, GpuContext, JfnkConfig, JfnkSolver,
+    LevenbergMarquardtSolver, LibreSparseError, LmConfig, NllsJacobian, NllsProblem,
     NonlinearSystem, Result as CoreResult, eval_robust_loss_and_weights,
 };
 
@@ -28,7 +28,7 @@ use crate::types::{
 // ============================================================================
 
 fn eval_robust_loss_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     residual: &LsVec,
     block_size: usize,
     loss_kind: LsRobustLossKind,
@@ -36,7 +36,7 @@ fn eval_robust_loss_impl<R: Backend, F: FfiScalar>(
     out_sqrt_weights: &mut LsVec,
 ) -> FfiResult<f64>
 where
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let loss = parse_robust_loss(loss_kind, loss_delta)?;
     let r = residual.borrow_typed("ls_eval_robust_loss_and_weights residual")?;
@@ -83,22 +83,23 @@ pub unsafe extern "C" fn ls_eval_robust_loss_and_weights(
     })
 }
 
-struct CallbackDenseNllsProblem {
+struct CallbackDenseNllsProblem<R> {
     num_residuals: usize,
     num_params: usize,
     block_size: usize,
     eval_residual: LsApplyFn,
     eval_jacobian: LsNllsDenseJacFn,
     user_data: *mut c_void,
+    _marker: core::marker::PhantomData<R>,
 }
 
-impl<R, F> NllsProblem<R, F> for CallbackDenseNllsProblem
+impl<R, F> NllsProblem<F> for CallbackDenseNllsProblem<R>
 where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
     LsVec: VecBorrowWrap<R, F>,
-    LsDense: TypedInto<R, F, Target = DenseMatrix<R, F>>,
+    LsDense: TypedInto<R, F, Target = DenseMatrix<F>>,
 {
     fn num_residuals(&self) -> usize {
         self.num_residuals
@@ -112,9 +113,9 @@ where
 
     fn eval_residual(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        r: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        r: &mut DeviceVec<F>,
     ) -> CoreResult<()> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
@@ -134,11 +135,7 @@ where
         }
     }
 
-    fn eval_jacobian(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-    ) -> CoreResult<NllsJacobian<R, F>> {
+    fn eval_jacobian(&mut self, client: &Client, x: &DeviceVec<F>) -> CoreResult<NllsJacobian<F>> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
         let mut jac_ptr: *mut LsDense = core::ptr::null_mut();
@@ -166,22 +163,23 @@ where
     }
 }
 
-struct CallbackCsrNllsProblem {
+struct CallbackCsrNllsProblem<R> {
     num_residuals: usize,
     num_params: usize,
     block_size: usize,
     eval_residual: LsApplyFn,
     eval_jacobian: LsNllsCsrJacFn,
     user_data: *mut c_void,
+    _marker: core::marker::PhantomData<R>,
 }
 
-impl<R, F> NllsProblem<R, F> for CallbackCsrNllsProblem
+impl<R, F> NllsProblem<F> for CallbackCsrNllsProblem<R>
 where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
     LsVec: VecBorrowWrap<R, F>,
-    LsCsr: TypedInto<R, F, Target = CsrMatrix<R, F>>,
+    LsCsr: TypedInto<R, F, Target = CsrMatrix<F>>,
 {
     fn num_residuals(&self) -> usize {
         self.num_residuals
@@ -195,9 +193,9 @@ where
 
     fn eval_residual(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        r: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        r: &mut DeviceVec<F>,
     ) -> CoreResult<()> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
@@ -217,11 +215,7 @@ where
         }
     }
 
-    fn eval_jacobian(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-    ) -> CoreResult<NllsJacobian<R, F>> {
+    fn eval_jacobian(&mut self, client: &Client, x: &DeviceVec<F>) -> CoreResult<NllsJacobian<F>> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
         let mut jac_ptr: *mut LsCsr = core::ptr::null_mut();
@@ -251,7 +245,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn nlls_lm_dense_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     num_residuals: usize,
     num_params: usize,
     residual_block_size: usize,
@@ -265,8 +259,8 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
-    LsDense: TypedInto<R, F, Target = DenseMatrix<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
+    LsDense: TypedInto<R, F, Target = DenseMatrix<F>>,
 {
     let x_vec = x.borrow_typed_mut("ls_nlls_lm_solve_dense x")?;
     let mut problem = CallbackDenseNllsProblem {
@@ -276,6 +270,7 @@ where
         eval_residual,
         eval_jacobian,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let solver = LevenbergMarquardtSolver::new(config);
     let report = solver.solve(ctx.client(), &mut problem, x_vec)?;
@@ -329,7 +324,7 @@ pub unsafe extern "C" fn ls_nlls_lm_solve_dense(
 
 #[allow(clippy::too_many_arguments)]
 fn nlls_lm_csr_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     num_residuals: usize,
     num_params: usize,
     residual_block_size: usize,
@@ -343,8 +338,8 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
-    LsCsr: TypedInto<R, F, Target = CsrMatrix<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
+    LsCsr: TypedInto<R, F, Target = CsrMatrix<F>>,
 {
     let x_vec = x.borrow_typed_mut("ls_nlls_lm_solve_csr x")?;
     let mut problem = CallbackCsrNllsProblem {
@@ -354,6 +349,7 @@ where
         eval_residual,
         eval_jacobian,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let solver = LevenbergMarquardtSolver::new(config);
     let report = solver.solve(ctx.client(), &mut problem, x_vec)?;
@@ -407,7 +403,7 @@ pub unsafe extern "C" fn ls_nlls_lm_solve_csr(
 
 #[allow(clippy::too_many_arguments)]
 fn nlls_dogleg_dense_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     num_residuals: usize,
     num_params: usize,
     residual_block_size: usize,
@@ -421,8 +417,8 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
-    LsDense: TypedInto<R, F, Target = DenseMatrix<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
+    LsDense: TypedInto<R, F, Target = DenseMatrix<F>>,
 {
     let x_vec = x.borrow_typed_mut("ls_nlls_dogleg_solve_dense x")?;
     let mut problem = CallbackDenseNllsProblem {
@@ -432,6 +428,7 @@ where
         eval_residual,
         eval_jacobian,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let solver = DoglegSolver::new(config);
     let report = solver.solve(ctx.client(), &mut problem, x_vec)?;
@@ -485,7 +482,7 @@ pub unsafe extern "C" fn ls_nlls_dogleg_solve_dense(
 
 #[allow(clippy::too_many_arguments)]
 fn nlls_dogleg_csr_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     num_residuals: usize,
     num_params: usize,
     residual_block_size: usize,
@@ -499,8 +496,8 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
-    LsCsr: TypedInto<R, F, Target = CsrMatrix<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
+    LsCsr: TypedInto<R, F, Target = CsrMatrix<F>>,
 {
     let x_vec = x.borrow_typed_mut("ls_nlls_dogleg_solve_csr x")?;
     let mut problem = CallbackCsrNllsProblem {
@@ -510,6 +507,7 @@ where
         eval_residual,
         eval_jacobian,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let solver = DoglegSolver::new(config);
     let report = solver.solve(ctx.client(), &mut problem, x_vec)?;
@@ -565,14 +563,15 @@ pub unsafe extern "C" fn ls_nlls_dogleg_solve_csr(
 // Pillar 2: JFNK & GPU Anderson Acceleration
 // ============================================================================
 
-struct CallbackNonlinearSystem {
+struct CallbackNonlinearSystem<R> {
     dim: usize,
     eval_residual: LsApplyFn,
     eval_jvp: Option<LsJfnkJvpFn>,
     user_data: *mut c_void,
+    _marker: core::marker::PhantomData<R>,
 }
 
-impl<R, F> NonlinearSystem<R, F> for CallbackNonlinearSystem
+impl<R, F> NonlinearSystem<F> for CallbackNonlinearSystem<R>
 where
     R: Backend,
     F: FfiScalar,
@@ -585,9 +584,9 @@ where
 
     fn eval_residual(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        f_out: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        f_out: &mut DeviceVec<F>,
     ) -> CoreResult<()> {
         let ctx_wrap = <LsContext as ContextBuild<R>>::make_context(client);
         let x_wrap = <LsVec as VecBorrowWrap<R, F>>::wrap_const(x);
@@ -609,10 +608,10 @@ where
 
     fn eval_jvp(
         &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-        v: &DeviceVec<R, F>,
-        jv_out: &mut DeviceVec<R, F>,
+        client: &Client,
+        x: &DeviceVec<F>,
+        v: &DeviceVec<F>,
+        jv_out: &mut DeviceVec<F>,
     ) -> CoreResult<bool> {
         let Some(jvp_fn) = self.eval_jvp else {
             return Ok(false);
@@ -640,7 +639,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn jfnk_solve_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     dim: usize,
     eval_residual: LsApplyFn,
     eval_jvp: Option<LsJfnkJvpFn>,
@@ -653,8 +652,8 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
-    LsPrecond: TypedRef<R, F, Target = PrecondInner<R, F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
+    LsPrecond: TypedRef<R, F, Target = PrecondInner<F>>,
 {
     let x_vec = x.borrow_typed_mut("ls_jfnk_solve x")?;
     let mut sys = CallbackNonlinearSystem {
@@ -662,6 +661,7 @@ where
         eval_residual,
         eval_jvp,
         user_data,
+        _marker: core::marker::PhantomData::<R>,
     };
     let report = if let Some(p_handle) = precond {
         let p = p_handle.borrow_typed("ls_jfnk_solve precond")?;
@@ -723,12 +723,12 @@ pub unsafe extern "C" fn ls_jfnk_solve(
 }
 
 fn anderson_create_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     dim: usize,
     config: AndersonConfig,
 ) -> FfiResult<LsAnderson>
 where
-    LsAnderson: TypedRef<R, F, Target = AndersonAccelerator<R, F>>,
+    LsAnderson: TypedRef<R, F, Target = AndersonAccelerator<F>>,
 {
     let aa = AndersonAccelerator::new(ctx.client(), dim, config)?;
     Ok(LsAnderson::from_typed(aa))
@@ -802,15 +802,15 @@ pub unsafe extern "C" fn ls_anderson_depth(
 }
 
 fn anderson_step_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     handle: &mut LsAnderson,
     x: &LsVec,
     g_x: &LsVec,
     x_next: &mut LsVec,
 ) -> FfiResult<f64>
 where
-    LsAnderson: TypedRef<R, F, Target = AndersonAccelerator<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsAnderson: TypedRef<R, F, Target = AndersonAccelerator<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let aa = handle.borrow_typed_mut("ls_anderson_step handle")?;
     let x_v = x.borrow_typed("ls_anderson_step x")?;
@@ -845,7 +845,7 @@ pub unsafe extern "C" fn ls_anderson_step(
 }
 
 fn anderson_solve_impl<R, F>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     handle: &mut LsAnderson,
     eval_g: LsApplyFn,
     user_data: *mut c_void,
@@ -855,8 +855,8 @@ where
     R: Backend,
     F: FfiScalar,
     LsContext: ContextBuild<R>,
-    LsAnderson: TypedRef<R, F, Target = AndersonAccelerator<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>> + VecBorrowWrap<R, F>,
+    LsAnderson: TypedRef<R, F, Target = AndersonAccelerator<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>> + VecBorrowWrap<R, F>,
 {
     let aa = handle.borrow_typed_mut("ls_anderson_solve handle")?;
     let x_vec = x.borrow_typed_mut("ls_anderson_solve x")?;
@@ -928,7 +928,7 @@ pub unsafe extern "C" fn ls_anderson_destroy(handle: *mut LsAnderson) {
 // ============================================================================
 
 fn admm_qp_setup_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     p: &LsCsr,
     q: &LsVec,
     a: &LsCsr,
@@ -937,9 +937,9 @@ fn admm_qp_setup_impl<R: Backend, F: FfiScalar>(
     config: AdmmQpConfig,
 ) -> FfiResult<LsAdmmQp>
 where
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
-    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<R, F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
+    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<F>>,
 {
     let p_csr = p.borrow_typed("ls_admm_qp_setup P")?;
     let q_vec = q.borrow_typed("ls_admm_qp_setup q")?;
@@ -983,15 +983,15 @@ pub unsafe extern "C" fn ls_admm_qp_setup(
 type AdmmQpSolveOutput = (Option<LsVec>, Option<LsVec>, Option<LsVec>, LsAdmmQpReport);
 
 fn admm_qp_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     handle: &mut LsAdmmQp,
     want_x: bool,
     want_z: bool,
     want_y: bool,
 ) -> FfiResult<AdmmQpSolveOutput>
 where
-    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let solver = handle.borrow_typed_mut("ls_admm_qp_solve handle")?;
     let sol = solver.solve(ctx.client())?;
@@ -1053,14 +1053,14 @@ pub unsafe extern "C" fn ls_admm_qp_solve(
 }
 
 fn admm_qp_warm_start_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     handle: &mut LsAdmmQp,
     x0: Option<&LsVec>,
     y0: Option<&LsVec>,
 ) -> FfiResult<()>
 where
-    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let solver = handle.borrow_typed_mut("ls_admm_qp_warm_start handle")?;
     let x0_v = match x0 {
@@ -1102,11 +1102,11 @@ pub unsafe extern "C" fn ls_admm_qp_warm_start(
 }
 
 fn admm_qp_reset_state_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     handle: &mut LsAdmmQp,
 ) -> FfiResult<()>
 where
-    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<R, F>>,
+    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<F>>,
 {
     let solver = handle.borrow_typed_mut("ls_admm_qp_reset_state handle")?;
     solver.reset_state(ctx.client());
@@ -1128,13 +1128,13 @@ pub unsafe extern "C" fn ls_admm_qp_reset_state(
 }
 
 fn admm_qp_update_q_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     handle: &mut LsAdmmQp,
     new_q: &LsVec,
 ) -> FfiResult<()>
 where
-    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let solver = handle.borrow_typed_mut("ls_admm_qp_update_q handle")?;
     let q_v = new_q.borrow_typed("ls_admm_qp_update_q new_q")?;
@@ -1159,14 +1159,14 @@ pub unsafe extern "C" fn ls_admm_qp_update_q(
 }
 
 fn admm_qp_update_bounds_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     handle: &mut LsAdmmQp,
     new_l: &LsVec,
     new_u: &LsVec,
 ) -> FfiResult<()>
 where
-    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsAdmmQp: TypedRef<R, F, Target = AdmmQpSolver<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let solver = handle.borrow_typed_mut("ls_admm_qp_update_bounds handle")?;
     let l_v = new_l.borrow_typed("ls_admm_qp_update_bounds new_l")?;

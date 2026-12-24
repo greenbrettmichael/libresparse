@@ -18,6 +18,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -70,7 +72,7 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
@@ -240,7 +242,7 @@ fn make_2d_complex_convdiff<F: BenchFloat>(
     (n, rp, ci, vals)
 }
 
-fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label: &str) {
+fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
     println!(
         "\n========================================================================\n\
          Tier 12 Complex Benchmark — {backend_label} (Complex<{}>)\n\
@@ -255,9 +257,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     for &n in &[1024usize, 2048] {
         let ah = make_complex_general::<F>(n, n, 100);
         let bh = make_complex_general::<F>(n, n, 200);
-        let a = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &ah).unwrap();
-        let b = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &bh).unwrap();
-        let mut c = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
+        let a = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &ah).unwrap();
+        let b = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &bh).unwrap();
+        let mut c = ComplexDenseMatrix::<F>::zeros(client, n, n);
 
         // Warmup
         zgemm(
@@ -331,8 +333,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let n = 1024usize;
         let ah = make_complex_general::<F>(n, n, 300);
         let bh = make_complex_general::<F>(n, n, 400);
-        let a = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &ah).unwrap();
-        let mut b = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &bh).unwrap();
+        let a = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &ah).unwrap();
+        let mut b = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &bh).unwrap();
         ztrsm(
             client,
             Side::Left,
@@ -374,10 +376,10 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     {
         let (n, rp, ci, vals) = make_2d_magnetic_laplacian::<F>(256, 256, 0.2, 0.35);
         let nnz = vals.len();
-        let a_csr = ComplexCsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let a_csr = ComplexCsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let xh: Vec<Complex<F>> = (0..n).map(|i| det_c(500 + i as u64)).collect();
-        let x = ComplexDeviceVec::<R, F>::from_slice(client, &xh);
-        let mut y = ComplexDeviceVec::<R, F>::zeros(client, n);
+        let x = ComplexDeviceVec::<F>::from_slice(client, &xh);
+        let mut y = ComplexDeviceVec::<F>::zeros(client, n);
         zcsr_spmv(
             client,
             c_from(1.0, 0.0),
@@ -412,8 +414,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
         let nrhs = 16usize;
         let bh: Vec<Complex<F>> = (0..n * nrhs).map(|i| det_c(600 + i as u64)).collect();
-        let b = ComplexDenseMatrix::<R, F>::from_col_major(client, n, nrhs, &bh).unwrap();
-        let mut c = ComplexDenseMatrix::<R, F>::zeros(client, n, nrhs);
+        let b = ComplexDenseMatrix::<F>::from_col_major(client, n, nrhs, &bh).unwrap();
+        let mut c = ComplexDenseMatrix::<F>::zeros(client, n, nrhs);
         zcsr_spmm(
             client,
             c_from(1.0, 0.0),
@@ -450,7 +452,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     for &n in &[512usize, 1024, 2048] {
         let reps = if n <= 1024 { 5 } else { 3 };
         let hpd_h = make_hermitian_diag_dom::<F>(n, 4.0, 700);
-        let hpd_orig = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &hpd_h).unwrap();
+        let hpd_orig = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &hpd_h).unwrap();
         let mut work = hpd_orig.clone_device(client).unwrap();
         zpotrf(client, Uplo::Lower, &mut work).unwrap();
         sync_device(client);
@@ -468,7 +470,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         println!("  zpotrf ({n:4}x{n:<4}):   {ms:8.3} ms  ({gflops:7.1} GFLOP/s)");
 
         let gen_h = make_complex_general::<F>(n, n, 800);
-        let gen_orig = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &gen_h).unwrap();
+        let gen_orig = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &gen_h).unwrap();
         let mut work_lu = gen_orig.clone_device(client).unwrap();
         zgetrf(client, &mut work_lu).unwrap();
         sync_device(client);
@@ -511,9 +513,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let ah = make_hermitian_diag_dom::<F>(n, 1.5, 900);
         let bh = make_hermitian_diag_dom::<F>(n, 4.0, 950);
         let gh = make_complex_general::<F>(n, n, 980);
-        let a = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &ah).unwrap();
-        let b = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &bh).unwrap();
-        let g = ComplexDenseMatrix::<R, F>::from_col_major(client, n, n, &gh).unwrap();
+        let a = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &ah).unwrap();
+        let b = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &bh).unwrap();
+        let g = ComplexDenseMatrix::<F>::from_col_major(client, n, n, &gh).unwrap();
 
         let _ = zheevd(client, Uplo::Lower, EigJob::ValuesAndVectors, &a).unwrap();
         sync_device(client);
@@ -572,12 +574,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     {
         // Cholesky (100x100, n=10,000)
         let (n, rp, ci, vals) = make_2d_magnetic_laplacian::<F>(100, 100, 0.25, 0.35);
-        let a_csr = ComplexCsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let a_csr = ComplexCsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let bh: Vec<Complex<F>> = (0..n).map(|i| det_c(1100 + i as u64)).collect();
-        let b = ComplexDeviceVec::<R, F>::from_slice(client, &bh);
-        let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+        let b = ComplexDeviceVec::<F>::from_slice(client, &bh);
+        let mut x = ComplexDeviceVec::<F>::zeros(client, n);
         let mut chol =
-            ComplexSparseCholesky::<R, F>::analyze_csr(client, &a_csr, Ordering::Amd).unwrap();
+            ComplexSparseCholesky::<F>::analyze_csr(client, &a_csr, Ordering::Amd).unwrap();
         chol.factorize(client, &a_csr).unwrap();
         chol.solve(client, &b, &mut x).unwrap();
         sync_device(client);
@@ -602,8 +604,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
         // SparseLu (100x100, n=10,000)
         let (nl, lrp, lci, lvals) = make_2d_complex_convdiff::<F>(100, 100);
-        let a_lu = ComplexCsrMatrix::<R, F>::from_host(client, nl, nl, &lrp, &lci, &lvals).unwrap();
-        let mut slu = ComplexSparseLu::<R, F>::analyze_csr(client, &a_lu, Ordering::Amd).unwrap();
+        let a_lu = ComplexCsrMatrix::<F>::from_host(client, nl, nl, &lrp, &lci, &lvals).unwrap();
+        let mut slu = ComplexSparseLu::<F>::analyze_csr(client, &a_lu, Ordering::Amd).unwrap();
         slu.factorize(client, &a_lu).unwrap();
         slu.solve(client, &b, &mut x).unwrap();
         sync_device(client);
@@ -628,12 +630,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
         // SparseLdlt Hermitian & Symmetric + SparseQr (64x64, n=4,096)
         let (n4, rp4, ci4, v4_h) = make_2d_magnetic_laplacian::<F>(64, 64, -1.75, 0.35);
-        let a4_h = ComplexCsrMatrix::<R, F>::from_host(client, n4, n4, &rp4, &ci4, &v4_h).unwrap();
+        let a4_h = ComplexCsrMatrix::<F>::from_host(client, n4, n4, &rp4, &ci4, &v4_h).unwrap();
         let b4h: Vec<Complex<F>> = (0..n4).map(|i| det_c(1200 + i as u64)).collect();
-        let b4 = ComplexDeviceVec::<R, F>::from_slice(client, &b4h);
-        let mut x4 = ComplexDeviceVec::<R, F>::zeros(client, n4);
+        let b4 = ComplexDeviceVec::<F>::from_slice(client, &b4h);
+        let mut x4 = ComplexDeviceVec::<F>::zeros(client, n4);
 
-        let mut ldlt_h = ComplexSparseLdlt::<R, F>::analyze_csr(
+        let mut ldlt_h = ComplexSparseLdlt::<F>::analyze_csr(
             client,
             &a4_h,
             ComplexSymmetry::Hermitian,
@@ -664,9 +666,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         let (_, rp4s, ci4s, v4_s) = make_2d_helmholtz_sym::<F>(64, 64, 1.5, 0.4);
-        let a4_s =
-            ComplexCsrMatrix::<R, F>::from_host(client, n4, n4, &rp4s, &ci4s, &v4_s).unwrap();
-        let mut ldlt_s = ComplexSparseLdlt::<R, F>::analyze_csr(
+        let a4_s = ComplexCsrMatrix::<F>::from_host(client, n4, n4, &rp4s, &ci4s, &v4_s).unwrap();
+        let mut ldlt_s = ComplexSparseLdlt::<F>::analyze_csr(
             client,
             &a4_s,
             ComplexSymmetry::Symmetric,
@@ -697,10 +698,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         let (_, rp4q, ci4q, v4_q) = make_2d_complex_convdiff::<F>(64, 64);
-        let a4_q =
-            ComplexCsrMatrix::<R, F>::from_host(client, n4, n4, &rp4q, &ci4q, &v4_q).unwrap();
-        let mut sqr =
-            ComplexSparseQr::<R, F>::analyze_csr(client, &a4_q, Ordering::Colamd).unwrap();
+        let a4_q = ComplexCsrMatrix::<F>::from_host(client, n4, n4, &rp4q, &ci4q, &v4_q).unwrap();
+        let mut sqr = ComplexSparseQr::<F>::analyze_csr(client, &a4_q, Ordering::Colamd).unwrap();
         sqr.factorize(client, &a4_q).unwrap();
         sqr.solve(client, &b4, &mut x4).unwrap();
         sync_device(client);
@@ -737,9 +736,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     };
     {
         let (n, rp, ci, vals) = make_2d_magnetic_laplacian::<F>(100, 100, 0.2, 0.35);
-        let a_hpd = ComplexCsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+        let a_hpd = ComplexCsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let bh: Vec<Complex<F>> = (0..n).map(|i| det_c(1300 + i as u64)).collect();
-        let b = ComplexDeviceVec::<R, F>::from_slice(client, &bh);
+        let b = ComplexDeviceVec::<F>::from_slice(client, &bh);
         let jac = ComplexJacobiPreconditioner::from_csr(client, &a_hpd).unwrap();
         let ic0 = ComplexIc0Preconditioner::from_csr(client, &a_hpd).unwrap();
 
@@ -752,12 +751,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         };
 
         // Warmup + 3-rep median for each Krylov solver
-        let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+        let mut x = ComplexDeviceVec::<F>::zeros(client, n);
         let rep = zpcg_solve(client, &a_hpd, &jac, &b, &mut x, &cfg).unwrap();
         sync_device(client);
         let mut times = Vec::with_capacity(3);
         for _ in 0..3 {
-            let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+            let mut x = ComplexDeviceVec::<F>::zeros(client, n);
             sync_device(client);
             let t0 = Instant::now();
             let _ = zpcg_solve(client, &a_hpd, &jac, &b, &mut x, &cfg).unwrap();
@@ -771,12 +770,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
             rep.converged
         );
 
-        let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+        let mut x = ComplexDeviceVec::<F>::zeros(client, n);
         let rep = zpcg_solve(client, &a_hpd, &ic0, &b, &mut x, &cfg).unwrap();
         sync_device(client);
         let mut times = Vec::with_capacity(3);
         for _ in 0..3 {
-            let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+            let mut x = ComplexDeviceVec::<F>::zeros(client, n);
             sync_device(client);
             let t0 = Instant::now();
             let _ = zpcg_solve(client, &a_hpd, &ic0, &b, &mut x, &cfg).unwrap();
@@ -791,15 +790,15 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         let (_, crp, cci, cvals) = make_2d_complex_convdiff::<F>(100, 100);
-        let a_ns = ComplexCsrMatrix::<R, F>::from_host(client, n, n, &crp, &cci, &cvals).unwrap();
+        let a_ns = ComplexCsrMatrix::<F>::from_host(client, n, n, &crp, &cci, &cvals).unwrap();
         let ilu0 = ComplexIlu0Preconditioner::from_csr(client, &a_ns).unwrap();
 
-        let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+        let mut x = ComplexDeviceVec::<F>::zeros(client, n);
         let rep = zgmres_solve(client, &a_ns, &ilu0, &b, &mut x, &gm_cfg).unwrap();
         sync_device(client);
         let mut times = Vec::with_capacity(3);
         for _ in 0..3 {
-            let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+            let mut x = ComplexDeviceVec::<F>::zeros(client, n);
             sync_device(client);
             let t0 = Instant::now();
             let _ = zgmres_solve(client, &a_ns, &ilu0, &b, &mut x, &gm_cfg).unwrap();
@@ -813,12 +812,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
             rep.converged
         );
 
-        let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+        let mut x = ComplexDeviceVec::<F>::zeros(client, n);
         let rep = zbicgstab_solve(client, &a_ns, &ilu0, &b, &mut x, &cfg).unwrap();
         sync_device(client);
         let mut times = Vec::with_capacity(3);
         for _ in 0..3 {
-            let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
+            let mut x = ComplexDeviceVec::<F>::zeros(client, n);
             sync_device(client);
             let t0 = Instant::now();
             let _ = zbicgstab_solve(client, &a_ns, &ilu0, &b, &mut x, &cfg).unwrap();
@@ -833,18 +832,17 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         let (n4, hrp, hci, hvals) = make_2d_helmholtz_sym::<F>(64, 64, 1.35, 0.55);
-        let a_helm =
-            ComplexCsrMatrix::<R, F>::from_host(client, n4, n4, &hrp, &hci, &hvals).unwrap();
+        let a_helm = ComplexCsrMatrix::<F>::from_host(client, n4, n4, &hrp, &hci, &hvals).unwrap();
         let b4h: Vec<Complex<F>> = (0..n4).map(|i| det_c(1400 + i as u64)).collect();
-        let b4 = ComplexDeviceVec::<R, F>::from_slice(client, &b4h);
+        let b4 = ComplexDeviceVec::<F>::from_slice(client, &b4h);
         let jac_h = ComplexJacobiPreconditioner::from_csr(client, &a_helm).unwrap();
 
-        let mut x4 = ComplexDeviceVec::<R, F>::zeros(client, n4);
+        let mut x4 = ComplexDeviceVec::<F>::zeros(client, n4);
         let rep = zcocg_solve(client, &a_helm, &jac_h, &b4, &mut x4, &cfg).unwrap();
         sync_device(client);
         let mut times = Vec::with_capacity(3);
         for _ in 0..3 {
-            let mut x4 = ComplexDeviceVec::<R, F>::zeros(client, n4);
+            let mut x4 = ComplexDeviceVec::<F>::zeros(client, n4);
             sync_device(client);
             let t0 = Instant::now();
             let _ = zcocg_solve(client, &a_helm, &jac_h, &b4, &mut x4, &cfg).unwrap();
@@ -858,12 +856,12 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
             rep.converged
         );
 
-        let mut x4 = ComplexDeviceVec::<R, F>::zeros(client, n4);
+        let mut x4 = ComplexDeviceVec::<F>::zeros(client, n4);
         let rep = zcsym_solve(client, &a_helm, &b4, &mut x4, &cfg).unwrap();
         sync_device(client);
         let mut times = Vec::with_capacity(3);
         for _ in 0..3 {
-            let mut x4 = ComplexDeviceVec::<R, F>::zeros(client, n4);
+            let mut x4 = ComplexDeviceVec::<F>::zeros(client, n4);
             sync_device(client);
             let t0 = Instant::now();
             let _ = zcsym_solve(client, &a_helm, &b4, &mut x4, &cfg).unwrap();
@@ -884,22 +882,22 @@ fn main() {
     {
         let device = cubecl::cuda::CudaDevice::new(0);
         let client = cubecl::cuda::CudaRuntime::client(&device);
-        run_suite::<cubecl::cuda::CudaRuntime, f64>(&client, "CUDA");
-        run_suite::<cubecl::cuda::CudaRuntime, f32>(&client, "CUDA");
+        run_suite::<f64>(&client, "CUDA");
+        run_suite::<f32>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
         let device = cubecl::wgpu::WgpuDevice::default();
         let client = cubecl::wgpu::WgpuRuntime::client(&device);
-        run_suite::<cubecl::wgpu::WgpuRuntime, f64>(&client, "WGPU-SPIRV");
-        run_suite::<cubecl::wgpu::WgpuRuntime, f32>(&client, "WGPU-SPIRV");
+        run_suite::<f64>(&client, "WGPU-SPIRV");
+        run_suite::<f32>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
         let device = cubecl::wgpu::WgpuDevice::default();
         let client = cubecl::wgpu::WgpuRuntime::client(&device);
-        run_suite::<cubecl::wgpu::WgpuRuntime, f32>(&client, "WGPU-WGSL");
+        run_suite::<f32>(&client, "WGPU-WGSL");
     }
 }

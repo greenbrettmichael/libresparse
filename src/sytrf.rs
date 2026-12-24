@@ -148,8 +148,8 @@ impl SytrfPivots {
 /// lower triangle of `src` into the upper triangle of `dst` (`upper_to_lower = false`).
 #[cube(launch_unchecked)]
 fn flip_sym_triangle_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     n_u32: u32,
     ld_src_u32: u32,
     ld_dst_u32: u32,
@@ -186,8 +186,8 @@ fn flip_sym_triangle_kernel<F: Float>(
 #[cube]
 fn block_reduce_argmax<F: Float>(val: F, idx: u32, #[comptime] block_size: usize) -> (F, u32) {
     let tid = UNIT_POS_X as usize;
-    let mut s_val = SharedMemory::<F>::new(block_size);
-    let mut s_idx = SharedMemory::<u32>::new(block_size);
+    let mut s_val = Shared::<[F]>::new_slice(block_size);
+    let mut s_idx = Shared::<[u32]>::new_slice(block_size);
     s_val[tid] = val;
     s_idx[tid] = idx;
     sync_cube();
@@ -228,23 +228,24 @@ fn block_reduce_argmax<F: Float>(val: F, idx: u32, #[comptime] block_size: usize
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
-    a: &mut Array<F>,
-    w_buf: &mut Array<F>,
-    ipiv_out: &mut Array<i32>,
-    swaps_out: &mut Array<u32>,
-    inertia_out: &mut Array<u32>,
-    panel_info_out: &mut Array<u32>,
+    a: &mut [F],
+    w_buf: &mut [F],
+    ipiv_out: &mut [i32],
+    swaps_out: &mut [u32],
+    inertia_out: &mut [u32],
+    panel_info_out: &mut [u32],
     n_u32: u32,
     lda_u32: u32,
     k0_u32: u32,
     nb_u32: u32,
     k_pad_u32: u32,
     ldw_u32: u32,
-    alpha_f: F,
+    alpha_f: InputScalar,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
+    let alpha_f = alpha_f.get::<F>();
     let tid = UNIT_POS_X as usize;
     let n = n_u32 as usize;
     let lda = lda_u32 as usize;
@@ -255,9 +256,9 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
     let m = n - k0;
 
     // Small shared scratch (< 2 KB even in f64).
-    let mut s_wrow = SharedMemory::<F>::new(SYTRF_BLOCK_SIZE + 2usize);
-    let mut s_fmeta = SharedMemory::<F>::new(16usize);
-    let mut s_imeta = SharedMemory::<u32>::new(16usize);
+    let mut s_wrow = Shared::<[F]>::new_slice(SYTRF_BLOCK_SIZE + 2usize);
+    let mut s_fmeta = Shared::<[F]>::new_slice(16usize);
+    let mut s_imeta = Shared::<[u32]>::new_slice(16usize);
     // s_imeta layout:
     // [0]: j (current local column in 0..nb)
     // [1]: done (0 or 1)
@@ -667,8 +668,8 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
 /// `0..k0` of `A` in parallel across columns.
 #[cube(launch_unchecked)]
 fn sytrf_swap_prev_cols_kernel<F: Float>(
-    a: &mut Array<F>,
-    swaps: &Array<u32>,
+    a: &mut [F],
+    swaps: &[u32],
     k0_u32: u32,
     lda_u32: u32,
     num_swaps_u32: u32,
@@ -699,9 +700,9 @@ fn sytrf_swap_prev_cols_kernel<F: Float>(
 /// Parallel row-gather permutation: `dst[r, c] = src[perm[r], c]` for all `r in 0..n, c in 0..nrhs`.
 #[cube(launch_unchecked)]
 fn sytrs_gather_rows_kernel<F: Float>(
-    src: &Array<F>,
-    perm: &Array<u32>,
-    dst: &mut Array<F>,
+    src: &[F],
+    perm: &[u32],
+    dst: &mut [F],
     n_u32: u32,
     nrhs_u32: u32,
     ld_src_u32: u32,
@@ -728,9 +729,9 @@ fn sytrs_gather_rows_kernel<F: Float>(
 /// (with unit diagonal / $2{\times}2$ identity blocks encoded by the sign of `ipiv`).
 #[cube(launch_unchecked)]
 fn sytrs_lower_fwd_panel_kernel<F: Float>(
-    l_mat: &Array<F>,
-    ipiv: &Array<i32>,
-    b: &mut Array<F>,
+    l_mat: &[F],
+    ipiv: &[i32],
+    b: &mut [F],
     lda_u32: u32,
     ldb_u32: u32,
     nrhs_u32: u32,
@@ -775,9 +776,9 @@ fn sytrs_lower_fwd_panel_kernel<F: Float>(
 /// Backward panel solve for `Uplo::Lower` (`L^T W = Z`) on `k0..k1`.
 #[cube(launch_unchecked)]
 fn sytrs_lower_bwd_panel_kernel<F: Float>(
-    l_mat: &Array<F>,
-    ipiv: &Array<i32>,
-    b: &mut Array<F>,
+    l_mat: &[F],
+    ipiv: &[i32],
+    b: &mut [F],
     lda_u32: u32,
     ldb_u32: u32,
     nrhs_u32: u32,
@@ -830,9 +831,9 @@ fn sytrs_lower_bwd_panel_kernel<F: Float>(
 /// Backward panel solve for `Uplo::Upper` (`U Y = (P B)`) on `k0..k1` (processing `k1 - 1` down to `k0`).
 #[cube(launch_unchecked)]
 fn sytrs_upper_fwd_panel_kernel<F: Float>(
-    u_mat: &Array<F>,
-    ipiv: &Array<i32>,
-    b: &mut Array<F>,
+    u_mat: &[F],
+    ipiv: &[i32],
+    b: &mut [F],
     lda_u32: u32,
     ldb_u32: u32,
     nrhs_u32: u32,
@@ -880,9 +881,9 @@ fn sytrs_upper_fwd_panel_kernel<F: Float>(
 /// Forward panel solve for `Uplo::Upper` (`U^T W = Z`) on `k0..k1`.
 #[cube(launch_unchecked)]
 fn sytrs_upper_bwd_panel_kernel<F: Float>(
-    u_mat: &Array<F>,
-    ipiv: &Array<i32>,
-    b: &mut Array<F>,
+    u_mat: &[F],
+    ipiv: &[i32],
+    b: &mut [F],
     lda_u32: u32,
     ldb_u32: u32,
     nrhs_u32: u32,
@@ -938,10 +939,10 @@ fn sytrs_upper_bwd_panel_kernel<F: Float>(
 /// contains `1` or `2`.
 #[cube(launch_unchecked)]
 fn sytrs_diag_solve_kernel<F: Float>(
-    factor: &Array<F>,
-    block_starts: &Array<u32>,
-    block_sizes: &Array<u32>,
-    b: &mut Array<F>,
+    factor: &[F],
+    block_starts: &[u32],
+    block_sizes: &[u32],
+    b: &mut [F],
     lda_u32: u32,
     ldb_u32: u32,
     num_blocks_u32: u32,
@@ -998,9 +999,9 @@ fn sytrs_diag_solve_kernel<F: Float>(
 // ============================================================================
 
 /// Blocked GPU Bunch–Kaufman factorization (`dsytrf` / `ssytrf`) for `Uplo::Lower`.
-fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
+fn sytrf_lower_in_place<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
 ) -> Result<SytrfPivots> {
     let n = a.nrows();
     if n == 0 {
@@ -1017,11 +1018,11 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // padded with up to 3 leading rows (`k_pad = k & 3`) and 4-aligned stride `ldw` so trailing
     // `f32` `gemm_tri_submatrix` updates always stay 128-bit `vec4`-aligned even after 2x2 pivots.
     let w_ld_max = (n + 6) & !3;
-    let w_buf = DeviceVec::<R, F>::uninit(client, w_ld_max * (nb_max + 1));
-    let ipiv_dev = DeviceVec::<R, i32>::zeros(client, n);
-    let swaps_dev = DeviceVec::<R, u32>::zeros(client, 2 * (nb_max + 1));
-    let inertia_dev = DeviceVec::<R, u32>::zeros(client, 3);
-    let panel_info_dev = DeviceVec::<R, u32>::zeros(client, 4);
+    let w_buf = DeviceVec::<F>::uninit(client, w_ld_max * (nb_max + 1));
+    let ipiv_dev = DeviceVec::<i32>::zeros(client, n);
+    let swaps_dev = DeviceVec::<u32>::zeros(client, 2 * (nb_max + 1));
+    let inertia_dev = DeviceVec::<u32>::zeros(client, 3);
+    let panel_info_dev = DeviceVec::<u32>::zeros(client, 4);
 
     let a_raw = RawBuf::new(a.handle(), a.storage_len());
     let w_raw = RawBuf::new(w_buf.handle(), w_buf.len());
@@ -1052,7 +1053,7 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let ldw = (m + k_pad + 3) & !3;
 
         unsafe {
-            sytrf_lower_panel_cta_kernel::launch_unchecked::<F, R>(
+            sytrf_lower_panel_cta_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(panel_bs),
@@ -1068,7 +1069,7 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 nb as u32,
                 k_pad as u32,
                 ldw as u32,
-                alpha,
+                InputScalar::new(alpha, F::elem_type_native()),
                 panel_bs as usize,
                 use_plane,
                 panel_warps,
@@ -1087,7 +1088,7 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         if k > 0 && num_swaps > 0 {
             let (cc, cd) = launch_config_1d(k);
             unsafe {
-                sytrf_swap_prev_cols_kernel::launch_unchecked::<F, R>(
+                sytrf_swap_prev_cols_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1110,7 +1111,7 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let cw_pre = c_align - k_end;
             let n_rem = n - c_align;
             if cw_pre > 0 {
-                gemm_tri_submatrix::<R, F>(
+                gemm_tri_submatrix::<F>(
                     client,
                     Uplo::Lower,
                     Transpose::NoTrans,
@@ -1129,7 +1130,7 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     lda,
                 );
                 if n_rem > 0 {
-                    gemm_submatrix::<R, F>(
+                    gemm_submatrix::<F>(
                         client,
                         Transpose::NoTrans,
                         Transpose::Trans,
@@ -1151,7 +1152,7 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 }
             }
             if n_rem > 0 {
-                gemm_tri_submatrix::<R, F>(
+                gemm_tri_submatrix::<F>(
                     client,
                     Uplo::Lower,
                     Transpose::NoTrans,
@@ -1236,10 +1237,10 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Equation Solvers*. SIAM J. Matrix Anal. Appl. 20(2), 513–561.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xSYTRF`. SIAM.
-pub fn sytrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn sytrf<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    a: &mut DenseMatrix<R, F>,
+    a: &mut DenseMatrix<F>,
 ) -> Result<SytrfPivots> {
     let n = a.nrows();
     if n != a.ncols() {
@@ -1263,10 +1264,10 @@ pub fn sytrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         Uplo::Upper => {
             // Reversed-order identity: B = J A J has A's upper triangle in B's lower triangle.
             // Factor B = P_L L D L^T P_L^T, then U = J L J, D' = J D J, P_U = J P_L J!
-            let mut b = DenseMatrix::<R, F>::uninit(client, n, n);
+            let mut b = DenseMatrix::<F>::uninit(client, n, n);
             let (cc, cd) = launch_config_1d(n * n);
             unsafe {
-                flip_sym_triangle_kernel::launch_unchecked::<F, R>(
+                flip_sym_triangle_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -1280,7 +1281,7 @@ pub fn sytrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             let piv_low = sytrf_lower_in_place(client, &mut b)?;
             unsafe {
-                flip_sym_triangle_kernel::launch_unchecked::<F, R>(
+                flip_sym_triangle_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1402,12 +1403,12 @@ fn build_sytrs_panels(ipiv: &[i32], uplo: Uplo) -> (Vec<(usize, usize)>, Vec<u32
 ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xSYTRS`. SIAM.
-pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn sytrs<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    factor: &DenseMatrix<R, F>,
+    factor: &DenseMatrix<F>,
     pivots: &SytrfPivots,
-    b: &mut DenseMatrix<R, F>,
+    b: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let n = factor.nrows();
     if n != factor.ncols() {
@@ -1500,8 +1501,8 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    let mut work_opt: Option<DenseMatrix<R, F>> = None;
-    let mut perm_inv_dev_opt: Option<DeviceVec<R, u32>> = None;
+    let mut work_opt: Option<DenseMatrix<F>> = None;
+    let mut perm_inv_dev_opt: Option<DeviceVec<u32>> = None;
     if has_swaps {
         let mut perm_inv = vec![0u32; n];
         for (i, &src_i) in perm_fwd.iter().enumerate() {
@@ -1509,10 +1510,10 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         let perm_fwd_dev = DeviceVec::from_slice(client, &perm_fwd);
         let perm_inv_dev = DeviceVec::from_slice(client, &perm_inv);
-        let work = DenseMatrix::<R, F>::uninit(client, n, nrhs);
+        let work = DenseMatrix::<F>::uninit(client, n, nrhs);
         let (p_cc, p_cd) = launch_config_1d(n * nrhs);
         unsafe {
-            sytrs_gather_rows_kernel::launch_unchecked::<F, R>(
+            sytrs_gather_rows_kernel::launch_unchecked::<F>(
                 client,
                 p_cc,
                 p_cd,
@@ -1529,7 +1530,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         perm_inv_dev_opt = Some(perm_inv_dev);
     }
 
-    let rhs: &mut DenseMatrix<R, F> = match work_opt.as_mut() {
+    let rhs: &mut DenseMatrix<F> = match work_opt.as_mut() {
         Some(w) => w,
         None => b,
     };
@@ -1552,7 +1553,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // 1. Forward solve: L Y = (P B).
             for &(k0, k1) in &panels {
                 unsafe {
-                    sytrs_lower_fwd_panel_kernel::launch_unchecked::<F, R>(
+                    sytrs_lower_fwd_panel_kernel::launch_unchecked::<F>(
                         client,
                         rhs_cc.clone(),
                         rhs_cd,
@@ -1569,7 +1570,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 if k1 < n {
                     let kb = k1 - k0;
                     if nrhs == 1 {
-                        gemv_submatrix::<R, F>(
+                        gemv_submatrix::<F>(
                             client,
                             Transpose::NoTrans,
                             n - k1,
@@ -1585,7 +1586,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                             k1,
                         );
                     } else {
-                        gemm_submatrix::<R, F>(
+                        gemm_submatrix::<F>(
                             client,
                             Transpose::NoTrans,
                             Transpose::NoTrans,
@@ -1611,7 +1612,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // 2. Parallel block-diagonal solve: D Z = Y.
             let (d_cc, d_cd) = launch_config_1d(num_blocks * nrhs);
             unsafe {
-                sytrs_diag_solve_kernel::launch_unchecked::<F, R>(
+                sytrs_diag_solve_kernel::launch_unchecked::<F>(
                     client,
                     d_cc,
                     d_cd,
@@ -1632,7 +1633,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 if k1 < n {
                     let kb = k1 - k0;
                     if nrhs == 1 {
-                        gemv_submatrix::<R, F>(
+                        gemv_submatrix::<F>(
                             client,
                             Transpose::Trans,
                             n - k1,
@@ -1648,7 +1649,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                             k0,
                         );
                     } else {
-                        gemm_submatrix::<R, F>(
+                        gemm_submatrix::<F>(
                             client,
                             Transpose::Trans,
                             Transpose::NoTrans,
@@ -1670,7 +1671,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     }
                 }
                 unsafe {
-                    sytrs_lower_bwd_panel_kernel::launch_unchecked::<F, R>(
+                    sytrs_lower_bwd_panel_kernel::launch_unchecked::<F>(
                         client,
                         rhs_cc.clone(),
                         rhs_cd,
@@ -1690,7 +1691,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // 1. Solve U Y = (P B) walking panels from bottom (`k1 = n`) up to `0`.
             for &(k0, k1) in &panels {
                 unsafe {
-                    sytrs_upper_fwd_panel_kernel::launch_unchecked::<F, R>(
+                    sytrs_upper_fwd_panel_kernel::launch_unchecked::<F>(
                         client,
                         rhs_cc.clone(),
                         rhs_cd,
@@ -1707,7 +1708,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 if k0 > 0 {
                     let kb = k1 - k0;
                     if nrhs == 1 {
-                        gemv_submatrix::<R, F>(
+                        gemv_submatrix::<F>(
                             client,
                             Transpose::NoTrans,
                             k0,
@@ -1723,7 +1724,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                             0,
                         );
                     } else {
-                        gemm_submatrix::<R, F>(
+                        gemm_submatrix::<F>(
                             client,
                             Transpose::NoTrans,
                             Transpose::NoTrans,
@@ -1749,7 +1750,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // 2. Parallel block-diagonal solve: D Z = Y.
             let (d_cc, d_cd) = launch_config_1d(num_blocks * nrhs);
             unsafe {
-                sytrs_diag_solve_kernel::launch_unchecked::<F, R>(
+                sytrs_diag_solve_kernel::launch_unchecked::<F>(
                     client,
                     d_cc,
                     d_cd,
@@ -1770,7 +1771,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 if k0 > 0 {
                     let kb = k1 - k0;
                     if nrhs == 1 {
-                        gemv_submatrix::<R, F>(
+                        gemv_submatrix::<F>(
                             client,
                             Transpose::Trans,
                             k0,
@@ -1786,7 +1787,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                             k0,
                         );
                     } else {
-                        gemm_submatrix::<R, F>(
+                        gemm_submatrix::<F>(
                             client,
                             Transpose::Trans,
                             Transpose::NoTrans,
@@ -1808,7 +1809,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     }
                 }
                 unsafe {
-                    sytrs_upper_bwd_panel_kernel::launch_unchecked::<F, R>(
+                    sytrs_upper_bwd_panel_kernel::launch_unchecked::<F>(
                         client,
                         rhs_cc.clone(),
                         rhs_cd,
@@ -1830,7 +1831,7 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if let (Some(work), Some(perm_inv_dev)) = (work_opt, perm_inv_dev_opt) {
         let (p_cc, p_cd) = launch_config_1d(n * nrhs);
         unsafe {
-            sytrs_gather_rows_kernel::launch_unchecked::<F, R>(
+            sytrs_gather_rows_kernel::launch_unchecked::<F>(
                 client,
                 p_cc,
                 p_cd,
@@ -1874,12 +1875,12 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
 /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
 ///   `xSYTRS`. SIAM.
-pub fn sytrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn sytrs_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    factor: &DenseMatrix<R, F>,
+    factor: &DenseMatrix<F>,
     pivots: &SytrfPivots,
-    b: &mut DeviceVec<R, F>,
+    b: &mut DeviceVec<F>,
 ) -> Result<()> {
     let n = b.len();
     let mut b_mat = DenseMatrix::from_raw_handle(b.handle().clone(), n, 1);
@@ -1912,12 +1913,12 @@ pub fn sytrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
 ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
-pub fn sytrf_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn sytrf_solve<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    a: &DenseMatrix<R, F>,
-    b: &DeviceVec<R, F>,
-) -> Result<(DeviceVec<R, F>, Inertia)> {
+    a: &DenseMatrix<F>,
+    b: &DeviceVec<F>,
+) -> Result<(DeviceVec<F>, Inertia)> {
     let mut a_copy = a.clone_device(client);
     let piv = sytrf(client, uplo, &mut a_copy)?;
     let mut x = b.clone_device(client);
@@ -1952,12 +1953,12 @@ pub fn sytrf_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// # References
 /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
 ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
-pub fn sytrf_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn sytrf_solve_mat<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-) -> Result<(DenseMatrix<R, F>, Inertia)> {
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+) -> Result<(DenseMatrix<F>, Inertia)> {
     let mut a_copy = a.clone_device(client);
     let piv = sytrf(client, uplo, &mut a_copy)?;
     let mut x = b.clone_device(client);
@@ -1974,13 +1975,13 @@ pub fn sytrf_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// monitoring, and mixed finite-element formulations. Stores both the packed triangular/block-
 /// diagonal factor matrix and [`SytrfPivots`] (including exact Sylvester [`Inertia`]) for
 /// repeated out-of-place solves via [`DirectSolver::solve`] and [`DirectSolver::solve_mat`].
-pub struct DenseLdlt<R: Runtime, F: Float> {
+pub struct DenseLdlt<F: Float> {
     uplo: Uplo,
-    factor: Option<DenseMatrix<R, F>>,
+    factor: Option<DenseMatrix<F>>,
     pivots: Option<SytrfPivots>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> DenseLdlt<F> {
     /// Create an empty, unfactorized [`DenseLdlt`] solver targeting triangle `uplo`.
     ///
     /// # Parameters
@@ -2015,11 +2016,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
     /// # References
     /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
     ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
-    pub fn factorize_new(
-        client: &ComputeClient<R>,
-        uplo: Uplo,
-        a: &DenseMatrix<R, F>,
-    ) -> Result<Self> {
+    pub fn factorize_new(client: &Client, uplo: Uplo, a: &DenseMatrix<F>) -> Result<Self> {
         let mut solver = Self::new(uplo);
         solver.factorize(client, a)?;
         Ok(solver)
@@ -2042,7 +2039,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
     /// # References
     /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
     ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<()> {
+    pub fn factorize(&mut self, client: &Client, a: &DenseMatrix<F>) -> Result<()> {
         let a_copy = a.clone_device(client);
         self.factorize_in_place(client, a_copy)
     }
@@ -2065,11 +2062,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
     /// # References
     /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
     ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
-    pub fn factorize_in_place(
-        &mut self,
-        client: &ComputeClient<R>,
-        mut a: DenseMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn factorize_in_place(&mut self, client: &Client, mut a: DenseMatrix<F>) -> Result<()> {
         let piv = sytrf(client, self.uplo, &mut a)?;
         self.factor = Some(a);
         self.pivots = Some(piv);
@@ -2090,7 +2083,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
     /// # Returns
     /// `Some(&DenseMatrix)` if factorized, or `None` if unfactorized.
     #[inline]
-    pub fn factor(&self) -> Option<&DenseMatrix<R, F>> {
+    pub fn factor(&self) -> Option<&DenseMatrix<F>> {
         self.factor.as_ref()
     }
 
@@ -2117,9 +2110,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DirectSolver<R, F>
-    for DenseLdlt<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for DenseLdlt<F> {
     fn dim(&self) -> usize {
         self.factor.as_ref().map_or(0, DenseMatrix::nrows)
     }
@@ -2128,12 +2119,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DirectSolver<R, F>
         self.factor.is_some() && self.pivots.is_some()
     }
 
-    fn solve(
-        &mut self,
-        client: &ComputeClient<R>,
-        b: &DeviceVec<R, F>,
-        x: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
         let (factor, pivots) = match (&self.factor, &self.pivots) {
             (Some(f), Some(p)) => (f, p),
             _ => return Err(LibreSparseError::NotFactorized("DenseLdlt::solve")),
@@ -2155,9 +2141,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DirectSolver<R, F>
 
     fn solve_mat(
         &mut self,
-        client: &ComputeClient<R>,
-        b: &DenseMatrix<R, F>,
-        x: &mut DenseMatrix<R, F>,
+        client: &Client,
+        b: &DenseMatrix<F>,
+        x: &mut DenseMatrix<F>,
     ) -> Result<()> {
         let (factor, pivots) = match (&self.factor, &self.pivots) {
             (Some(f), Some(p)) => (f, p),

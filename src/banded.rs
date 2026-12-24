@@ -125,10 +125,10 @@ fn validate_tridiag_dims(
 /// Storage buffers: 4 (`dl`, `d`, `du`, `x`).
 #[cube(launch_unchecked)]
 fn gtsv2_pcr_smem_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    x: &mut Array<F>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    x: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -141,10 +141,10 @@ fn gtsv2_pcr_smem_kernel<F: Float + CubeElement>(
     let n = m as usize;
     let base = bidx * (stride as usize);
 
-    let mut sa = SharedMemory::<F>::new(PCR_SMEM_MAX_N);
-    let mut sb = SharedMemory::<F>::new(PCR_SMEM_MAX_N);
-    let mut sc = SharedMemory::<F>::new(PCR_SMEM_MAX_N);
-    let mut sx = SharedMemory::<F>::new(PCR_SMEM_MAX_N);
+    let mut sa = Shared::<[F]>::new_slice(PCR_SMEM_MAX_N);
+    let mut sb = Shared::<[F]>::new_slice(PCR_SMEM_MAX_N);
+    let mut sc = Shared::<[F]>::new_slice(PCR_SMEM_MAX_N);
+    let mut sx = Shared::<[F]>::new_slice(PCR_SMEM_MAX_N);
 
     if tid < n {
         sa[tid] = if tid == 0 {
@@ -236,10 +236,10 @@ fn gtsv2_pcr_smem_kernel<F: Float + CubeElement>(
 /// Storage buffers: 4 (`dl`, `d`, `du`, `x`).
 #[cube(launch_unchecked)]
 fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    x: &mut Array<F>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    x: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -272,11 +272,11 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
         r_idx = end_t - 1;
     }
 
-    let mut s_dl = SharedMemory::<F>::new(p_parts as usize);
-    let mut s_d = SharedMemory::<F>::new(p_parts as usize);
-    let mut s_du = SharedMemory::<F>::new(p_parts as usize);
-    let mut s_x = SharedMemory::<F>::new(p_parts as usize);
-    let mut s_work = SharedMemory::<F>::new(work_cap as usize);
+    let mut s_dl = Shared::<[F]>::new_slice(p_parts as usize);
+    let mut s_d = Shared::<[F]>::new_slice(p_parts as usize);
+    let mut s_du = Shared::<[F]>::new_slice(p_parts as usize);
+    let mut s_x = Shared::<[F]>::new_slice(p_parts as usize);
+    let mut s_work = Shared::<[F]>::new_slice(work_cap as usize);
 
     // 1a. Forward register Thomas sweep on [l_idx, r_idx) -> exact right-edge (y_r, u_r, v_r).
     let inv0 = F::new(1.0) / d[base + l_idx];
@@ -477,11 +477,11 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
 /// Storage buffers: 5 (`dl`, `d`, `du`, `x`, `bounds`).
 #[cube(launch_unchecked)]
 fn gtsv2_sep_elim_nopivot_bounds_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    x: &Array<F>,
-    bounds: &mut Array<F>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    x: &[F],
+    bounds: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -604,11 +604,11 @@ fn gtsv2_sep_elim_nopivot_bounds_kernel<F: Float + CubeElement>(
 /// Storage buffers: 5 (`dl`, `d`, `du`, `x_red`, `x`).
 #[cube(launch_unchecked)]
 fn gtsv2_sep_backsub_nopivot_smem_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    x_red: &Array<F>,
-    x: &mut Array<F>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    x_red: &[F],
+    x: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -652,7 +652,7 @@ fn gtsv2_sep_backsub_nopivot_smem_kernel<F: Float + CubeElement>(
         x[base + r_idx] = x_right;
     }
 
-    let mut s_cp = SharedMemory::<F>::new(SEP_CTA_SIZE * NOPIV_SEP_STEP);
+    let mut s_cp = Shared::<[F]>::new_slice(SEP_CTA_SIZE * NOPIV_SEP_STEP);
     let cbase = tid * NOPIV_SEP_STEP;
 
     let mut rhs0 = x[base + l_idx];
@@ -707,12 +707,12 @@ fn gtsv2_sep_backsub_nopivot_smem_kernel<F: Float + CubeElement>(
 /// Storage buffers: 6 (`dl`, `d`, `du`, `x`, `bounds`, `fail_flag`).
 #[cube(launch_unchecked)]
 fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    x: &Array<F>,
-    bounds: &mut Array<F>,
-    fail_flag: &mut Array<u32>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    x: &[F],
+    bounds: &mut [F],
+    fail_flag: &mut [u32],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -930,12 +930,12 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
 /// Storage buffers: 6 (`dl`, `d`, `du`, `x_red`, `fail_flag`, `x`).
 #[cube(launch_unchecked)]
 fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    x_red: &Array<F>,
-    fail_flag: &Array<u32>,
-    x: &mut Array<F>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    x_red: &[F],
+    fail_flag: &[u32],
+    x: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -993,9 +993,9 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
         terminate!();
     }
 
-    let mut s_u0 = SharedMemory::<F>::new(SEP_CTA_SIZE * PIV_SEP_STEP);
-    let mut s_u1 = SharedMemory::<F>::new(SEP_CTA_SIZE * PIV_SEP_STEP);
-    let mut s_u2 = SharedMemory::<F>::new(SEP_CTA_SIZE * PIV_SEP_STEP);
+    let mut s_u0 = Shared::<[F]>::new_slice(SEP_CTA_SIZE * PIV_SEP_STEP);
+    let mut s_u1 = Shared::<[F]>::new_slice(SEP_CTA_SIZE * PIV_SEP_STEP);
+    let mut s_u2 = Shared::<[F]>::new_slice(SEP_CTA_SIZE * PIV_SEP_STEP);
     let sbase = tid * PIV_SEP_STEP;
 
     let mut b_cur = d[base + l_idx];
@@ -1062,11 +1062,11 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
 /// Storage buffers: 5 (`dl`, `d`, `du`, `fail_flag`, `x`).
 #[cube(launch_unchecked)]
 fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    fail_flag: &Array<u32>,
-    x: &mut Array<F>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    fail_flag: &[u32],
+    x: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -1085,10 +1085,10 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
         terminate!();
     }
 
-    let mut s_u0 = SharedMemory::<F>::new(PIV_SMEM_MAX_N);
-    let mut s_u1 = SharedMemory::<F>::new(PIV_SMEM_MAX_N);
-    let mut s_u2 = SharedMemory::<F>::new(PIV_SMEM_MAX_N);
-    let mut s_y = SharedMemory::<F>::new(PIV_SMEM_MAX_N);
+    let mut s_u0 = Shared::<[F]>::new_slice(PIV_SMEM_MAX_N);
+    let mut s_u1 = Shared::<[F]>::new_slice(PIV_SMEM_MAX_N);
+    let mut s_u2 = Shared::<[F]>::new_slice(PIV_SMEM_MAX_N);
+    let mut s_y = Shared::<[F]>::new_slice(PIV_SMEM_MAX_N);
 
     let mut b_cur = d[base];
     let mut c_cur = du[base];
@@ -1156,11 +1156,11 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
 /// Storage buffers: 5 (`bounds`, `dl_red`, `d_red`, `du_red`, `x_red`).
 #[cube(launch_unchecked)]
 fn gtsv2_sep_assemble_bounds_kernel<F: Float + CubeElement>(
-    bounds: &Array<F>,
-    dl_red: &mut Array<F>,
-    d_red: &mut Array<F>,
-    du_red: &mut Array<F>,
-    x_red: &mut Array<F>,
+    bounds: &[F],
+    dl_red: &mut [F],
+    d_red: &mut [F],
+    du_red: &mut [F],
+    x_red: &mut [F],
     batch_count: u32,
     num_sep: u32,
 ) {
@@ -1202,11 +1202,11 @@ fn gtsv2_sep_assemble_bounds_kernel<F: Float + CubeElement>(
 #[allow(clippy::manual_div_ceil)]
 #[cube(launch_unchecked)]
 fn gtsv2_thomas_tiled_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    c_prime: &mut Array<F>,
-    x: &mut Array<F>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    c_prime: &mut [F],
+    x: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -1227,10 +1227,10 @@ fn gtsv2_thomas_tiled_kernel<F: Float + CubeElement>(
         active_b = BAND_B_TILE;
     }
 
-    let mut s_dl = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
-    let mut s_d = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
-    let mut s_du = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
-    let mut s_x = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_dl = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_d = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_du = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_x = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
 
     let mut cp_prev = F::new(0.0);
     let mut x_prev = F::new(0.0);
@@ -1359,11 +1359,11 @@ fn gtsv2_thomas_tiled_kernel<F: Float + CubeElement>(
 /// Storage buffers: 5 (`dl`, `d`, `du`, `work`, `x`).
 #[cube(launch_unchecked)]
 fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    work: &mut Array<F>,
-    x: &mut Array<F>,
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    work: &mut [F],
+    x: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -1507,13 +1507,13 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
 ///   127–136.
 /// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.1.
 #[allow(clippy::too_many_arguments)]
-pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn gtsv2_nopivot_strided_batch<F: Float + CubeElement>(
+    client: &Client,
     m: usize,
-    dl: &DeviceVec<R, F>,
-    d: &DeviceVec<R, F>,
-    du: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    dl: &DeviceVec<F>,
+    d: &DeviceVec<F>,
+    du: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
@@ -1534,7 +1534,7 @@ pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
     // Small systems (m <= 256, any batch count): zero-alloc 1-CTA-per-system SMEM PCR.
     if m <= PCR_SMEM_MAX_N {
         unsafe {
-            gtsv2_pcr_smem_kernel::launch_unchecked::<F, R>(
+            gtsv2_pcr_smem_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(batch_count),
                 CubeDim::new_1d(PCR_SMEM_MAX_N as u32),
@@ -1559,7 +1559,7 @@ pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
             (128u32, 388u32)
         };
         unsafe {
-            gtsv2_nopivot_cta_wang_kernel::launch_unchecked::<F, R>(
+            gtsv2_nopivot_cta_wang_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(batch_count),
                 CubeDim::new_1d(p_parts),
@@ -1579,10 +1579,10 @@ pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
 
     // Large batched systems (m > 1024, batch_count >= 64): coalesced 16×16 SMEM-tiled Thomas.
     if batch_count >= 64 {
-        let c_prime = DeviceVec::<R, F>::uninit(client, batch_count * m);
+        let c_prime = DeviceVec::<F>::uninit(client, batch_count * m);
         let num_tiles = batch_count.div_ceil(BAND_B_TILE);
         unsafe {
-            gtsv2_thomas_tiled_kernel::launch_unchecked::<F, R>(
+            gtsv2_thomas_tiled_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(num_tiles),
                 CubeDim::new_1d(64),
@@ -1607,17 +1607,17 @@ pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
     let total_parts = batch_count * num_parts;
     let total_sep = batch_count * num_sep;
 
-    let bounds = DeviceVec::<R, F>::uninit(client, total_parts * 10);
-    let dl_red = DeviceVec::<R, F>::uninit(client, total_sep);
-    let d_red = DeviceVec::<R, F>::uninit(client, total_sep);
-    let du_red = DeviceVec::<R, F>::uninit(client, total_sep);
-    let mut x_red = DeviceVec::<R, F>::uninit(client, total_sep);
+    let bounds = DeviceVec::<F>::uninit(client, total_parts * 10);
+    let dl_red = DeviceVec::<F>::uninit(client, total_sep);
+    let d_red = DeviceVec::<F>::uninit(client, total_sep);
+    let du_red = DeviceVec::<F>::uninit(client, total_sep);
+    let mut x_red = DeviceVec::<F>::uninit(client, total_sep);
 
     let (c1, d1) = grid_2d_for_threads(total_parts, WORKGROUP_SIZE);
     let (c2, d2) = grid_2d_for_threads(total_sep, WORKGROUP_SIZE);
     let (c3, d3) = grid_2d_for_threads(total_parts, SEP_CTA_SIZE as u32);
     unsafe {
-        gtsv2_sep_elim_nopivot_bounds_kernel::launch_unchecked::<F, R>(
+        gtsv2_sep_elim_nopivot_bounds_kernel::launch_unchecked::<F>(
             client,
             c1,
             d1,
@@ -1632,7 +1632,7 @@ pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
             NOPIV_SEP_STEP as u32,
             num_parts as u32,
         );
-        gtsv2_sep_assemble_bounds_kernel::launch_unchecked::<F, R>(
+        gtsv2_sep_assemble_bounds_kernel::launch_unchecked::<F>(
             client,
             c2,
             d2,
@@ -1658,7 +1658,7 @@ pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
     )?;
 
     unsafe {
-        gtsv2_sep_backsub_nopivot_smem_kernel::launch_unchecked::<F, R>(
+        gtsv2_sep_backsub_nopivot_smem_kernel::launch_unchecked::<F>(
             client,
             c3,
             d3,
@@ -1718,13 +1718,13 @@ pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
 ///   7(2), 170–183.
 /// - Y. Zhang, J. Cohen & J. D. Owens (2010), *Fast Tridiagonal Solvers on the GPU*, PPoPP '10,
 ///   127–136.
-pub fn gtsv2_nopivot<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn gtsv2_nopivot<F: Float + CubeElement>(
+    client: &Client,
     m: usize,
-    dl: &DeviceVec<R, F>,
-    d: &DeviceVec<R, F>,
-    du: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    dl: &DeviceVec<F>,
+    d: &DeviceVec<F>,
+    du: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     gtsv2_nopivot_strided_batch(client, m, dl, d, du, x, 1, m)
 }
@@ -1732,20 +1732,20 @@ pub fn gtsv2_nopivot<R: Runtime, F: Float + CubeElement>(
 /// Asynchronous multi-level SMEM-resident pivoted separator recursion sharing a single device
 /// `fail_flag` (zero mid-pipeline host syncs; leaves `x` untouched if any level triggers fallback).
 #[allow(clippy::too_many_arguments)]
-fn gtsv2_pivoted_sep_recursive<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn gtsv2_pivoted_sep_recursive<F: Float + CubeElement>(
+    client: &Client,
     m: usize,
-    dl: &DeviceVec<R, F>,
-    d: &DeviceVec<R, F>,
-    du: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    dl: &DeviceVec<F>,
+    d: &DeviceVec<F>,
+    du: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     batch_count: usize,
     batch_stride: usize,
-    fail_flag: &DeviceVec<R, u32>,
+    fail_flag: &DeviceVec<u32>,
 ) -> Result<()> {
     if m <= PIV_SMEM_MAX_N {
         unsafe {
-            gtsv2_pivoted_smem_kernel::launch_unchecked::<F, R>(
+            gtsv2_pivoted_smem_kernel::launch_unchecked::<F>(
                 client,
                 grid_2d_for_blocks(batch_count),
                 CubeDim::new_1d(1),
@@ -1767,17 +1767,17 @@ fn gtsv2_pivoted_sep_recursive<R: Runtime, F: Float + CubeElement>(
     let total_parts = batch_count * num_parts;
     let total_sep = batch_count * num_sep;
 
-    let bounds = DeviceVec::<R, F>::uninit(client, total_parts * 10);
-    let dl_red = DeviceVec::<R, F>::uninit(client, total_sep);
-    let d_red = DeviceVec::<R, F>::uninit(client, total_sep);
-    let du_red = DeviceVec::<R, F>::uninit(client, total_sep);
-    let mut x_red = DeviceVec::<R, F>::uninit(client, total_sep);
+    let bounds = DeviceVec::<F>::uninit(client, total_parts * 10);
+    let dl_red = DeviceVec::<F>::uninit(client, total_sep);
+    let d_red = DeviceVec::<F>::uninit(client, total_sep);
+    let du_red = DeviceVec::<F>::uninit(client, total_sep);
+    let mut x_red = DeviceVec::<F>::uninit(client, total_sep);
 
     let (c_elim, d_elim) = grid_2d_for_threads(total_parts, WORKGROUP_SIZE);
     let (c_parts, d_parts) = grid_2d_for_threads(total_parts, SEP_CTA_SIZE as u32);
     let (c_sep, d_sep) = grid_2d_for_threads(total_sep, WORKGROUP_SIZE);
     unsafe {
-        gtsv2_piv_sep_elim_reg_kernel::launch_unchecked::<F, R>(
+        gtsv2_piv_sep_elim_reg_kernel::launch_unchecked::<F>(
             client,
             c_elim,
             d_elim,
@@ -1792,7 +1792,7 @@ fn gtsv2_pivoted_sep_recursive<R: Runtime, F: Float + CubeElement>(
             batch_count as u32,
             num_parts as u32,
         );
-        gtsv2_sep_assemble_bounds_kernel::launch_unchecked::<F, R>(
+        gtsv2_sep_assemble_bounds_kernel::launch_unchecked::<F>(
             client,
             c_sep,
             d_sep,
@@ -1819,7 +1819,7 @@ fn gtsv2_pivoted_sep_recursive<R: Runtime, F: Float + CubeElement>(
     )?;
 
     unsafe {
-        gtsv2_piv_sep_backsub_smem_kernel::launch_unchecked::<F, R>(
+        gtsv2_piv_sep_backsub_smem_kernel::launch_unchecked::<F>(
             client,
             c_parts,
             d_parts,
@@ -1889,13 +1889,13 @@ fn gtsv2_pivoted_sep_recursive<R: Runtime, F: Float + CubeElement>(
 /// - Y. Zhang, J. Cohen & J. D. Owens (2010), *Fast Tridiagonal Solvers on the GPU*, PPoPP '10,
 ///   127–136.
 #[allow(clippy::too_many_arguments)]
-pub fn gtsv2_strided_batch<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn gtsv2_strided_batch<F: Float + CubeElement>(
+    client: &Client,
     m: usize,
-    dl: &DeviceVec<R, F>,
-    d: &DeviceVec<R, F>,
-    du: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    dl: &DeviceVec<F>,
+    d: &DeviceVec<F>,
+    du: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
@@ -1917,7 +1917,7 @@ pub fn gtsv2_strided_batch<R: Runtime, F: Float + CubeElement>(
     // systems. Runs asynchronously across all recursion levels with a single trailing device flag
     // check, leaving `x` untouched on rare singular sub-block fallback.
     if m > PIV_SMEM_MAX_N && batch_count < 64 {
-        let fail_flag = DeviceVec::<R, u32>::zeros(client, 1);
+        let fail_flag = DeviceVec::<u32>::zeros(client, 1);
         gtsv2_pivoted_sep_recursive(
             client,
             m,
@@ -1934,10 +1934,10 @@ pub fn gtsv2_strided_batch<R: Runtime, F: Float + CubeElement>(
         }
     }
 
-    let work = DeviceVec::<R, F>::uninit(client, batch_count * m * 3);
+    let work = DeviceVec::<F>::uninit(client, batch_count * m * 3);
     let (cnt, dim) = grid_2d_for_threads(batch_count, WORKGROUP_SIZE);
     unsafe {
-        gtsv2_pivoted_batched_kernel::launch_unchecked::<F, R>(
+        gtsv2_pivoted_batched_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
@@ -1990,13 +1990,13 @@ pub fn gtsv2_strided_batch<R: Runtime, F: Float + CubeElement>(
 /// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.2.
 /// - H. H. Wang (1981), *A Parallel Method for Tridiagonal Equations*, ACM Trans. Math. Softw.
 ///   7(2), 170–183.
-pub fn gtsv2<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn gtsv2<F: Float + CubeElement>(
+    client: &Client,
     m: usize,
-    dl: &DeviceVec<R, F>,
-    d: &DeviceVec<R, F>,
-    du: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    dl: &DeviceVec<F>,
+    d: &DeviceVec<F>,
+    du: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     gtsv2_strided_batch(client, m, dl, d, du, x, 1, m)
 }
@@ -2009,9 +2009,9 @@ pub fn gtsv2<R: Runtime, F: Float + CubeElement>(
 /// entry (`6 * m * batch_count`) so complex solvers stay <= 4 storage buffers on WebGPU/WGSL.
 #[cube(launch_unchecked)]
 fn ztridiag_pack_diags_kernel<F: Float + CubeElement>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    packed: &mut Array<F>,
+    src_re: &[F],
+    src_im: &[F],
+    packed: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -2040,10 +2040,10 @@ fn ztridiag_pack_diags_kernel<F: Float + CubeElement>(
 /// Complex batched Thomas (no pivoting). Storage buffers: 4 (`packed_diag`, `work`, `x_re`, `x_im`).
 #[cube(launch_unchecked)]
 fn zgtsv2_thomas_batched_kernel<F: Float + CubeElement>(
-    packed_diag: &Array<F>,
-    work: &mut Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    packed_diag: &[F],
+    work: &mut [F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -2124,10 +2124,10 @@ fn zgtsv2_thomas_batched_kernel<F: Float + CubeElement>(
 /// Complex batched partial-pivoted tridiagonal solver. Storage buffers: 4 (`packed_diag`, `work`, `x_re`, `x_im`).
 #[cube(launch_unchecked)]
 fn zgtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
-    packed_diag: &Array<F>,
-    work: &mut Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    packed_diag: &[F],
+    work: &mut [F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -2267,20 +2267,20 @@ fn zgtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
     }
 }
 
-fn pack_complex_tridiag<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn pack_complex_tridiag<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     m: usize,
-    dl: &ComplexDeviceVec<R, F>,
-    d: &ComplexDeviceVec<R, F>,
-    du: &ComplexDeviceVec<R, F>,
+    dl: &ComplexDeviceVec<F>,
+    d: &ComplexDeviceVec<F>,
+    du: &ComplexDeviceVec<F>,
     batch_count: usize,
     batch_stride: usize,
-) -> Result<DeviceVec<R, F>> {
+) -> Result<DeviceVec<F>> {
     let total = batch_count * m;
-    let packed = DeviceVec::<R, F>::uninit(client, total * 6);
+    let packed = DeviceVec::<F>::uninit(client, total * 6);
     let (cnt, dim) = grid_2d_for_threads(total, WORKGROUP_SIZE);
     unsafe {
-        ztridiag_pack_diags_kernel::launch_unchecked::<F, R>(
+        ztridiag_pack_diags_kernel::launch_unchecked::<F>(
             client,
             cnt.clone(),
             dim,
@@ -2294,7 +2294,7 @@ fn pack_complex_tridiag<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             true,
             false,
         );
-        ztridiag_pack_diags_kernel::launch_unchecked::<F, R>(
+        ztridiag_pack_diags_kernel::launch_unchecked::<F>(
             client,
             cnt.clone(),
             dim,
@@ -2308,7 +2308,7 @@ fn pack_complex_tridiag<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             false,
             false,
         );
-        ztridiag_pack_diags_kernel::launch_unchecked::<F, R>(
+        ztridiag_pack_diags_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
@@ -2378,13 +2378,13 @@ fn pack_complex_tridiag<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Y. Zhang, J. Cohen & J. D. Owens (2010), *Fast Tridiagonal Solvers on the GPU*, PPoPP '10,
 ///   127–136.
 #[allow(clippy::too_many_arguments)]
-pub fn zgtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zgtsv2_nopivot_strided_batch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     m: usize,
-    dl: &ComplexDeviceVec<R, F>,
-    d: &ComplexDeviceVec<R, F>,
-    du: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    dl: &ComplexDeviceVec<F>,
+    d: &ComplexDeviceVec<F>,
+    du: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
@@ -2402,10 +2402,10 @@ pub fn zgtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement + num_tra
         return Ok(());
     }
     let packed = pack_complex_tridiag(client, m, dl, d, du, batch_count, batch_stride)?;
-    let work = DeviceVec::<R, F>::uninit(client, batch_count * m * 2);
+    let work = DeviceVec::<F>::uninit(client, batch_count * m * 2);
     let (cnt, dim) = grid_2d_for_threads(batch_count, WORKGROUP_SIZE);
     unsafe {
-        zgtsv2_thomas_batched_kernel::launch_unchecked::<F, R>(
+        zgtsv2_thomas_batched_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
@@ -2454,13 +2454,13 @@ pub fn zgtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement + num_tra
 /// # References
 ///
 /// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.1.
-pub fn zgtsv2_nopivot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zgtsv2_nopivot<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     m: usize,
-    dl: &ComplexDeviceVec<R, F>,
-    d: &ComplexDeviceVec<R, F>,
-    du: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    dl: &ComplexDeviceVec<F>,
+    d: &ComplexDeviceVec<F>,
+    du: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     zgtsv2_nopivot_strided_batch(client, m, dl, d, du, x, 1, m)
 }
@@ -2512,13 +2512,13 @@ pub fn zgtsv2_nopivot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.2 (Gaussian
 ///   Elimination with Partial Pivoting for Banded Systems).
 #[allow(clippy::too_many_arguments)]
-pub fn zgtsv2_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zgtsv2_strided_batch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     m: usize,
-    dl: &ComplexDeviceVec<R, F>,
-    d: &ComplexDeviceVec<R, F>,
-    du: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    dl: &ComplexDeviceVec<F>,
+    d: &ComplexDeviceVec<F>,
+    du: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
@@ -2536,10 +2536,10 @@ pub fn zgtsv2_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Flo
         return Ok(());
     }
     let packed = pack_complex_tridiag(client, m, dl, d, du, batch_count, batch_stride)?;
-    let work = DeviceVec::<R, F>::uninit(client, batch_count * m * 6);
+    let work = DeviceVec::<F>::uninit(client, batch_count * m * 6);
     let (cnt, dim) = grid_2d_for_threads(batch_count, WORKGROUP_SIZE);
     unsafe {
-        zgtsv2_pivoted_batched_kernel::launch_unchecked::<F, R>(
+        zgtsv2_pivoted_batched_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,
@@ -2589,13 +2589,13 @@ pub fn zgtsv2_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Flo
 /// # References
 ///
 /// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.2.
-pub fn zgtsv2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zgtsv2<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     m: usize,
-    dl: &ComplexDeviceVec<R, F>,
-    d: &ComplexDeviceVec<R, F>,
-    du: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    dl: &ComplexDeviceVec<F>,
+    d: &ComplexDeviceVec<F>,
+    du: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
     zgtsv2_strided_batch(client, m, dl, d, du, x, 1, m)
 }
@@ -2614,13 +2614,13 @@ pub fn zgtsv2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[allow(clippy::manual_div_ceil)]
 #[cube(launch_unchecked)]
 fn gpsv_tiled_batched_kernel<F: Float + CubeElement>(
-    ds: &Array<F>,
-    dl: &Array<F>,
-    d: &Array<F>,
-    du: &Array<F>,
-    dw: &Array<F>,
-    work: &mut Array<F>,
-    x: &mut Array<F>,
+    ds: &[F],
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    dw: &[F],
+    work: &mut [F],
+    x: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -2641,12 +2641,12 @@ fn gpsv_tiled_batched_kernel<F: Float + CubeElement>(
         active_b = BAND_B_TILE;
     }
 
-    let mut s_ds = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
-    let mut s_dl = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
-    let mut s_d = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
-    let mut s_du = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
-    let mut s_dw = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
-    let mut s_x = SharedMemory::<F>::new(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_ds = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_dl = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_d = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_du = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_dw = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
+    let mut s_x = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
 
     let mut a_m2 = F::new(0.0);
     let mut b_m2 = F::new(0.0);
@@ -2847,15 +2847,15 @@ fn gpsv_tiled_batched_kernel<F: Float + CubeElement>(
 ///   Factorization Without Pivoting).
 /// - NVIDIA `cuSPARSE` Documentation, `cusparseDgpsvInterleavedBatch`.
 #[allow(clippy::too_many_arguments)]
-pub fn gpsv_strided_batch<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+pub fn gpsv_strided_batch<F: Float + CubeElement>(
+    client: &Client,
     m: usize,
-    ds: &DeviceVec<R, F>,
-    dl: &DeviceVec<R, F>,
-    d: &DeviceVec<R, F>,
-    du: &DeviceVec<R, F>,
-    dw: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    ds: &DeviceVec<F>,
+    dl: &DeviceVec<F>,
+    d: &DeviceVec<F>,
+    du: &DeviceVec<F>,
+    dw: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
@@ -2881,10 +2881,10 @@ pub fn gpsv_strided_batch<R: Runtime, F: Float + CubeElement>(
     }
 
     let total = batch_count * m;
-    let work = DeviceVec::<R, F>::uninit(client, total * 2);
+    let work = DeviceVec::<F>::uninit(client, total * 2);
     let num_tiles = batch_count.div_ceil(BAND_B_TILE);
     unsafe {
-        gpsv_tiled_batched_kernel::launch_unchecked::<F, R>(
+        gpsv_tiled_batched_kernel::launch_unchecked::<F>(
             client,
             grid_2d_for_blocks(num_tiles),
             CubeDim::new_1d(64),
@@ -2905,9 +2905,9 @@ pub fn gpsv_strided_batch<R: Runtime, F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn pentadiag_pack_complex_kernel<F: Float + CubeElement>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    packed: &mut Array<F>,
+    src_re: &[F],
+    src_im: &[F],
+    packed: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -2936,10 +2936,10 @@ fn pentadiag_pack_complex_kernel<F: Float + CubeElement>(
 /// Complex GPU batched pentadiagonal solver. Storage buffers: 4 (`packed`, `work`, `x_re`, `x_im`).
 #[cube(launch_unchecked)]
 fn zgpsv_batched_kernel<F: Float + CubeElement>(
-    packed: &Array<F>,
-    work: &mut Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
+    packed: &[F],
+    work: &mut [F],
+    x_re: &mut [F],
+    x_im: &mut [F],
     m: u32,
     stride: u32,
     batch_count: u32,
@@ -3109,15 +3109,15 @@ fn zgpsv_batched_kernel<F: Float + CubeElement>(
 ///   Factorization Without Pivoting).
 /// - NVIDIA `cuSPARSE` Documentation, `cusparseZgpsvInterleavedBatch`.
 #[allow(clippy::too_many_arguments)]
-pub fn zgpsv_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zgpsv_strided_batch<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     m: usize,
-    ds: &ComplexDeviceVec<R, F>,
-    dl: &ComplexDeviceVec<R, F>,
-    d: &ComplexDeviceVec<R, F>,
-    du: &ComplexDeviceVec<R, F>,
-    dw: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    ds: &ComplexDeviceVec<F>,
+    dl: &ComplexDeviceVec<F>,
+    d: &ComplexDeviceVec<F>,
+    du: &ComplexDeviceVec<F>,
+    dw: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
@@ -3143,9 +3143,9 @@ pub fn zgpsv_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
 
     let total = batch_count * m;
-    let packed = DeviceVec::<R, F>::uninit(client, total * 10);
+    let packed = DeviceVec::<F>::uninit(client, total * 10);
     let (pc, pd) = grid_2d_for_threads(total, WORKGROUP_SIZE);
-    let specs: [(&ComplexDeviceVec<R, F>, u32, u32, u32); 5] = [
+    let specs: [(&ComplexDeviceVec<F>, u32, u32, u32); 5] = [
         (ds, 0, 2, 0),
         (dl, 1, 1, 0),
         (d, 2, 0, 0),
@@ -3154,7 +3154,7 @@ pub fn zgpsv_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Floa
     ];
     for (vec, slot, zf, zl) in specs {
         unsafe {
-            pentadiag_pack_complex_kernel::launch_unchecked::<F, R>(
+            pentadiag_pack_complex_kernel::launch_unchecked::<F>(
                 client,
                 pc.clone(),
                 pd,
@@ -3171,10 +3171,10 @@ pub fn zgpsv_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Floa
         }
     }
 
-    let work = DeviceVec::<R, F>::uninit(client, total * 4);
+    let work = DeviceVec::<F>::uninit(client, total * 4);
     let (cnt, dim) = grid_2d_for_threads(batch_count, WORKGROUP_SIZE);
     unsafe {
-        zgpsv_batched_kernel::launch_unchecked::<F, R>(
+        zgpsv_batched_kernel::launch_unchecked::<F>(
             client,
             cnt,
             dim,

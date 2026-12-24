@@ -33,6 +33,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[allow(unused_imports)]
+use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -80,16 +82,11 @@ fn median_ms(mut samples: Vec<f64>) -> f64 {
     }
 }
 
-fn sync_device<R: Runtime>(client: &ComputeClient<R>) {
+fn sync_device(client: &Client) {
     cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
-fn time_op<R: Runtime>(
-    client: &ComputeClient<R>,
-    warmup: usize,
-    iters: usize,
-    mut f: impl FnMut(),
-) -> f64 {
+fn time_op(client: &Client, warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
     for _ in 0..warmup {
         f();
     }
@@ -236,7 +233,7 @@ fn build_sddmm_pattern<F: BenchFloat>(n: usize, deg: usize) -> (Vec<i32>, Vec<i3
     (row_ptr, col_ind, vals)
 }
 
-fn bench_pillar1<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_pillar1<F: BenchFloat>(client: &Client) {
     println!(
         "\n--- Pillar 1: SpVV, Multi-RHS SpSM & SDDMM ({}) ---",
         F::NAME
@@ -268,7 +265,7 @@ fn bench_pillar1<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
             .map(|i| F::from_f64_lossy(1.0 + (i % 11) as f64 * 0.1))
             .collect();
         let b_mat = DenseMatrix::from_col_major(client, n, nrhs, &b_host).unwrap();
-        let mut x_mat = DenseMatrix::<R, F>::zeros(client, n, nrhs);
+        let mut x_mat = DenseMatrix::<F>::zeros(client, n, nrhs);
         let t_spsm = time_op(client, 2, 10, || {
             csr_spsm(
                 client,
@@ -323,7 +320,7 @@ fn bench_pillar1<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn bench_pillar2<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_pillar2<F: BenchFloat>(client: &Client) {
     println!(
         "\n--- Pillar 2: Format Conversions & Complex Sparse ({}) ---",
         F::NAME
@@ -355,7 +352,7 @@ fn bench_pillar2<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     println!("  zcsr_spgemm A*A 2D-256^2 (850K C):   {:.3} ms", t_zspg);
 }
 
-fn bench_pillar3<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_pillar3<F: BenchFloat>(client: &Client) {
     println!(
         "\n--- Pillar 3: GPU Banded Direct Solvers ({}) ---",
         F::NAME
@@ -432,7 +429,7 @@ fn bench_pillar3<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     );
 }
 
-fn bench_pillar4<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_pillar4<F: BenchFloat>(client: &Client) {
     println!(
         "\n--- Pillar 4: cuDSS Diagnostics, IR, Shifted Refactor & Takahashi ({}) ---",
         F::NAME
@@ -455,7 +452,7 @@ fn bench_pillar4<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
             .map(|i| F::from_f64_lossy(1.0 + (i % 19) as f64 * 0.05))
             .collect();
         let b = DeviceVec::from_slice(client, &b_host);
-        let mut x = DeviceVec::<R, F>::zeros(client, n);
+        let mut x = DeviceVec::<F>::zeros(client, n);
 
         let t_slv = time_op(client, 2, 8, || {
             solver.solve(client, &b, &mut x).unwrap();
@@ -493,7 +490,7 @@ fn bench_pillar4<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn bench_pillar5<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
+fn bench_pillar5<F: BenchFloat>(client: &Client) {
     println!(
         "\n--- Pillar 5: Batched Direct, Schur Complement & Hybrid Out-of-Core ({}) ---",
         F::NAME
@@ -518,7 +515,7 @@ fn bench_pillar5<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
             .map(|i| F::from_f64_lossy(1.0 + (i % 13) as f64 * 0.05))
             .collect();
         let packed_b_dev = DeviceVec::from_slice(client, &packed_b_host);
-        let mut packed_x_dev = DeviceVec::<R, F>::zeros(client, batch * n);
+        let mut packed_x_dev = DeviceVec::<F>::zeros(client, batch * n);
 
         let t_bfac = time_op(client, 2, 8, || {
             bchol
@@ -568,7 +565,7 @@ fn bench_pillar5<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         .map(|i| F::from_f64_lossy(1.0 + (i % 7) as f64))
         .collect();
     let b3d = DeviceVec::from_slice(client, &b3d_h);
-    let mut x3d = DeviceVec::<R, F>::zeros(client, n3d);
+    let mut x3d = DeviceVec::<F>::zeros(client, n3d);
 
     let cfg_incore = HybridMemoryConfig {
         device_memory_limit_bytes: 512 * 1024 * 1024,
@@ -611,7 +608,7 @@ fn bench_pillar5<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     );
 }
 
-fn run_all<R: Runtime, F: BenchFloat>(backend: &str, client: &ComputeClient<R>) {
+fn run_all<F: BenchFloat>(backend: &str, client: &Client) {
     println!(
         "\n========================================================================\n\
          libresparse Tier 15 Benchmark — {} ({})\n\
@@ -619,11 +616,11 @@ fn run_all<R: Runtime, F: BenchFloat>(backend: &str, client: &ComputeClient<R>) 
         backend,
         F::NAME
     );
-    bench_pillar1::<R, F>(client);
-    bench_pillar2::<R, F>(client);
-    bench_pillar3::<R, F>(client);
-    bench_pillar4::<R, F>(client);
-    bench_pillar5::<R, F>(client);
+    bench_pillar1::<F>(client);
+    bench_pillar2::<F>(client);
+    bench_pillar3::<F>(client);
+    bench_pillar4::<F>(client);
+    bench_pillar5::<F>(client);
 }
 
 fn main() {
@@ -631,22 +628,22 @@ fn main() {
     {
         let device = cubecl::cuda::CudaDevice::new(0);
         let client = cubecl::cuda::CudaRuntime::client(&device);
-        run_all::<cubecl::cuda::CudaRuntime, f64>("CUDA", &client);
-        run_all::<cubecl::cuda::CudaRuntime, f32>("CUDA", &client);
+        run_all::<f64>("CUDA", &client);
+        run_all::<f32>("CUDA", &client);
     }
 
     #[cfg(all(not(feature = "cuda"), feature = "wgpu-spirv"))]
     {
         let device = cubecl::wgpu::WgpuDevice::default();
         let client = cubecl::wgpu::WgpuRuntime::client(&device);
-        run_all::<cubecl::wgpu::WgpuRuntime, f64>("WGPU-SPIRV", &client);
-        run_all::<cubecl::wgpu::WgpuRuntime, f32>("WGPU-SPIRV", &client);
+        run_all::<f64>("WGPU-SPIRV", &client);
+        run_all::<f32>("WGPU-SPIRV", &client);
     }
 
     #[cfg(all(not(feature = "cuda"), not(feature = "wgpu-spirv"), feature = "wgpu"))]
     {
         let device = cubecl::wgpu::WgpuDevice::default();
         let client = cubecl::wgpu::WgpuRuntime::client(&device);
-        run_all::<cubecl::wgpu::WgpuRuntime, f32>("WGPU (WGSL)", &client);
+        run_all::<f32>("WGPU (WGSL)", &client);
     }
 }

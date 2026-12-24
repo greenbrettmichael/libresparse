@@ -61,7 +61,7 @@ fn reduce_32<F: Float>(
     val: F,
     lane: usize,
     warp: usize,
-    sred: &mut SharedMemory<F>,
+    sred: &mut Shared<[F]>,
     #[comptime] use_plane: bool,
 ) -> F {
     if comptime!(use_plane) {
@@ -107,8 +107,8 @@ fn reduce_32<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, unused_assignments, clippy::collapsible_if)]
 fn geqrf_panel_kernel<F: Float>(
-    a: &mut Array<F>,
-    tau: &mut Array<F>,
+    a: &mut [F],
+    tau: &mut [F],
     m_u32: u32,
     lda_u32: u32,
     j0_u32: u32,
@@ -127,10 +127,10 @@ fn geqrf_panel_kernel<F: Float>(
 
     // s_scalar[0] = scale, [1] = tau_c, [2] = v_scale, [3] = flag/factor,
     // [4] = prefetched_max (c+1), [5] = prefetched_raw_sq (c+1).
-    let mut s_scalar = SharedMemory::<F>::new(6usize);
-    let mut s_wmax = SharedMemory::<F>::new(num_warps);
-    let mut s_wsum = SharedMemory::<F>::new(num_warps);
-    let mut sv = SharedMemory::<F>::new(sv_cap);
+    let mut s_scalar = Shared::<[F]>::new_slice(6usize);
+    let mut s_wmax = Shared::<[F]>::new_slice(num_warps);
+    let mut s_wsum = Shared::<[F]>::new_slice(num_warps);
+    let mut sv = Shared::<[F]>::new_slice(sv_cap);
 
     let mut have_prefetch = false;
     let mut c = 0usize;
@@ -449,10 +449,10 @@ fn geqrf_panel_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, unused_assignments, clippy::collapsible_if)]
 fn tsqr_local_qr_kernel<F: Float>(
-    a: &Array<F>,
-    q_work: &mut Array<F>,
-    r_stack: &mut Array<F>,
-    tau_local: &mut Array<F>,
+    a: &[F],
+    q_work: &mut [F],
+    r_stack: &mut [F],
+    tau_local: &mut [F],
     pm_u32: u32,
     lda_u32: u32,
     j0_u32: u32,
@@ -478,10 +478,10 @@ fn tsqr_local_qr_kernel<F: Float>(
     let h = r_end - r_begin;
     let use_sv = h <= TSQR_SV_CAP;
 
-    let mut s_scalar = SharedMemory::<F>::new(6usize);
-    let mut s_wmax = SharedMemory::<F>::new(num_warps);
-    let mut s_wsum = SharedMemory::<F>::new(num_warps);
-    let mut sv = SharedMemory::<F>::new(TSQR_SV_CAP);
+    let mut s_scalar = Shared::<[F]>::new_slice(6usize);
+    let mut s_wmax = Shared::<[F]>::new_slice(num_warps);
+    let mut s_wsum = Shared::<[F]>::new_slice(num_warps);
+    let mut sv = Shared::<[F]>::new_slice(TSQR_SV_CAP);
 
     // 1. Coalesced copy of A[j0+r_begin..j0+r_end, j0..j0+jb] into contiguous odd-strided q_work.
     let total_copy = h * jb;
@@ -767,9 +767,9 @@ fn tsqr_local_qr_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, unused_assignments, clippy::collapsible_if)]
 fn tsqr_reduce_qr_kernel<F: Float>(
-    r_stack: &mut Array<F>,
-    q_tree: &mut Array<F>,
-    r_final: &mut Array<F>,
+    r_stack: &mut [F],
+    q_tree: &mut [F],
+    r_final: &mut [F],
     n_r_u32: u32,
     r_ld_u32: u32,
     jb_u32: u32,
@@ -781,11 +781,11 @@ fn tsqr_reduce_qr_kernel<F: Float>(
     let r_ld = r_ld_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut s_scalar = SharedMemory::<F>::new(6usize);
-    let mut s_wmax = SharedMemory::<F>::new(num_warps);
-    let mut s_wsum = SharedMemory::<F>::new(num_warps);
-    let mut s_tau = SharedMemory::<F>::new(QR_BLOCK_SIZE);
-    let mut sv = SharedMemory::<F>::new(TSQR_REDUCE_SV_CAP);
+    let mut s_scalar = Shared::<[F]>::new_slice(6usize);
+    let mut s_wmax = Shared::<[F]>::new_slice(num_warps);
+    let mut s_wsum = Shared::<[F]>::new_slice(num_warps);
+    let mut s_tau = Shared::<[F]>::new_slice(QR_BLOCK_SIZE);
+    let mut sv = Shared::<[F]>::new_slice(TSQR_REDUCE_SV_CAP);
 
     // 1. Householder QR on r_stack[0..n_r, 0..jb].
     let mut have_prefetch = false;
@@ -1113,10 +1113,10 @@ fn tsqr_reduce_qr_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::manual_div_ceil)]
 fn tsqr_apply_q_kernel<F: Float>(
-    q_work: &Array<F>,
-    tau_local: &Array<F>,
-    q_tree: &Array<F>,
-    y_out: &mut Array<F>,
+    q_work: &[F],
+    tau_local: &[F],
+    q_tree: &[F],
+    y_out: &mut [F],
     pm_u32: u32,
     jb_u32: u32,
     num_blocks_u32: u32,
@@ -1145,8 +1145,8 @@ fn tsqr_apply_q_kernel<F: Float>(
     let use_sv = h <= TSQR_SV_CAP;
     let y_base = y_row_off + y_row_off * y_ld;
 
-    let mut sv = SharedMemory::<F>::new(TSQR_SV_CAP);
-    let mut sred = SharedMemory::<F>::new(sred_len);
+    let mut sv = Shared::<[F]>::new_slice(TSQR_SV_CAP);
+    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
     // Block 0 zeroes top rows 0..y_row_off for macro-panel columns y_row_off..y_row_off+jb.
     if b == 0 && y_row_off > 0 {
@@ -1237,12 +1237,12 @@ fn tsqr_apply_q_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn tsqr_reconstruct_top_kernel<F: Float>(
-    a: &mut Array<F>,
-    y_out: &mut Array<F>,
-    r_final: &Array<F>,
-    tau_out: &mut Array<F>,
-    t_out: &mut Array<F>,
-    u_out: &mut Array<F>,
+    a: &mut [F],
+    y_out: &mut [F],
+    r_final: &[F],
+    tau_out: &mut [F],
+    t_out: &mut [F],
+    u_out: &mut [F],
     lda_u32: u32,
     j0_u32: u32,
     jb_u32: u32,
@@ -1257,8 +1257,8 @@ fn tsqr_reconstruct_top_kernel<F: Float>(
     let y_ld = y_ld_u32 as usize;
     let y_base = y_row_off + y_row_off * y_ld;
 
-    let mut s_q = SharedMemory::<F>::new(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
-    let mut s_sign = SharedMemory::<F>::new(QR_BLOCK_SIZE);
+    let mut s_q = Shared::<[F]>::new_slice(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
+    let mut s_sign = Shared::<[F]>::new_slice(QR_BLOCK_SIZE);
 
     // 1. Load Q_1 (jb x jb) from y_out into padded SMEM.
     if tid < jb {
@@ -1349,9 +1349,9 @@ fn tsqr_reconstruct_top_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn tsqr_trsm_y2_kernel<F: Float>(
-    a: &mut Array<F>,
-    y_out: &mut Array<F>,
-    u_in: &Array<F>,
+    a: &mut [F],
+    y_out: &mut [F],
+    u_in: &[F],
     pm_u32: u32,
     lda_u32: u32,
     j0_u32: u32,
@@ -1370,8 +1370,8 @@ fn tsqr_trsm_y2_kernel<F: Float>(
     let y_base = y_row_off + y_row_off * y_ld;
     let row_stride = comptime!(chunk_h + 1);
 
-    let mut s_inv_u = SharedMemory::<F>::new(QR_BLOCK_SIZE);
-    let mut s_row = SharedMemory::<F>::new(comptime!(QR_BLOCK_SIZE * (chunk_h + 1)));
+    let mut s_inv_u = Shared::<[F]>::new_slice(QR_BLOCK_SIZE);
+    let mut s_row = Shared::<[F]>::new_slice(comptime!(QR_BLOCK_SIZE * (chunk_h + 1)));
 
     if tid < jb {
         s_inv_u[tid] = F::new(1.0) / u_in[tid + tid * jb];
@@ -1401,8 +1401,8 @@ fn tsqr_trsm_y2_kernel<F: Float>(
 /// (leading dimension `t_ld`) and zero the strictly-lower strip `t_macro[c0..c0+cb, 0..c0]`.
 #[cube(launch_unchecked)]
 fn copy_t_sub_to_macro_kernel<F: Float>(
-    t_sub: &Array<F>,
-    t_macro: &mut Array<F>,
+    t_sub: &[F],
+    t_macro: &mut [F],
     c0_u32: u32,
     cb_u32: u32,
     t_ld_u32: u32,
@@ -1438,8 +1438,8 @@ fn copy_t_sub_to_macro_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn extract_y_wide_kernel<F: Float>(
-    qr: &Array<F>,
-    y_out: &mut Array<F>,
+    qr: &[F],
+    y_out: &mut [F],
     qr_offset_u32: u32,
     pm_u32: u32,
     j0_u32: u32,
@@ -1473,9 +1473,9 @@ fn extract_y_wide_kernel<F: Float>(
 /// `tau[j0..j0+jb]`, and zeros strictly-lower off-diagonal blocks of `t_out`.
 #[cube(launch_unchecked)]
 fn larft_diag_blocks_kernel<F: Float>(
-    gram: &Array<F>,
-    tau: &Array<F>,
-    t_out: &mut Array<F>,
+    gram: &[F],
+    tau: &[F],
+    t_out: &mut [F],
     j0_u32: u32,
     jb_u32: u32,
 ) {
@@ -1489,8 +1489,8 @@ fn larft_diag_blocks_kernel<F: Float>(
         b_len = QR_BLOCK_SIZE;
     }
 
-    let mut st = SharedMemory::<F>::new(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
-    let mut sg = SharedMemory::<F>::new(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
+    let mut st = Shared::<[F]>::new_slice(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
+    let mut sg = Shared::<[F]>::new_slice(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
 
     if tid < b_len {
         let mut col = 0usize;
@@ -1547,9 +1547,9 @@ fn larft_diag_blocks_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::manual_div_ceil)]
 fn extract_y_and_gram_kernel<F: Float>(
-    qr: &Array<F>,
-    y_out: &mut Array<F>,
-    gram_out: &mut Array<F>,
+    qr: &[F],
+    y_out: &mut [F],
+    gram_out: &mut [F],
     qr_offset_u32: u32,
     pm_u32: u32,
     jb_u32: u32,
@@ -1574,7 +1574,7 @@ fn extract_y_and_gram_kernel<F: Float>(
     let col_c_base = qr_off + (j0 + c) * lda;
     let yc_out_base = (y_row_off + c) * y_ld;
 
-    let mut sred = SharedMemory::<F>::new(sred_len);
+    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
     // 1. Materialize column `y_row_off + c` of unit-lower-trapezoidal Y (zeros in 0..y_row_off+c).
     let mut r_z = tid;
@@ -1625,9 +1625,9 @@ fn extract_y_and_gram_kernel<F: Float>(
 /// workgroup.
 #[cube(launch_unchecked)]
 fn larft_from_gram_kernel<F: Float>(
-    gram: &Array<F>,
-    tau: &Array<F>,
-    t_out: &mut Array<F>,
+    gram: &[F],
+    tau: &[F],
+    t_out: &mut [F],
     j0_u32: u32,
     jb_u32: u32,
 ) {
@@ -1635,8 +1635,8 @@ fn larft_from_gram_kernel<F: Float>(
     let j0 = j0_u32 as usize;
     let jb = jb_u32 as usize;
 
-    let mut st = SharedMemory::<F>::new(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
-    let mut sg = SharedMemory::<F>::new(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
+    let mut st = Shared::<[F]>::new_slice(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
+    let mut sg = Shared::<[F]>::new_slice(QR_BLOCK_SIZE * QR_SMEM_STRIDE);
 
     if tid < jb {
         let mut col = 0usize;
@@ -1687,9 +1687,9 @@ fn larft_from_gram_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn larfb_zt_kernel<F: Float>(
-    y: &Array<F>,
-    c: &mut Array<F>,
-    t: &Array<F>,
+    y: &[F],
+    c: &mut [F],
+    t: &[F],
     pm_u32: u32,
     jb_u32: u32,
     cn_u32: u32,
@@ -1716,10 +1716,10 @@ fn larfb_zt_kernel<F: Float>(
     let c0 = (CUBE_POS_X as usize) * cols_per_cta;
     let st_stride = comptime!(max_jb + 1);
 
-    let mut st = SharedMemory::<F>::new(comptime!(max_jb * (max_jb + 1)));
-    let mut sw = SharedMemory::<F>::new(comptime!(cols_per_cta * max_jb));
-    let mut sz = SharedMemory::<F>::new(comptime!(cols_per_cta * max_jb));
-    let mut sred = SharedMemory::<F>::new(sred_len);
+    let mut st = Shared::<[F]>::new_slice(comptime!(max_jb * (max_jb + 1)));
+    let mut sw = Shared::<[F]>::new_slice(comptime!(cols_per_cta * max_jb));
+    let mut sz = Shared::<[F]>::new_slice(comptime!(cols_per_cta * max_jb));
+    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
     // Row indices of Y owned by this warp (up to 4 when max_jb == 32, up to 2 when max_jb == 16).
     let i0 = warp;
@@ -1949,8 +1949,8 @@ fn larfb_zt_kernel<F: Float>(
 /// `jb x jb` upper-triangular block `T` and `8` columns of `W` per 256-thread CTA (0 GPU allocs).
 #[cube(launch_unchecked)]
 fn larfb_t_mul_inplace_kernel<F: Float>(
-    t: &Array<F>,
-    wz: &mut Array<F>,
+    t: &[F],
+    wz: &mut [F],
     jb_u32: u32,
     cn_u32: u32,
     #[comptime] max_jb: usize,
@@ -1962,8 +1962,8 @@ fn larfb_t_mul_inplace_kernel<F: Float>(
     let c0 = (CUBE_POS_X as usize) * 8;
     let st_stride = comptime!(max_jb + 1);
 
-    let mut st = SharedMemory::<F>::new(comptime!(max_jb * (max_jb + 1)));
-    let mut sw = SharedMemory::<F>::new(comptime!(8usize * max_jb));
+    let mut st = Shared::<[F]>::new_slice(comptime!(max_jb * (max_jb + 1)));
+    let mut sw = Shared::<[F]>::new_slice(comptime!(8usize * max_jb));
 
     // Cooperatively load T (jb x jb) into padded SMEM tile `st`.
     let mut idx = tid;
@@ -2006,7 +2006,7 @@ fn larfb_t_mul_inplace_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn copy_prefix_vec_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, n: u32) {
+fn copy_prefix_vec_kernel<F: Float>(src: &[F], dst: &mut [F], n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -2018,8 +2018,8 @@ fn copy_prefix_vec_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, n: u32) 
 
 #[cube(launch_unchecked)]
 fn copy_top_rows_mat_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[F],
+    dst: &mut [F],
     nrows: u32,
     ncols: u32,
     src_ld: u32,
@@ -2042,8 +2042,8 @@ fn copy_top_rows_mat_kernel<F: Float>(
 /// Apply prebuilt compact WY block reflector $I - Y \operatorname{op}(T) Y^T$ from the left to
 /// a `pm x cn` submatrix `C` starting at `(c_offset, ldc)`.
 #[allow(clippy::too_many_arguments)]
-fn apply_larfb_from_yt<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn apply_larfb_from_yt<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     t_trans: Transpose,
     pm: usize,
     jb: usize,
@@ -2080,7 +2080,7 @@ fn apply_larfb_from_yt<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let zt_blocks = cn.div_ceil(cols_per_cta) as u32;
         let sred_len = if use_plane { 1usize } else { 256usize };
         unsafe {
-            larfb_zt_kernel::launch_unchecked::<F, R>(
+            larfb_zt_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(zt_blocks, 1, 1),
                 CubeDim::new_2d(32, 8),
@@ -2128,7 +2128,7 @@ fn apply_larfb_from_yt<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         );
         let t_blocks = cn.div_ceil(8) as u32;
         unsafe {
-            larfb_t_mul_inplace_kernel::launch_unchecked::<F, R>(
+            larfb_t_mul_inplace_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(t_blocks, 1, 1),
                 CubeDim::new_1d(256),
@@ -2165,8 +2165,8 @@ fn apply_larfb_from_yt<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// Apply prebuilt wide (`jb <= 128`) compact WY reflector $I - Y \operatorname{op}(T) Y^T$ to
 /// `C` (`pm x cn`) via three BLAS-3 `gemm_submatrix` calls across all SMs.
 #[allow(clippy::too_many_arguments)]
-fn apply_larfb_wide_from_yt<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn apply_larfb_wide_from_yt<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     t_trans: Transpose,
     pm: usize,
     jb: usize,
@@ -2248,8 +2248,8 @@ fn apply_larfb_wide_from_yt<R: Runtime, F: Float + CubeElement + num_traits::Flo
 /// `pm x cn` submatrix `C` starting at `(c_off, ldc)` in 3 launches for narrow `cn` (4 for wide
 /// trailing updates), with zero dynamic GPU allocations.
 #[allow(clippy::too_many_arguments)]
-fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn apply_larfb<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     t_trans: Transpose,
     m: usize,
     lda: usize,
@@ -2267,15 +2267,15 @@ fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     y_scratch: RawBuf<'_>,
     z_scratch: RawBuf<'_>,
 ) {
-    apply_larfb_offset::<R, F>(
+    apply_larfb_offset::<F>(
         client, t_trans, m, lda, 0, j0, jb, cn, use_plane, qr_buf, tau_buf, c_buf, c_offset, ldc,
         t_scratch, g_scratch, y_scratch, z_scratch,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_larfb_offset<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn apply_larfb_offset<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     t_trans: Transpose,
     m: usize,
     lda: usize,
@@ -2302,7 +2302,7 @@ fn apply_larfb_offset<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // 1. Fused Y extraction + strictly-upper Gram matrix G[0..c, c] = Y[:, 0..c]^T * Y[:, c].
     let sred_len = if use_plane { 1usize } else { 256usize };
     unsafe {
-        extract_y_and_gram_kernel::launch_unchecked::<F, R>(
+        extract_y_and_gram_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(jb as u32, 1, 1),
             CubeDim::new_2d(32, 8),
@@ -2323,7 +2323,7 @@ fn apply_larfb_offset<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // 2. Build jb x jb compact WY upper-triangular matrix T from G and tau.
     unsafe {
-        larft_from_gram_kernel::launch_unchecked::<F, R>(
+        larft_from_gram_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(QR_BLOCK_SIZE as u32),
@@ -2336,7 +2336,7 @@ fn apply_larfb_offset<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // 3. Apply C <- C - Y * (op(T) * (Y^T * C)).
-    apply_larfb_from_yt::<R, F>(
+    apply_larfb_from_yt::<F>(
         client,
         t_trans,
         pm,
@@ -2358,8 +2358,8 @@ fn apply_larfb_offset<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// Merge two adjacent upper-triangular compact WY blocks `T[a0..a0+a_len]` and `T[b0..b0+b_len]`
 /// inside `t_buf` (`jb x jb`, `ld = jb`) via `T_ab = -T_aa * G_ab * T_bb`.
 #[allow(clippy::too_many_arguments)]
-fn merge_wy_t_blocks<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn merge_wy_t_blocks<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     g_buf: RawBuf<'_>,
     t_buf: RawBuf<'_>,
     tmp_buf: RawBuf<'_>,
@@ -2416,8 +2416,8 @@ fn merge_wy_t_blocks<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// extracts `Y`, computes `G = Y^T Y` via BLAS-3 GEMM, builds all `32 x 32` diagonal blocks of `T`
 /// in parallel, merges off-diagonal blocks, and applies `C -= Y (op(T) (Y^T C))` in 3 wide GEMMs.
 #[allow(clippy::too_many_arguments)]
-fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn apply_larfb_wide_offset<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     t_trans: Transpose,
     m: usize,
     lda: usize,
@@ -2444,7 +2444,7 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
 
     // 1. Coalesced multi-CTA extraction of Y (pm x jb, ld = pm).
     unsafe {
-        extract_y_wide_kernel::launch_unchecked::<F, R>(
+        extract_y_wide_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(jb as u32, 1, 1),
             CubeDim::new_1d(256),
@@ -2501,7 +2501,7 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
     // 3. Build all 32x32 diagonal blocks of T in parallel + zero strictly lower blocks.
     let num_diag = jb.div_ceil(QR_BLOCK_SIZE) as u32;
     unsafe {
-        larft_diag_blocks_kernel::launch_unchecked::<F, R>(
+        larft_diag_blocks_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(num_diag, 1, 1),
             CubeDim::new_1d(QR_BLOCK_SIZE as u32),
@@ -2516,7 +2516,7 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
     // 4. Hierarchical block-WY merge into full jb x jb upper-triangular T.
     if jb > QR_BLOCK_SIZE {
         let b1_len = (jb - QR_BLOCK_SIZE).min(QR_BLOCK_SIZE);
-        merge_wy_t_blocks::<R, F>(
+        merge_wy_t_blocks::<F>(
             client,
             g_buf,
             t_buf,
@@ -2530,7 +2530,7 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
     if jb > 3 * QR_BLOCK_SIZE {
         let b3_len = jb - 3 * QR_BLOCK_SIZE;
-        merge_wy_t_blocks::<R, F>(
+        merge_wy_t_blocks::<F>(
             client,
             g_buf,
             t_buf,
@@ -2544,7 +2544,7 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
     if jb > 2 * QR_BLOCK_SIZE {
         let right_len = jb - 2 * QR_BLOCK_SIZE;
-        merge_wy_t_blocks::<R, F>(
+        merge_wy_t_blocks::<F>(
             client,
             g_buf,
             t_buf,
@@ -2558,7 +2558,7 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
 
     // 5. Apply C <- C - Y * (op(T) * (Y^T * C)) via 3 wide BLAS-3 GEMMs.
-    apply_larfb_wide_from_yt::<R, F>(
+    apply_larfb_wide_from_yt::<F>(
         client, t_trans, pm, jb, cn, y_buf, t_buf, c_buf, c_offset, ldc, w_buf, z_buf,
     );
 }
@@ -2568,8 +2568,8 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
 /// `tau[0..k]` from the left to the `m_sub x cn` submatrix of `c` starting at `c_base_offset`
 /// (`ldc`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub(crate) fn ormqr_submatrix<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
     m_sub: usize,
     k: usize,
@@ -2603,12 +2603,12 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     };
 
     if cn >= wide_cn_min && k > QR_BLOCK_SIZE {
-        let t_scratch = DeviceVec::<R, F>::uninit(client, wide_nb * wide_nb);
-        let g_scratch = DeviceVec::<R, F>::uninit(client, wide_nb * wide_nb);
-        let tmp_scratch = DeviceVec::<R, F>::uninit(client, wide_nb * wide_nb);
-        let y_scratch = DeviceVec::<R, F>::uninit(client, m_sub * wide_nb);
-        let w_scratch = DeviceVec::<R, F>::uninit(client, wide_nb * cn);
-        let z_scratch = DeviceVec::<R, F>::uninit(client, wide_nb * cn);
+        let t_scratch = DeviceVec::<F>::uninit(client, wide_nb * wide_nb);
+        let g_scratch = DeviceVec::<F>::uninit(client, wide_nb * wide_nb);
+        let tmp_scratch = DeviceVec::<F>::uninit(client, wide_nb * wide_nb);
+        let y_scratch = DeviceVec::<F>::uninit(client, m_sub * wide_nb);
+        let w_scratch = DeviceVec::<F>::uninit(client, wide_nb * cn);
+        let z_scratch = DeviceVec::<F>::uninit(client, wide_nb * cn);
 
         let t_buf = RawBuf::new(t_scratch.handle(), t_scratch.len());
         let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
@@ -2623,7 +2623,7 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 for p in 0..num_panels {
                     let j0 = p * wide_nb;
                     let jb = wide_nb.min(k - j0);
-                    apply_larfb_wide_offset::<R, F>(
+                    apply_larfb_wide_offset::<F>(
                         client,
                         Transpose::Trans,
                         m_sub,
@@ -2650,7 +2650,7 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
                 for p in (0..num_panels).rev() {
                     let j0 = p * wide_nb;
                     let jb = wide_nb.min(k - j0);
-                    apply_larfb_wide_offset::<R, F>(
+                    apply_larfb_wide_offset::<F>(
                         client,
                         Transpose::NoTrans,
                         m_sub,
@@ -2679,10 +2679,10 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 
     let (use_plane_raw, num_warps) = plane_reduce_params(client);
     let use_plane = use_plane_raw && num_warps == 8;
-    let t_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
-    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
-    let y_scratch = DeviceVec::<R, F>::uninit(client, m_sub * QR_BLOCK_SIZE);
-    let z_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * cn);
+    let t_scratch = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let g_scratch = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let y_scratch = DeviceVec::<F>::uninit(client, m_sub * QR_BLOCK_SIZE);
+    let z_scratch = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE * cn);
 
     let t_buf = RawBuf::new(t_scratch.handle(), t_scratch.len());
     let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
@@ -2695,7 +2695,7 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
             for p in 0..num_panels {
                 let j0 = p * QR_BLOCK_SIZE;
                 let jb = QR_BLOCK_SIZE.min(k - j0);
-                apply_larfb_offset::<R, F>(
+                apply_larfb_offset::<F>(
                     client,
                     Transpose::Trans,
                     m_sub,
@@ -2721,7 +2721,7 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
             for p in (0..num_panels).rev() {
                 let j0 = p * QR_BLOCK_SIZE;
                 let jb = QR_BLOCK_SIZE.min(k - j0);
-                apply_larfb_offset::<R, F>(
+                apply_larfb_offset::<F>(
                     client,
                     Transpose::NoTrans,
                     m_sub,
@@ -2789,10 +2789,10 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGEQRF`. SIAM.
 /// - Ballard, G., Demmel, J., Grigori, L., Jacquelin, M., Nguyen, H. D., & Solomonik, E.
 ///   (2014). Reconstructing Householder vectors from Tall-Skinny QR. *Proc. IEEE IPDPS / SC*.
-pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut DenseMatrix<R, F>,
-) -> Result<DeviceVec<R, F>> {
+pub fn geqrf<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut DenseMatrix<F>,
+) -> Result<DeviceVec<F>> {
     let m = a.nrows();
     let n = a.ncols();
     let k = m.min(n);
@@ -2833,13 +2833,13 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Pre-allocate reusable compact WY scratch buffers.
     let trailing_max = n.saturating_sub(QR_BLOCK_SIZE).max(1);
-    let t_macro_scratch = DeviceVec::<R, F>::uninit(client, nb * nb);
-    let t_sub_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
-    let g_sub_scratch = DeviceVec::<R, F>::uninit(client, nb * QR_BLOCK_SIZE);
-    let tmp_sub_scratch = DeviceVec::<R, F>::uninit(client, nb * QR_BLOCK_SIZE);
-    let y_macro_scratch = DeviceVec::<R, F>::uninit(client, m * nb);
-    let w_scratch = DeviceVec::<R, F>::uninit(client, nb * trailing_max);
-    let z_scratch = DeviceVec::<R, F>::uninit(client, nb * trailing_max);
+    let t_macro_scratch = DeviceVec::<F>::uninit(client, nb * nb);
+    let t_sub_scratch = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let g_sub_scratch = DeviceVec::<F>::uninit(client, nb * QR_BLOCK_SIZE);
+    let tmp_sub_scratch = DeviceVec::<F>::uninit(client, nb * QR_BLOCK_SIZE);
+    let y_macro_scratch = DeviceVec::<F>::uninit(client, m * nb);
+    let w_scratch = DeviceVec::<F>::uninit(client, nb * trailing_max);
+    let z_scratch = DeviceVec::<F>::uninit(client, nb * trailing_max);
 
     let t_macro_buf = RawBuf::new(t_macro_scratch.handle(), t_macro_scratch.len());
     let t_sub_buf = RawBuf::new(t_sub_scratch.handle(), t_sub_scratch.len());
@@ -2854,12 +2854,12 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let q_work_len = (m | 1) * QR_BLOCK_SIZE;
         let max_nr = TSQR_MAX_BLOCKS * QR_BLOCK_SIZE;
         let max_r_ld = max_nr | 1;
-        let q_work = DeviceVec::<R, F>::uninit(client, q_work_len);
-        let r_stack = DeviceVec::<R, F>::uninit(client, max_r_ld * QR_BLOCK_SIZE);
-        let q_tree = DeviceVec::<R, F>::uninit(client, max_r_ld * QR_BLOCK_SIZE);
-        let r_final = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
-        let u_buf = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
-        let tau_local = DeviceVec::<R, F>::uninit(client, max_nr);
+        let q_work = DeviceVec::<F>::uninit(client, q_work_len);
+        let r_stack = DeviceVec::<F>::uninit(client, max_r_ld * QR_BLOCK_SIZE);
+        let q_tree = DeviceVec::<F>::uninit(client, max_r_ld * QR_BLOCK_SIZE);
+        let r_final = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+        let u_buf = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+        let tau_local = DeviceVec::<F>::uninit(client, max_nr);
         Some((q_work, r_stack, q_tree, r_final, u_buf, tau_local))
     } else {
         None
@@ -2915,7 +2915,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 let tau_local_buf = RawBuf::new(tau_local.handle(), tau_local.len());
 
                 unsafe {
-                    tsqr_local_qr_kernel::launch_unchecked::<F, R>(
+                    tsqr_local_qr_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(num_blocks as u32, 1, 1),
                         CubeDim::new_1d(TSQR_THREADS as u32),
@@ -2933,7 +2933,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         use_plane,
                         num_warps,
                     );
-                    tsqr_reduce_qr_kernel::launch_unchecked::<F, R>(
+                    tsqr_reduce_qr_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(TSQR_THREADS as u32),
@@ -2946,7 +2946,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         use_plane,
                         num_warps,
                     );
-                    tsqr_apply_q_kernel::launch_unchecked::<F, R>(
+                    tsqr_apply_q_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(num_blocks as u32, 1, 1),
                         CubeDim::new_2d(32, 8),
@@ -2964,7 +2964,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         use_plane32,
                         sred_len,
                     );
-                    tsqr_reconstruct_top_kernel::launch_unchecked::<F, R>(
+                    tsqr_reconstruct_top_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(QR_BLOCK_SIZE as u32),
@@ -2985,7 +2985,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 if y2_rows > 0 {
                     let y2_blocks = y2_rows.div_ceil(y2_chunk_h) as u32;
                     unsafe {
-                        tsqr_trsm_y2_kernel::launch_unchecked::<F, R>(
+                        tsqr_trsm_y2_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(y2_blocks, 1, 1),
                             CubeDim::new_1d(y2_chunk_h as u32),
@@ -3006,7 +3006,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 // Single-CTA L1/SMEM panel QR for shorter bottom-right panels (`pm < 512`).
                 let sv_cap = if pm <= QR_SV_CAP { QR_SV_CAP } else { 1usize };
                 unsafe {
-                    geqrf_panel_kernel::launch_unchecked::<F, R>(
+                    geqrf_panel_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(panel_threads),
@@ -3025,7 +3025,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 }
                 if need_yt {
                     unsafe {
-                        extract_y_and_gram_kernel::launch_unchecked::<F, R>(
+                        extract_y_and_gram_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(cb as u32, 1, 1),
                             CubeDim::new_2d(32, 8),
@@ -3042,7 +3042,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                             use_plane32,
                             sred_len,
                         );
-                        larft_from_gram_kernel::launch_unchecked::<F, R>(
+                        larft_from_gram_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(1, 1, 1),
                             CubeDim::new_1d(QR_BLOCK_SIZE as u32),
@@ -3058,7 +3058,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
             // 1b. Update remaining intra-macro-panel columns with fused single-launch larfb_zt.
             if rem_p > 0 {
-                apply_larfb_from_yt::<R, F>(
+                apply_larfb_from_yt::<F>(
                     client,
                     Transpose::Trans,
                     pm,
@@ -3080,7 +3080,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // 1c. Aggregate T_sub (cb x cb) into macro-panel T_macro (jb_macro x jb_macro).
             if need_macro_t {
                 unsafe {
-                    copy_t_sub_to_macro_kernel::launch_unchecked::<F, R>(
+                    copy_t_sub_to_macro_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(256),
@@ -3161,7 +3161,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         // 2. Wide trailing update A[j0..m, j0+jb_macro..n] <- Q_macro^T * A[j0..m, j0+jb_macro..n].
         if trailing_cols > 0 {
             if need_macro_t {
-                apply_larfb_wide_from_yt::<R, F>(
+                apply_larfb_wide_from_yt::<F>(
                     client,
                     Transpose::Trans,
                     pm_macro,
@@ -3176,7 +3176,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     z_buf,
                 );
             } else {
-                apply_larfb_from_yt::<R, F>(
+                apply_larfb_from_yt::<F>(
                     client,
                     Transpose::Trans,
                     pm_macro,
@@ -3239,12 +3239,12 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Schreiber, R., & Van Loan, C. (1989). A storage-efficient WY representation for
 ///   products of Householder transformations. *SIAM J. Sci. Stat. Comput.*, 10(1), 53–57.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xORMQR`. SIAM.
-pub fn ormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn ormqr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
-    qr: &DenseMatrix<R, F>,
-    tau: &DeviceVec<R, F>,
-    c: &mut DenseMatrix<R, F>,
+    qr: &DenseMatrix<F>,
+    tau: &DeviceVec<F>,
+    c: &mut DenseMatrix<F>,
 ) -> Result<()> {
     let m = qr.nrows();
     let k = m.min(qr.ncols());
@@ -3267,7 +3267,7 @@ pub fn ormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         return Ok(());
     }
 
-    ormqr_submatrix::<R, F>(
+    ormqr_submatrix::<F>(
         client,
         trans,
         m,
@@ -3319,12 +3319,12 @@ pub fn ormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Schreiber, R., & Van Loan, C. (1989). A storage-efficient WY representation for
 ///   products of Householder transformations. *SIAM J. Sci. Stat. Comput.*, 10(1), 53–57.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xORMQR`. SIAM.
-pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn ormqr_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     trans: Transpose,
-    qr: &DenseMatrix<R, F>,
-    tau: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    qr: &DenseMatrix<F>,
+    tau: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
 ) -> Result<()> {
     let m = qr.nrows();
     let k = m.min(qr.ncols());
@@ -3353,10 +3353,10 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let (use_plane_raw, num_warps) = plane_reduce_params(client);
     let use_plane = use_plane_raw && num_warps == 8;
 
-    let t_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
-    let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
-    let y_scratch = DeviceVec::<R, F>::uninit(client, m * QR_BLOCK_SIZE);
-    let z_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE);
+    let t_scratch = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let g_scratch = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
+    let y_scratch = DeviceVec::<F>::uninit(client, m * QR_BLOCK_SIZE);
+    let z_scratch = DeviceVec::<F>::uninit(client, QR_BLOCK_SIZE);
 
     let t_buf = RawBuf::new(t_scratch.handle(), t_scratch.len());
     let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
@@ -3369,7 +3369,7 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             for p in 0..num_panels {
                 let j0 = p * QR_BLOCK_SIZE;
                 let jb = QR_BLOCK_SIZE.min(k - j0);
-                apply_larfb::<R, F>(
+                apply_larfb::<F>(
                     client,
                     Transpose::Trans,
                     m,
@@ -3394,7 +3394,7 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             for p in (0..num_panels).rev() {
                 let j0 = p * QR_BLOCK_SIZE;
                 let jb = QR_BLOCK_SIZE.min(k - j0);
-                apply_larfb::<R, F>(
+                apply_larfb::<F>(
                     client,
                     Transpose::NoTrans,
                     m,
@@ -3449,11 +3449,11 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.3.3.
 ///   Johns Hopkins University Press.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGELS`. SIAM.
-pub fn qr_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DeviceVec<R, F>,
-) -> Result<DeviceVec<R, F>> {
+pub fn qr_solve<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DeviceVec<F>,
+) -> Result<DeviceVec<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if m < n {
@@ -3479,7 +3479,7 @@ pub fn qr_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     ormqr_vec(client, Transpose::Trans, &qr, &tau, &mut rhs)?;
 
     // Solve R[0..n, 0..n] * x = rhs[0..n].
-    trsv_submatrix::<R, F>(
+    trsv_submatrix::<F>(
         client,
         Uplo::Upper,
         Transpose::NoTrans,
@@ -3498,7 +3498,7 @@ pub fn qr_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let out = DeviceVec::uninit(client, n);
         let (grid, dim) = launch_config_1d(n);
         unsafe {
-            copy_prefix_vec_kernel::launch_unchecked::<F, R>(
+            copy_prefix_vec_kernel::launch_unchecked::<F>(
                 client,
                 grid,
                 dim,
@@ -3540,11 +3540,11 @@ pub fn qr_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.3.3.
 ///   Johns Hopkins University Press.
 /// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGELS`. SIAM.
-pub fn qr_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-) -> Result<DenseMatrix<R, F>> {
+pub fn qr_solve_mat<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+) -> Result<DenseMatrix<F>> {
     let m = a.nrows();
     let n = a.ncols();
     let nrhs = b.ncols();
@@ -3594,7 +3594,7 @@ pub fn qr_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let out = DenseMatrix::uninit(client, n, nrhs);
         let (grid, dim) = launch_config_1d(n * nrhs);
         unsafe {
-            copy_top_rows_mat_kernel::launch_unchecked::<F, R>(
+            copy_top_rows_mat_kernel::launch_unchecked::<F>(
                 client,
                 grid,
                 dim,

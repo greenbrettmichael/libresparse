@@ -187,12 +187,12 @@ impl Default for AinvConfig {
 /// merge of sorted row `i` of `M` with sorted row `i` of `A^T` (6 storage buffers).
 #[cube(launch_unchecked)]
 fn spai_gather_rhs_kernel<F: Float>(
-    at_row_ptr: &Array<i32>,
-    at_col_ind: &Array<i32>,
-    at_vals: &Array<F>,
-    m_row_ptr: &Array<i32>,
-    m_col_ind: &Array<i32>,
-    rhs_out: &mut Array<F>,
+    at_row_ptr: &[i32],
+    at_col_ind: &[i32],
+    at_vals: &[F],
+    m_row_ptr: &[i32],
+    m_col_ind: &[i32],
+    rhs_out: &mut [F],
     n_u32: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -234,17 +234,18 @@ fn spai_gather_rhs_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn spai_solve_rows_kernel<F: Float + CubeElement>(
-    h_row_ptr: &Array<i32>,
-    h_col_ind: &Array<i32>,
-    h_vals: &Array<F>,
-    m_row_ptr: &Array<i32>,
-    m_col_ind: &Array<i32>,
-    rhs_in: &Array<F>,
-    m_vals_out: &mut Array<F>,
+    h_row_ptr: &[i32],
+    h_col_ind: &[i32],
+    h_vals: &[F],
+    m_row_ptr: &[i32],
+    m_col_ind: &[i32],
+    rhs_in: &[F],
+    m_vals_out: &mut [F],
     n_u32: u32,
     grid_x_u32: u32,
-    reg: F,
+    reg: InputScalar,
 ) {
+    let reg = reg.get::<F>();
     let row = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
     if row >= n_u32 as usize {
         terminate!();
@@ -262,10 +263,10 @@ fn spai_solve_rows_kernel<F: Float + CubeElement>(
     let one = F::new(1.0);
     let eps = F::new(1.0e-12);
 
-    let mut s_cols = SharedMemory::<i32>::new(SPAI_MAX_GPU_S);
-    let mut s_x = SharedMemory::<F>::new(SPAI_MAX_GPU_S);
-    let mut s_g = SharedMemory::<F>::new(SPAI_PACKED_TRI_LEN);
-    let mut s_inv = SharedMemory::<F>::new(1usize);
+    let mut s_cols = Shared::<[i32]>::new_slice(SPAI_MAX_GPU_S);
+    let mut s_x = Shared::<[F]>::new_slice(SPAI_MAX_GPU_S);
+    let mut s_g = Shared::<[F]>::new_slice(SPAI_PACKED_TRI_LEN);
+    let mut s_inv = Shared::<[F]>::new_slice(1usize);
 
     // 1. Load column indices and RHS into shared memory.
     let mut idx = tid;
@@ -422,9 +423,9 @@ fn spai_solve_rows_kernel<F: Float + CubeElement>(
 /// Scatter sparse host-computed fallback values into `m_vals_out` for hub rows with `s > 36`.
 #[cube(launch_unchecked)]
 fn scatter_fallback_vals_kernel<F: Float>(
-    indices: &Array<u32>,
-    vals: &Array<F>,
-    dst: &mut Array<F>,
+    indices: &[u32],
+    vals: &[F],
+    dst: &mut [F],
     len_u32: u32,
 ) {
     let mut k = ABSOLUTE_POS;
@@ -605,14 +606,14 @@ fn union_csr_patterns(
 // SpaiPreconditioner
 // ============================================================================
 
-struct StaticSpaiPlan<R: Runtime, F: Float> {
+struct StaticSpaiPlan<F: Float> {
     src_nnz: usize,
     src_pattern_id: u64,
-    t_plan: CsrTransposePlan<R>,
-    a_t: CsrMatrix<R, F>,
-    spgemm_plan: CsrSpgemmPlan<R>,
-    h_mat: CsrMatrix<R, F>,
-    rhs_buf: DeviceVec<R, F>,
+    t_plan: CsrTransposePlan,
+    a_t: CsrMatrix<F>,
+    spgemm_plan: CsrSpgemmPlan,
+    h_mat: CsrMatrix<F>,
+    rhs_buf: DeviceVec<F>,
     large_rows: Vec<usize>,
     m_rp_host: Vec<i32>,
     m_ci_host: Vec<i32>,
@@ -645,14 +646,14 @@ struct StaticSpaiPlan<R: Runtime, F: Float> {
 /// # References
 /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
 ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
-pub struct SpaiPreconditioner<R: Runtime, F: Float> {
+pub struct SpaiPreconditioner<F: Float> {
     n: usize,
-    m_mat: CsrMatrix<R, F>,
+    m_mat: CsrMatrix<F>,
     regularization: f64,
-    static_plan: Option<StaticSpaiPlan<R, F>>,
+    static_plan: Option<StaticSpaiPlan<F>>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<F> {
     /// Construct a Left-SPAI preconditioner with the default [`SpaiConfig`]
     /// ([`SpaiPattern::SparsityOfA`], `regularization = 1e-12`).
     ///
@@ -673,7 +674,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
     /// # References
     /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
     ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &SpaiConfig::default())
     }
 
@@ -703,8 +704,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
     /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
     ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
     pub fn from_csr_with_config(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: &SpaiConfig,
     ) -> Result<Self> {
         if a.nrows() != a.ncols() {
@@ -718,7 +719,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
         let reg = config.regularization.max(0.0);
 
         if n == 0 {
-            let empty = CsrMatrix::<R, F>::from_host(client, 0, 0, &[0], &[], &[])?;
+            let empty = CsrMatrix::<F>::from_host(client, 0, 0, &[0], &[], &[])?;
             return Ok(Self {
                 n: 0,
                 m_mat: empty,
@@ -739,7 +740,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
                 let (a_rp, a_ci) = a.pattern_to_host(client)?;
                 let (mut pat_rp, mut pat_ci) = ensure_diagonal_csr_pattern(n, &a_rp, &a_ci);
                 if power > 1 {
-                    let mut cur_pow_opt: Option<CsrMatrix<R, F>> = None;
+                    let mut cur_pow_opt: Option<CsrMatrix<F>> = None;
                     for _ in 1..power {
                         let lhs = cur_pow_opt.as_ref().unwrap_or(a);
                         let next_pow = csr_spgemm(client, lhs, a)?;
@@ -775,7 +776,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
                 let m_vals_h = client.empty(m_nnz.max(1) * size_of::<F>());
                 let m_mat =
                     CsrMatrix::from_raw_parts_unchecked(n, n, m_nnz, m_rp_h, m_ci_h, m_vals_h);
-                let rhs_buf = DeviceVec::<R, F>::zeros(client, m_nnz.max(1));
+                let rhs_buf = DeviceVec::<F>::zeros(client, m_nnz.max(1));
 
                 let mut precond = Self {
                     n,
@@ -845,7 +846,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
     /// # References
     /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
     ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         let Some(ref mut plan) = self.static_plan else {
             return Err(LibreSparseError::InvalidConfig(
                 "SpaiPreconditioner::refactorize is only supported for static patterns (SparsityOfA / PowerOfA); rebuild Adaptive SPAI via from_csr_with_config".into(),
@@ -872,11 +873,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
         self.solve_static_from_current_h(client, a)
     }
 
-    fn solve_static_from_current_h(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<()> {
+    fn solve_static_from_current_h(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         let plan = self.static_plan.as_ref().unwrap();
         let n = self.n;
         let reg_f: F = <F as num_traits::NumCast>::from(self.regularization).unwrap();
@@ -884,7 +881,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
         // 1. Gather RHS = (A^T)[i, J_i] on GPU.
         let (cc_r, cd_r) = launch_config_1d(n);
         unsafe {
-            spai_gather_rhs_kernel::launch_unchecked::<F, R>(
+            spai_gather_rhs_kernel::launch_unchecked::<F>(
                 client,
                 cc_r,
                 cd_r,
@@ -901,7 +898,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
         // 2. Solve all rows with s <= SPAI_MAX_GPU_S in parallel on GPU (1 warp per row).
         let (cube_count, grid_x) = grid_2d_for_blocks(n);
         unsafe {
-            spai_solve_rows_kernel::launch_unchecked::<F, R>(
+            spai_solve_rows_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 CubeDim::new_1d(SPAI_WG_THREADS),
@@ -914,7 +911,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
                 self.m_mat.values_arg(),
                 n as u32,
                 grid_x,
-                reg_f,
+                InputScalar::new(reg_f, F::elem_type_native()),
             );
         }
 
@@ -989,12 +986,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
                 let val_h = client.create_from_slice(F::as_bytes(&scatter_vals));
                 let (cc, cd) = launch_config_1d(len);
                 unsafe {
-                    scatter_fallback_vals_kernel::launch_unchecked::<F, R>(
+                    scatter_fallback_vals_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
-                        ArrayArg::from_raw_parts(idx_h, len),
-                        ArrayArg::from_raw_parts(val_h, len),
+                        BufferArg::from_raw_parts(idx_h, len),
+                        BufferArg::from_raw_parts(val_h, len),
                         self.m_mat.values_arg(),
                         len as u32,
                     );
@@ -1009,7 +1006,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
     /// # Returns
     /// Immutable reference to the `n × n` CSR matrix `M` stored on GPU.
     #[inline]
-    pub fn matrix(&self) -> &CsrMatrix<R, F> {
+    pub fn matrix(&self) -> &CsrMatrix<F> {
         &self.m_mat
     }
 
@@ -1023,9 +1020,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for SpaiPreconditioner<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for SpaiPreconditioner<F> {
     /// Apply the Left-SPAI preconditioner `z = M r` on GPU using a single `csr_spmv` launch
     /// (zero triangular solves, zero allocations).
     ///
@@ -1039,12 +1034,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SpaiPreconditioner::apply",
@@ -1074,12 +1064,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != n`, `z.nrows() != n`, or
     ///   `z.ncols() != r.ncols()`.
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DenseMatrix<R, F>,
-        z: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, r: &DenseMatrix<F>, z: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -1100,13 +1085,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 }
 
 /// Grote–Huckle (1997) adaptive Left-SPAI construction on host in `f64`, uploaded to GPU CSR.
-fn build_adaptive_spai<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
+fn build_adaptive_spai<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &CsrMatrix<F>,
     max_nnz_per_row: usize,
     residual_tol: f64,
     reg: f64,
-) -> Result<CsrMatrix<R, F>> {
+) -> Result<CsrMatrix<F>> {
     let n = a.nrows();
     let (a_rp, a_ci, a_vals_f) = a.to_host(client)?;
     let a_vals: Vec<f64> = a_vals_f
@@ -1348,25 +1333,25 @@ fn build_adaptive_spai<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Definite Matrices*, Numer. Linear Algebra Appl., 10(5–6):385–400, 2003.
 /// - R. Bridson and W.-P. Tang, *Ordering, Anisotropy, and Factored Sparse Approximate
 ///   Inverses*, SIAM J. Sci. Comput., 21(3):867–882, 1999.
-pub struct AinvPreconditioner<R: Runtime, F: Float> {
+pub struct AinvPreconditioner<F: Float> {
     n: usize,
     symmetric: bool,
-    z_mat: CsrMatrix<R, F>,
-    wt_mat: CsrMatrix<R, F>,
-    inv_d: DeviceVec<R, F>,
-    tmp_a: DeviceVec<R, F>,
-    tmp_b: DeviceVec<R, F>,
+    z_mat: CsrMatrix<F>,
+    wt_mat: CsrMatrix<F>,
+    inv_d: DeviceVec<F>,
+    tmp_a: DeviceVec<F>,
+    tmp_b: DeviceVec<F>,
 }
 
 /// Convert sparse column list `cols[k] = [(row_in_perm, val)]` into sorted CSR of
 /// `P^T * Mat` (row `perm[r]`, col `k`) and sorted CSR of `(P^T * Mat)^T = Mat^T * P`
 /// (row `k`, col `perm[r]`).
-fn columns_to_permuted_csr_pair<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn columns_to_permuted_csr_pair<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     cols: &[Vec<(usize, f64)>],
     perm: &[usize],
-) -> Result<(CsrMatrix<R, F>, CsrMatrix<R, F>)> {
+) -> Result<(CsrMatrix<F>, CsrMatrix<F>)> {
     // 1. Mat^T * P has row k containing (perm[r], val) for each (r, val) in cols[k].
     let total_nnz: usize = cols.iter().map(Vec::len).sum();
     let mut mt_rp = Vec::with_capacity(n + 1);
@@ -1416,12 +1401,12 @@ fn columns_to_permuted_csr_pair<R: Runtime, F: Float + CubeElement + num_traits:
 }
 
 /// Convert sparse column list `cols[k] = [(row_in_perm, val)]` into ONLY `P^T * Mat` CSR.
-fn columns_to_permuted_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn columns_to_permuted_csr<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     cols: &[Vec<(usize, f64)>],
     perm: &[usize],
-) -> Result<CsrMatrix<R, F>> {
+) -> Result<CsrMatrix<F>> {
     let total_nnz: usize = cols.iter().map(Vec::len).sum();
     let mut row_counts = vec![0usize; n];
     for col_entries in cols {
@@ -1450,12 +1435,12 @@ fn columns_to_permuted_csr<R: Runtime, F: Float + CubeElement + num_traits::Floa
 }
 
 /// Convert sparse column list `cols[k] = [(row_in_perm, val)]` into ONLY `Mat^T * P` CSR.
-fn columns_to_permuted_csr_t<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn columns_to_permuted_csr_t<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     n: usize,
     cols: &[Vec<(usize, f64)>],
     perm: &[usize],
-) -> Result<CsrMatrix<R, F>> {
+) -> Result<CsrMatrix<F>> {
     let total_nnz: usize = cols.iter().map(Vec::len).sum();
     let mut mt_rp = Vec::with_capacity(n + 1);
     let mut mt_ci = Vec::with_capacity(total_nnz);
@@ -1514,7 +1499,7 @@ fn sparse_bilinear_form(
     total
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> AinvPreconditioner<F> {
     /// Construct a stabilized SPD `SAINV` preconditioner (`M = Z D⁻¹ Zᵀ`) using the default
     /// [`AinvConfig`] (`drop_tol = 0.05`, `max_nnz_per_col = 32`, `symmetric = true`,
     /// [`Ordering::Natural`]).
@@ -1537,7 +1522,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<
     /// # References
     /// - M. Benzi, J. K. Cullum, and M. Tůma, *Robust Approximate Inverse Preconditioning for the
     ///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 22(4):1318–1332, 2000.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &AinvConfig::default())
     }
 
@@ -1579,8 +1564,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<
     /// - R. Bridson and W.-P. Tang, *Ordering, Anisotropy, and Factored Sparse Approximate
     ///   Inverses*, SIAM J. Sci. Comput., 21(3):867–882, 1999.
     pub fn from_csr_with_config(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: &AinvConfig,
     ) -> Result<Self> {
         if a.nrows() != a.ncols() {
@@ -1592,8 +1577,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<
         }
         let n = a.nrows();
         if n == 0 {
-            let empty_z = CsrMatrix::<R, F>::from_host(client, 0, 0, &[0], &[], &[])?;
-            let empty_wt = CsrMatrix::<R, F>::from_host(client, 0, 0, &[0], &[], &[])?;
+            let empty_z = CsrMatrix::<F>::from_host(client, 0, 0, &[0], &[], &[])?;
+            let empty_wt = CsrMatrix::<F>::from_host(client, 0, 0, &[0], &[], &[])?;
             return Ok(Self {
                 n: 0,
                 symmetric: config.symmetric,
@@ -1937,9 +1922,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for AinvPreconditioner<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for AinvPreconditioner<F> {
     /// Apply the factored sparse approximate inverse preconditioner `z = Z D⁻¹ Wᵀ r` (or
     /// `z = Z D⁻¹ Zᵀ r` for `SAINV`) on GPU in 2 `csr_spmv` launches + 1 diagonal scale kernel
     /// with zero triangular solves and zero per-apply allocations.
@@ -1954,12 +1937,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AinvPreconditioner::apply",
@@ -1973,8 +1951,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         let one = <F as num_traits::NumCast>::from(1.0_f64).unwrap();
         let zero = <F as num_traits::NumCast>::from(0.0_f64).unwrap();
 
-        let mut tmp_a = DeviceVec::<R, F>::from_handle(self.tmp_a.handle().clone(), self.n);
-        let mut tmp_b = DeviceVec::<R, F>::from_handle(self.tmp_b.handle().clone(), self.n);
+        let mut tmp_a = DeviceVec::<F>::from_handle(self.tmp_a.handle().clone(), self.n);
+        let mut tmp_b = DeviceVec::<F>::from_handle(self.tmp_b.handle().clone(), self.n);
 
         // 1. tmp_a = W^T * r
         csr_spmv(client, one, &self.wt_mat, r, zero, &mut tmp_a)?;
@@ -1999,12 +1977,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != n`, `z.nrows() != n`, or
     ///   `z.ncols() != r.ncols()`.
-    fn apply_mat(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DenseMatrix<R, F>,
-        z: &mut DenseMatrix<R, F>,
-    ) -> Result<()>
+    fn apply_mat(&self, client: &Client, r: &DenseMatrix<F>, z: &mut DenseMatrix<F>) -> Result<()>
     where
         F: CubeElement + num_traits::Float,
     {
@@ -2022,8 +1995,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         let one = <F as num_traits::NumCast>::from(1.0_f64).unwrap();
         let zero = <F as num_traits::NumCast>::from(0.0_f64).unwrap();
 
-        let mut t1 = DenseMatrix::<R, F>::zeros(client, self.n, k);
-        let t2 = DenseMatrix::<R, F>::zeros(client, self.n, k);
+        let mut t1 = DenseMatrix::<F>::zeros(client, self.n, k);
+        let t2 = DenseMatrix::<F>::zeros(client, self.n, k);
         csr_spmm(
             client,
             Transpose::NoTrans,

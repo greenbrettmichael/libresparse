@@ -97,7 +97,7 @@ pub(crate) fn best_vector_size<T>(n: usize) -> VectorSize {
 /// plane-wide operations and `WORKGROUP_SIZE / plane_dim <= plane_dim` (enabling a
 /// single-barrier two-plane block reduction).
 #[inline]
-pub(crate) fn plane_reduction_dim<R: Runtime>(client: &ComputeClient<R>) -> Option<u32> {
+pub(crate) fn plane_reduction_dim(client: &Client) -> Option<u32> {
     if !client
         .features()
         .plane
@@ -122,7 +122,7 @@ pub(crate) fn plane_reduction_dim<R: Runtime>(client: &ComputeClient<R>) -> Opti
 /// Largest power-of-two 1D workgroup size supported by the device up to 1024 threads
 /// (`1024` on CUDA / Vulkan SPIR-V, `256` on WebGPU/WGSL).
 #[inline]
-pub(crate) fn max_fused_workgroup_size<R: Runtime>(client: &ComputeClient<R>) -> u32 {
+pub(crate) fn max_fused_workgroup_size(client: &Client) -> u32 {
     let hw = &client.properties().hardware;
     let limit = hw.max_units_per_cube.min(hw.max_cube_dim.0).min(1024);
     if limit >= 1024 {
@@ -148,10 +148,11 @@ pub(crate) fn launch_config_1d(n: usize) -> (CubeCount, CubeDim) {
 
 #[cube(launch_unchecked)]
 fn fill_kernel<T: Numeric + CubeElement, N: Size>(
-    out: &mut Array<Vector<T, N>>,
-    value: T,
+    out: &mut [Vector<T, N>],
+    value: InputScalar,
     n_vecs: u32,
 ) {
+    let value = value.get::<T>();
     let v = Vector::<T, N>::new(value);
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -164,8 +165,8 @@ fn fill_kernel<T: Numeric + CubeElement, N: Size>(
 
 #[cube(launch_unchecked)]
 fn copy_kernel<T: Numeric + CubeElement, N: Size>(
-    src: &Array<Vector<T, N>>,
-    dst: &mut Array<Vector<T, N>>,
+    src: &[Vector<T, N>],
+    dst: &mut [Vector<T, N>],
     n_vecs: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -179,10 +180,10 @@ fn copy_kernel<T: Numeric + CubeElement, N: Size>(
 
 #[cube(launch_unchecked)]
 fn extract_diag_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    diag: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    diag: &mut [F],
     nrows: u32,
 ) {
     let mut row = ABSOLUTE_POS;
@@ -213,13 +214,13 @@ fn extract_diag_kernel<F: Float>(
 ///
 /// Empty vectors (`len == 0`) allocate a minimal 1-element backing handle internally so
 /// WebGPU/WGSL backends never encounter zero-byte buffer bindings.
-pub struct DeviceVec<R: Runtime, T> {
+pub struct DeviceVec<T> {
     handle: Handle,
     len: usize,
-    _marker: PhantomData<(R, T)>,
+    _marker: PhantomData<T>,
 }
 
-impl<R: Runtime, T> DeviceVec<R, T> {
+impl<T> DeviceVec<T> {
     /// Returns the logical number of elements in this device vector.
     ///
     /// # Parameters
@@ -260,7 +261,7 @@ impl<R: Runtime, T> DeviceVec<R, T> {
         }
     }
 
-    /// Constructs a CubeCL [`ArrayArg`] referencing this vector's backing device buffer.
+    /// Constructs a CubeCL [`BufferArg`] referencing this vector's backing device buffer.
     ///
     /// Commonly used as an escape hatch when launching custom `#[cube]` GPU kernels via
     /// `crate::low_level::cubecl` directly on a `libresparse` vector without copying data.
@@ -269,16 +270,16 @@ impl<R: Runtime, T> DeviceVec<R, T> {
     /// - `self`: Reference to this [`DeviceVec`].
     ///
     /// # Returns
-    /// A CubeCL [`ArrayArg`] with length `self.len().max(1)`.
+    /// A CubeCL [`BufferArg`] with length `self.len().max(1)`.
     #[inline]
-    pub fn as_array_arg(&self) -> ArrayArg<R> {
+    pub fn as_array_arg(&self) -> BufferArg {
         // SAFETY: `self.handle` was allocated with at least `self.len.max(1)` elements of `T`.
-        unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.len.max(1)) }
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len.max(1)) }
     }
 
     /// Alias for [`Self::as_array_arg`], matching `RawBuf::as_arg`.
     #[inline]
-    pub(crate) fn as_arg(&self) -> ArrayArg<R> {
+    pub(crate) fn as_arg(&self) -> BufferArg {
         self.as_array_arg()
     }
 
@@ -293,16 +294,16 @@ impl<R: Runtime, T> DeviceVec<R, T> {
     }
 }
 
-impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
+impl<T: CubePrimitive + CubeElement> DeviceVec<T> {
     /// Allocates a [`DeviceVec`] on the GPU initialized by uploading a contiguous host slice.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and upload device memory.
+    /// - `client`: CubeCL [`Client`] used to allocate and upload device memory.
     /// - `data`: Host slice of elements to upload (may be empty).
     ///
     /// # Returns
     /// A [`DeviceVec`] of length `data.len()` residing in device memory.
-    pub fn from_slice(client: &ComputeClient<R>, data: &[T]) -> Self {
+    pub fn from_slice(client: &Client, data: &[T]) -> Self {
         let handle = if data.is_empty() {
             // Allocate a minimal 1-element buffer so backends like WGPU never receive 0-byte buffers.
             client.empty(size_of::<T>())
@@ -322,12 +323,12 @@ impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
     /// paying for a redundant zero-fill pass.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate device memory.
+    /// - `client`: CubeCL [`Client`] used to allocate device memory.
     /// - `len`: Number of elements to reserve.
     ///
     /// # Returns
     /// An uninitialized [`DeviceVec`] of length `len` in device memory.
-    pub fn uninit(client: &ComputeClient<R>, len: usize) -> Self {
+    pub fn uninit(client: &Client, len: usize) -> Self {
         let alloc_elems = len.max(1);
         let handle = client.empty(alloc_elems * size_of::<T>());
         Self {
@@ -344,7 +345,7 @@ impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
     ///
     /// # Parameters
     /// - `self`: Target [`DeviceVec`] to overwrite.
-    /// - `client`: CubeCL [`ComputeClient`] used to upload the replacement slice.
+    /// - `client`: CubeCL [`Client`] used to upload the replacement slice.
     /// - `data`: Host slice of length `self.len()`.
     ///
     /// # Returns
@@ -352,7 +353,7 @@ impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `data.len() != self.len()`.
-    pub fn write_slice(&mut self, client: &ComputeClient<R>, data: &[T]) -> Result<()> {
+    pub fn write_slice(&mut self, client: &Client, data: &[T]) -> Result<()> {
         if data.len() != self.len {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DeviceVec::write_slice",
@@ -378,7 +379,7 @@ impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
     ///
     /// # Parameters
     /// - `self`: Device-resident [`DeviceVec`] to download.
-    /// - `client`: CubeCL [`ComputeClient`] used to read device memory.
+    /// - `client`: CubeCL [`Client`] used to read device memory.
     ///
     /// # Returns
     /// A host `Vec<T>` containing `self.len()` elements.
@@ -386,7 +387,7 @@ impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if the backend read-back fails or returns
     /// fewer elements than `self.len()`.
-    pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<T>> {
+    pub fn to_vec(&self, client: &Client) -> Result<Vec<T>> {
         if self.len == 0 {
             return Ok(Vec::new());
         }
@@ -405,33 +406,33 @@ impl<R: Runtime, T: CubePrimitive + CubeElement> DeviceVec<R, T> {
     }
 }
 
-impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
+impl<T: Numeric + CubeElement> DeviceVec<T> {
     /// Allocates a [`DeviceVec`] of length `len` filled with `value` directly on the GPU.
     ///
     /// Uses 128-bit vectorized stores when `len` is suitably aligned, with zero host-to-device
     /// array transfer.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and launch the fill kernel.
+    /// - `client`: CubeCL [`Client`] used to allocate and launch the fill kernel.
     /// - `len`: Number of elements to allocate.
     /// - `value`: Constant fill value written to every element.
     ///
     /// # Returns
     /// A [`DeviceVec`] of length `len` filled with `value`.
-    pub fn fill(client: &ComputeClient<R>, len: usize, value: T) -> Self {
+    pub fn fill(client: &Client, len: usize, value: T) -> Self {
         let vec = Self::uninit(client, len);
         if len > 0 {
             let vec_size = best_vector_size::<T>(len);
             let n_vecs = len / vec_size;
             let (cube_count, cube_dim) = launch_config_1d(n_vecs);
             unsafe {
-                fill_kernel::launch_unchecked::<T, R>(
+                fill_kernel::launch_unchecked::<T>(
                     client,
                     cube_count,
                     cube_dim,
                     vec_size,
                     vec.as_array_arg(),
-                    value,
+                    InputScalar::new(value, T::elem_type_native()),
                     n_vecs as u32,
                 );
             }
@@ -442,29 +443,29 @@ impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
     /// Allocates a zero-initialized [`DeviceVec`] of length `len` directly on the GPU.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and zero-fill the buffer.
+    /// - `client`: CubeCL [`Client`] used to allocate and zero-fill the buffer.
     /// - `len`: Number of elements to allocate.
     ///
     /// # Returns
     /// A zero-initialized [`DeviceVec`] of length `len`.
-    pub fn zeros(client: &ComputeClient<R>, len: usize) -> Self {
+    pub fn zeros(client: &Client, len: usize) -> Self {
         Self::fill(client, len, T::from_int(0))
     }
 
     /// Zero all elements of this device vector in-place without reallocating.
-    pub(crate) fn fill_zero(&mut self, client: &ComputeClient<R>) {
+    pub(crate) fn fill_zero(&mut self, client: &Client) {
         if self.len > 0 {
             let vec_size = best_vector_size::<T>(self.len);
             let n_vecs = self.len / vec_size;
             let (cube_count, cube_dim) = launch_config_1d(n_vecs);
             unsafe {
-                fill_kernel::launch_unchecked::<T, R>(
+                fill_kernel::launch_unchecked::<T>(
                     client,
                     cube_count,
                     cube_dim,
                     vec_size,
                     self.as_array_arg(),
-                    T::from_int(0),
+                    InputScalar::new(T::from_int(0), T::elem_type_native()),
                     n_vecs as u32,
                 );
             }
@@ -476,7 +477,7 @@ impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
     ///
     /// # Parameters
     /// - `self`: Destination [`DeviceVec`] in device memory.
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue the device copy kernel.
+    /// - `client`: CubeCL [`Client`] used to enqueue the device copy kernel.
     /// - `src`: Source [`DeviceVec`] of identical length in device memory.
     ///
     /// # Returns
@@ -484,7 +485,7 @@ impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `self.len() != src.len()`.
-    pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) -> Result<()> {
+    pub fn copy_from(&mut self, client: &Client, src: &Self) -> Result<()> {
         if self.len != src.len {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DeviceVec::copy_from",
@@ -499,7 +500,7 @@ impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
         let n_vecs = self.len / vec_size;
         let (cube_count, cube_dim) = launch_config_1d(n_vecs);
         unsafe {
-            copy_kernel::launch_unchecked::<T, R>(
+            copy_kernel::launch_unchecked::<T>(
                 client,
                 cube_count,
                 cube_dim,
@@ -517,18 +518,18 @@ impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
     ///
     /// # Parameters
     /// - `self`: Source [`DeviceVec`] to duplicate on device.
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and copy the buffer.
+    /// - `client`: CubeCL [`Client`] used to allocate and copy the buffer.
     ///
     /// # Returns
     /// A newly allocated [`DeviceVec`] containing a copy of `self`'s elements.
-    pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
+    pub fn clone_device(&self, client: &Client) -> Self {
         let out = Self::uninit(client, self.len);
         if self.len > 0 {
             let vec_size = best_vector_size::<T>(self.len);
             let n_vecs = self.len / vec_size;
             let (cube_count, cube_dim) = launch_config_1d(n_vecs);
             unsafe {
-                copy_kernel::launch_unchecked::<T, R>(
+                copy_kernel::launch_unchecked::<T>(
                     client,
                     cube_count,
                     cube_dim,
@@ -549,12 +550,12 @@ impl<R: Runtime, T: Numeric + CubeElement> DeviceVec<R, T> {
 /// and Krylov solver step sizes (`α`, `β`, `ρ`) resident on the GPU across iterations,
 /// eliminating host-device synchronization stalls in inner loops (`axpy_device`, `scal_device`,
 /// `PcgSolver`, `BiCgStabSolver`).
-pub struct DeviceScalar<R: Runtime, F: Float> {
+pub struct DeviceScalar<F: Float> {
     handle: Handle,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float> DeviceScalar<R, F> {
+impl<F: Float> DeviceScalar<F> {
     /// Underlying CubeCL buffer handle (length 1).
     #[inline]
     pub(crate) fn handle(&self) -> &Handle {
@@ -563,22 +564,22 @@ impl<R: Runtime, F: Float> DeviceScalar<R, F> {
 
     /// Construct a CubeCL [`ArrayArg`] of length 1 referencing this device scalar.
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> ArrayArg<R> {
+    pub(crate) fn as_array_arg(&self) -> BufferArg {
         // SAFETY: `self.handle` was allocated with exactly 1 element of `F`.
-        unsafe { ArrayArg::from_raw_parts(self.handle.clone(), 1) }
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), 1) }
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
+impl<F: Float + CubeElement> DeviceScalar<F> {
     /// Allocates a [`DeviceScalar`] initialized by uploading `value` from the host.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and upload the scalar.
+    /// - `client`: CubeCL [`Client`] used to allocate and upload the scalar.
     /// - `value`: Initial floating-point value.
     ///
     /// # Returns
     /// A [`DeviceScalar`] containing `value` in device memory.
-    pub fn from_value(client: &ComputeClient<R>, value: F) -> Self {
+    pub fn from_value(client: &Client, value: F) -> Self {
         let handle = client.create_from_slice(F::as_bytes(&[value]));
         Self {
             handle,
@@ -589,11 +590,11 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
     /// Allocates a [`DeviceScalar`] initialized to `0.0`.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate the scalar.
+    /// - `client`: CubeCL [`Client`] used to allocate the scalar.
     ///
     /// # Returns
     /// A [`DeviceScalar`] initialized to `0.0`.
-    pub fn zero(client: &ComputeClient<R>) -> Self {
+    pub fn zero(client: &Client) -> Self {
         Self::from_value(client, F::new(0.0))
     }
 
@@ -602,11 +603,11 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
     /// Useful as an output slot for `dot_into`, `nrm2_into`, or `inf_norm_into`.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate device memory.
+    /// - `client`: CubeCL [`Client`] used to allocate device memory.
     ///
     /// # Returns
     /// An uninitialized [`DeviceScalar`] in device memory.
-    pub fn uninit(client: &ComputeClient<R>) -> Self {
+    pub fn uninit(client: &Client) -> Self {
         let handle = client.empty(size_of::<F>());
         Self {
             handle,
@@ -618,9 +619,9 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
     ///
     /// # Parameters
     /// - `self`: Target [`DeviceScalar`].
-    /// - `client`: CubeCL [`ComputeClient`] used to upload the replacement scalar.
+    /// - `client`: CubeCL [`Client`] used to upload the replacement scalar.
     /// - `value`: New scalar value.
-    pub fn write_value(&mut self, client: &ComputeClient<R>, value: F) {
+    pub fn write_value(&mut self, client: &Client, value: F) {
         self.handle = client.create_from_slice(F::as_bytes(&[value]));
     }
 
@@ -628,7 +629,7 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
     ///
     /// # Parameters
     /// - `self`: Device-resident [`DeviceScalar`] to read.
-    /// - `client`: CubeCL [`ComputeClient`] used to read device memory.
+    /// - `client`: CubeCL [`Client`] used to read device memory.
     ///
     /// # Returns
     /// The scalar value `F` on the host.
@@ -636,7 +637,7 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if the backend read-back fails or returns
     /// insufficient bytes.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<F> {
+    pub fn to_host(&self, client: &Client) -> Result<F> {
         let bytes = client
             .read_one(self.handle.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -652,17 +653,17 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
     ///
     /// # Parameters
     /// - `self`: Target [`DeviceScalar`].
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue the device write.
+    /// - `client`: CubeCL [`Client`] used to enqueue the device write.
     /// - `value`: Scalar value to store on device.
-    pub fn set(&mut self, client: &ComputeClient<R>, value: F) {
+    pub fn set(&mut self, client: &Client, value: F) {
         unsafe {
-            fill_kernel::launch_unchecked::<F, R>(
+            fill_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
                 1,
                 self.as_array_arg(),
-                value,
+                InputScalar::new(value, F::elem_type_native()),
                 1u32,
             );
         }
@@ -672,11 +673,11 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
     ///
     /// # Parameters
     /// - `self`: Destination [`DeviceScalar`].
-    /// - `client`: CubeCL [`ComputeClient`] used to enqueue the 1-element device copy.
+    /// - `client`: CubeCL [`Client`] used to enqueue the 1-element device copy.
     /// - `src`: Source [`DeviceScalar`].
-    pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) {
+    pub fn copy_from(&mut self, client: &Client, src: &Self) {
         unsafe {
-            copy_kernel::launch_unchecked::<F, R>(
+            copy_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
@@ -693,11 +694,11 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
     ///
     /// # Parameters
     /// - `self`: Source [`DeviceScalar`].
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and copy the scalar.
+    /// - `client`: CubeCL [`Client`] used to allocate and copy the scalar.
     ///
     /// # Returns
     /// A newly allocated [`DeviceScalar`] holding a copy of `self`.
-    pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
+    pub fn clone_device(&self, client: &Client) -> Self {
         let mut out = Self::uninit(client);
         out.copy_from(client, self);
         out
@@ -723,7 +724,7 @@ impl<R: Runtime, F: Float + CubeElement> DeviceScalar<R, F> {
 /// # References
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003, Chapter 3
 ///   (Compressed Sparse Row storage format).
-pub struct CsrMatrix<R: Runtime, F: Float> {
+pub struct CsrMatrix<F: Float> {
     nrows: usize,
     ncols: usize,
     nnz: usize,
@@ -732,10 +733,10 @@ pub struct CsrMatrix<R: Runtime, F: Float> {
     row_ptr: Handle,
     col_ind: Handle,
     values: Handle,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float> CsrMatrix<R, F> {
+impl<F: Float> CsrMatrix<F> {
     /// Returns the number of rows in the matrix.
     ///
     /// # Parameters
@@ -824,18 +825,18 @@ impl<R: Runtime, F: Float> CsrMatrix<R, F> {
     }
 
     #[inline]
-    pub(crate) fn row_ptr_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.row_ptr.clone(), self.nrows + 1) }
+    pub(crate) fn row_ptr_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.row_ptr.clone(), self.nrows + 1) }
     }
 
     #[inline]
-    pub(crate) fn col_ind_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.col_ind.clone(), self.nnz.max(1)) }
+    pub(crate) fn col_ind_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.col_ind.clone(), self.nnz.max(1)) }
     }
 
     #[inline]
-    pub(crate) fn values_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.values.clone(), self.nnz.max(1)) }
+    pub(crate) fn values_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.values.clone(), self.nnz.max(1)) }
     }
 
     /// Construct a `CsrMatrix` directly from validated device handles (used by GPU CSR assembly).
@@ -896,14 +897,14 @@ impl<R: Runtime, F: Float> CsrMatrix<R, F> {
     ///
     /// # Parameters
     /// - `self`: Device-resident [`CsrMatrix`].
-    /// - `client`: CubeCL [`ComputeClient`] used to read device buffers.
+    /// - `client`: CubeCL [`Client`] used to read device buffers.
     ///
     /// # Returns
     /// A tuple `(row_ptr, col_ind)` of host `Vec<i32>` arrays with lengths `nrows + 1` and `nnz`.
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading either device buffer fails.
-    pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>)> {
+    pub fn pattern_to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -919,7 +920,7 @@ impl<R: Runtime, F: Float> CsrMatrix<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
+impl<F: Float + CubeElement> CsrMatrix<F> {
     /// Validates 0-based CSR arrays on the host and uploads them to GPU device memory.
     ///
     /// Computes the deterministic structural [`Self::pattern_id`] hash and detects whether every
@@ -933,7 +934,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     /// - every `col_ind[k]` satisfies `0 <= col_ind[k] < ncols`
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and upload device buffers.
+    /// - `client`: CubeCL [`Client`] used to allocate and upload device buffers.
     /// - `nrows`: Number of matrix rows.
     /// - `ncols`: Number of matrix columns.
     /// - `row_ptr`: Host 0-based CSR row pointer slice of length `nrows + 1`.
@@ -946,7 +947,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     /// # Errors
     /// Returns [`LibreSparseError::InvalidCsr`] if any CSR invariant above is violated.
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i32],
@@ -1040,7 +1041,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     /// delegating to [`Self::from_host`], rejecting overflow instead of silently truncating.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and upload device buffers.
+    /// - `client`: CubeCL [`Client`] used to allocate and upload device buffers.
     /// - `nrows`: Number of matrix rows.
     /// - `ncols`: Number of matrix columns.
     /// - `row_ptr`: Host `usize` CSR row pointer slice of length `nrows + 1`.
@@ -1054,7 +1055,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     /// Returns [`LibreSparseError::InvalidCsr`] if any pointer or column index exceeds
     /// `i32::MAX` (in which case use [`CsrMatrix64`]) or violates CSR validation rules.
     pub fn from_host_usize(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[usize],
@@ -1090,7 +1091,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Parameters
     /// - `self`: Square device-resident [`CsrMatrix`] (`nrows == ncols`).
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate the output vector and launch the
+    /// - `client`: CubeCL [`Client`] used to allocate the output vector and launch the
     ///   extraction kernel.
     ///
     /// # Returns
@@ -1098,7 +1099,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `self.nrows() != self.ncols()`.
-    pub fn extract_diagonal(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
+    pub fn extract_diagonal(&self, client: &Client) -> Result<DeviceVec<F>> {
         if self.nrows != self.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrMatrix::extract_diagonal (matrix must be square)",
@@ -1110,7 +1111,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
         if self.nrows > 0 {
             let (cube_count, cube_dim) = launch_config_1d(self.nrows);
             unsafe {
-                extract_diag_kernel::launch_unchecked::<F, R>(
+                extract_diag_kernel::launch_unchecked::<F>(
                     client,
                     cube_count,
                     cube_dim,
@@ -1130,7 +1131,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Parameters
     /// - `self`: Device-resident [`CsrMatrix`].
-    /// - `client`: CubeCL [`ComputeClient`] used to read device buffers.
+    /// - `client`: CubeCL [`Client`] used to read device buffers.
     ///
     /// # Returns
     /// A tuple `(row_ptr, col_ind, values)` of host vectors with lengths `nrows + 1`, `nnz`, and
@@ -1138,7 +1139,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading any device buffer fails.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
         let (row_ptr, col_ind) = self.pattern_to_host(client)?;
         if self.nnz == 0 {
             return Ok((row_ptr, col_ind, Vec::new()));
@@ -1159,7 +1160,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Parameters
     /// - `self`: Target [`CsrMatrix`] whose values buffer is replaced.
-    /// - `client`: CubeCL [`ComputeClient`] used to upload the new values.
+    /// - `client`: CubeCL [`Client`] used to upload the new values.
     /// - `values`: Host slice of length `self.nnz()` aligned with the existing CSR non-zero order.
     ///
     /// # Returns
@@ -1167,7 +1168,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz()`.
-    pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
+    pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
         if values.len() != self.nnz {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrMatrix::update_values",
@@ -1189,7 +1190,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Parameters
     /// - `self`: Target [`CsrMatrix`] whose values buffer is replaced.
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and copy on device.
+    /// - `client`: CubeCL [`Client`] used to allocate and copy on device.
     /// - `values`: Source [`DeviceVec`] of length `self.nnz()` in device memory.
     ///
     /// # Returns
@@ -1197,11 +1198,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz()`.
-    pub fn update_values_device(
-        &mut self,
-        client: &ComputeClient<R>,
-        values: &DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn update_values_device(&mut self, client: &Client, values: &DeviceVec<F>) -> Result<()> {
         if values.len() != self.nnz {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrMatrix::update_values_device",
@@ -1210,7 +1207,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
             });
         }
         if self.nnz > 0 {
-            let mut dst = DeviceVec::<R, F>::uninit(client, self.nnz);
+            let mut dst = DeviceVec::<F>::uninit(client, self.nnz);
             dst.copy_from(client, values)?;
             self.values = dst.handle;
         }
@@ -1227,22 +1224,22 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
     ///
     /// # Parameters
     /// - `self`: Source [`CsrMatrix`] in device memory.
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and copy the `values` buffer.
+    /// - `client`: CubeCL [`Client`] used to allocate and copy the `values` buffer.
     ///
     /// # Returns
     /// A new [`CsrMatrix`] sharing the sparsity pattern with an independent `values` buffer.
-    pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
+    pub fn clone_device(&self, client: &Client) -> Self {
         let values = if self.nnz > 0 {
             let dst = client.empty(self.nnz * core::mem::size_of::<F>());
             let (cc, cd) = launch_config_1d(self.nnz);
             unsafe {
-                copy_kernel::launch_unchecked::<F, R>(
+                copy_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
                     1,
                     self.values_arg(),
-                    ArrayArg::from_raw_parts(dst.clone(), self.nnz),
+                    BufferArg::from_raw_parts(dst.clone(), self.nnz),
                     self.nnz as u32,
                 );
             }
@@ -1266,12 +1263,13 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
 
 #[cube(launch_unchecked)]
 fn csr_add_diag_scalar_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &mut Array<F>,
-    lambda: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &mut [F],
+    lambda: InputScalar,
     nrows_u32: u32,
 ) {
+    let lambda = lambda.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
@@ -1292,13 +1290,14 @@ fn csr_add_diag_scalar_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn csr_add_diag_vec_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &mut Array<F>,
-    diag: &Array<F>,
-    lambda: F,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &mut [F],
+    diag: &[F],
+    lambda: InputScalar,
     nrows_u32: u32,
 ) {
+    let lambda = lambda.get::<F>();
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
@@ -1319,12 +1318,7 @@ fn csr_add_diag_vec_kernel<F: Float + CubeElement>(
 }
 
 #[cube(launch_unchecked)]
-fn csr_scale_cols_kernel<F: Float>(
-    col_ind: &Array<i32>,
-    values: &mut Array<F>,
-    scales: &Array<F>,
-    nnz_u32: u32,
-) {
+fn csr_scale_cols_kernel<F: Float>(col_ind: &[i32], values: &mut [F], scales: &[F], nnz_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nnz = nnz_u32 as usize;
@@ -1336,12 +1330,7 @@ fn csr_scale_cols_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn csr_row_norms_sq_kernel<F: Float>(
-    row_ptr: &Array<i32>,
-    values: &Array<F>,
-    out: &mut Array<F>,
-    nrows_u32: u32,
-) {
+fn csr_row_norms_sq_kernel<F: Float>(row_ptr: &[i32], values: &[F], out: &mut [F], nrows_u32: u32) {
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
@@ -1361,11 +1350,7 @@ fn csr_row_norms_sq_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn csr_cast_values_kernel<Src: Float, Dst: Float>(
-    src: &Array<Src>,
-    dst: &mut Array<Dst>,
-    nnz_u32: u32,
-) {
+fn csr_cast_values_kernel<Src: Float, Dst: Float>(src: &[Src], dst: &mut [Dst], nnz_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nnz = nnz_u32 as usize;
@@ -1388,7 +1373,7 @@ fn csr_cast_values_kernel<Src: Float, Dst: Float>(
 /// regularization, and shifted sparse linear/eigenvalue systems.
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] used to enqueue the GPU diagonal-update kernel.
+/// - `client`: CubeCL [`Client`] used to enqueue the GPU diagonal-update kernel.
 /// - `a`: Square device-resident [`CsrMatrix`] (`a.nrows() == a.ncols()`) updated in-place.
 /// - `lambda`: Scalar damping factor `λ`.
 /// - `diag`: Optional [`DeviceVec`] of length `a.nrows()` specifying per-row diagonal weights;
@@ -1400,11 +1385,11 @@ fn csr_cast_values_kernel<Src: Float, Dst: Float>(
 /// # Errors
 /// Returns [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`)
 /// or if `diag` is `Some(d)` with `d.len() != a.nrows()`.
-pub fn csr_add_diagonal<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut CsrMatrix<R, F>,
+pub fn csr_add_diagonal<F: Float + CubeElement>(
+    client: &Client,
+    a: &mut CsrMatrix<F>,
     lambda: F,
-    diag: Option<&DeviceVec<R, F>>,
+    diag: Option<&DeviceVec<F>>,
 ) -> Result<()> {
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1425,7 +1410,7 @@ pub fn csr_add_diagonal<R: Runtime, F: Float + CubeElement>(
         if n > 0 && a.nnz() > 0 {
             let (cc, cd) = launch_config_1d(n);
             unsafe {
-                csr_add_diag_vec_kernel::launch_unchecked::<F, R>(
+                csr_add_diag_vec_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1433,7 +1418,7 @@ pub fn csr_add_diagonal<R: Runtime, F: Float + CubeElement>(
                     a.col_ind_arg(),
                     a.values_arg(),
                     d.as_array_arg(),
-                    lambda,
+                    InputScalar::new(lambda, F::elem_type_native()),
                     n as u32,
                 );
             }
@@ -1441,14 +1426,14 @@ pub fn csr_add_diagonal<R: Runtime, F: Float + CubeElement>(
     } else if n > 0 && a.nnz() > 0 {
         let (cc, cd) = launch_config_1d(n);
         unsafe {
-            csr_add_diag_scalar_kernel::launch_unchecked::<F, R>(
+            csr_add_diag_scalar_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
                 a.row_ptr_arg(),
                 a.col_ind_arg(),
                 a.values_arg(),
-                lambda,
+                InputScalar::new(lambda, F::elem_type_native()),
                 n as u32,
             );
         }
@@ -1464,7 +1449,7 @@ pub fn csr_add_diagonal<R: Runtime, F: Float + CubeElement>(
 /// column equilibration / Jacobian scaling before sparse least-squares or direct solves.
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] used to enqueue the column-scaling kernel.
+/// - `client`: CubeCL [`Client`] used to enqueue the column-scaling kernel.
 /// - `a`: Target [`CsrMatrix`] updated in-place in device memory.
 /// - `scales`: Device-resident [`DeviceVec`] of length `a.ncols()` containing column scale
 ///   factors.
@@ -1474,10 +1459,10 @@ pub fn csr_add_diagonal<R: Runtime, F: Float + CubeElement>(
 ///
 /// # Errors
 /// Returns [`LibreSparseError::DimensionMismatch`] if `scales.len() != a.ncols()`.
-pub fn csr_scale_cols<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &mut CsrMatrix<R, F>,
-    scales: &DeviceVec<R, F>,
+pub fn csr_scale_cols<F: Float + CubeElement>(
+    client: &Client,
+    a: &mut CsrMatrix<F>,
+    scales: &DeviceVec<F>,
 ) -> Result<()> {
     if scales.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1489,7 +1474,7 @@ pub fn csr_scale_cols<R: Runtime, F: Float + CubeElement>(
     if a.nnz() > 0 {
         let (cc, cd) = launch_config_1d(a.nnz());
         unsafe {
-            csr_scale_cols_kernel::launch_unchecked::<F, R>(
+            csr_scale_cols_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1510,21 +1495,18 @@ pub fn csr_scale_cols<R: Runtime, F: Float + CubeElement>(
 /// squared column norms of `A` (useful for column equilibration and normal-equations scaling).
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] used to allocate the output vector and launch the kernel.
+/// - `client`: CubeCL [`Client`] used to allocate the output vector and launch the kernel.
 /// - `a`: Device-resident [`CsrMatrix`] of shape `nrows × ncols`.
 ///
 /// # Returns
 /// A [`DeviceVec`] of length `a.nrows()` where entry `i` equals the sum of squared non-zeros in
 /// row `i` (or `0.0` for empty rows).
-pub fn csr_row_norms_sq<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-) -> DeviceVec<R, F> {
-    let out = DeviceVec::<R, F>::uninit(client, a.nrows());
+pub fn csr_row_norms_sq<F: Float + CubeElement>(client: &Client, a: &CsrMatrix<F>) -> DeviceVec<F> {
+    let out = DeviceVec::<F>::uninit(client, a.nrows());
     if a.nrows() > 0 {
         let (cc, cd) = launch_config_1d(a.nrows());
         unsafe {
-            csr_row_norms_sq_kernel::launch_unchecked::<F, R>(
+            csr_row_norms_sq_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1547,27 +1529,27 @@ pub fn csr_row_norms_sq<R: Runtime, F: Float + CubeElement>(
 /// precisions.
 ///
 /// # Parameters
-/// - `client`: CubeCL [`ComputeClient`] used to allocate the new values buffer and launch the
+/// - `client`: CubeCL [`Client`] used to allocate the new values buffer and launch the
 ///   cast kernel.
 /// - `a`: Source [`CsrMatrix`] with scalar type `Src` residing in device memory.
 ///
 /// # Returns
 /// A [`CsrMatrix`] of scalar type `Dst` sharing `a`'s index handles and structural metadata.
-pub fn csr_cast_values<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, Src>,
-) -> CsrMatrix<R, Dst> {
+pub fn csr_cast_values<Src: Float + CubeElement, Dst: Float + CubeElement>(
+    client: &Client,
+    a: &CsrMatrix<Src>,
+) -> CsrMatrix<Dst> {
     let nnz = a.nnz();
     let dst_vals = client.empty(nnz.max(1) * size_of::<Dst>());
     if nnz > 0 {
         let (cc, cd) = launch_config_1d(nnz);
         unsafe {
-            csr_cast_values_kernel::launch_unchecked::<Src, Dst, R>(
+            csr_cast_values_kernel::launch_unchecked::<Src, Dst>(
                 client,
                 cc,
                 cd,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(dst_vals.clone(), nnz),
+                BufferArg::from_raw_parts(dst_vals.clone(), nnz),
                 nnz as u32,
             );
         }
@@ -1625,7 +1607,7 @@ fn hash_csr_pattern_i64(nrows: usize, ncols: usize, row_ptr: &[i64], col_ind: &[
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003, Chapter 3
 ///   (Compressed Sparse Row storage format).
 #[derive(Debug)]
-pub struct CsrMatrix64<R: Runtime, F: Float + CubeElement> {
+pub struct CsrMatrix64<F: Float + CubeElement> {
     nrows: usize,
     ncols: usize,
     nnz: usize,
@@ -1634,17 +1616,17 @@ pub struct CsrMatrix64<R: Runtime, F: Float + CubeElement> {
     row_ptr: Handle,
     col_ind: Handle,
     values: Handle,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
+impl<F: Float + CubeElement> CsrMatrix64<F> {
     /// Validates 0-based 64-bit CSR arrays on the host and uploads them to GPU device memory.
     ///
     /// Computes the deterministic structural [`Self::pattern_id`] hash and detects whether every
     /// row's column indices are strictly ascending ([`Self::is_sorted`]).
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to allocate and upload device buffers.
+    /// - `client`: CubeCL [`Client`] used to allocate and upload device buffers.
     /// - `nrows`: Number of matrix rows.
     /// - `ncols`: Number of matrix columns.
     /// - `row_ptr`: Host 0-based 64-bit row pointer slice of length `nrows + 1` with
@@ -1660,7 +1642,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     /// Returns [`LibreSparseError::InvalidCsr`] if any CSR dimension, monotonicity, length, or
     /// column-bound invariant is violated.
     pub fn from_host(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         row_ptr: &[i64],
@@ -1776,7 +1758,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     /// the resulting 64-bit CSR arrays back to `client`.
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] owning `a` and hosting the returned matrix.
+    /// - `client`: CubeCL [`Client`] owning `a` and hosting the returned matrix.
     /// - `a`: Source 32-bit [`CsrMatrix`] in device memory.
     ///
     /// # Returns
@@ -1785,7 +1767,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if downloading `a` fails, or
     /// [`LibreSparseError::InvalidCsr`] if validation of the promoted arrays fails.
-    pub fn from_csr32(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr32(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         let (rp32, ci32, vals) = a.to_host(client)?;
         let rp64: Vec<i64> = rp32.into_iter().map(i64::from).collect();
         let ci64: Vec<i64> = ci32.into_iter().map(i64::from).collect();
@@ -1799,7 +1781,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     ///
     /// # Parameters
     /// - `self`: Source 64-bit [`CsrMatrix64`] in device memory.
-    /// - `client`: CubeCL [`ComputeClient`] used to read `self` and upload the 32-bit matrix.
+    /// - `client`: CubeCL [`Client`] used to read `self` and upload the 32-bit matrix.
     ///
     /// # Returns
     /// An equivalent 32-bit [`CsrMatrix`] in device memory.
@@ -1808,7 +1790,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     /// - [`LibreSparseError::InvalidCsr`] if `self.nrows()`, `self.ncols()`, or `self.nnz()`
     ///   exceeds `i32::MAX`.
     /// - [`LibreSparseError::DeviceError`] if reading `self` from the device fails.
-    pub fn to_csr32(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
+    pub fn to_csr32(&self, client: &Client) -> Result<CsrMatrix<F>> {
         let max_i32 = i32::MAX as usize;
         if self.nrows > max_i32 || self.ncols > max_i32 || self.nnz > max_i32 {
             return Err(LibreSparseError::InvalidCsr(format!(
@@ -1830,7 +1812,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     /// resulting canonical matrix via [`Self::from_host`].
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to upload the assembled CSR buffers.
+    /// - `client`: CubeCL [`Client`] used to upload the assembled CSR buffers.
     /// - `nrows`: Number of matrix rows.
     /// - `ncols`: Number of matrix columns.
     /// - `rows`: Host slice of 0-based `i64` row indices (`0 <= rows[k] < nrows`).
@@ -1844,7 +1826,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     /// Returns [`LibreSparseError::InvalidCsr`] if `rows`, `cols`, and `values` differ in length
     /// or if any `(row, col)` index is out of bounds.
     pub fn from_coo_i64(
-        client: &ComputeClient<R>,
+        client: &Client,
         nrows: usize,
         ncols: usize,
         rows: &[i64],
@@ -1908,7 +1890,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     /// are mirrored to `(j, i)`, and duplicate coordinates are summed via [`Self::from_coo_i64`].
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to upload the expanded symmetric matrix.
+    /// - `client`: CubeCL [`Client`] used to upload the expanded symmetric matrix.
     /// - `n`: Matrix order (`nrows == ncols == n`).
     /// - `uplo`: Which triangle ([`Uplo::Lower`] or [`Uplo::Upper`]) of the input CSR to read and
     ///   mirror.
@@ -1923,7 +1905,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     /// Returns [`LibreSparseError::InvalidCsr`] if `row_ptr.len() != n + 1`,
     /// `col_ind.len() != values.len()`, or any column index is out of bounds (`>= n`).
     pub fn from_symmetric_triangle_i64(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         uplo: Uplo,
         row_ptr: &[i64],
@@ -1985,7 +1967,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     ///
     /// # Parameters
     /// - `self`: Target [`CsrMatrix64`] whose `values` buffer is replaced.
-    /// - `client`: CubeCL [`ComputeClient`] used to upload the new values.
+    /// - `client`: CubeCL [`Client`] used to upload the new values.
     /// - `values`: Host slice of length `self.nnz()` aligned with the existing CSR non-zero order.
     ///
     /// # Returns
@@ -1993,7 +1975,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz()`.
-    pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
+    pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
         if values.len() != self.nnz {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrMatrix64::update_values",
@@ -2086,18 +2068,18 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     }
 
     #[inline]
-    pub(crate) fn row_ptr_u32_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.row_ptr.clone(), (self.nrows + 1) * 2) }
+    pub(crate) fn row_ptr_u32_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.row_ptr.clone(), (self.nrows + 1) * 2) }
     }
 
     #[inline]
-    pub(crate) fn col_ind_u32_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.col_ind.clone(), self.nnz.max(1) * 2) }
+    pub(crate) fn col_ind_u32_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.col_ind.clone(), self.nnz.max(1) * 2) }
     }
 
     #[inline]
-    pub(crate) fn values_arg(&self) -> ArrayArg<R> {
-        unsafe { ArrayArg::from_raw_parts(self.values.clone(), self.nnz.max(1)) }
+    pub(crate) fn values_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.values.clone(), self.nnz.max(1)) }
     }
 
     /// Downloads only the 64-bit sparsity pattern `(row_ptr, col_ind)` from device memory back to
@@ -2105,14 +2087,14 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     ///
     /// # Parameters
     /// - `self`: Device-resident [`CsrMatrix64`].
-    /// - `client`: CubeCL [`ComputeClient`] used to read device buffers.
+    /// - `client`: CubeCL [`Client`] used to read device buffers.
     ///
     /// # Returns
     /// A tuple `(row_ptr, col_ind)` of host `Vec<i64>` arrays with lengths `nrows + 1` and `nnz`.
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading either device buffer fails.
-    pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i64>, Vec<i64>)> {
+    pub fn pattern_to_host(&self, client: &Client) -> Result<(Vec<i64>, Vec<i64>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -2132,7 +2114,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     ///
     /// # Parameters
     /// - `self`: Device-resident [`CsrMatrix64`].
-    /// - `client`: CubeCL [`ComputeClient`] used to read device buffers.
+    /// - `client`: CubeCL [`Client`] used to read device buffers.
     ///
     /// # Returns
     /// A tuple `(row_ptr, col_ind, values)` of host vectors with lengths `nrows + 1`, `nnz`, and
@@ -2140,7 +2122,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     ///
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading any device buffer fails.
-    pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i64>, Vec<i64>, Vec<F>)> {
+    pub fn to_host(&self, client: &Client) -> Result<(Vec<i64>, Vec<i64>, Vec<F>)> {
         let (row_ptr, col_ind) = self.pattern_to_host(client)?;
         if self.nnz == 0 {
             return Ok((row_ptr, col_ind, Vec::new()));
@@ -2153,7 +2135,7 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix64<R, F> {
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> CsrMatrix<F> {
     /// Expands a host 32-bit triangular-only CSR representation ([`Uplo::Upper`] or
     /// [`Uplo::Lower`]) into a validated full symmetric [`CsrMatrix`] on the GPU with strictly
     /// sorted, duplicate-summed column indices.
@@ -2163,7 +2145,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
     /// deterministically before uploading via [`Self::from_host`].
     ///
     /// # Parameters
-    /// - `client`: CubeCL [`ComputeClient`] used to upload the expanded symmetric matrix.
+    /// - `client`: CubeCL [`Client`] used to upload the expanded symmetric matrix.
     /// - `n`: Matrix order (`nrows == ncols == n`).
     /// - `uplo`: Which triangle ([`Uplo::Lower`] or [`Uplo::Upper`]) of the input CSR to read and
     ///   mirror.
@@ -2180,7 +2162,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
     /// `col_ind.len() != values.len()`, any column index is out of bounds (`>= n`), or the
     /// resulting expanded CSR fails validation.
     pub fn from_symmetric_triangle(
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         uplo: Uplo,
         row_ptr: &[i32],

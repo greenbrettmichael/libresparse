@@ -47,40 +47,39 @@ unsafe fn read_pattern_slices<'a>(
 // ============================================================================
 
 fn spchol_analyze_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     n: usize,
     row_ptr: &[i32],
     col_ind: &[i32],
     ordering: Ordering,
 ) -> FfiResult<LsSparseCholesky>
 where
-    LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<R, F>>,
+    LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<F>>,
 {
-    Ok(LsSparseCholesky::from_typed(
-        SparseCholesky::<R, F>::analyze(ctx, n, row_ptr, col_ind, ordering)?,
-    ))
+    Ok(LsSparseCholesky::from_typed(SparseCholesky::<F>::analyze(
+        ctx, n, row_ptr, col_ind, ordering,
+    )?))
 }
 
 fn spchol_analyze_csr_impl<R: Backend, Dst: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     ordering: Ordering,
 ) -> FfiResult<LsSparseCholesky>
 where
-    LsSparseCholesky: TypedRef<R, Dst, Target = SparseCholesky<R, Dst>>,
-    LsCsr:
-        TypedRef<R, f32, Target = CsrMatrix<R, f32>> + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+    LsSparseCholesky: TypedRef<R, Dst, Target = SparseCholesky<Dst>>,
+    LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>> + TypedRef<R, f64, Target = CsrMatrix<f64>>,
 {
     let solver = match a.dtype() {
         LS_DTYPE_F32 => {
             let am =
                 <LsCsr as TypedRef<R, f32>>::borrow_typed(a, "ls_sparse_cholesky_analyze_csr")?;
-            SparseCholesky::<R, Dst>::analyze_csr(ctx, am, ordering)?
+            SparseCholesky::<Dst>::analyze_csr(ctx, am, ordering)?
         }
         LS_DTYPE_F64 => {
             let am =
                 <LsCsr as TypedRef<R, f64>>::borrow_typed(a, "ls_sparse_cholesky_analyze_csr")?;
-            SparseCholesky::<R, Dst>::analyze_csr(ctx, am, ordering)?
+            SparseCholesky::<Dst>::analyze_csr(ctx, am, ordering)?
         }
         dt => return Err(FfiError::invalid(format!("invalid CSR dtype: {dt}"))),
     };
@@ -88,13 +87,13 @@ where
 }
 
 fn spchol_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseCholesky,
     a: &LsCsr,
 ) -> FfiResult<()>
 where
-    LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_cholesky_factorize")?;
     let am = a.borrow_typed("ls_sparse_cholesky_factorize")?;
@@ -103,14 +102,14 @@ where
 }
 
 fn spchol_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseCholesky,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_cholesky_solve")?;
     let bv = b.borrow_typed("ls_sparse_cholesky_solve")?;
@@ -120,14 +119,14 @@ where
 }
 
 fn spchol_solve_mat_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseCholesky,
     b: &LsDense,
     x: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_cholesky_solve_mat")?;
     let bm = b.borrow_typed("ls_sparse_cholesky_solve_mat")?;
@@ -296,7 +295,7 @@ pub unsafe extern "C" fn ls_sparse_cholesky_destroy(solver: *mut LsSparseCholesk
 // ============================================================================
 
 fn spldlt_analyze_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     n: usize,
     row_ptr: &[i32],
     col_ind: &[i32],
@@ -304,32 +303,31 @@ fn spldlt_analyze_impl<R: Backend, F: FfiScalar>(
     cfg: LdltConfig,
 ) -> FfiResult<LsSparseLdlt>
 where
-    LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<R, F>>,
+    LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<F>>,
 {
     Ok(LsSparseLdlt::from_typed(
-        SparseLdlt::<R, F>::analyze_with_config(ctx, n, row_ptr, col_ind, ordering, cfg)?,
+        SparseLdlt::<F>::analyze_with_config(ctx, n, row_ptr, col_ind, ordering, cfg)?,
     ))
 }
 
 fn spldlt_analyze_csr_impl<R: Backend, Dst: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     ordering: Ordering,
     cfg: LdltConfig,
 ) -> FfiResult<LsSparseLdlt>
 where
-    LsSparseLdlt: TypedRef<R, Dst, Target = SparseLdlt<R, Dst>>,
-    LsCsr:
-        TypedRef<R, f32, Target = CsrMatrix<R, f32>> + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+    LsSparseLdlt: TypedRef<R, Dst, Target = SparseLdlt<Dst>>,
+    LsCsr: TypedRef<R, f32, Target = CsrMatrix<f32>> + TypedRef<R, f64, Target = CsrMatrix<f64>>,
 {
     let solver = match a.dtype() {
         LS_DTYPE_F32 => {
             let am = <LsCsr as TypedRef<R, f32>>::borrow_typed(a, "ls_sparse_ldlt_analyze_csr")?;
-            SparseLdlt::<R, Dst>::analyze_csr_with_config(ctx, am, ordering, cfg)?
+            SparseLdlt::<Dst>::analyze_csr_with_config(ctx, am, ordering, cfg)?
         }
         LS_DTYPE_F64 => {
             let am = <LsCsr as TypedRef<R, f64>>::borrow_typed(a, "ls_sparse_ldlt_analyze_csr")?;
-            SparseLdlt::<R, Dst>::analyze_csr_with_config(ctx, am, ordering, cfg)?
+            SparseLdlt::<Dst>::analyze_csr_with_config(ctx, am, ordering, cfg)?
         }
         dt => return Err(FfiError::invalid(format!("invalid CSR dtype: {dt}"))),
     };
@@ -337,13 +335,13 @@ where
 }
 
 fn spldlt_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLdlt,
     a: &LsCsr,
 ) -> FfiResult<LsInertia>
 where
-    LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_ldlt_factorize")?;
     let am = a.borrow_typed("ls_sparse_ldlt_factorize")?;
@@ -352,14 +350,14 @@ where
 }
 
 fn spldlt_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLdlt,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_ldlt_solve")?;
     let bv = b.borrow_typed("ls_sparse_ldlt_solve")?;
@@ -369,14 +367,14 @@ where
 }
 
 fn spldlt_solve_mat_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLdlt,
     b: &LsDense,
     x: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_ldlt_solve_mat")?;
     let bm = b.borrow_typed("ls_sparse_ldlt_solve_mat")?;
@@ -570,43 +568,43 @@ pub unsafe extern "C" fn ls_sparse_ldlt_destroy(solver: *mut LsSparseLdlt) {
 // ============================================================================
 
 fn splu_analyze_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     n: usize,
     row_ptr: &[i32],
     col_ind: &[i32],
     cfg: &SparseLuConfig,
 ) -> FfiResult<LsSparseLu>
 where
-    LsSparseLu: TypedRef<R, F, Target = SparseLu<R, F>>,
+    LsSparseLu: TypedRef<R, F, Target = SparseLu<F>>,
 {
-    Ok(LsSparseLu::from_typed(
-        SparseLu::<R, F>::analyze_with_config(ctx, n, row_ptr, col_ind, cfg)?,
-    ))
+    Ok(LsSparseLu::from_typed(SparseLu::<F>::analyze_with_config(
+        ctx, n, row_ptr, col_ind, cfg,
+    )?))
 }
 
 fn splu_analyze_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     cfg: &SparseLuConfig,
 ) -> FfiResult<LsSparseLu>
 where
-    LsSparseLu: TypedRef<R, F, Target = SparseLu<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsSparseLu: TypedRef<R, F, Target = SparseLu<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_sparse_lu_analyze_csr")?;
     Ok(LsSparseLu::from_typed(
-        SparseLu::<R, F>::analyze_csr_with_config(ctx, am, cfg)?,
+        SparseLu::<F>::analyze_csr_with_config(ctx, am, cfg)?,
     ))
 }
 
 fn splu_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLu,
     a: &LsCsr,
 ) -> FfiResult<()>
 where
-    LsSparseLu: TypedRef<R, F, Target = SparseLu<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsSparseLu: TypedRef<R, F, Target = SparseLu<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_lu_factorize")?;
     let am = a.borrow_typed("ls_sparse_lu_factorize")?;
@@ -615,15 +613,15 @@ where
 }
 
 fn splu_solve_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLu,
     trans: Transpose,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSparseLu: TypedRef<R, F, Target = SparseLu<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSparseLu: TypedRef<R, F, Target = SparseLu<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_lu_solve")?;
     let bv = b.borrow_typed("ls_sparse_lu_solve")?;
@@ -633,15 +631,15 @@ where
 }
 
 fn splu_solve_mat_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseLu,
     trans: Transpose,
     b: &LsDense,
     x: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsSparseLu: TypedRef<R, F, Target = SparseLu<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsSparseLu: TypedRef<R, F, Target = SparseLu<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_lu_solve_mat")?;
     let bm = b.borrow_typed("ls_sparse_lu_solve_mat")?;
@@ -819,7 +817,7 @@ pub unsafe extern "C" fn ls_sparse_lu_destroy(solver: *mut LsSparseLu) {
 // ============================================================================
 
 fn spqr_analyze_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     nrows: usize,
     ncols: usize,
     row_ptr: &[i32],
@@ -827,36 +825,36 @@ fn spqr_analyze_impl<R: Backend, F: FfiScalar>(
     ordering: Ordering,
 ) -> FfiResult<LsSparseQr>
 where
-    LsSparseQr: TypedRef<R, F, Target = SparseQr<R, F>>,
+    LsSparseQr: TypedRef<R, F, Target = SparseQr<F>>,
 {
-    Ok(LsSparseQr::from_typed(SparseQr::<R, F>::analyze(
+    Ok(LsSparseQr::from_typed(SparseQr::<F>::analyze(
         ctx, nrows, ncols, row_ptr, col_ind, ordering,
     )?))
 }
 
 fn spqr_analyze_csr_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     ordering: Ordering,
 ) -> FfiResult<LsSparseQr>
 where
-    LsSparseQr: TypedRef<R, F, Target = SparseQr<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsSparseQr: TypedRef<R, F, Target = SparseQr<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let am = a.borrow_typed("ls_sparse_qr_analyze_csr")?;
-    Ok(LsSparseQr::from_typed(SparseQr::<R, F>::analyze_csr(
+    Ok(LsSparseQr::from_typed(SparseQr::<F>::analyze_csr(
         ctx, am, ordering,
     )?))
 }
 
 fn spqr_factorize_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseQr,
     a: &LsCsr,
 ) -> FfiResult<()>
 where
-    LsSparseQr: TypedRef<R, F, Target = SparseQr<R, F>>,
-    LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
+    LsSparseQr: TypedRef<R, F, Target = SparseQr<F>>,
+    LsCsr: TypedRef<R, F, Target = CsrMatrix<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_qr_factorize")?;
     let am = a.borrow_typed("ls_sparse_qr_factorize")?;
@@ -865,14 +863,14 @@ where
 }
 
 fn spqr_solve_ls_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseQr,
     b: &LsVec,
     x: &mut LsVec,
 ) -> FfiResult<()>
 where
-    LsSparseQr: TypedRef<R, F, Target = SparseQr<R, F>>,
-    LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
+    LsSparseQr: TypedRef<R, F, Target = SparseQr<F>>,
+    LsVec: TypedRef<R, F, Target = DeviceVec<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_qr_solve_ls")?;
     let bv = b.borrow_typed("ls_sparse_qr_solve_ls")?;
@@ -882,14 +880,14 @@ where
 }
 
 fn spqr_solve_ls_mat_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     solver: &mut LsSparseQr,
     b: &LsDense,
     x: &mut LsDense,
 ) -> FfiResult<()>
 where
-    LsSparseQr: TypedRef<R, F, Target = SparseQr<R, F>>,
-    LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
+    LsSparseQr: TypedRef<R, F, Target = SparseQr<F>>,
+    LsDense: TypedRef<R, F, Target = DenseMatrix<F>>,
 {
     let s = solver.borrow_typed_mut("ls_sparse_qr_solve_ls_mat")?;
     let bm = b.borrow_typed("ls_sparse_qr_solve_ls_mat")?;
@@ -1056,15 +1054,15 @@ pub unsafe extern "C" fn ls_sparse_qr_destroy(solver: *mut LsSparseQr) {
 // ============================================================================
 
 fn mp_dense_chol_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsDense,
     b: &LsVec,
     x: &mut LsVec,
     cfg: &RefinementConfig,
 ) -> FfiResult<LsRefinementReport>
 where
-    LsDense: TypedRef<R, f64, Target = DenseMatrix<R, f64>>,
-    LsVec: TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+    LsDense: TypedRef<R, f64, Target = DenseMatrix<f64>>,
+    LsVec: TypedRef<R, f64, Target = DeviceVec<f64>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_dense_cholesky_solve")?;
     let bv = b.borrow_typed("ls_mixed_precision_dense_cholesky_solve")?;
@@ -1074,7 +1072,7 @@ where
 }
 
 fn mp_sparse_chol_solve_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     solver_f32: &mut LsSparseCholesky,
     b: &LsVec,
@@ -1082,9 +1080,9 @@ fn mp_sparse_chol_solve_impl<R: Backend>(
     cfg: &RefinementConfig,
 ) -> FfiResult<LsRefinementReport>
 where
-    LsCsr: TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
-    LsSparseCholesky: TypedRef<R, f32, Target = SparseCholesky<R, f32>>,
-    LsVec: TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+    LsCsr: TypedRef<R, f64, Target = CsrMatrix<f64>>,
+    LsSparseCholesky: TypedRef<R, f32, Target = SparseCholesky<f32>>,
+    LsVec: TypedRef<R, f64, Target = DeviceVec<f64>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_sparse_cholesky_solve")?;
     let sf32 = solver_f32.borrow_typed_mut("ls_mixed_precision_sparse_cholesky_solve")?;
@@ -1095,7 +1093,7 @@ where
 }
 
 fn mp_sparse_chol_refine_impl<R: Backend>(
-    ctx: &GpuContext<R>,
+    ctx: &GpuContext,
     a: &LsCsr,
     solver_f32: &mut LsSparseCholesky,
     b: &LsVec,
@@ -1103,9 +1101,9 @@ fn mp_sparse_chol_refine_impl<R: Backend>(
     cfg: &RefinementConfig,
 ) -> FfiResult<LsRefinementReport>
 where
-    LsCsr: TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
-    LsSparseCholesky: TypedRef<R, f32, Target = SparseCholesky<R, f32>>,
-    LsVec: TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+    LsCsr: TypedRef<R, f64, Target = CsrMatrix<f64>>,
+    LsSparseCholesky: TypedRef<R, f32, Target = SparseCholesky<f32>>,
+    LsVec: TypedRef<R, f64, Target = DeviceVec<f64>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_sparse_cholesky_refine")?;
     let sf32 = solver_f32.borrow_typed_mut("ls_mixed_precision_sparse_cholesky_refine")?;

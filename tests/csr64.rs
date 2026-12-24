@@ -153,7 +153,7 @@ mod csr64_basic_suite {
     // ------------------------------------------------------------------------------------------------
     // 2. 64-bit index CSR (CsrMatrix64) + csr_spmv_i64 + PCG
     // ------------------------------------------------------------------------------------------------
-    fn test_csr64<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_csr64<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
         let (n, rp32, ci32, vals) = build_poisson_2d::<F>(16, 16, 0.1);
         let rp64: Vec<i64> = rp32.iter().map(|&v| v as i64).collect();
@@ -209,8 +209,8 @@ mod csr64_basic_suite {
         assert!(rel_err(&x_sol.to_vec(client).unwrap(), &x_host) < tol * 10.0);
     }
 
-    pub fn check_csr64_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_csr64::<R, F>(client);
+    pub fn check_csr64_spmv<F: TestFloat>(client: &Client) {
+        test_csr64::<F>(client);
     }
 }
 
@@ -315,7 +315,7 @@ mod csr64_full_suite {
     // Pillar 2: Full 64-Bit Index (`i64`) Sparse Pipeline & Direct Solvers
     // ============================================================================
 
-    fn check_csr64_algebra_and_sptrsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_csr64_algebra_and_sptrsv<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
         // 1. Construct via from_coo_i64 with unsorted + duplicate entries
@@ -325,7 +325,7 @@ mod csr64_full_suite {
             .iter()
             .map(|&v| F::from_f64(v))
             .collect();
-        let a64 = CsrMatrix64::<R, F>::from_coo_i64(client, 4, 4, &rows, &cols, &vals).unwrap();
+        let a64 = CsrMatrix64::<F>::from_coo_i64(client, 4, 4, &rows, &cols, &vals).unwrap();
         assert!(a64.is_sorted());
         assert_eq!(a64.nnz(), 9); // (0,0) merged 2+1=3
 
@@ -338,8 +338,8 @@ mod csr64_full_suite {
         // 2. SpMV NoTrans and Trans
         let x_h = [1.0_f64, -2.0, 3.0, 0.5];
         let x_f: Vec<F> = x_h.iter().map(|&v| F::from_f64(v)).collect();
-        let x = DeviceVec::<R, F>::from_slice(client, &x_f);
-        let mut y = DeviceVec::<R, F>::zeros(client, 4);
+        let x = DeviceVec::<F>::from_slice(client, &x_f);
+        let mut y = DeviceVec::<F>::zeros(client, 4);
         csr_spmv_op_i64(
             client,
             Transpose::NoTrans,
@@ -387,8 +387,8 @@ mod csr64_full_suite {
         // 3. SpMM (NoTrans & Trans) with 4x3 dense B
         let b_h: Vec<f64> = (0..12).map(|k| (k as f64) * 0.5 - 2.0).collect();
         let b_f: Vec<F> = b_h.iter().map(|&v| F::from_f64(v)).collect();
-        let b = DenseMatrix::<R, F>::from_col_major(client, 4, 3, &b_f).unwrap();
-        let mut c = DenseMatrix::<R, F>::zeros(client, 4, 3);
+        let b = DenseMatrix::<F>::from_col_major(client, 4, 3, &b_f).unwrap();
+        let mut c = DenseMatrix::<F>::zeros(client, 4, 3);
         csr_spmm_i64(
             client,
             Transpose::NoTrans,
@@ -472,13 +472,13 @@ mod csr64_full_suite {
             .iter()
             .map(|&v| F::from_f64(v))
             .collect();
-        let l64 = CsrMatrix64::<R, F>::from_host(client, 5, 5, &l_rp, &l_ci, &l_vals).unwrap();
+        let l64 = CsrMatrix64::<F>::from_host(client, 5, 5, &l_rp, &l_ci, &l_vals).unwrap();
         let lan = CsrTriangularAnalysis64::analyze_csr64(client, &l64, Uplo::Lower).unwrap();
 
         let x_true_h = [1.0_f64, -2.0, 3.0, -4.0, 5.0];
         let x_true_f: Vec<F> = x_true_h.iter().map(|&v| F::from_f64(v)).collect();
-        let x_true = DeviceVec::<R, F>::from_slice(client, &x_true_f);
-        let mut b_tri = DeviceVec::<R, F>::zeros(client, 5);
+        let x_true = DeviceVec::<F>::from_slice(client, &x_true_f);
+        let mut b_tri = DeviceVec::<F>::zeros(client, 5);
         csr_spmv_op_i64(
             client,
             Transpose::NoTrans,
@@ -489,7 +489,7 @@ mod csr64_full_suite {
             &mut b_tri,
         )
         .unwrap();
-        let mut x_sol = DeviceVec::<R, F>::zeros(client, 5);
+        let mut x_sol = DeviceVec::<F>::zeros(client, 5);
         csr_sptrsv_i64(client, &lan, Diag::NonUnit, &l64, &b_tri, &mut x_sol).unwrap();
         let x_sol_h = x_sol.to_vec(client).unwrap();
         for i in 0..5 {
@@ -522,16 +522,16 @@ mod csr64_full_suite {
         }
     }
 
-    fn check_csr64_direct_solvers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_csr64_direct_solvers<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
         // 1. SparseCholesky64 on 8x8 2D Laplacian (n = 64) + update_values zero-reanalysis refactor!
         let (n, rp64, ci64, vals) = laplacian_2d_i64::<F>(8, 8);
-        let mut a64 = CsrMatrix64::<R, F>::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
+        let mut a64 = CsrMatrix64::<F>::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
         let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.21).sin() + 1.0).collect();
         let x_true_f: Vec<F> = x_true.iter().map(|&v| F::from_f64(v)).collect();
-        let x_true_d = DeviceVec::<R, F>::from_slice(client, &x_true_f);
-        let mut b_d = DeviceVec::<R, F>::zeros(client, n);
+        let x_true_d = DeviceVec::<F>::from_slice(client, &x_true_f);
+        let mut b_d = DeviceVec::<F>::zeros(client, n);
         csr_spmv_op_i64(
             client,
             Transpose::NoTrans,
@@ -543,10 +543,9 @@ mod csr64_full_suite {
         )
         .unwrap();
 
-        let mut chol64 =
-            SparseCholesky64::<R, F>::analyze_csr64(client, &a64, Ordering::Amd).unwrap();
+        let mut chol64 = SparseCholesky64::<F>::analyze_csr64(client, &a64, Ordering::Amd).unwrap();
         chol64.factorize(client, &a64).unwrap();
-        let mut x_d = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_d = DeviceVec::<F>::zeros(client, n);
         chol64.solve(client, &b_d, &mut x_d).unwrap();
         let x_h: Vec<f64> = x_d
             .to_vec(client)
@@ -584,8 +583,7 @@ mod csr64_full_suite {
                 }
             }
         }
-        let a_indef =
-            CsrMatrix64::<R, F>::from_host(client, n, n, &rp64, &ci64, &indef_vals).unwrap();
+        let a_indef = CsrMatrix64::<F>::from_host(client, n, n, &rp64, &ci64, &indef_vals).unwrap();
         csr_spmv_op_i64(
             client,
             Transpose::NoTrans,
@@ -596,7 +594,7 @@ mod csr64_full_suite {
             &mut b_d,
         )
         .unwrap();
-        let mut ldlt64 = SparseLdlt64::<R, F>::analyze_csr64_with_config(
+        let mut ldlt64 = SparseLdlt64::<F>::analyze_csr64_with_config(
             client,
             &a_indef,
             Ordering::Amd,
@@ -627,8 +625,7 @@ mod csr64_full_suite {
                 }
             }
         }
-        let a_ns =
-            CsrMatrix64::<R, F>::from_host(client, n, n, &rp64, &ci64, &nonsym_vals).unwrap();
+        let a_ns = CsrMatrix64::<F>::from_host(client, n, n, &rp64, &ci64, &nonsym_vals).unwrap();
         csr_spmv_op_i64(
             client,
             Transpose::NoTrans,
@@ -640,7 +637,7 @@ mod csr64_full_suite {
         )
         .unwrap();
         let mut lu64 =
-            SparseLu64::<R, F>::analyze_csr64(client, &a_ns, SparseLuConfig::default()).unwrap();
+            SparseLu64::<F>::analyze_csr64(client, &a_ns, SparseLuConfig::default()).unwrap();
         lu64.factorize(client, &a_ns).unwrap();
         lu64.solve(client, &b_d, &mut x_d).unwrap();
         let x_lu: Vec<f64> = x_d
@@ -702,12 +699,11 @@ mod csr64_full_suite {
             }
             q_rp.push(q_ci.len() as i64);
         }
-        let a_qr =
-            CsrMatrix64::<R, F>::from_host(client, m_qr, k_qr, &q_rp, &q_ci, &q_vals).unwrap();
+        let a_qr = CsrMatrix64::<F>::from_host(client, m_qr, k_qr, &q_rp, &q_ci, &q_vals).unwrap();
         let xq_true: Vec<f64> = (0..k_qr).map(|i| 1.0 + 0.1 * i as f64).collect();
         let xq_true_f: Vec<F> = xq_true.iter().map(|&v| F::from_f64(v)).collect();
-        let xq_true_d = DeviceVec::<R, F>::from_slice(client, &xq_true_f);
-        let mut bq_d = DeviceVec::<R, F>::zeros(client, m_qr);
+        let xq_true_d = DeviceVec::<F>::from_slice(client, &xq_true_f);
+        let mut bq_d = DeviceVec::<F>::zeros(client, m_qr);
         csr_spmv_op_i64(
             client,
             Transpose::NoTrans,
@@ -718,9 +714,9 @@ mod csr64_full_suite {
             &mut bq_d,
         )
         .unwrap();
-        let mut qr64 = SparseQr64::<R, F>::analyze_csr64(client, &a_qr, Ordering::Colamd).unwrap();
+        let mut qr64 = SparseQr64::<F>::analyze_csr64(client, &a_qr, Ordering::Colamd).unwrap();
         qr64.factorize(client, &a_qr).unwrap();
-        let mut xq_d = DeviceVec::<R, F>::zeros(client, k_qr);
+        let mut xq_d = DeviceVec::<F>::zeros(client, k_qr);
         qr64.solve(client, &bq_d, &mut xq_d).unwrap();
         let xq_h: Vec<f64> = xq_d
             .to_vec(client)
@@ -732,11 +728,11 @@ mod csr64_full_suite {
         assert!(rel_qr < tol, "SparseQr64 overdetermined rel err = {rel_qr}");
     }
 
-    pub fn check_algebra_and_sptrsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_csr64_algebra_and_sptrsv::<R, F>(client);
+    pub fn check_algebra_and_sptrsv<F: TestFloat>(client: &Client) {
+        check_csr64_algebra_and_sptrsv::<F>(client);
     }
-    pub fn check_direct_solvers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_csr64_direct_solvers::<R, F>(client);
+    pub fn check_direct_solvers<F: TestFloat>(client: &Client) {
+        check_csr64_direct_solvers::<F>(client);
     }
 }
 
@@ -745,24 +741,24 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn csr64_spmv() {
                 let client = $get_client;
-                csr64_basic_suite::check_csr64_spmv::<$runtime, $float>(&client);
+                csr64_basic_suite::check_csr64_spmv::<$float>(&client);
             }
 
             #[test]
             fn csr64_algebra_and_sptrsv() {
                 let client = $get_client;
-                csr64_full_suite::check_algebra_and_sptrsv::<$runtime, $float>(&client);
+                csr64_full_suite::check_algebra_and_sptrsv::<$float>(&client);
             }
 
             #[test]
             fn csr64_direct_solvers() {
                 let client = $get_client;
-                csr64_full_suite::check_direct_solvers::<$runtime, $float>(&client);
+                csr64_full_suite::check_direct_solvers::<$float>(&client);
             }
         }
     };
@@ -772,7 +768,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -780,7 +776,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

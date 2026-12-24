@@ -994,7 +994,7 @@ fn py_mp_sparse_chol_lowp(
                 }
             } else {
                 let mut sf =
-                    SparseCholesky::<_, f32>::analyze_csr(client, am, ord).map_err(map_err)?;
+                    SparseCholesky::<f32>::analyze_csr(client, am, ord).map_err(map_err)?;
                 mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
             }
@@ -1020,7 +1020,7 @@ fn py_mp_sparse_chol_lowp(
                 }
             } else {
                 let mut sf =
-                    SparseCholesky::<_, f32>::analyze_csr(client, am, ord).map_err(map_err)?;
+                    SparseCholesky::<f32>::analyze_csr(client, am, ord).map_err(map_err)?;
                 mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
             }
@@ -1046,7 +1046,7 @@ fn py_mp_sparse_chol_lowp(
                 }
             } else {
                 let mut sf =
-                    SparseCholesky::<_, f32>::analyze_csr(client, am, ord).map_err(map_err)?;
+                    SparseCholesky::<f32>::analyze_csr(client, am, ord).map_err(map_err)?;
                 mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
             }
@@ -1072,7 +1072,7 @@ fn py_mp_sparse_chol_lowp(
                 }
             } else {
                 let mut sf =
-                    SparseCholesky::<_, f32>::analyze_csr(client, am, ord).map_err(map_err)?;
+                    SparseCholesky::<f32>::analyze_csr(client, am, ord).map_err(map_err)?;
                 mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
             }
@@ -1224,7 +1224,7 @@ fn py_mp_sparse_lu_lowp(
                     }
                 }
             } else {
-                let mut sf = SparseLu::<_, f32>::analyze_csr_with_config(client, am, &lu_cfg)
+                let mut sf = SparseLu::<f32>::analyze_csr_with_config(client, am, &lu_cfg)
                     .map_err(map_err)?;
                 mixed_precision_sparse_lu_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
@@ -1250,8 +1250,8 @@ fn py_mp_sparse_lu_lowp(
                     }
                 }
             } else {
-                let am32 = csr_cast_values::<_, f64, f32>(client, am);
-                let mut sf = SparseLu::<_, f32>::analyze_csr_with_config(client, &am32, &lu_cfg)
+                let am32 = csr_cast_values::<f64, f32>(client, am);
+                let mut sf = SparseLu::<f32>::analyze_csr_with_config(client, &am32, &lu_cfg)
                     .map_err(map_err)?;
                 mixed_precision_sparse_lu_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
@@ -1277,7 +1277,7 @@ fn py_mp_sparse_lu_lowp(
                     }
                 }
             } else {
-                let mut sf = SparseLu::<_, f32>::analyze_csr_with_config(client, am, &lu_cfg)
+                let mut sf = SparseLu::<f32>::analyze_csr_with_config(client, am, &lu_cfg)
                     .map_err(map_err)?;
                 mixed_precision_sparse_lu_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
@@ -1303,8 +1303,8 @@ fn py_mp_sparse_lu_lowp(
                     }
                 }
             } else {
-                let am32 = csr_cast_values::<_, f64, f32>(client, am);
-                let mut sf = SparseLu::<_, f32>::analyze_csr_with_config(client, &am32, &lu_cfg)
+                let am32 = csr_cast_values::<f64, f32>(client, am);
+                let mut sf = SparseLu::<f32>::analyze_csr_with_config(client, &am32, &lu_cfg)
                     .map_err(map_err)?;
                 mixed_precision_sparse_lu_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?

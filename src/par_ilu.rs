@@ -131,14 +131,15 @@ impl Default for ParIluConfig {
 /// diagonal shift) and compute `d_sqrt[i] = sqrt(max(a_ii + diag_shift, eps))`.
 #[cube(launch_unchecked)]
 fn par_ic_gather_a_kernel<F: Float + CubeElement>(
-    src_vals: &Array<F>,
-    src_map: &Array<i32>,
-    l_rc: &Array<i32>,
-    a_l_vals: &mut Array<F>,
-    d_sqrt: &mut Array<F>,
+    src_vals: &[F],
+    src_map: &[i32],
+    l_rc: &[i32],
+    a_l_vals: &mut [F],
+    d_sqrt: &mut [F],
     l_nnz_u32: u32,
-    diag_shift: F,
+    diag_shift: InputScalar,
 ) {
+    let diag_shift = diag_shift.get::<F>();
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let l_nnz = l_nnz_u32 as usize;
     let zero = F::new(0.0);
@@ -170,10 +171,10 @@ fn par_ic_gather_a_kernel<F: Float + CubeElement>(
 /// `L[i, j] = a_l_vals[p] / d_sqrt[j]` for `i > j`.
 #[cube(launch_unchecked)]
 fn par_ic_init_l_kernel<F: Float>(
-    l_rc: &Array<i32>,
-    a_l_vals: &Array<F>,
-    d_sqrt: &Array<F>,
-    l_vals: &mut Array<F>,
+    l_rc: &[i32],
+    a_l_vals: &[F],
+    d_sqrt: &[F],
+    l_vals: &mut [F],
     l_nnz_u32: u32,
 ) {
     let mut p = ABSOLUTE_POS;
@@ -197,12 +198,12 @@ fn par_ic_init_l_kernel<F: Float>(
 /// `meta_ptrs` packs `l_row_ptr[0..n+1]` followed by `l_diag_ptr[0..n]`.
 #[cube(launch_unchecked)]
 fn par_ic_sweep_kernel<F: Float>(
-    meta_ptrs: &Array<i32>,
-    l_rc: &Array<i32>,
-    a_l_vals: &Array<F>,
-    l_in: &Array<F>,
-    l_out: &mut Array<F>,
-    inv_diag: &mut Array<F>,
+    meta_ptrs: &[i32],
+    l_rc: &[i32],
+    a_l_vals: &[F],
+    l_in: &[F],
+    l_out: &mut [F],
+    inv_diag: &mut [F],
     l_nnz_u32: u32,
     n_u32: u32,
 ) {
@@ -269,11 +270,11 @@ fn par_ic_sweep_kernel<F: Float>(
 /// lower-triangle nonzero `p`.
 #[cube(launch_unchecked)]
 fn par_ic_residual_kernel<F: Float>(
-    meta_ptrs: &Array<i32>,
-    l_rc: &Array<i32>,
-    a_l_vals: &Array<F>,
-    l_vals: &Array<F>,
-    res_out: &mut Array<F>,
+    meta_ptrs: &[i32],
+    l_rc: &[i32],
+    a_l_vals: &[F],
+    l_vals: &[F],
+    res_out: &mut [F],
     l_nnz_u32: u32,
     n_u32: u32,
 ) {
@@ -318,15 +319,16 @@ fn par_ic_residual_kernel<F: Float>(
 /// `u_vals` with `a_u_vals` (clamping near-zero diagonals).
 #[cube(launch_unchecked)]
 fn par_ilu_init_u_kernel<F: Float + CubeElement>(
-    src_vals: &Array<F>,
-    u_src_map: &Array<i32>,
-    u_rc: &Array<i32>,
-    a_u_vals: &mut Array<F>,
-    u_vals: &mut Array<F>,
-    d_scale: &mut Array<F>,
+    src_vals: &[F],
+    u_src_map: &[i32],
+    u_rc: &[i32],
+    a_u_vals: &mut [F],
+    u_vals: &mut [F],
+    d_scale: &mut [F],
     u_nnz_u32: u32,
-    diag_shift: F,
+    diag_shift: InputScalar,
 ) {
+    let diag_shift = diag_shift.get::<F>();
     let mut q = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let u_nnz = u_nnz_u32 as usize;
@@ -366,12 +368,12 @@ fn par_ilu_init_u_kernel<F: Float + CubeElement>(
 /// Gather `a_l_vals` and initialize `l_vals[p] = a_l_vals[p] / d_scale[j]` for strict lower `L`.
 #[cube(launch_unchecked)]
 fn par_ilu_init_l_kernel<F: Float>(
-    src_vals: &Array<F>,
-    l_src_map: &Array<i32>,
-    l_rc: &Array<i32>,
-    d_scale: &Array<F>,
-    a_l_vals: &mut Array<F>,
-    l_vals: &mut Array<F>,
+    src_vals: &[F],
+    l_src_map: &[i32],
+    l_rc: &[i32],
+    d_scale: &[F],
+    a_l_vals: &mut [F],
+    l_vals: &mut [F],
     l_nnz_u32: u32,
 ) {
     let mut p = ABSOLUTE_POS;
@@ -398,14 +400,14 @@ fn par_ilu_init_l_kernel<F: Float>(
 /// `meta_ptrs` packs `l_row_ptr[0..n+1] || u_col_ptr[0..n+1] || u_diag_ptr[0..n]`.
 #[cube(launch_unchecked)]
 fn par_ilu_sweep_u_kernel<F: Float>(
-    meta_ptrs: &Array<i32>,
-    l_rc: &Array<i32>,
-    u_rc: &Array<i32>,
-    a_u_vals: &Array<F>,
-    l_in: &Array<F>,
-    u_in: &Array<F>,
-    u_out: &mut Array<F>,
-    inv_diag: &mut Array<F>,
+    meta_ptrs: &[i32],
+    l_rc: &[i32],
+    u_rc: &[i32],
+    a_u_vals: &[F],
+    l_in: &[F],
+    u_in: &[F],
+    u_out: &mut [F],
+    inv_diag: &mut [F],
     u_nnz_u32: u32,
     n_u32: u32,
 ) {
@@ -464,13 +466,13 @@ fn par_ilu_sweep_u_kernel<F: Float>(
 /// `l_out[p] = (a_l_vals[p] - sum_{k < j} L[i, k] * U[k, j]) / U[j, j]`.
 #[cube(launch_unchecked)]
 fn par_ilu_sweep_l_kernel<F: Float>(
-    meta_ptrs: &Array<i32>,
-    l_rc: &Array<i32>,
-    u_rc: &Array<i32>,
-    a_l_vals: &Array<F>,
-    l_in: &Array<F>,
-    u_cur: &Array<F>,
-    l_out: &mut Array<F>,
+    meta_ptrs: &[i32],
+    l_rc: &[i32],
+    u_rc: &[i32],
+    a_l_vals: &[F],
+    l_in: &[F],
+    u_cur: &[F],
+    l_out: &mut [F],
     l_nnz_u32: u32,
     n_u32: u32,
 ) {
@@ -514,13 +516,13 @@ fn par_ilu_sweep_l_kernel<F: Float>(
 /// Evaluate nonlinear Chow–Patel `ParILU` residual on `U` (`res_u[q] = A_U[q] - (LU)[i,j]`).
 #[cube(launch_unchecked)]
 fn par_ilu_res_u_kernel<F: Float>(
-    meta_ptrs: &Array<i32>,
-    l_rc: &Array<i32>,
-    u_rc: &Array<i32>,
-    a_u_vals: &Array<F>,
-    l_vals: &Array<F>,
-    u_vals: &Array<F>,
-    res_u: &mut Array<F>,
+    meta_ptrs: &[i32],
+    l_rc: &[i32],
+    u_rc: &[i32],
+    a_u_vals: &[F],
+    l_vals: &[F],
+    u_vals: &[F],
+    res_u: &mut [F],
     u_nnz_u32: u32,
     n_u32: u32,
 ) {
@@ -560,13 +562,13 @@ fn par_ilu_res_u_kernel<F: Float>(
 /// Evaluate nonlinear Chow–Patel `ParILU` residual on `L` (`res_l[p] = A_L[p] - (LU)[i,j]`).
 #[cube(launch_unchecked)]
 fn par_ilu_res_l_kernel<F: Float>(
-    meta_ptrs: &Array<i32>,
-    l_rc: &Array<i32>,
-    u_rc: &Array<i32>,
-    a_l_vals: &Array<F>,
-    l_vals: &Array<F>,
-    u_vals: &Array<F>,
-    res_l: &mut Array<F>,
+    meta_ptrs: &[i32],
+    l_rc: &[i32],
+    u_rc: &[i32],
+    a_l_vals: &[F],
+    l_vals: &[F],
+    u_vals: &[F],
+    res_l: &mut [F],
     l_nnz_u32: u32,
     n_u32: u32,
 ) {
@@ -608,12 +610,7 @@ fn par_ilu_res_l_kernel<F: Float>(
 /// Scatter CSC `U` values into row-major CSR `U` values (`u_csr[k] = u_csc[csc_to_csr[k]]`) so
 /// `LevelPackedTriangular` and iterative Jacobi `SpTRSV` can read `U` directly by row.
 #[cube(launch_unchecked)]
-fn gather_u32_map_kernel<F: Float>(
-    src: &Array<F>,
-    map: &Array<u32>,
-    dst: &mut Array<F>,
-    len_u32: u32,
-) {
+fn gather_u32_map_kernel<F: Float>(src: &[F], map: &[u32], dst: &mut [F], len_u32: u32) {
     let mut k = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
@@ -630,9 +627,9 @@ fn gather_u32_map_kernel<F: Float>(
 /// Initialize `x[i] = b[i]` (when `is_unit == 1`) or `x[i] = b[i] * inv_diag[i]` (when `0`).
 #[cube(launch_unchecked)]
 fn jacobi_trsv_init_kernel<F: Float>(
-    b: &Array<F>,
-    inv_diag: &Array<F>,
-    x: &mut Array<F>,
+    b: &[F],
+    inv_diag: &[F],
+    x: &mut [F],
     n_u32: u32,
     is_unit: u32,
 ) {
@@ -654,13 +651,13 @@ fn jacobi_trsv_init_kernel<F: Float>(
 /// (6–7 storage buffers, zero atomics, 100% parallel across all `n` rows.)
 #[cube(launch_unchecked)]
 fn jacobi_trsv_sweep_kernel<F: Float>(
-    t_row_ptr: &Array<i32>,
-    t_col_ind: &Array<i32>,
-    t_vals: &Array<F>,
-    inv_diag: &Array<F>,
-    b: &Array<F>,
-    x_in: &Array<F>,
-    x_out: &mut Array<F>,
+    t_row_ptr: &[i32],
+    t_col_ind: &[i32],
+    t_vals: &[F],
+    inv_diag: &[F],
+    b: &[F],
+    x_in: &[F],
+    x_out: &mut [F],
     n_u32: u32,
     is_unit: u32,
 ) {
@@ -699,8 +696,8 @@ struct JacobiStrictTriFactor {
 }
 
 impl JacobiStrictTriFactor {
-    fn from_csr_pattern<R: Runtime, F: Float>(
-        client: &ComputeClient<R>,
+    fn from_csr_pattern<F: Float>(
+        client: &Client,
         n: usize,
         row_ptr: &[i32],
         col_ind: &[i32],
@@ -750,14 +747,14 @@ impl JacobiStrictTriFactor {
         }
     }
 
-    fn update_values<R: Runtime, F: Float + CubeElement>(
+    fn update_values<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         src_vals: &Handle,
         src_nnz: usize,
     ) {
         if self.nnz_strict > 0 {
-            gather_perm_vec::<R, F>(
+            gather_perm_vec::<F>(
                 client,
                 src_vals,
                 src_nnz,
@@ -769,9 +766,9 @@ impl JacobiStrictTriFactor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn solve<R: Runtime, F: Float + CubeElement>(
+    fn solve<F: Float + CubeElement>(
         &self,
-        client: &ComputeClient<R>,
+        client: &Client,
         n: usize,
         inv_diag: &Handle,
         b: &Handle,
@@ -797,38 +794,38 @@ impl JacobiStrictTriFactor {
             x_out.clone()
         };
         unsafe {
-            jacobi_trsv_init_kernel::launch_unchecked::<F, R>(
+            jacobi_trsv_init_kernel::launch_unchecked::<F>(
                 client,
                 cc.clone(),
                 cd,
-                ArrayArg::from_raw_parts(b.clone(), n),
-                ArrayArg::from_raw_parts(inv_diag.clone(), n),
-                ArrayArg::from_raw_parts(cur_in.clone(), n),
+                BufferArg::from_raw_parts(b.clone(), n),
+                BufferArg::from_raw_parts(inv_diag.clone(), n),
+                BufferArg::from_raw_parts(cur_in.clone(), n),
                 n as u32,
                 is_unit_u32,
             );
         }
         if self.nnz_strict == 0 {
             if eff_sweeps % 2 == 1 {
-                let src = DeviceVec::<R, F>::from_handle(cur_in, n);
-                let mut dst = DeviceVec::<R, F>::from_handle(x_out.clone(), n);
+                let src = DeviceVec::<F>::from_handle(cur_in, n);
+                let mut dst = DeviceVec::<F>::from_handle(x_out.clone(), n);
                 let _ = dst.copy_from(client, &src);
             }
             return;
         }
         for _ in 0..eff_sweeps {
             unsafe {
-                jacobi_trsv_sweep_kernel::launch_unchecked::<F, R>(
+                jacobi_trsv_sweep_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
-                    ArrayArg::from_raw_parts(self.row_ptr.clone(), n + 1),
-                    ArrayArg::from_raw_parts(self.col_ind.clone(), self.nnz_strict),
-                    ArrayArg::from_raw_parts(self.values.clone(), self.nnz_strict),
-                    ArrayArg::from_raw_parts(inv_diag.clone(), n),
-                    ArrayArg::from_raw_parts(b.clone(), n),
-                    ArrayArg::from_raw_parts(cur_in.clone(), n),
-                    ArrayArg::from_raw_parts(cur_out.clone(), n),
+                    BufferArg::from_raw_parts(self.row_ptr.clone(), n + 1),
+                    BufferArg::from_raw_parts(self.col_ind.clone(), self.nnz_strict),
+                    BufferArg::from_raw_parts(self.values.clone(), self.nnz_strict),
+                    BufferArg::from_raw_parts(inv_diag.clone(), n),
+                    BufferArg::from_raw_parts(b.clone(), n),
+                    BufferArg::from_raw_parts(cur_in.clone(), n),
+                    BufferArg::from_raw_parts(cur_out.clone(), n),
                     n as u32,
                     is_unit_u32,
                 );
@@ -865,7 +862,7 @@ impl JacobiStrictTriFactor {
 ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
 /// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
 ///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
-pub struct ParIc0Preconditioner<R: Runtime, F: Float> {
+pub struct ParIc0Preconditioner<F: Float> {
     n: usize,
     src_nnz: usize,
     src_pattern_id: u64,
@@ -886,8 +883,8 @@ pub struct ParIc0Preconditioner<R: Runtime, F: Float> {
     l_to_lt_map: Handle,
     lt_vals: Handle,
     // Apply paths: level-packed SpTRSV (with fused P) + optional Jacobi iterative apply.
-    l_packed: LevelPackedTriangular<R, F>,
-    lt_packed: LevelPackedTriangular<R, F>,
+    l_packed: LevelPackedTriangular<F>,
+    lt_packed: LevelPackedTriangular<F>,
     r_to_l_perm: Handle,
     l_to_lt_perm: Handle,
     lt_to_z_perm: Handle,
@@ -900,10 +897,10 @@ pub struct ParIc0Preconditioner<R: Runtime, F: Float> {
     scratch_a: Handle,
     scratch_b: Handle,
     scratch_c: Handle,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ParIc0Preconditioner<F> {
     /// Analyze and factorize a symmetric positive-definite [`CsrMatrix`] using the default
     /// [`ParIluConfig`] (`5` Chow–Patel sweeps, [`ParIluApplyMode::ExactSpTrsv`],
     /// [`Ordering::Natural`], `diag_shift = 0.0`).
@@ -927,7 +924,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
     /// # References
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &ParIluConfig::default())
     }
 
@@ -962,8 +959,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
     /// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
     ///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
     pub fn from_csr_with_config(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: &ParIluConfig,
     ) -> Result<Self> {
         if a.nrows() != a.ncols() {
@@ -984,8 +981,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
     /// pattern `(pat_rp, pat_ci, pat_src_map)` in permuted coordinates `perm` (shared by `ParIc0`
     /// and fill-level `IckPreconditioner`). `pat_src_map[k] == -1` marks fill-in entries.
     pub(crate) fn from_pattern_and_csr(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         perm: &[usize],
         pat_rp: &[i32],
         pat_ci: &[i32],
@@ -1079,7 +1076,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
             client.create_from_slice(u32::as_bytes(&l_to_lt))
         };
 
-        let l_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+        let l_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
             &l_rp,
@@ -1087,7 +1084,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
             Uplo::Lower,
             false,
         );
-        let lt_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+        let lt_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
             &lt_rp,
@@ -1142,7 +1139,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
 
         let (jac_l, jac_lt) = match config.apply_mode {
             ParIluApplyMode::JacobiIter { .. } => (
-                Some(JacobiStrictTriFactor::from_csr_pattern::<R, F>(
+                Some(JacobiStrictTriFactor::from_csr_pattern::<F>(
                     client,
                     n,
                     &l_rp,
@@ -1150,7 +1147,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
                     Uplo::Lower,
                     false,
                 )),
-                Some(JacobiStrictTriFactor::from_csr_pattern::<R, F>(
+                Some(JacobiStrictTriFactor::from_csr_pattern::<F>(
                     client,
                     n,
                     &lt_rp,
@@ -1227,7 +1224,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
     /// # References
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "ParIc0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
@@ -1251,29 +1248,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
 
         // 1. Gather A_L values + compute initial diagonal sqrt.
         unsafe {
-            par_ic_gather_a_kernel::launch_unchecked::<F, R>(
+            par_ic_gather_a_kernel::launch_unchecked::<F>(
                 client,
                 cc_l.clone(),
                 cd_l,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(self.src_map.clone(), l_nnz),
-                ArrayArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
-                ArrayArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
-                ArrayArg::from_raw_parts(self.d_sqrt.clone(), self.n),
+                BufferArg::from_raw_parts(self.src_map.clone(), l_nnz),
+                BufferArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
+                BufferArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
+                BufferArg::from_raw_parts(self.d_sqrt.clone(), self.n),
                 l_nnz as u32,
-                shift_f,
+                InputScalar::new(shift_f, F::elem_type_native()),
             );
         }
         // Initialize L^(0) into l_vals_a.
         unsafe {
-            par_ic_init_l_kernel::launch_unchecked::<F, R>(
+            par_ic_init_l_kernel::launch_unchecked::<F>(
                 client,
                 cc_l.clone(),
                 cd_l,
-                ArrayArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
-                ArrayArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
-                ArrayArg::from_raw_parts(self.d_sqrt.clone(), self.n),
-                ArrayArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
+                BufferArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
+                BufferArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
+                BufferArg::from_raw_parts(self.d_sqrt.clone(), self.n),
+                BufferArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
                 l_nnz as u32,
             );
         }
@@ -1282,16 +1279,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
         let (cc_s, cd_s) = launch_config_1d(l_nnz);
         for _ in 0..self.sweeps {
             unsafe {
-                par_ic_sweep_kernel::launch_unchecked::<F, R>(
+                par_ic_sweep_kernel::launch_unchecked::<F>(
                     client,
                     cc_s.clone(),
                     cd_s,
-                    ArrayArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
-                    ArrayArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
-                    ArrayArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
-                    ArrayArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
-                    ArrayArg::from_raw_parts(self.l_vals_b.clone(), l_nnz),
-                    ArrayArg::from_raw_parts(self.inv_diag.clone(), self.n),
+                    BufferArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
+                    BufferArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
+                    BufferArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
+                    BufferArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
+                    BufferArg::from_raw_parts(self.l_vals_b.clone(), l_nnz),
+                    BufferArg::from_raw_parts(self.inv_diag.clone(), self.n),
                     l_nnz as u32,
                     self.n as u32,
                 );
@@ -1301,13 +1298,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
 
         // 3. Gather L^T values and update apply structures on GPU (zero allocs).
         unsafe {
-            gather_u32_map_kernel::launch_unchecked::<F, R>(
+            gather_u32_map_kernel::launch_unchecked::<F>(
                 client,
                 cc_s,
                 cd_s,
-                ArrayArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
-                ArrayArg::from_raw_parts(self.l_to_lt_map.clone(), l_nnz),
-                ArrayArg::from_raw_parts(self.lt_vals.clone(), l_nnz),
+                BufferArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
+                BufferArg::from_raw_parts(self.l_to_lt_map.clone(), l_nnz),
+                BufferArg::from_raw_parts(self.lt_vals.clone(), l_nnz),
                 l_nnz as u32,
             );
         }
@@ -1321,10 +1318,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
             }
             ParIluApplyMode::JacobiIter { .. } => {
                 if let Some(ref jl) = self.jac_l {
-                    jl.update_values::<R, F>(client, &self.l_vals_a, l_nnz);
+                    jl.update_values::<F>(client, &self.l_vals_a, l_nnz);
                 }
                 if let Some(ref jlt) = self.jac_lt {
-                    jlt.update_values::<R, F>(client, &self.lt_vals, l_nnz);
+                    jlt.update_values::<F>(client, &self.lt_vals, l_nnz);
                 }
             }
         }
@@ -1351,27 +1348,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
     /// # References
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
-    pub fn nonlinear_residual(&self, client: &ComputeClient<R>) -> Result<f64> {
+    pub fn nonlinear_residual(&self, client: &Client) -> Result<f64> {
         if self.l_nnz == 0 {
             return Ok(0.0);
         }
-        let res = DeviceVec::<R, F>::zeros(client, self.l_nnz);
+        let res = DeviceVec::<F>::zeros(client, self.l_nnz);
         let (cc, cd) = launch_config_1d(self.l_nnz);
         unsafe {
-            par_ic_residual_kernel::launch_unchecked::<F, R>(
+            par_ic_residual_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
-                ArrayArg::from_raw_parts(self.meta_ptrs.clone(), 2 * self.n + 1),
-                ArrayArg::from_raw_parts(self.l_rc.clone(), 2 * self.l_nnz),
-                ArrayArg::from_raw_parts(self.a_l_vals.clone(), self.l_nnz),
-                ArrayArg::from_raw_parts(self.l_vals_a.clone(), self.l_nnz),
+                BufferArg::from_raw_parts(self.meta_ptrs.clone(), 2 * self.n + 1),
+                BufferArg::from_raw_parts(self.l_rc.clone(), 2 * self.l_nnz),
+                BufferArg::from_raw_parts(self.a_l_vals.clone(), self.l_nnz),
+                BufferArg::from_raw_parts(self.l_vals_a.clone(), self.l_nnz),
                 res.as_array_arg(),
                 self.l_nnz as u32,
                 self.n as u32,
             );
         }
-        let a_vec = DeviceVec::<R, F>::from_handle(self.a_l_vals.clone(), self.l_nnz);
+        let a_vec = DeviceVec::<F>::from_handle(self.a_l_vals.clone(), self.l_nnz);
         let r_nrm = num_traits::ToPrimitive::to_f64(&nrm2(client, &res)?).unwrap_or(0.0);
         let a_nrm = num_traits::ToPrimitive::to_f64(&nrm2(client, &a_vec)?).unwrap_or(1.0);
         Ok(r_nrm / a_nrm.max(1.0e-30))
@@ -1400,9 +1397,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for ParIc0Preconditioner<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for ParIc0Preconditioner<F> {
     /// Apply the incomplete Cholesky preconditioner `z = Pᵀ L⁻ᵀ L⁻¹ P r` on GPU with zero memory
     /// allocations.
     ///
@@ -1420,12 +1415,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ParIc0Preconditioner::apply",
@@ -1438,7 +1428,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         }
         match self.apply_mode {
             ParIluApplyMode::ExactSpTrsv => {
-                gather_perm_vec::<R, F>(
+                gather_perm_vec::<F>(
                     client,
                     r.handle(),
                     self.n,
@@ -1448,7 +1438,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 );
                 self.l_packed
                     .solve_permuted(client, &self.scratch_a, &self.scratch_b);
-                gather_perm_vec::<R, F>(
+                gather_perm_vec::<F>(
                     client,
                     &self.scratch_b,
                     self.n,
@@ -1458,7 +1448,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 );
                 self.lt_packed
                     .solve_permuted(client, &self.scratch_a, &self.scratch_b);
-                gather_perm_vec::<R, F>(
+                gather_perm_vec::<F>(
                     client,
                     &self.scratch_b,
                     self.n,
@@ -1469,7 +1459,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
             }
             ParIluApplyMode::JacobiIter { sweeps } => {
                 let b_h = if self.has_perm {
-                    gather_perm_vec::<R, F>(
+                    gather_perm_vec::<F>(
                         client,
                         r.handle(),
                         self.n,
@@ -1484,7 +1474,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 let jl = self.jac_l.as_ref().unwrap();
                 let jlt = self.jac_lt.as_ref().unwrap();
                 // L y = P r  (result in scratch_a)
-                jl.solve::<R, F>(
+                jl.solve::<F>(
                     client,
                     self.n,
                     &self.inv_diag,
@@ -1499,7 +1489,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 } else {
                     z.handle()
                 };
-                jlt.solve::<R, F>(
+                jlt.solve::<F>(
                     client,
                     self.n,
                     &self.inv_diag,
@@ -1509,7 +1499,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                     sweeps,
                 );
                 if self.has_perm {
-                    gather_perm_vec::<R, F>(
+                    gather_perm_vec::<F>(
                         client,
                         &self.scratch_c,
                         self.n,
@@ -1551,7 +1541,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
 /// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
 ///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
-pub struct ParIlu0Preconditioner<R: Runtime, F: Float> {
+pub struct ParIlu0Preconditioner<F: Float> {
     n: usize,
     src_nnz: usize,
     src_pattern_id: u64,
@@ -1578,8 +1568,8 @@ pub struct ParIlu0Preconditioner<R: Runtime, F: Float> {
     u_csc_to_csr: Handle,
     u_csr_vals: Handle,
     // Level-packed SpTRSV (with fused P) + optional Jacobi iterative apply.
-    l_packed: LevelPackedTriangular<R, F>,
-    u_packed: LevelPackedTriangular<R, F>,
+    l_packed: LevelPackedTriangular<F>,
+    u_packed: LevelPackedTriangular<F>,
     r_to_l_perm: Handle,
     l_to_u_perm: Handle,
     u_to_z_perm: Handle,
@@ -1591,10 +1581,10 @@ pub struct ParIlu0Preconditioner<R: Runtime, F: Float> {
     scratch_a: Handle,
     scratch_b: Handle,
     scratch_c: Handle,
-    _marker: PhantomData<(R, F)>,
+    _marker: PhantomData<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Preconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ParIlu0Preconditioner<F> {
     /// Analyze and factorize a square [`CsrMatrix`] using the default [`ParIluConfig`]
     /// (`5` Chow–Patel sweeps, [`ParIluApplyMode::ExactSpTrsv`], [`Ordering::Natural`],
     /// `diag_shift = 0.0`).
@@ -1617,7 +1607,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
     /// # References
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
-    pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &ParIluConfig::default())
     }
 
@@ -1652,8 +1642,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
     /// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
     ///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
     pub fn from_csr_with_config(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         config: &ParIluConfig,
     ) -> Result<Self> {
         if a.nrows() != a.ncols() {
@@ -1674,8 +1664,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
     /// `(pat_rp, pat_ci, pat_src_map)` in permuted coordinates `perm` (shared by `ParIlu0` and
     /// fill-level `IlukPreconditioner`). `pat_src_map[k] == -1` marks fill-in entries.
     pub(crate) fn from_pattern_and_csr(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+        client: &Client,
+        a: &CsrMatrix<F>,
         perm: &[usize],
         pat_rp: &[i32],
         pat_ci: &[i32],
@@ -1795,7 +1785,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
             client.create_from_slice(u32::as_bytes(&u_csc_to_csr))
         };
 
-        let l_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+        let l_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
             &l_rp,
@@ -1803,7 +1793,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
             Uplo::Lower,
             true,
         );
-        let u_packed = LevelPackedTriangular::<R, F>::from_csr_pattern(
+        let u_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
             &u_csr_rp,
@@ -1857,7 +1847,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
 
         let (jac_l, jac_u) = match config.apply_mode {
             ParIluApplyMode::JacobiIter { .. } => (
-                Some(JacobiStrictTriFactor::from_csr_pattern::<R, F>(
+                Some(JacobiStrictTriFactor::from_csr_pattern::<F>(
                     client,
                     n,
                     &l_rp,
@@ -1865,7 +1855,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
                     Uplo::Lower,
                     true,
                 )),
-                Some(JacobiStrictTriFactor::from_csr_pattern::<R, F>(
+                Some(JacobiStrictTriFactor::from_csr_pattern::<F>(
                     client,
                     n,
                     &u_csr_rp,
@@ -1949,7 +1939,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
     /// # References
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
-    pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
+    pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "ParIlu0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
@@ -1974,33 +1964,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
         // 1. Gather A_U and initialize U^(0) and diagonal scale.
         let (cc_u, cd_u) = launch_config_1d(u_nnz);
         unsafe {
-            par_ilu_init_u_kernel::launch_unchecked::<F, R>(
+            par_ilu_init_u_kernel::launch_unchecked::<F>(
                 client,
                 cc_u.clone(),
                 cd_u,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(self.u_src_map.clone(), u_nnz),
-                ArrayArg::from_raw_parts(self.u_rc.clone(), 2 * u_nnz),
-                ArrayArg::from_raw_parts(self.a_u_vals.clone(), u_nnz),
-                ArrayArg::from_raw_parts(self.u_vals_a.clone(), u_nnz),
-                ArrayArg::from_raw_parts(self.d_scale.clone(), self.n),
+                BufferArg::from_raw_parts(self.u_src_map.clone(), u_nnz),
+                BufferArg::from_raw_parts(self.u_rc.clone(), 2 * u_nnz),
+                BufferArg::from_raw_parts(self.a_u_vals.clone(), u_nnz),
+                BufferArg::from_raw_parts(self.u_vals_a.clone(), u_nnz),
+                BufferArg::from_raw_parts(self.d_scale.clone(), self.n),
                 u_nnz as u32,
-                shift_f,
+                InputScalar::new(shift_f, F::elem_type_native()),
             );
         }
         if l_nnz > 0 {
             let (cc_l, cd_l) = launch_config_1d(l_nnz);
             unsafe {
-                par_ilu_init_l_kernel::launch_unchecked::<F, R>(
+                par_ilu_init_l_kernel::launch_unchecked::<F>(
                     client,
                     cc_l,
                     cd_l,
                     a.values_arg(),
-                    ArrayArg::from_raw_parts(self.l_src_map.clone(), l_nnz),
-                    ArrayArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
-                    ArrayArg::from_raw_parts(self.d_scale.clone(), self.n),
-                    ArrayArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
-                    ArrayArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
+                    BufferArg::from_raw_parts(self.l_src_map.clone(), l_nnz),
+                    BufferArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
+                    BufferArg::from_raw_parts(self.d_scale.clone(), self.n),
+                    BufferArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
+                    BufferArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
                     l_nnz as u32,
                 );
             }
@@ -2010,18 +2000,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
         let (cc_l, cd_l) = launch_config_1d(l_nnz.max(1));
         for _ in 0..self.sweeps {
             unsafe {
-                par_ilu_sweep_u_kernel::launch_unchecked::<F, R>(
+                par_ilu_sweep_u_kernel::launch_unchecked::<F>(
                     client,
                     cc_u.clone(),
                     cd_u,
-                    ArrayArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
-                    ArrayArg::from_raw_parts(self.l_rc.clone(), (2 * l_nnz).max(2)),
-                    ArrayArg::from_raw_parts(self.u_rc.clone(), 2 * u_nnz),
-                    ArrayArg::from_raw_parts(self.a_u_vals.clone(), u_nnz),
-                    ArrayArg::from_raw_parts(self.l_vals_a.clone(), l_nnz.max(1)),
-                    ArrayArg::from_raw_parts(self.u_vals_a.clone(), u_nnz),
-                    ArrayArg::from_raw_parts(self.u_vals_b.clone(), u_nnz),
-                    ArrayArg::from_raw_parts(self.inv_diag.clone(), self.n),
+                    BufferArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
+                    BufferArg::from_raw_parts(self.l_rc.clone(), (2 * l_nnz).max(2)),
+                    BufferArg::from_raw_parts(self.u_rc.clone(), 2 * u_nnz),
+                    BufferArg::from_raw_parts(self.a_u_vals.clone(), u_nnz),
+                    BufferArg::from_raw_parts(self.l_vals_a.clone(), l_nnz.max(1)),
+                    BufferArg::from_raw_parts(self.u_vals_a.clone(), u_nnz),
+                    BufferArg::from_raw_parts(self.u_vals_b.clone(), u_nnz),
+                    BufferArg::from_raw_parts(self.inv_diag.clone(), self.n),
                     u_nnz as u32,
                     self.n as u32,
                 );
@@ -2030,17 +2020,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
 
             if l_nnz > 0 {
                 unsafe {
-                    par_ilu_sweep_l_kernel::launch_unchecked::<F, R>(
+                    par_ilu_sweep_l_kernel::launch_unchecked::<F>(
                         client,
                         cc_l.clone(),
                         cd_l,
-                        ArrayArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
-                        ArrayArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
-                        ArrayArg::from_raw_parts(self.u_rc.clone(), 2 * u_nnz),
-                        ArrayArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
-                        ArrayArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
-                        ArrayArg::from_raw_parts(self.u_vals_a.clone(), u_nnz),
-                        ArrayArg::from_raw_parts(self.l_vals_b.clone(), l_nnz),
+                        BufferArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
+                        BufferArg::from_raw_parts(self.l_rc.clone(), 2 * l_nnz),
+                        BufferArg::from_raw_parts(self.u_rc.clone(), 2 * u_nnz),
+                        BufferArg::from_raw_parts(self.a_l_vals.clone(), l_nnz),
+                        BufferArg::from_raw_parts(self.l_vals_a.clone(), l_nnz),
+                        BufferArg::from_raw_parts(self.u_vals_a.clone(), u_nnz),
+                        BufferArg::from_raw_parts(self.l_vals_b.clone(), l_nnz),
                         l_nnz as u32,
                         self.n as u32,
                     );
@@ -2051,13 +2041,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
 
         // 3. Gather CSC U -> CSR U and update apply structures on GPU (zero allocs).
         unsafe {
-            gather_u32_map_kernel::launch_unchecked::<F, R>(
+            gather_u32_map_kernel::launch_unchecked::<F>(
                 client,
                 cc_u,
                 cd_u,
-                ArrayArg::from_raw_parts(self.u_vals_a.clone(), u_nnz),
-                ArrayArg::from_raw_parts(self.u_csc_to_csr.clone(), u_nnz),
-                ArrayArg::from_raw_parts(self.u_csr_vals.clone(), u_nnz),
+                BufferArg::from_raw_parts(self.u_vals_a.clone(), u_nnz),
+                BufferArg::from_raw_parts(self.u_csc_to_csr.clone(), u_nnz),
+                BufferArg::from_raw_parts(self.u_csr_vals.clone(), u_nnz),
                 u_nnz as u32,
             );
         }
@@ -2071,10 +2061,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
             }
             ParIluApplyMode::JacobiIter { .. } => {
                 if let Some(ref jl) = self.jac_l {
-                    jl.update_values::<R, F>(client, &self.l_vals_a, l_nnz.max(1));
+                    jl.update_values::<F>(client, &self.l_vals_a, l_nnz.max(1));
                 }
                 if let Some(ref ju) = self.jac_u {
-                    ju.update_values::<R, F>(client, &self.u_csr_vals, u_nnz);
+                    ju.update_values::<F>(client, &self.u_csr_vals, u_nnz);
                 }
             }
         }
@@ -2101,54 +2091,54 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
     /// # References
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
-    pub fn nonlinear_residual(&self, client: &ComputeClient<R>) -> Result<f64> {
+    pub fn nonlinear_residual(&self, client: &Client) -> Result<f64> {
         if self.u_nnz == 0 {
             return Ok(0.0);
         }
         let meta_len = 3 * self.n + 2;
-        let res_u = DeviceVec::<R, F>::zeros(client, self.u_nnz);
+        let res_u = DeviceVec::<F>::zeros(client, self.u_nnz);
         let (cc_u, cd_u) = launch_config_1d(self.u_nnz);
         unsafe {
-            par_ilu_res_u_kernel::launch_unchecked::<F, R>(
+            par_ilu_res_u_kernel::launch_unchecked::<F>(
                 client,
                 cc_u,
                 cd_u,
-                ArrayArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
-                ArrayArg::from_raw_parts(self.l_rc.clone(), (2 * self.l_nnz).max(2)),
-                ArrayArg::from_raw_parts(self.u_rc.clone(), 2 * self.u_nnz),
-                ArrayArg::from_raw_parts(self.a_u_vals.clone(), self.u_nnz),
-                ArrayArg::from_raw_parts(self.l_vals_a.clone(), self.l_nnz.max(1)),
-                ArrayArg::from_raw_parts(self.u_vals_a.clone(), self.u_nnz),
+                BufferArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
+                BufferArg::from_raw_parts(self.l_rc.clone(), (2 * self.l_nnz).max(2)),
+                BufferArg::from_raw_parts(self.u_rc.clone(), 2 * self.u_nnz),
+                BufferArg::from_raw_parts(self.a_u_vals.clone(), self.u_nnz),
+                BufferArg::from_raw_parts(self.l_vals_a.clone(), self.l_nnz.max(1)),
+                BufferArg::from_raw_parts(self.u_vals_a.clone(), self.u_nnz),
                 res_u.as_array_arg(),
                 self.u_nnz as u32,
                 self.n as u32,
             );
         }
         let ru = num_traits::ToPrimitive::to_f64(&nrm2(client, &res_u)?).unwrap_or(0.0);
-        let au_vec = DeviceVec::<R, F>::from_handle(self.a_u_vals.clone(), self.u_nnz);
+        let au_vec = DeviceVec::<F>::from_handle(self.a_u_vals.clone(), self.u_nnz);
         let au = num_traits::ToPrimitive::to_f64(&nrm2(client, &au_vec)?).unwrap_or(0.0);
 
         let (rl, al) = if self.l_nnz > 0 {
-            let res_l = DeviceVec::<R, F>::zeros(client, self.l_nnz);
+            let res_l = DeviceVec::<F>::zeros(client, self.l_nnz);
             let (cc_l, cd_l) = launch_config_1d(self.l_nnz);
             unsafe {
-                par_ilu_res_l_kernel::launch_unchecked::<F, R>(
+                par_ilu_res_l_kernel::launch_unchecked::<F>(
                     client,
                     cc_l,
                     cd_l,
-                    ArrayArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
-                    ArrayArg::from_raw_parts(self.l_rc.clone(), 2 * self.l_nnz),
-                    ArrayArg::from_raw_parts(self.u_rc.clone(), 2 * self.u_nnz),
-                    ArrayArg::from_raw_parts(self.a_l_vals.clone(), self.l_nnz),
-                    ArrayArg::from_raw_parts(self.l_vals_a.clone(), self.l_nnz),
-                    ArrayArg::from_raw_parts(self.u_vals_a.clone(), self.u_nnz),
+                    BufferArg::from_raw_parts(self.meta_ptrs.clone(), meta_len),
+                    BufferArg::from_raw_parts(self.l_rc.clone(), 2 * self.l_nnz),
+                    BufferArg::from_raw_parts(self.u_rc.clone(), 2 * self.u_nnz),
+                    BufferArg::from_raw_parts(self.a_l_vals.clone(), self.l_nnz),
+                    BufferArg::from_raw_parts(self.l_vals_a.clone(), self.l_nnz),
+                    BufferArg::from_raw_parts(self.u_vals_a.clone(), self.u_nnz),
                     res_l.as_array_arg(),
                     self.l_nnz as u32,
                     self.n as u32,
                 );
             }
             let rl = num_traits::ToPrimitive::to_f64(&nrm2(client, &res_l)?).unwrap_or(0.0);
-            let al_vec = DeviceVec::<R, F>::from_handle(self.a_l_vals.clone(), self.l_nnz);
+            let al_vec = DeviceVec::<F>::from_handle(self.a_l_vals.clone(), self.l_nnz);
             let al = num_traits::ToPrimitive::to_f64(&nrm2(client, &al_vec)?).unwrap_or(0.0);
             (rl, al)
         } else {
@@ -2181,9 +2171,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
-    for ParIlu0Preconditioner<R, F>
-{
+impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for ParIlu0Preconditioner<F> {
     /// Apply the incomplete LU preconditioner `z = Pᵀ U⁻¹ L⁻¹ P r` on GPU with zero memory
     /// allocations.
     ///
@@ -2202,12 +2190,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
     ///
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ParIlu0Preconditioner::apply",
@@ -2220,7 +2203,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         }
         match self.apply_mode {
             ParIluApplyMode::ExactSpTrsv => {
-                gather_perm_vec::<R, F>(
+                gather_perm_vec::<F>(
                     client,
                     r.handle(),
                     self.n,
@@ -2230,7 +2213,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 );
                 self.l_packed
                     .solve_permuted(client, &self.scratch_a, &self.scratch_b);
-                gather_perm_vec::<R, F>(
+                gather_perm_vec::<F>(
                     client,
                     &self.scratch_b,
                     self.n,
@@ -2240,7 +2223,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 );
                 self.u_packed
                     .solve_permuted(client, &self.scratch_a, &self.scratch_b);
-                gather_perm_vec::<R, F>(
+                gather_perm_vec::<F>(
                     client,
                     &self.scratch_b,
                     self.n,
@@ -2251,7 +2234,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
             }
             ParIluApplyMode::JacobiIter { sweeps } => {
                 let b_h = if self.has_perm {
-                    gather_perm_vec::<R, F>(
+                    gather_perm_vec::<F>(
                         client,
                         r.handle(),
                         self.n,
@@ -2265,7 +2248,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 };
                 let jl = self.jac_l.as_ref().unwrap();
                 let ju = self.jac_u.as_ref().unwrap();
-                jl.solve::<R, F>(
+                jl.solve::<F>(
                     client,
                     self.n,
                     &self.inv_diag,
@@ -2279,7 +2262,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                 } else {
                     z.handle()
                 };
-                ju.solve::<R, F>(
+                ju.solve::<F>(
                     client,
                     self.n,
                     &self.inv_diag,
@@ -2289,7 +2272,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
                     sweeps,
                 );
                 if self.has_perm {
-                    gather_perm_vec::<R, F>(
+                    gather_perm_vec::<F>(
                         client,
                         &self.scratch_c,
                         self.n,

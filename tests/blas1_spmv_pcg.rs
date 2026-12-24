@@ -169,24 +169,24 @@ fn assert_vec_close<F: TestFloat>(actual: &[F], expected: &[f64], atol: f64, rto
 // Generic test suite parameterized over Runtime and Float
 // ============================================================================
 
-fn suite_device_containers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn suite_device_containers<F: TestFloat>(client: &Client) {
     // Empty vector roundtrip.
-    let empty = DeviceVec::<R, F>::from_slice(client, &[]);
+    let empty = DeviceVec::<F>::from_slice(client, &[]);
     assert!(empty.is_empty());
     assert_eq!(empty.len(), 0);
     assert!(empty.to_vec(client).unwrap().is_empty());
 
-    let zeros_empty = DeviceVec::<R, F>::zeros(client, 0);
+    let zeros_empty = DeviceVec::<F>::zeros(client, 0);
     assert!(zeros_empty.is_empty());
 
     // Zeros, fill, clone_device, copy_from.
-    let z = DeviceVec::<R, F>::zeros(client, 513);
+    let z = DeviceVec::<F>::zeros(client, 513);
     assert_eq!(z.len(), 513);
     let zv = z.to_vec(client).unwrap();
     assert!(zv.iter().all(|v| v.to_f64_val() == 0.0));
 
     let src_data: Vec<f64> = (0..1027).map(|i| (i as f64) * 0.25 - 10.0).collect();
-    let src = DeviceVec::<R, F>::from_slice(client, &to_typed(&src_data));
+    let src = DeviceVec::<F>::from_slice(client, &to_typed(&src_data));
     let cloned = src.clone_device(client);
     assert_vec_close(
         &cloned.to_vec(client).unwrap(),
@@ -196,7 +196,7 @@ fn suite_device_containers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
         "clone_device",
     );
 
-    let mut dst = DeviceVec::<R, F>::zeros(client, 1027);
+    let mut dst = DeviceVec::<F>::zeros(client, 1027);
     dst.copy_from(client, &src).unwrap();
     assert_vec_close(
         &dst.to_vec(client).unwrap(),
@@ -207,7 +207,7 @@ fn suite_device_containers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
     );
 
     // DeviceScalar operations.
-    let mut s = DeviceScalar::<R, F>::from_value(client, F::from_f64_lossy(3.5));
+    let mut s = DeviceScalar::<F>::from_value(client, F::from_f64_lossy(3.5));
     assert!((s.to_host(client).unwrap().to_f64_val() - 3.5).abs() < 1e-6);
     s.set(client, F::from_f64_lossy(-7.25));
     assert!((s.to_host(client).unwrap().to_f64_val() + 7.25).abs() < 1e-6);
@@ -215,7 +215,7 @@ fn suite_device_containers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
     assert!((s2.to_host(client).unwrap().to_f64_val() + 7.25).abs() < 1e-6);
 }
 
-fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn suite_blas1<F: TestFloat>(client: &Client) {
     let sizes = [1usize, 7, 256, 1_000, 100_000];
     let (atol, rtol) = if F::is_f64() {
         (1e-11, 1e-11)
@@ -233,7 +233,7 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
         // scal (host scalar)
         let alpha = -2.25;
-        let mut x_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_ref));
+        let mut x_dev = DeviceVec::<F>::from_slice(client, &to_typed(&x_ref));
         scal(client, F::from_f64_lossy(alpha), &mut x_dev).unwrap();
         let expected_scal: Vec<f64> = x_ref.iter().map(|&v| alpha * v).collect();
         assert_vec_close(
@@ -245,8 +245,8 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         );
 
         // scal_device
-        let mut x_dev2 = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_ref));
-        let alpha_dev = DeviceScalar::<R, F>::from_value(client, F::from_f64_lossy(alpha));
+        let mut x_dev2 = DeviceVec::<F>::from_slice(client, &to_typed(&x_ref));
+        let alpha_dev = DeviceScalar::<F>::from_value(client, F::from_f64_lossy(alpha));
         scal_device(client, &alpha_dev, &mut x_dev2).unwrap();
         assert_vec_close(
             &x_dev2.to_vec(client).unwrap(),
@@ -257,8 +257,8 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         );
 
         // axpy (host scalar)
-        let x_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_ref));
-        let mut y_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&y_ref));
+        let x_dev = DeviceVec::<F>::from_slice(client, &to_typed(&x_ref));
+        let mut y_dev = DeviceVec::<F>::from_slice(client, &to_typed(&y_ref));
         axpy(client, F::from_f64_lossy(alpha), &x_dev, &mut y_dev).unwrap();
         let expected_axpy: Vec<f64> = x_ref
             .iter()
@@ -274,7 +274,7 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         );
 
         // axpy_device
-        let mut y_dev2 = DeviceVec::<R, F>::from_slice(client, &to_typed(&y_ref));
+        let mut y_dev2 = DeviceVec::<F>::from_slice(client, &to_typed(&y_ref));
         axpy_device(client, &alpha_dev, &x_dev, &mut y_dev2).unwrap();
         assert_vec_close(
             &y_dev2.to_vec(client).unwrap(),
@@ -285,7 +285,7 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         );
 
         // dot (multi-stage parallel GPU reduction)
-        let y_orig = DeviceVec::<R, F>::from_slice(client, &to_typed(&y_ref));
+        let y_orig = DeviceVec::<F>::from_slice(client, &to_typed(&y_ref));
         let d_scalar = dot(client, &x_dev, &y_orig).unwrap();
         let d_gpu = d_scalar.to_host(client).unwrap().to_f64_val();
         let d_ref: f64 = x_ref.iter().zip(y_ref.iter()).map(|(&a, &b)| a * b).sum();
@@ -308,7 +308,7 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             // Insert a later tie to verify smallest-index tie-breaking.
             peak_vec[n - 1] = 12.5;
         }
-        let p_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&peak_vec));
+        let p_dev = DeviceVec::<F>::from_slice(client, &to_typed(&peak_vec));
         let inf_val = inf_norm(client, &p_dev)
             .unwrap()
             .to_host(client)
@@ -328,14 +328,14 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     }
 
     // Fused PCG kernels check.
-    let rho = DeviceScalar::<R, F>::from_value(client, F::from_f64_lossy(10.0));
-    let pap = DeviceScalar::<R, F>::from_value(client, F::from_f64_lossy(4.0));
-    let mut alpha_s = DeviceScalar::<R, F>::uninit(client);
+    let rho = DeviceScalar::<F>::from_value(client, F::from_f64_lossy(10.0));
+    let pap = DeviceScalar::<F>::from_value(client, F::from_f64_lossy(4.0));
+    let mut alpha_s = DeviceScalar::<F>::uninit(client);
     compute_alpha(client, &rho, &pap, &mut alpha_s);
     assert!((alpha_s.to_host(client).unwrap().to_f64_val() - 2.5).abs() <= atol);
 
-    let rho_new = DeviceScalar::<R, F>::from_value(client, F::from_f64_lossy(2.0));
-    let mut beta_s = DeviceScalar::<R, F>::uninit(client);
+    let rho_new = DeviceScalar::<F>::from_value(client, F::from_f64_lossy(2.0));
+    let mut beta_s = DeviceScalar::<F>::uninit(client);
     compute_beta(client, &rho_new, &rho, &mut beta_s);
     assert!((beta_s.to_host(client).unwrap().to_f64_val() - 0.2).abs() <= atol);
 
@@ -345,11 +345,11 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let ap0 = [2.0, -1.0, 0.5, 3.0];
     let z0 = [0.1, 0.2, 0.3, 0.4];
 
-    let mut x_d = DeviceVec::<R, F>::from_slice(client, &to_typed(&x0));
-    let mut r_d = DeviceVec::<R, F>::from_slice(client, &to_typed(&r0));
-    let mut p_d = DeviceVec::<R, F>::from_slice(client, &to_typed(&p0));
-    let ap_d = DeviceVec::<R, F>::from_slice(client, &to_typed(&ap0));
-    let z_d = DeviceVec::<R, F>::from_slice(client, &to_typed(&z0));
+    let mut x_d = DeviceVec::<F>::from_slice(client, &to_typed(&x0));
+    let mut r_d = DeviceVec::<F>::from_slice(client, &to_typed(&r0));
+    let mut p_d = DeviceVec::<F>::from_slice(client, &to_typed(&p0));
+    let ap_d = DeviceVec::<F>::from_slice(client, &to_typed(&ap0));
+    let z_d = DeviceVec::<F>::from_slice(client, &to_typed(&z0));
 
     pcg_update_x_r(client, &alpha_s, &p_d, &ap_d, &mut x_d, &mut r_d).unwrap();
     let x_exp: Vec<f64> = (0..4).map(|i| x0[i] + 2.5 * p0[i]).collect();
@@ -380,7 +380,7 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     );
 }
 
-fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn suite_csr_spmv<F: TestFloat>(client: &Client) {
     let (atol, rtol) = if F::is_f64() {
         (1e-12, 1e-12)
     } else {
@@ -397,11 +397,10 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let x_host = vec![2.0, -1.0, 4.0, 0.5];
     let y_init = vec![10.0, 20.0, 30.0, 40.0, 50.0];
 
-    let a =
-        CsrMatrix::<R, F>::from_host(client, nrows, ncols, &row_ptr, &col_ind, &to_typed(&values))
-            .unwrap();
-    let x_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_host));
-    let mut y_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&y_init));
+    let a = CsrMatrix::<F>::from_host(client, nrows, ncols, &row_ptr, &col_ind, &to_typed(&values))
+        .unwrap();
+    let x_dev = DeviceVec::<F>::from_slice(client, &to_typed(&x_host));
+    let mut y_dev = DeviceVec::<F>::from_slice(client, &to_typed(&y_init));
 
     let alpha = 1.75;
     let beta = -0.5;
@@ -427,7 +426,7 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     );
 
     // 2. beta == 0 overwrites NaN values cleanly without propagating NaN.
-    let mut y_nan = DeviceVec::<R, F>::from_slice(client, &vec![F::nan(); nrows]);
+    let mut y_nan = DeviceVec::<F>::from_slice(client, &vec![F::nan(); nrows]);
     csr_spmv(
         client,
         F::from_f64_lossy(1.0),
@@ -457,7 +456,7 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     );
 
     // 3. Single-row matrix (1 x 5).
-    let a1 = CsrMatrix::<R, F>::from_host(
+    let a1 = CsrMatrix::<F>::from_host(
         client,
         1,
         5,
@@ -466,8 +465,8 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         &to_typed(&[2.0, -3.0, 5.0]),
     )
     .unwrap();
-    let x1 = DeviceVec::<R, F>::from_slice(client, &to_typed(&[1.0, 2.0, 3.0, 4.0, 5.0]));
-    let mut y1 = DeviceVec::<R, F>::zeros(client, 1);
+    let x1 = DeviceVec::<F>::from_slice(client, &to_typed(&[1.0, 2.0, 3.0, 4.0, 5.0]));
+    let mut y1 = DeviceVec::<F>::zeros(client, 1);
     csr_spmv(
         client,
         F::from_f64_lossy(1.0),
@@ -486,9 +485,9 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     );
 
     // 4. All-zero sparse matrix (nnz == 0).
-    let a_empty = CsrMatrix::<R, F>::from_host(client, 4, 3, &[0, 0, 0, 0, 0], &[], &[]).unwrap();
-    let x_e = DeviceVec::<R, F>::from_slice(client, &to_typed(&[1.0, 2.0, 3.0]));
-    let mut y_e = DeviceVec::<R, F>::from_slice(client, &to_typed(&[5.0, 6.0, 7.0, 8.0]));
+    let a_empty = CsrMatrix::<F>::from_host(client, 4, 3, &[0, 0, 0, 0, 0], &[], &[]).unwrap();
+    let x_e = DeviceVec::<F>::from_slice(client, &to_typed(&[1.0, 2.0, 3.0]));
+    let mut y_e = DeviceVec::<F>::from_slice(client, &to_typed(&[5.0, 6.0, 7.0, 8.0]));
     csr_spmv(
         client,
         F::from_f64_lossy(1.0),
@@ -511,13 +510,13 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let n = 32 * 32;
     let x_lp: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin()).collect();
     let a_lp =
-        CsrMatrix::<R, F>::from_host(client, n, n, &lp_rp, &lp_ci, &to_typed(&lp_vals)).unwrap();
-    let x_lp_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_lp));
+        CsrMatrix::<F>::from_host(client, n, n, &lp_rp, &lp_ci, &to_typed(&lp_vals)).unwrap();
+    let x_lp_dev = DeviceVec::<F>::from_slice(client, &to_typed(&x_lp));
 
     let mut y_lp_ref = vec![0.0; n];
     cpu_csr_spmv(n, &lp_rp, &lp_ci, &lp_vals, &x_lp, 1.0, 0.0, &mut y_lp_ref);
 
-    let mut y_lp_dev = DeviceVec::<R, F>::zeros(client, n);
+    let mut y_lp_dev = DeviceVec::<F>::zeros(client, n);
     csr_spmv(
         client,
         F::from_f64_lossy(1.0),
@@ -532,7 +531,7 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
     let baseline_bits: Vec<u64> = baseline.iter().map(|&v| v.bits_u64()).collect();
     for run in 0..8 {
-        let mut y_repeat = DeviceVec::<R, F>::zeros(client, n);
+        let mut y_repeat = DeviceVec::<F>::zeros(client, n);
         csr_spmv(
             client,
             F::from_f64_lossy(1.0),
@@ -568,14 +567,13 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             rp.push(ci.len() as i32);
         }
         let x_w: Vec<f64> = (0..ncols_w).map(|i| ((i as f64) * 0.19).cos()).collect();
-        let a_w =
-            CsrMatrix::<R, F>::from_host(client, nrows_w, ncols_w, &rp, &ci, &to_typed(&vals))
-                .unwrap();
-        let x_w_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_w));
+        let a_w = CsrMatrix::<F>::from_host(client, nrows_w, ncols_w, &rp, &ci, &to_typed(&vals))
+            .unwrap();
+        let x_w_dev = DeviceVec::<F>::from_slice(client, &to_typed(&x_w));
         let mut y_w_ref = vec![0.0; nrows_w];
         cpu_csr_spmv(nrows_w, &rp, &ci, &vals, &x_w, 1.25, 0.0, &mut y_w_ref);
 
-        let mut y_w_dev = DeviceVec::<R, F>::zeros(client, nrows_w);
+        let mut y_w_dev = DeviceVec::<F>::zeros(client, nrows_w);
         csr_spmv(
             client,
             F::from_f64_lossy(1.25),
@@ -595,7 +593,7 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         );
 
         let base_w_bits: Vec<u64> = base_w.iter().map(|&v| v.bits_u64()).collect();
-        let mut y_w_rep = DeviceVec::<R, F>::zeros(client, nrows_w);
+        let mut y_w_rep = DeviceVec::<F>::zeros(client, nrows_w);
         csr_spmv(
             client,
             F::from_f64_lossy(1.25),
@@ -639,7 +637,7 @@ fn verify_true_residual<F: TestFloat>(
     r_norm / b_norm
 }
 
-fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn suite_pcg<F: TestFloat>(client: &Client) {
     // 1. 1D Poisson SPD tridiagonal with Identity & Jacobi.
     // Note: 1D Poisson has condition number kappa ~ (4/pi^2)*n^2, so f32 residual floor is
     // O(kappa * eps_f32). Use n=150 (rtol=1e-10) in f64 and n=40 (rtol=1e-5) in f32.
@@ -653,8 +651,8 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let b_host: Vec<f64> = (0..n)
             .map(|i| ((i + 1) as f64 * 0.07).sin() + 0.5)
             .collect();
-        let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
-        let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&b_host));
+        let a = CsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
+        let b = DeviceVec::<F>::from_slice(client, &to_typed(&b_host));
         let cfg = IterativeConfig {
             max_iters: 1_000,
             rtol,
@@ -662,7 +660,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             check_interval: 5,
         };
 
-        let mut x_id = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_id = DeviceVec::<F>::zeros(client, n);
         let rep_id = pcg_solve(client, &a, &IdentityPreconditioner, &b, &mut x_id, &cfg).unwrap();
         assert!(
             rep_id.converged,
@@ -676,7 +674,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         );
 
         let jacobi = JacobiPreconditioner::from_csr(client, &a).unwrap();
-        let mut x_jac = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_jac = DeviceVec::<F>::zeros(client, n);
         let rep_jac = pcg_solve(client, &a, &jacobi, &b, &mut x_jac, &cfg).unwrap();
         assert!(
             rep_jac.converged,
@@ -704,8 +702,8 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let b_host: Vec<f64> = (0..n)
             .map(|i| ((i as f64) * 0.11).cos() + 0.3 * ((i as f64) * 0.03).sin())
             .collect();
-        let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
-        let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&b_host));
+        let a = CsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
+        let b = DeviceVec::<F>::from_slice(client, &to_typed(&b_host));
         let cfg = IterativeConfig {
             max_iters: 1_500,
             rtol,
@@ -713,7 +711,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             check_interval: 10,
         };
 
-        let mut x_id = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_id = DeviceVec::<F>::zeros(client, n);
         let rep_id = pcg_solve(client, &a, &IdentityPreconditioner, &b, &mut x_id, &cfg).unwrap();
         assert!(
             rep_id.converged,
@@ -727,7 +725,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         );
 
         let jacobi = JacobiPreconditioner::from_csr(client, &a).unwrap();
-        let mut x_jac = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_jac = DeviceVec::<F>::zeros(client, n);
         let rep_jac = pcg_solve(client, &a, &jacobi, &b, &mut x_jac, &cfg).unwrap();
         assert!(
             rep_jac.converged,
@@ -748,8 +746,8 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let rtol = if F::is_f64() { 1e-10 } else { 1e-4 };
         let (rp, ci, vals) = build_2d_poisson(nx, ny, |row| 1.0 + 25.0 * (row as f64 / n as f64));
         let b_host: Vec<f64> = (0..n).map(|i| 1.0 + (i % 7) as f64 * 0.2).collect();
-        let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
-        let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&b_host));
+        let a = CsrMatrix::<F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
+        let b = DeviceVec::<F>::from_slice(client, &to_typed(&b_host));
         let cfg = IterativeConfig {
             max_iters: 2_000,
             rtol,
@@ -757,12 +755,12 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             check_interval: 1,
         };
 
-        let mut x_id = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_id = DeviceVec::<F>::zeros(client, n);
         let rep_id = pcg_solve(client, &a, &IdentityPreconditioner, &b, &mut x_id, &cfg).unwrap();
         assert!(rep_id.converged);
 
         let jacobi = JacobiPreconditioner::from_csr(client, &a).unwrap();
-        let mut x_jac = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_jac = DeviceVec::<F>::zeros(client, n);
         let rep_jac = pcg_solve(client, &a, &jacobi, &b, &mut x_jac, &cfg).unwrap();
         assert!(rep_jac.converged);
         assert!(
@@ -778,7 +776,7 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         assert_eq!(rep_exact.iterations, 0);
 
         // Non-convergence when max_iters is too small.
-        let mut x_short = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_short = DeviceVec::<F>::zeros(client, n);
         let short_cfg = IterativeConfig {
             max_iters: 2,
             rtol: 1e-12,
@@ -795,32 +793,32 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     }
 }
 
-fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+fn suite_error_handling<F: TestFloat>(client: &Client) {
     // Invalid CSR checks.
     assert!(matches!(
-        CsrMatrix::<R, F>::from_host(client, 2, 2, &[0, 1], &[0], &to_typed(&[1.0])),
+        CsrMatrix::<F>::from_host(client, 2, 2, &[0, 1], &[0], &to_typed(&[1.0])),
         Err(LibreSparseError::InvalidCsr(_))
     ));
     assert!(matches!(
-        CsrMatrix::<R, F>::from_host(client, 2, 2, &[1, 1, 2], &[0, 1], &to_typed(&[1.0, 1.0])),
+        CsrMatrix::<F>::from_host(client, 2, 2, &[1, 1, 2], &[0, 1], &to_typed(&[1.0, 1.0])),
         Err(LibreSparseError::InvalidCsr(_))
     ));
     assert!(matches!(
-        CsrMatrix::<R, F>::from_host(client, 2, 2, &[0, 2, 1], &[0], &to_typed(&[1.0])),
+        CsrMatrix::<F>::from_host(client, 2, 2, &[0, 2, 1], &[0], &to_typed(&[1.0])),
         Err(LibreSparseError::InvalidCsr(_))
     ));
     assert!(matches!(
-        CsrMatrix::<R, F>::from_host(client, 2, 2, &[0, 1, 2], &[0, 5], &to_typed(&[1.0, 1.0])),
+        CsrMatrix::<F>::from_host(client, 2, 2, &[0, 1, 2], &[0, 5], &to_typed(&[1.0, 1.0])),
         Err(LibreSparseError::InvalidCsr(_))
     ));
     assert!(matches!(
-        CsrMatrix::<R, F>::from_host(client, 2, 2, &[0, 1, 2], &[0, -1], &to_typed(&[1.0, 1.0])),
+        CsrMatrix::<F>::from_host(client, 2, 2, &[0, 1, 2], &[0, -1], &to_typed(&[1.0, 1.0])),
         Err(LibreSparseError::InvalidCsr(_))
     ));
 
     // Dimension mismatches.
-    let v3 = DeviceVec::<R, F>::zeros(client, 3);
-    let mut v4 = DeviceVec::<R, F>::zeros(client, 4);
+    let v3 = DeviceVec::<F>::zeros(client, 3);
+    let mut v4 = DeviceVec::<F>::zeros(client, 4);
     assert!(matches!(
         axpy(client, F::from_f64_lossy(1.0), &v3, &mut v4),
         Err(LibreSparseError::DimensionMismatch { .. })
@@ -831,7 +829,7 @@ fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     ));
 
     // iamax on empty vector.
-    let empty = DeviceVec::<R, F>::zeros(client, 0);
+    let empty = DeviceVec::<F>::zeros(client, 0);
     assert!(matches!(
         iamax(client, &empty),
         Err(LibreSparseError::EmptyInput(_))
@@ -839,7 +837,7 @@ fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
     // Zero diagonal in JacobiPreconditioner.
     let zero_diag =
-        CsrMatrix::<R, F>::from_host(client, 2, 2, &[0, 1, 2], &[0, 0], &to_typed(&[2.0, 1.0]))
+        CsrMatrix::<F>::from_host(client, 2, 2, &[0, 1, 2], &[0, 0], &to_typed(&[2.0, 1.0]))
             .unwrap();
     assert!(matches!(
         JacobiPreconditioner::from_csr(client, &zero_diag),
@@ -848,10 +846,10 @@ fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
     // Indefinite matrix causes NumericalBreakdown in pcg_solve.
     let indef =
-        CsrMatrix::<R, F>::from_host(client, 2, 2, &[0, 1, 2], &[0, 1], &to_typed(&[-2.0, -3.0]))
+        CsrMatrix::<F>::from_host(client, 2, 2, &[0, 1, 2], &[0, 1], &to_typed(&[-2.0, -3.0]))
             .unwrap();
-    let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&[1.0, 1.0]));
-    let mut x = DeviceVec::<R, F>::zeros(client, 2);
+    let b = DeviceVec::<F>::from_slice(client, &to_typed(&[1.0, 1.0]));
+    let mut x = DeviceVec::<F>::zeros(client, 2);
     let cfg = IterativeConfig {
         max_iters: 10,
         rtol: 1e-6,
@@ -884,111 +882,113 @@ fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 #[cfg(feature = "cuda")]
 mod cuda_tests {
     use super::*;
+    use cubecl::__private::Runtime as _;
     use cubecl::cuda::{CudaDevice, CudaRuntime};
 
     #[test]
     fn cuda_f32_device_containers() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_device_containers::<CudaRuntime, f32>(&client);
+        suite_device_containers::<f32>(&client);
     }
 
     #[test]
     fn cuda_f64_device_containers() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_device_containers::<CudaRuntime, f64>(&client);
+        suite_device_containers::<f64>(&client);
     }
 
     #[test]
     fn cuda_f32_blas1() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_blas1::<CudaRuntime, f32>(&client);
+        suite_blas1::<f32>(&client);
     }
 
     #[test]
     fn cuda_f64_blas1() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_blas1::<CudaRuntime, f64>(&client);
+        suite_blas1::<f64>(&client);
     }
 
     #[test]
     fn cuda_f32_csr_spmv() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_csr_spmv::<CudaRuntime, f32>(&client);
+        suite_csr_spmv::<f32>(&client);
     }
 
     #[test]
     fn cuda_f64_csr_spmv() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_csr_spmv::<CudaRuntime, f64>(&client);
+        suite_csr_spmv::<f64>(&client);
     }
 
     #[test]
     fn cuda_f32_pcg() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_pcg::<CudaRuntime, f32>(&client);
+        suite_pcg::<f32>(&client);
     }
 
     #[test]
     fn cuda_f64_pcg() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_pcg::<CudaRuntime, f64>(&client);
+        suite_pcg::<f64>(&client);
     }
 
     #[test]
     fn cuda_f32_error_handling() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_error_handling::<CudaRuntime, f32>(&client);
+        suite_error_handling::<f32>(&client);
     }
 
     #[test]
     fn cuda_f64_error_handling() {
         let client = CudaRuntime::client(&CudaDevice::default());
-        suite_error_handling::<CudaRuntime, f64>(&client);
+        suite_error_handling::<f64>(&client);
     }
 }
 
 #[cfg(feature = "wgpu")]
 mod wgpu_tests {
     use super::*;
+    use cubecl::__private::Runtime as _;
     use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 
     #[test]
     fn wgpu_f32_device_containers() {
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-        suite_device_containers::<WgpuRuntime, f32>(&client);
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        suite_device_containers::<f32>(&client);
     }
 
     #[test]
     fn wgpu_f32_blas1() {
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-        suite_blas1::<WgpuRuntime, f32>(&client);
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        suite_blas1::<f32>(&client);
     }
 
     #[test]
     fn wgpu_f32_csr_spmv() {
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-        suite_csr_spmv::<WgpuRuntime, f32>(&client);
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        suite_csr_spmv::<f32>(&client);
     }
 
     #[test]
     fn wgpu_f32_pcg() {
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-        suite_pcg::<WgpuRuntime, f32>(&client);
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        suite_pcg::<f32>(&client);
     }
 
     #[test]
     fn wgpu_f32_error_handling() {
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-        suite_error_handling::<WgpuRuntime, f32>(&client);
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        suite_error_handling::<f32>(&client);
     }
 
     #[cfg(feature = "wgpu-spirv")]
     #[test]
     fn wgpu_spirv_f64_pcg_and_blas1() {
-        let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-        suite_blas1::<WgpuRuntime, f64>(&client);
-        suite_csr_spmv::<WgpuRuntime, f64>(&client);
-        suite_pcg::<WgpuRuntime, f64>(&client);
+        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        suite_blas1::<f64>(&client);
+        suite_csr_spmv::<f64>(&client);
+        suite_pcg::<f64>(&client);
     }
 }
 
@@ -1204,7 +1204,7 @@ mod blas1_lm_helpers {
         num.sqrt() / den.sqrt().max(1e-30)
     }
 
-    pub fn check_blas1_and_lm_helpers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    pub fn check_blas1_and_lm_helpers<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 1e-4 };
         // ------------------------------------------------------------------------
         // 6. BLAS-1 & LM Device Helpers (axpby, nrm2, nrm2_into, dense_add_diagonal)
@@ -1249,7 +1249,7 @@ mod blas1_lm_helpers {
             assert!((nr2 - exp_nr).abs() / exp_nr < tol);
 
             // dense_add_diagonal
-            let mut dm = DenseMatrix::<R, F>::identity(client, 8);
+            let mut dm = DenseMatrix::<F>::identity(client, 8);
             let d_vec = DeviceVec::from_slice(
                 client,
                 &(0..8)
@@ -1284,12 +1284,12 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn blas1_and_lm_helpers() {
                 let client = $get_client;
-                blas1_lm_helpers::check_blas1_and_lm_helpers::<$runtime, $float>(&client);
+                blas1_lm_helpers::check_blas1_and_lm_helpers::<$float>(&client);
             }
         }
     };
@@ -1299,7 +1299,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -1307,7 +1307,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

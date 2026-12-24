@@ -218,7 +218,7 @@ mod spmm_transpose_suite {
         num.sqrt() / den.sqrt().max(1e-30)
     }
 
-    pub fn check_transpose_and_spmm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    pub fn check_transpose_and_spmm<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 1e-4 };
         // ------------------------------------------------------------------------
         // 1. CSR Transpose, CsrTransposePlan::update_values, csr_spmv_op, csr_spmm
@@ -561,7 +561,7 @@ mod spgemm_geam_suite {
     // ------------------------------------------------------------------------------------------------
     // 4. Sparse Matrix Algebra (csr_geam, csr_spgemm, csr_gram + large-row overflow path)
     // ------------------------------------------------------------------------------------------------
-    fn test_spgemm_and_geam<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_spgemm_and_geam<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
         // Build two rectangular sparse matrices A (40 x 55) and B (40 x 55) for GEAM,
@@ -752,8 +752,8 @@ mod spgemm_geam_suite {
         assert_eq!(wc.nnz(), big_n + 20);
     }
 
-    pub fn check_spgemm_and_geam<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_spgemm_and_geam::<R, F>(client);
+    pub fn check_spgemm_and_geam<F: TestFloat>(client: &Client) {
+        test_spgemm_and_geam::<F>(client);
     }
 }
 
@@ -837,10 +837,7 @@ mod sparse_ops_ext_suite {
             .fold(0.0_f64, f64::max)
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -848,10 +845,7 @@ mod sparse_ops_ext_suite {
             .collect()
     }
 
-    fn dense_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        m: &DenseMatrix<R, F>,
-    ) -> Vec<f64> {
+    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
         m.to_col_major_vec(client)
             .unwrap()
             .into_iter()
@@ -974,7 +968,7 @@ mod sparse_ops_ext_suite {
     // Pillar 1: SpVec, SpSM (CSR / CSR64 / Complex / BSR), SDDMM (Real & Complex)
     // ============================================================================
 
-    fn check_pillar1_spvec_spsm_sddmm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar1_spvec_spsm_sddmm<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
         let mut seed = 0x1501_u64;
 
@@ -1527,9 +1521,7 @@ mod sparse_ops_ext_suite {
     // Pillar 2: Format Ecosystem (CSC/COO/Dense/Prune/Sort) & Complex Parity
     // ============================================================================
 
-    fn check_pillar2_formats_and_complex_parity<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-    ) {
+    fn check_pillar2_formats_and_complex_parity<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
         let mut seed = 0x1502_u64;
 
@@ -1563,7 +1555,7 @@ mod sparse_ops_ext_suite {
             );
 
             // csr_to_csc -> csc_to_csr + csc_spmv / csc_spmv_op / csc_spmm
-            let csc: CscMatrix<R, F> = csr_to_csc(client, &csr).unwrap();
+            let csc: CscMatrix<F> = csr_to_csc(client, &csr).unwrap();
             let csr_back = csc_to_csr(client, &csc).unwrap();
             let d_from_csc = csr_to_dense(client, &csr_back).unwrap();
             assert!(
@@ -1666,7 +1658,7 @@ mod sparse_ops_ext_suite {
             );
 
             // csr_to_coo, coo_spmv, CooMatrix::to_csr, coo_to_csr_i64
-            let coo: CooMatrix<R, F> = csr_to_coo(client, &csr).unwrap();
+            let coo: CooMatrix<F> = csr_to_coo(client, &csr).unwrap();
             let mut y_coo = DeviceVec::zeros(client, m);
             coo_spmv(
                 client,
@@ -2204,13 +2196,11 @@ mod sparse_ops_ext_suite {
         }
     }
 
-    pub fn check_spvec_spsm_sddmm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar1_spvec_spsm_sddmm::<R, F>(client);
+    pub fn check_spvec_spsm_sddmm<F: TestFloat>(client: &Client) {
+        check_pillar1_spvec_spsm_sddmm::<F>(client);
     }
-    pub fn check_conversions_and_complex_sparse<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-    ) {
-        check_pillar2_formats_and_complex_parity::<R, F>(client);
+    pub fn check_conversions_and_complex_sparse<F: TestFloat>(client: &Client) {
+        check_pillar2_formats_and_complex_parity::<F>(client);
     }
 }
 
@@ -2219,32 +2209,30 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn csr_transpose_and_spmm() {
                 let client = $get_client;
-                spmm_transpose_suite::check_transpose_and_spmm::<$runtime, $float>(&client);
+                spmm_transpose_suite::check_transpose_and_spmm::<$float>(&client);
             }
 
             #[test]
             fn spgemm_and_geam() {
                 let client = $get_client;
-                spgemm_geam_suite::check_spgemm_and_geam::<$runtime, $float>(&client);
+                spgemm_geam_suite::check_spgemm_and_geam::<$float>(&client);
             }
 
             #[test]
             fn spvec_spsm_sddmm() {
                 let client = $get_client;
-                sparse_ops_ext_suite::check_spvec_spsm_sddmm::<$runtime, $float>(&client);
+                sparse_ops_ext_suite::check_spvec_spsm_sddmm::<$float>(&client);
             }
 
             #[test]
             fn conversions_and_complex_sparse() {
                 let client = $get_client;
-                sparse_ops_ext_suite::check_conversions_and_complex_sparse::<$runtime, $float>(
-                    &client,
-                );
+                sparse_ops_ext_suite::check_conversions_and_complex_sparse::<$float>(&client);
             }
         }
     };
@@ -2254,7 +2242,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -2262,7 +2250,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

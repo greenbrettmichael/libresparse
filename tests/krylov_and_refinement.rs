@@ -218,7 +218,7 @@ mod krylov_core_suite {
         num.sqrt() / den.sqrt().max(1e-30)
     }
 
-    pub fn check_precond_and_krylov<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    pub fn check_precond_and_krylov<F: TestFloat>(client: &Client) {
         let _tol = if F::is_f64() { 1e-10 } else { 1e-4 };
         // ------------------------------------------------------------------------
         // 3. GPU Preconditioners: IC(0), ILU(0), Block-Jacobi + Krylov Solvers
@@ -469,7 +469,7 @@ mod krylov_core_suite {
 
     /// Mixed-precision (`f32` factor + `f64` residual) iterative refinement tests on `f64` backends.
     #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-    fn run_mixed_precision_suite<R: Runtime>(client: &ComputeClient<R>) {
+    fn run_mixed_precision_suite(client: &Client) {
         use libresparse::{
             Ordering, RefinementConfig, SparseCholesky, mixed_precision_dense_cholesky_solve,
             mixed_precision_sparse_cholesky_solve,
@@ -515,7 +515,7 @@ mod krylov_core_suite {
         let (sn, srp, sci, svals) = build_poisson_2d::<f64>(32, 32, 0.01);
         let sa_d = CsrMatrix::from_host(client, sn, sn, &srp, &sci, &svals).unwrap();
         let mut solver_f32 =
-            SparseCholesky::<R, f32>::analyze(client, sn, &srp, &sci, Ordering::Amd).unwrap();
+            SparseCholesky::<f32>::analyze(client, sn, &srp, &sci, Ordering::Amd).unwrap();
         let sx_true: Vec<f64> = (0..sn).map(|i| det_val(i as u64 + 8080)).collect();
         let sx_true_d = DeviceVec::from_slice(client, &sx_true);
         let mut sb_d = DeviceVec::zeros(client, sn);
@@ -539,8 +539,8 @@ mod krylov_core_suite {
     }
 
     #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-    pub fn check_mixed_prec_cholesky<R: Runtime>(client: &ComputeClient<R>) {
-        run_mixed_precision_suite::<R>(client);
+    pub fn check_mixed_prec_cholesky(client: &Client) {
+        run_mixed_precision_suite(client);
     }
 }
 
@@ -740,19 +740,19 @@ mod krylov_ext_suite {
 
     /// Variable preconditioner that intentionally perturbs its diagonal scaling every call
     /// (tests FGMRES & FCG resilience to non-stationary preconditioners).
-    struct VariableDiagPrecond<R: Runtime, F: Float + CubeElement> {
+    struct VariableDiagPrecond<F: Float + CubeElement> {
         n: usize,
-        inv_diag_a: DeviceVec<R, F>,
-        inv_diag_b: DeviceVec<R, F>,
+        inv_diag_a: DeviceVec<F>,
+        inv_diag_b: DeviceVec<F>,
         step: Cell<usize>,
     }
 
-    impl<R: Runtime, F: TestFloat> Preconditioner<R, F> for VariableDiagPrecond<R, F> {
+    impl<F: TestFloat> Preconditioner<F> for VariableDiagPrecond<F> {
         fn apply(
             &self,
-            client: &ComputeClient<R>,
-            r: &DeviceVec<R, F>,
-            z: &mut DeviceVec<R, F>,
+            client: &Client,
+            r: &DeviceVec<F>,
+            z: &mut DeviceVec<F>,
         ) -> libresparse::Result<()> {
             let s = self.step.get();
             self.step.set(s + 1);
@@ -774,7 +774,7 @@ mod krylov_ext_suite {
     // 2. Least-Squares & Flexible Krylov Solvers (LSQR, LSMR, FGMRES, FCG, IDR(s))
     // ============================================================================
 
-    fn test_krylov_ext_solvers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_krylov_ext_solvers<F: TestFloat>(client: &Client) {
         let rtol = if F::is_f64() { 1e-10 } else { 1e-4 };
         let tol = if F::is_f64() { 1e-8 } else { 2e-3 };
 
@@ -886,7 +886,7 @@ mod krylov_ext_suite {
         );
 
         // LSMR (preconditioned + damped, workspace reusable)
-        let mut lsmr = LsmrSolver::<R, F>::new(client, m, n);
+        let mut lsmr = LsmrSolver::<F>::new(client, m, n);
         let mut x_lsmr = DeviceVec::zeros(client, n);
         let rep_lsmr = lsmr
             .solve(
@@ -908,7 +908,7 @@ mod krylov_ext_suite {
         );
 
         // Undamped LSQR & LSMR reuse check.
-        let mut lsqr = LsqrSolver::<R, F>::new(client, m, n);
+        let mut lsqr = LsqrSolver::<F>::new(client, m, n);
         let mut x_u1 = DeviceVec::zeros(client, n);
         let mut x_u2 = DeviceVec::zeros(client, n);
         let r1 = lsqr
@@ -985,7 +985,7 @@ mod krylov_ext_suite {
         );
 
         // Workspace-reusable FgmresSolver auto-growing restart.
-        let mut fg_ws = FgmresSolver::<R, F>::new(client, n_cd, 10);
+        let mut fg_ws = FgmresSolver::<F>::new(client, n_cd, 10);
         let mut x_fg2 = DeviceVec::zeros(client, n_cd);
         let rep_fg2 = fg_ws
             .solve(client, &cd_mat, &var_precond, &b_cd, &mut x_fg2, &gmres_cfg)
@@ -1013,7 +1013,7 @@ mod krylov_ext_suite {
             "FCG err = {:e}",
             rel_err(&x_fcg.to_vec(client).unwrap(), &x_true_cd)
         );
-        let mut fcg_ws = FcgSolver::<R, F>::new(client, n_cd, 4);
+        let mut fcg_ws = FcgSolver::<F>::new(client, n_cd, 4);
         let mut x_fcg2 = DeviceVec::zeros(client, n_cd);
         assert!(
             fcg_ws
@@ -1042,7 +1042,7 @@ mod krylov_ext_suite {
             rel_err(&x_idrs.to_vec(client).unwrap(), &x_true_cd)
         );
 
-        let mut idrs_ws = IdrsSolver::<R, F>::new(client, n_cd, 2);
+        let mut idrs_ws = IdrsSolver::<F>::new(client, n_cd, 2);
         let mut x_idrs2 = DeviceVec::zeros(client, n_cd);
         let rep_idrs2 = idrs_ws
             .solve(client, &cd_mat, &ilu, &b_cd, &mut x_idrs2, &idrs_cfg)
@@ -1060,7 +1060,7 @@ mod krylov_ext_suite {
     // ============================================================================
 
     #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-    fn test_mixed_precision_refinement<R: Runtime>(client: &ComputeClient<R>) {
+    fn test_mixed_precision_refinement(client: &Client) {
         let cfg = RefinementConfig {
             max_iters: 15,
             rtol: 1e-12,
@@ -1110,7 +1110,7 @@ mod krylov_ext_suite {
         let mut b_ind = DeviceVec::zeros(client, n_sp);
         a_ind.apply(client, &x_sp_dev, &mut b_ind).unwrap();
 
-        let mut ldlt_f32 = SparseLdlt::<R, f32>::analyze_with_config(
+        let mut ldlt_f32 = SparseLdlt::<f32>::analyze_with_config(
             client,
             n_sp,
             &ind_rp,
@@ -1139,7 +1139,7 @@ mod krylov_ext_suite {
         let mut b_lu = DeviceVec::zeros(client, n_sp);
         a_lu.apply(client, &x_sp_dev, &mut b_lu).unwrap();
 
-        let mut slu_f32 = SparseLu::<R, f32>::analyze_with_config(
+        let mut slu_f32 = SparseLu::<f32>::analyze_with_config(
             client,
             n_sp,
             &lu_rp,
@@ -1171,8 +1171,8 @@ mod krylov_ext_suite {
             }
         }
         let a_ill = DenseMatrix::from_col_major(client, m_ill, m_ill, &u_col).unwrap();
-        let a_ill_f32 = libresparse::cast_dense::<R, f64, f32>(client, &a_ill);
-        let mut dlu_f32 = DenseLu::<R, f32>::new();
+        let a_ill_f32 = libresparse::cast_dense::<f64, f32>(client, &a_ill);
+        let mut dlu_f32 = DenseLu::<f32>::new();
         dlu_f32.factorize(client, &a_ill_f32).unwrap();
 
         let x_ill_true: Vec<f64> = (0..m_ill).map(|i| det_val(9100 + i as u64)).collect();
@@ -1199,12 +1199,12 @@ mod krylov_ext_suite {
         assert!(rep_gir.relative_residual < 1e-11);
     }
 
-    pub fn check_krylov_ext<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_krylov_ext_solvers::<R, F>(client);
+    pub fn check_krylov_ext<F: TestFloat>(client: &Client) {
+        test_krylov_ext_solvers::<F>(client);
     }
     #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
-    pub fn check_mixed_prec_lu_ldlt_gmres_ir<R: Runtime>(client: &ComputeClient<R>) {
-        test_mixed_precision_refinement::<R>(client);
+    pub fn check_mixed_prec_lu_ldlt_gmres_ir(client: &Client) {
+        test_mixed_precision_refinement(client);
     }
 }
 
@@ -1213,18 +1213,18 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn precond_and_krylov_core() {
                 let client = $get_client;
-                krylov_core_suite::check_precond_and_krylov::<$runtime, $float>(&client);
+                krylov_core_suite::check_precond_and_krylov::<$float>(&client);
             }
 
             #[test]
             fn krylov_ext_lsqr_lsmr_fgmres_fcg_idrs() {
                 let client = $get_client;
-                krylov_ext_suite::check_krylov_ext::<$runtime, $float>(&client);
+                krylov_ext_suite::check_krylov_ext::<$float>(&client);
             }
         }
     };
@@ -1234,7 +1234,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -1242,7 +1242,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 
@@ -1265,8 +1265,7 @@ backend_suite!(
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_mixed_precision_refinement() {
-    use cubecl::Runtime;
-    let client = cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
+    let client = libresparse::GpuContext::cuda_default().into_client();
     krylov_core_suite::check_mixed_prec_cholesky(&client);
     krylov_ext_suite::check_mixed_prec_lu_ldlt_gmres_ir(&client);
 }

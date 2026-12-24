@@ -154,7 +154,7 @@ mod bsr_basic_suite {
     // ------------------------------------------------------------------------------------------------
     // 3. Block-Sparse Row (BSR)
     // ------------------------------------------------------------------------------------------------
-    fn test_bsr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_bsr<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
         for &b in &[1usize, 3, 4, 5, 6, 8] {
@@ -287,8 +287,8 @@ mod bsr_basic_suite {
         assert!(rel_err(&x_sol.to_vec(client).unwrap(), &x_true) < tol * 10.0);
     }
 
-    pub fn check_bsr_spmv_transpose<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_bsr::<R, F>(client);
+    pub fn check_bsr_spmv_transpose<F: TestFloat>(client: &Client) {
+        test_bsr::<F>(client);
     }
 }
 
@@ -362,14 +362,14 @@ mod bsr_algebra_suite {
 
     /// Build a 2D 5-point anisotropic / variable-coefficient SPD Poisson CSR matrix on an `nx x ny`
     /// grid (Dirichlet boundary conditions).
-    fn build_2d_poisson<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn build_2d_poisson<F: TestFloat>(
+        client: &Client,
         nx: usize,
         ny: usize,
         kx: f64,
         ky: f64,
         diag_shift: f64,
-    ) -> CsrMatrix<R, F> {
+    ) -> CsrMatrix<F> {
         let n = nx * ny;
         let mut rp = Vec::with_capacity(n + 1);
         let mut ci = Vec::with_capacity(5 * n);
@@ -405,12 +405,12 @@ mod bsr_algebra_suite {
     }
 
     /// Build a 3D 7-point SPD Poisson CSR matrix on an `nx x ny x nz` grid.
-    fn build_3d_poisson<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn build_3d_poisson<F: TestFloat>(
+        client: &Client,
         nx: usize,
         ny: usize,
         nz: usize,
-    ) -> CsrMatrix<R, F> {
+    ) -> CsrMatrix<F> {
         let n = nx * ny * nz;
         let mut rp = Vec::with_capacity(n + 1);
         let mut ci = Vec::with_capacity(7 * n);
@@ -455,13 +455,13 @@ mod bsr_algebra_suite {
 
     /// Build a coupled multi-DOF 2D block-SPD BSR matrix (e.g., 2D vector PDE / elasticity stencil)
     /// with `nx x ny` nodes and `b x b` blocks per node.
-    fn build_block_2d_spd<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn build_block_2d_spd<F: TestFloat>(
+        client: &Client,
         nx: usize,
         ny: usize,
         b: usize,
         scale: f64,
-    ) -> BsrMatrix<R, F> {
+    ) -> BsrMatrix<F> {
         let mb = nx * ny;
         let b2 = b * b;
         let mut rp = Vec::with_capacity(mb + 1);
@@ -525,13 +525,13 @@ mod bsr_algebra_suite {
     }
 
     /// Build a non-symmetric block-structured 2D convection-diffusion BSR matrix.
-    fn build_block_2d_nonsym<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
+    fn build_block_2d_nonsym<F: TestFloat>(
+        client: &Client,
         nx: usize,
         ny: usize,
         b: usize,
         conv: f64,
-    ) -> BsrMatrix<R, F> {
+    ) -> BsrMatrix<F> {
         let mb = nx * ny;
         let mut rp = Vec::with_capacity(mb + 1);
         let mut ci = Vec::new();
@@ -580,11 +580,11 @@ mod bsr_algebra_suite {
         BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap()
     }
 
-    fn build_rhs_from_true<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
+    fn build_rhs_from_true<F: TestFloat>(
+        client: &Client,
+        a: &CsrMatrix<F>,
         seed: u64,
-    ) -> (Vec<F>, DeviceVec<R, F>) {
+    ) -> (Vec<F>, DeviceVec<F>) {
         let n = a.nrows();
         let x_true_host: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(det_val(seed + i as u64)))
@@ -599,11 +599,11 @@ mod bsr_algebra_suite {
     // 5. BSR SpMM Tests
     // ============================================================================
 
-    fn check_bsr_spmm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_bsr_spmm<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
 
         for &b_sz in &[1usize, 3, 4, 6, 10] {
-            let a = build_block_2d_nonsym::<R, F>(client, 5, 4, b_sz, 0.25);
+            let a = build_block_2d_nonsym::<F>(client, 5, 4, b_sz, 0.25);
             let a_csr = a.to_csr(client).unwrap();
             let m = a.nrows();
             let k = a.ncols();
@@ -686,11 +686,11 @@ mod bsr_algebra_suite {
     // 6. BSR SpTRSV Tests (All 4 Uplo x Diag combinations)
     // ============================================================================
 
-    fn check_bsr_sptrsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_bsr_sptrsv<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
 
         for &b_sz in &[1usize, 3, 4, 6] {
-            let base = build_block_2d_spd::<R, F>(client, 10, 10, b_sz, 1.0);
+            let base = build_block_2d_spd::<F>(client, 10, 10, b_sz, 1.0);
             let (rp, ci, vals) = base.to_host(client).unwrap();
             let mb = base.num_block_rows();
             let b2 = b_sz * b_sz;
@@ -775,7 +775,7 @@ mod bsr_algebra_suite {
     // 7. BSR-IC(0) & BSR-ILU(0) Preconditioner Tests
     // ============================================================================
 
-    fn check_bsr_preconditioners<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_bsr_preconditioners<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-9 } else { 1e-4 };
         let pcg_cfg = IterativeConfig {
             max_iters: 300,
@@ -786,7 +786,7 @@ mod bsr_algebra_suite {
 
         for &b_sz in &[3usize, 4] {
             // --- BSR-IC(0) with PCG ---
-            let a_spd = build_block_2d_spd::<R, F>(client, 16, 16, b_sz, 1.0);
+            let a_spd = build_block_2d_spd::<F>(client, 16, 16, b_sz, 1.0);
             let n = a_spd.nrows();
             let x_true_host: Vec<F> = (0..n)
                 .map(|i| F::from_f64_lossy(det_val(1100 + i as u64)))
@@ -819,7 +819,7 @@ mod bsr_algebra_suite {
             assert!(rel_err(&x_ic0.to_vec(client).unwrap(), &x_true_host) < tol * 50.0);
 
             // Refactorize with scaled SPD matrix.
-            let a_spd2 = build_block_2d_spd::<R, F>(client, 16, 16, b_sz, 2.5);
+            let a_spd2 = build_block_2d_spd::<F>(client, 16, 16, b_sz, 2.5);
             let mut rhs2 = DeviceVec::zeros(client, n);
             bsr_spmv(
                 client,
@@ -838,7 +838,7 @@ mod bsr_algebra_suite {
             assert!(rel_err(&x_ic0_2.to_vec(client).unwrap(), &x_true_host) < tol * 50.0);
 
             // --- BSR-ILU(0) with GMRES and BiCGSTAB ---
-            let a_ns = build_block_2d_nonsym::<R, F>(client, 14, 14, b_sz, 0.35);
+            let a_ns = build_block_2d_nonsym::<F>(client, 14, 14, b_sz, 0.35);
             let n_ns = a_ns.nrows();
             let xns_true_host: Vec<F> = (0..n_ns)
                 .map(|i| F::from_f64_lossy(det_val(1200 + i as u64)))
@@ -882,7 +882,7 @@ mod bsr_algebra_suite {
             assert!(rel_err(&x_bicg.to_vec(client).unwrap(), &xns_true_host) < tol * 50.0);
 
             // Refactorize BSR-ILU(0).
-            let a_ns2 = build_block_2d_nonsym::<R, F>(client, 14, 14, b_sz, 0.55);
+            let a_ns2 = build_block_2d_nonsym::<F>(client, 14, 14, b_sz, 0.55);
             let mut rhs_ns2 = DeviceVec::zeros(client, n_ns);
             bsr_spmv(
                 client,
@@ -915,7 +915,7 @@ mod bsr_algebra_suite {
         }
 
         // Non-SPD check for BsrIc0Preconditioner
-        let neg_diag = BsrMatrix::<R, F>::from_host(
+        let neg_diag = BsrMatrix::<F>::from_host(
             client,
             1,
             1,
@@ -940,12 +940,12 @@ mod bsr_algebra_suite {
     // 8. BSR SpGEMM & Gram Tests (Sorted, Unsorted, Plan Reuse)
     // ============================================================================
 
-    fn check_bsr_spgemm_and_gram<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_bsr_spgemm_and_gram<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 1e-4 };
 
         for &b_sz in &[2usize, 3, 4, 6] {
-            let a = build_block_2d_nonsym::<R, F>(client, 5, 4, b_sz, 0.2);
-            let b = build_block_2d_spd::<R, F>(client, 5, 4, b_sz, 1.3);
+            let a = build_block_2d_nonsym::<F>(client, 5, 4, b_sz, 0.2);
+            let b = build_block_2d_spd::<F>(client, 5, 4, b_sz, 1.3);
 
             let plan = BsrSpgemmPlan::analyze(client, &a, &b).unwrap();
             let mut c_bsr = plan.compute(client, &a, &b).unwrap();
@@ -990,7 +990,7 @@ mod bsr_algebra_suite {
             );
 
             // Test zero-allocation update_values with modified B.
-            let b2 = build_block_2d_spd::<R, F>(client, 5, 4, b_sz, 2.7);
+            let b2 = build_block_2d_spd::<F>(client, 5, 4, b_sz, 2.7);
             plan.update_values(client, &a, &b2, &mut c_bsr).unwrap();
             let b2_csr = b2.to_csr(client).unwrap();
             let c2_ref = csr_spgemm(client, &a_csr, &b2_csr).unwrap();
@@ -1056,17 +1056,17 @@ mod bsr_algebra_suite {
         assert!(rel_err(&y1.to_vec(client).unwrap(), &y2.to_vec(client).unwrap()) < tol);
     }
 
-    pub fn check_spmm<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_bsr_spmm::<R, F>(client);
+    pub fn check_spmm<F: TestFloat>(client: &Client) {
+        check_bsr_spmm::<F>(client);
     }
-    pub fn check_sptrsv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_bsr_sptrsv::<R, F>(client);
+    pub fn check_sptrsv<F: TestFloat>(client: &Client) {
+        check_bsr_sptrsv::<F>(client);
     }
-    pub fn check_precond<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_bsr_preconditioners::<R, F>(client);
+    pub fn check_precond<F: TestFloat>(client: &Client) {
+        check_bsr_preconditioners::<F>(client);
     }
-    pub fn check_spgemm_gram<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_bsr_spgemm_and_gram::<R, F>(client);
+    pub fn check_spgemm_gram<F: TestFloat>(client: &Client) {
+        check_bsr_spgemm_and_gram::<F>(client);
     }
 }
 
@@ -1266,19 +1266,19 @@ mod vbsr_schur_suite {
 
     /// Variable preconditioner that intentionally perturbs its diagonal scaling every call
     /// (tests FGMRES & FCG resilience to non-stationary preconditioners).
-    struct VariableDiagPrecond<R: Runtime, F: Float + CubeElement> {
+    struct VariableDiagPrecond<F: Float + CubeElement> {
         n: usize,
-        inv_diag_a: DeviceVec<R, F>,
-        inv_diag_b: DeviceVec<R, F>,
+        inv_diag_a: DeviceVec<F>,
+        inv_diag_b: DeviceVec<F>,
         step: Cell<usize>,
     }
 
-    impl<R: Runtime, F: TestFloat> Preconditioner<R, F> for VariableDiagPrecond<R, F> {
+    impl<F: TestFloat> Preconditioner<F> for VariableDiagPrecond<F> {
         fn apply(
             &self,
-            client: &ComputeClient<R>,
-            r: &DeviceVec<R, F>,
-            z: &mut DeviceVec<R, F>,
+            client: &Client,
+            r: &DeviceVec<F>,
+            z: &mut DeviceVec<F>,
         ) -> libresparse::Result<()> {
             let s = self.step.get();
             self.step.set(s + 1);
@@ -1300,7 +1300,7 @@ mod vbsr_schur_suite {
     // 1. VBSR & GPU Schur Complement Elimination Tests
     // ============================================================================
 
-    fn test_vbsr_spmv_and_schur<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn test_vbsr_spmv_and_schur<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
         // 1A. Heterogeneous rectangular VBSR SpMV (NoTrans & Trans) + update_values.
@@ -1336,7 +1336,7 @@ mod vbsr_schur_suite {
         }
 
         let mut vbsr =
-            VbsrMatrix::<R, F>::from_host(client, &rb, &cb, &block_row_ptr, &block_col_ind, &vals)
+            VbsrMatrix::<F>::from_host(client, &rb, &cb, &block_row_ptr, &block_col_ind, &vals)
                 .expect("VbsrMatrix::from_host");
 
         let x_host: Vec<F> = (0..ncols)
@@ -1463,8 +1463,7 @@ mod vbsr_schur_suite {
             e_rp.push(e_ci.len() as i32);
         }
         let e_vbsr =
-            VbsrMatrix::<R, F>::from_host(client, &b_sizes, &c_sizes, &e_rp, &e_ci, &e_vals)
-                .unwrap();
+            VbsrMatrix::<F>::from_host(client, &b_sizes, &c_sizes, &e_rp, &e_ci, &e_vals).unwrap();
 
         // Build SPD block-diagonal C (strongly diagonally dominant so full joint system is well-conditioned SPD).
         let mut c_flat = Vec::new();
@@ -1680,8 +1679,8 @@ mod vbsr_schur_suite {
         );
     }
 
-    pub fn check_vbsr_and_schur<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        test_vbsr_spmv_and_schur::<R, F>(client);
+    pub fn check_vbsr_and_schur<F: TestFloat>(client: &Client) {
+        test_vbsr_spmv_and_schur::<F>(client);
     }
 }
 
@@ -1690,42 +1689,42 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn bsr_spmv_and_transpose() {
                 let client = $get_client;
-                bsr_basic_suite::check_bsr_spmv_transpose::<$runtime, $float>(&client);
+                bsr_basic_suite::check_bsr_spmv_transpose::<$float>(&client);
             }
 
             #[test]
             fn bsr_spmm() {
                 let client = $get_client;
-                bsr_algebra_suite::check_spmm::<$runtime, $float>(&client);
+                bsr_algebra_suite::check_spmm::<$float>(&client);
             }
 
             #[test]
             fn bsr_sptrsv() {
                 let client = $get_client;
-                bsr_algebra_suite::check_sptrsv::<$runtime, $float>(&client);
+                bsr_algebra_suite::check_sptrsv::<$float>(&client);
             }
 
             #[test]
             fn bsr_ic0_ilu0() {
                 let client = $get_client;
-                bsr_algebra_suite::check_precond::<$runtime, $float>(&client);
+                bsr_algebra_suite::check_precond::<$float>(&client);
             }
 
             #[test]
             fn bsr_spgemm_and_gram() {
                 let client = $get_client;
-                bsr_algebra_suite::check_spgemm_gram::<$runtime, $float>(&client);
+                bsr_algebra_suite::check_spgemm_gram::<$float>(&client);
             }
 
             #[test]
             fn vbsr_and_block_schur() {
                 let client = $get_client;
-                vbsr_schur_suite::check_vbsr_and_schur::<$runtime, $float>(&client);
+                vbsr_schur_suite::check_vbsr_and_schur::<$float>(&client);
             }
         }
     };
@@ -1735,7 +1734,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -1743,7 +1742,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

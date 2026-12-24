@@ -64,7 +64,7 @@ use crate::types::{DeviceScalar, launch_config_1d};
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn zero_u32_flag_kernel(flag: &mut Array<u32>) {
+fn zero_u32_flag_kernel(flag: &mut [u32]) {
     if ABSOLUTE_POS == 0 {
         flag[0] = 0u32;
     }
@@ -105,17 +105,17 @@ fn zdiv_im<F: Float>(ar: F, ai: F, br: F, bi: F) -> F {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zpcg_update_x_r_kernel<F: Float>(
-    rho_re: &Array<F>,
-    pq_re: &Array<F>,
-    breakdown_flag: &mut Array<u32>,
-    p_re: &Array<F>,
-    p_im: &Array<F>,
-    q_re: &Array<F>,
-    q_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
-    r_re: &mut Array<F>,
-    r_im: &mut Array<F>,
+    rho_re: &[F],
+    pq_re: &[F],
+    breakdown_flag: &mut [u32],
+    p_re: &[F],
+    p_im: &[F],
+    q_re: &[F],
+    q_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
+    r_re: &mut [F],
+    r_im: &mut [F],
     n_u32: u32,
 ) {
     let i = ABSOLUTE_POS;
@@ -142,13 +142,13 @@ fn zpcg_update_x_r_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zpcg_update_p_kernel<F: Float>(
-    rho_new_re: &Array<F>,
-    rho_re: &Array<F>,
-    breakdown_flag: &mut Array<u32>,
-    z_re: &Array<F>,
-    z_im: &Array<F>,
-    p_re: &mut Array<F>,
-    p_im: &mut Array<F>,
+    rho_new_re: &[F],
+    rho_re: &[F],
+    breakdown_flag: &mut [u32],
+    z_re: &[F],
+    z_im: &[F],
+    p_re: &mut [F],
+    p_im: &mut [F],
     n_u32: u32,
 ) {
     let i = ABSOLUTE_POS;
@@ -173,19 +173,19 @@ fn zpcg_update_p_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcocg_update_x_r_kernel<F: Float>(
-    rho_re: &Array<F>,
-    rho_im: &Array<F>,
-    pq_re: &Array<F>,
-    pq_im: &Array<F>,
-    breakdown_flag: &mut Array<u32>,
-    p_re: &Array<F>,
-    p_im: &Array<F>,
-    q_re: &Array<F>,
-    q_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
-    r_re: &mut Array<F>,
-    r_im: &mut Array<F>,
+    rho_re: &[F],
+    rho_im: &[F],
+    pq_re: &[F],
+    pq_im: &[F],
+    breakdown_flag: &mut [u32],
+    p_re: &[F],
+    p_im: &[F],
+    q_re: &[F],
+    q_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
+    r_re: &mut [F],
+    r_im: &mut [F],
     n_u32: u32,
 ) {
     let i = ABSOLUTE_POS;
@@ -218,15 +218,15 @@ fn zcocg_update_x_r_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcocg_update_p_kernel<F: Float>(
-    rho_new_re: &Array<F>,
-    rho_new_im: &Array<F>,
-    rho_re: &Array<F>,
-    rho_im: &Array<F>,
-    breakdown_flag: &mut Array<u32>,
-    z_re: &Array<F>,
-    z_im: &Array<F>,
-    p_re: &mut Array<F>,
-    p_im: &mut Array<F>,
+    rho_new_re: &[F],
+    rho_new_im: &[F],
+    rho_re: &[F],
+    rho_im: &[F],
+    breakdown_flag: &mut [u32],
+    z_re: &[F],
+    z_im: &[F],
+    p_re: &mut [F],
+    p_im: &mut [F],
     n_u32: u32,
 ) {
     let i = ABSOLUTE_POS;
@@ -256,16 +256,17 @@ fn zcocg_update_p_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcopy_scale_vec_and_col_kernel<F: Float + CubeElement>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_vec_re: &mut Array<F>,
-    dst_vec_im: &mut Array<F>,
-    dst_mat_re: &mut Array<F>,
-    dst_mat_im: &mut Array<F>,
-    scale: F,
+    src_re: &[F],
+    src_im: &[F],
+    dst_vec_re: &mut [F],
+    dst_vec_im: &mut [F],
+    dst_mat_re: &mut [F],
+    dst_mat_im: &mut [F],
+    scale: InputScalar,
     col_off_u32: u32,
     n_u32: u32,
 ) {
+    let scale = scale.get::<F>();
     let i = ABSOLUTE_POS;
     if i < n_u32 as usize {
         let vr = src_re[i] * scale;
@@ -282,18 +283,22 @@ fn zcopy_scale_vec_and_col_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zbicgstab_update_p_kernel<F: Float + CubeElement>(
-    r_re: &Array<F>,
-    r_im: &Array<F>,
-    v_re: &Array<F>,
-    v_im: &Array<F>,
-    p_re: &mut Array<F>,
-    p_im: &mut Array<F>,
-    beta_re: F,
-    beta_im: F,
-    omega_re: F,
-    omega_im: F,
+    r_re: &[F],
+    r_im: &[F],
+    v_re: &[F],
+    v_im: &[F],
+    p_re: &mut [F],
+    p_im: &mut [F],
+    beta_re: InputScalar,
+    beta_im: InputScalar,
+    omega_re: InputScalar,
+    omega_im: InputScalar,
     n_u32: u32,
 ) {
+    let beta_re = beta_re.get::<F>();
+    let beta_im = beta_im.get::<F>();
+    let omega_re = omega_re.get::<F>();
+    let omega_im = omega_im.get::<F>();
     let i = ABSOLUTE_POS;
     if i < n_u32 as usize {
         let vr = v_re[i];
@@ -309,16 +314,18 @@ fn zbicgstab_update_p_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zbicgstab_form_s_kernel<F: Float + CubeElement>(
-    r_re: &Array<F>,
-    r_im: &Array<F>,
-    v_re: &Array<F>,
-    v_im: &Array<F>,
-    s_re: &mut Array<F>,
-    s_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
+    r_re: &[F],
+    r_im: &[F],
+    v_re: &[F],
+    v_im: &[F],
+    s_re: &mut [F],
+    s_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
     n_u32: u32,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
     let i = ABSOLUTE_POS;
     if i < n_u32 as usize {
         let vr = v_re[i];
@@ -332,24 +339,28 @@ fn zbicgstab_form_s_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zbicgstab_update_x_r_kernel<F: Float + CubeElement>(
-    p_hat_re: &Array<F>,
-    p_hat_im: &Array<F>,
-    s_hat_re: &Array<F>,
-    s_hat_im: &Array<F>,
-    s_re: &Array<F>,
-    s_im: &Array<F>,
-    t_re: &Array<F>,
-    t_im: &Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
-    r_re: &mut Array<F>,
-    r_im: &mut Array<F>,
-    alpha_re: F,
-    alpha_im: F,
-    omega_re: F,
-    omega_im: F,
+    p_hat_re: &[F],
+    p_hat_im: &[F],
+    s_hat_re: &[F],
+    s_hat_im: &[F],
+    s_re: &[F],
+    s_im: &[F],
+    t_re: &[F],
+    t_im: &[F],
+    x_re: &mut [F],
+    x_im: &mut [F],
+    r_re: &mut [F],
+    r_im: &mut [F],
+    alpha_re: InputScalar,
+    alpha_im: InputScalar,
+    omega_re: InputScalar,
+    omega_im: InputScalar,
     n_u32: u32,
 ) {
+    let alpha_re = alpha_re.get::<F>();
+    let alpha_im = alpha_im.get::<F>();
+    let omega_re = omega_re.get::<F>();
+    let omega_im = omega_im.get::<F>();
     let i = ABSOLUTE_POS;
     if i < n_u32 as usize {
         let phr = p_hat_re[i];
@@ -370,22 +381,26 @@ fn zbicgstab_update_x_r_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zminres_update_w_x_kernel<F: Float + CubeElement>(
-    z_re: &Array<F>,
-    z_im: &Array<F>,
-    wp_re: &Array<F>,
-    wp_im: &Array<F>,
-    wp2_re: &Array<F>,
-    wp2_im: &Array<F>,
-    wc_re: &mut Array<F>,
-    wc_im: &mut Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
-    delta2: F,
-    eps: F,
-    inv_gamma2: F,
-    phi: F,
+    z_re: &[F],
+    z_im: &[F],
+    wp_re: &[F],
+    wp_im: &[F],
+    wp2_re: &[F],
+    wp2_im: &[F],
+    wc_re: &mut [F],
+    wc_im: &mut [F],
+    x_re: &mut [F],
+    x_im: &mut [F],
+    delta2: InputScalar,
+    eps: InputScalar,
+    inv_gamma2: InputScalar,
+    phi: InputScalar,
     n_u32: u32,
 ) {
+    let delta2 = delta2.get::<F>();
+    let eps = eps.get::<F>();
+    let inv_gamma2 = inv_gamma2.get::<F>();
+    let phi = phi.get::<F>();
     let i = ABSOLUTE_POS;
     if i < n_u32 as usize {
         let wr = (z_re[i] - delta2 * wp_re[i] - eps * wp2_re[i]) * inv_gamma2;
@@ -402,26 +417,34 @@ fn zminres_update_w_x_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zcsym_update_d_x_kernel<F: Float + CubeElement>(
-    qc_re: &Array<F>,
-    qc_im: &Array<F>,
-    dp_re: &Array<F>,
-    dp_im: &Array<F>,
-    dp2_re: &Array<F>,
-    dp2_im: &Array<F>,
-    dc_re: &mut Array<F>,
-    dc_im: &mut Array<F>,
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
-    d2_re: F,
-    d2_im: F,
-    eps_re: F,
-    eps_im: F,
-    ig_re: F,
-    ig_im: F,
-    phi_re: F,
-    phi_im: F,
+    qc_re: &[F],
+    qc_im: &[F],
+    dp_re: &[F],
+    dp_im: &[F],
+    dp2_re: &[F],
+    dp2_im: &[F],
+    dc_re: &mut [F],
+    dc_im: &mut [F],
+    x_re: &mut [F],
+    x_im: &mut [F],
+    d2_re: InputScalar,
+    d2_im: InputScalar,
+    eps_re: InputScalar,
+    eps_im: InputScalar,
+    ig_re: InputScalar,
+    ig_im: InputScalar,
+    phi_re: InputScalar,
+    phi_im: InputScalar,
     n_u32: u32,
 ) {
+    let d2_re = d2_re.get::<F>();
+    let d2_im = d2_im.get::<F>();
+    let eps_re = eps_re.get::<F>();
+    let eps_im = eps_im.get::<F>();
+    let ig_re = ig_re.get::<F>();
+    let ig_im = ig_im.get::<F>();
+    let phi_re = phi_re.get::<F>();
+    let phi_im = phi_im.get::<F>();
     let i = ABSOLUTE_POS;
     if i < n_u32 as usize {
         let dpr = dp_re[i];
@@ -453,14 +476,14 @@ fn zcsym_update_d_x_kernel<F: Float + CubeElement>(
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ComplexIdentityPreconditioner;
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<F>
     for ComplexIdentityPreconditioner
 {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        r: &ComplexDeviceVec<R, F>,
-        z: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        r: &ComplexDeviceVec<F>,
+        z: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         z.copy_from(client, r)
     }
@@ -468,12 +491,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPrecondition
 
 #[cube(launch_unchecked)]
 fn complex_jacobi_apply_kernel<F: Float>(
-    inv_re: &Array<F>,
-    inv_im: &Array<F>,
-    r_re: &Array<F>,
-    r_im: &Array<F>,
-    z_re: &mut Array<F>,
-    z_im: &mut Array<F>,
+    inv_re: &[F],
+    inv_im: &[F],
+    r_re: &[F],
+    r_im: &[F],
+    z_re: &mut [F],
+    z_im: &mut [F],
     n_u32: u32,
 ) {
     let i = ABSOLUTE_POS;
@@ -505,11 +528,11 @@ fn complex_jacobi_apply_kernel<F: Float>(
 ///
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Section 10.2.
-pub struct ComplexJacobiPreconditioner<R: Runtime, F: Float> {
-    inv_diag: ComplexDeviceVec<R, F>,
+pub struct ComplexJacobiPreconditioner<F: Float> {
+    inv_diag: ComplexDeviceVec<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexJacobiPreconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexJacobiPreconditioner<F> {
     /// Extract the complex diagonal of a square [`ComplexCsrMatrix`] and precompute `1 / aᵢᵢ`.
     ///
     /// Missing or exact-zero diagonal entries (`|aᵢᵢ|² = 0`) fall back to `1 + 0i` to prevent
@@ -534,7 +557,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexJacobiPrecon
     ///
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
     ///   Section 10.2.
-    pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexJacobiPreconditioner::from_csr (matrix must be square)",
@@ -562,14 +585,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexJacobiPrecon
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<R, F>
-    for ComplexJacobiPreconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<F>
+    for ComplexJacobiPreconditioner<F>
 {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        r: &ComplexDeviceVec<R, F>,
-        z: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        r: &ComplexDeviceVec<F>,
+        z: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         let n = self.inv_diag.len();
         if r.len() != n || z.len() != n {
@@ -584,7 +607,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPrecondition
         }
         let (cc, cd) = launch_config_1d(n);
         unsafe {
-            complex_jacobi_apply_kernel::launch_unchecked::<F, R>(
+            complex_jacobi_apply_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -626,13 +649,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPrecondition
 ///
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Section 10.3.2.
-pub struct ComplexIc0Preconditioner<R: Runtime, F: Float> {
-    l_packed: ComplexLevelPackedTriangular<R, F>,
-    lh_packed: ComplexLevelPackedTriangular<R, F>,
+pub struct ComplexIc0Preconditioner<F: Float> {
+    l_packed: ComplexLevelPackedTriangular<F>,
+    lh_packed: ComplexLevelPackedTriangular<F>,
     l_to_lh: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Preconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexIc0Preconditioner<F> {
     /// Build a Hermitian zero-fill Incomplete Cholesky preconditioner (`M = L Lᴴ`) from a
     /// square Hermitian positive-definite [`ComplexCsrMatrix`].
     ///
@@ -667,7 +690,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Precondit
     ///
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
     ///   Section 10.3.2.
-    pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexIc0Preconditioner::from_csr (matrix must be square)",
@@ -776,7 +799,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Precondit
             }
         }
 
-        let l_packed = ComplexLevelPackedTriangular::<R, F>::from_host_csr(
+        let l_packed = ComplexLevelPackedTriangular::<F>::from_host_csr(
             client,
             n,
             &l_rp,
@@ -785,7 +808,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Precondit
             Uplo::Lower,
             Diag::NonUnit,
         )?;
-        let lh_packed = ComplexLevelPackedTriangular::<R, F>::from_host_csr(
+        let lh_packed = ComplexLevelPackedTriangular::<F>::from_host_csr(
             client,
             n,
             &lh_rp,
@@ -794,9 +817,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Precondit
             Uplo::Upper,
             Diag::NonUnit,
         )?;
-        let l_to_lh = ComplexLevelPackedTriangular::<R, F>::build_composed_perm(
-            client, &l_packed, &lh_packed,
-        );
+        let l_to_lh =
+            ComplexLevelPackedTriangular::<F>::build_composed_perm(client, &l_packed, &lh_packed);
 
         Ok(Self {
             l_packed,
@@ -806,14 +828,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Precondit
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<R, F>
-    for ComplexIc0Preconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<F>
+    for ComplexIc0Preconditioner<F>
 {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        r: &ComplexDeviceVec<R, F>,
-        z: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        r: &ComplexDeviceVec<F>,
+        z: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         let n = self.l_packed.dim();
         if r.len() != n || z.len() != n {
@@ -856,13 +878,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPrecondition
 ///
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Section 10.3.1.
-pub struct ComplexIlu0Preconditioner<R: Runtime, F: Float> {
-    l_packed: ComplexLevelPackedTriangular<R, F>,
-    u_packed: ComplexLevelPackedTriangular<R, F>,
+pub struct ComplexIlu0Preconditioner<F: Float> {
+    l_packed: ComplexLevelPackedTriangular<F>,
+    u_packed: ComplexLevelPackedTriangular<F>,
     l_to_u: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIlu0Preconditioner<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexIlu0Preconditioner<F> {
     /// Build a complex zero-fill Incomplete LU preconditioner (`M = L U`) from a square
     /// [`ComplexCsrMatrix`].
     ///
@@ -896,7 +918,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIlu0Precondi
     ///
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
     ///   Section 10.3.1.
-    pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
+    pub fn from_csr(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexIlu0Preconditioner::from_csr (matrix must be square)",
@@ -975,7 +997,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIlu0Precondi
             }
         }
 
-        let l_packed = ComplexLevelPackedTriangular::<R, F>::from_host_csr(
+        let l_packed = ComplexLevelPackedTriangular::<F>::from_host_csr(
             client,
             n,
             &lu_rp,
@@ -984,7 +1006,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIlu0Precondi
             Uplo::Lower,
             Diag::Unit,
         )?;
-        let u_packed = ComplexLevelPackedTriangular::<R, F>::from_host_csr(
+        let u_packed = ComplexLevelPackedTriangular::<F>::from_host_csr(
             client,
             n,
             &lu_rp,
@@ -994,7 +1016,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIlu0Precondi
             Diag::NonUnit,
         )?;
         let l_to_u =
-            ComplexLevelPackedTriangular::<R, F>::build_composed_perm(client, &l_packed, &u_packed);
+            ComplexLevelPackedTriangular::<F>::build_composed_perm(client, &l_packed, &u_packed);
 
         Ok(Self {
             l_packed,
@@ -1004,14 +1026,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIlu0Precondi
     }
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<R, F>
-    for ComplexIlu0Preconditioner<R, F>
+impl<F: Float + CubeElement + num_traits::Float> ComplexPreconditioner<F>
+    for ComplexIlu0Preconditioner<F>
 {
     fn apply(
         &self,
-        client: &ComputeClient<R>,
-        r: &ComplexDeviceVec<R, F>,
-        z: &mut ComplexDeviceVec<R, F>,
+        client: &Client,
+        r: &ComplexDeviceVec<F>,
+        z: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
         let n = self.l_packed.dim();
         if r.len() != n || z.len() != n {
@@ -1037,16 +1059,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPrecondition
 // Helper: Compute Initial Residual & Stopping Threshold
 // ============================================================================
 
-fn check_dims<R, F, Op>(
+fn check_dims<F, Op>(
     op: &Op,
-    b: &ComplexDeviceVec<R, F>,
-    x: &ComplexDeviceVec<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &ComplexDeviceVec<F>,
     ctx: &'static str,
 ) -> Result<usize>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
 {
     let n = op.nrows();
     if b.len() != n {
@@ -1067,27 +1088,28 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_initial_residual<R, F, Op>(
-    client: &ComputeClient<R>,
+fn compute_initial_residual<F, Op>(
+    client: &Client,
     op: &Op,
-    b: &ComplexDeviceVec<R, F>,
-    x: &ComplexDeviceVec<R, F>,
-    r: &mut ComplexDeviceVec<R, F>,
-    bb_sq: &mut DeviceScalar<R, F>,
-    rr_sq: &mut DeviceScalar<R, F>,
-    scratch: &mut ComplexDotScratch<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &ComplexDeviceVec<F>,
+    r: &mut ComplexDeviceVec<F>,
+    bb_sq: &mut DeviceScalar<F>,
+    rr_sq: &mut DeviceScalar<F>,
+    scratch: &mut ComplexDotScratch<F>,
 ) -> Result<(f64, f64)>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
 {
     znrm2_sq_into_with_scratch(client, b, bb_sq, &mut scratch.dot_scratch);
     op.apply(client, x, r)?;
     // r <- b - A x
     zaxpby(client, Complex::one(), b, Complex::from_real(-F::one()), r)?;
     znrm2_sq_into_with_scratch(client, r, rr_sq, &mut scratch.dot_scratch);
-    let reads = client.read(vec![bb_sq.handle().clone(), rr_sq.handle().clone()]);
+    let reads = client
+        .read(vec![bb_sq.handle().clone(), rr_sq.handle().clone()])
+        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
     let bb = F::from_bytes(&reads[0])
         .first()
         .and_then(|v| v.to_f64())
@@ -1152,24 +1174,24 @@ fn make_report(
 ///   systems*, J. Research Nat. Bur. Standards 49(6), 409–436.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Sections 6.7 and 9.2.
-pub struct ComplexPcgSolver<R: Runtime, F: Float> {
-    r: ComplexDeviceVec<R, F>,
-    z: ComplexDeviceVec<R, F>,
-    p: ComplexDeviceVec<R, F>,
-    q: ComplexDeviceVec<R, F>,
-    scratch: ComplexDotScratch<R, F>,
-    rho_re: DeviceScalar<R, F>,
-    rho_im: DeviceScalar<R, F>,
-    rho_new_re: DeviceScalar<R, F>,
-    rho_new_im: DeviceScalar<R, F>,
-    pq_re: DeviceScalar<R, F>,
-    pq_im: DeviceScalar<R, F>,
-    bb_sq: DeviceScalar<R, F>,
-    rr_sq: DeviceScalar<R, F>,
+pub struct ComplexPcgSolver<F: Float> {
+    r: ComplexDeviceVec<F>,
+    z: ComplexDeviceVec<F>,
+    p: ComplexDeviceVec<F>,
+    q: ComplexDeviceVec<F>,
+    scratch: ComplexDotScratch<F>,
+    rho_re: DeviceScalar<F>,
+    rho_im: DeviceScalar<F>,
+    rho_new_re: DeviceScalar<F>,
+    rho_new_im: DeviceScalar<F>,
+    pq_re: DeviceScalar<F>,
+    pq_im: DeviceScalar<F>,
+    bb_sq: DeviceScalar<F>,
+    rr_sq: DeviceScalar<F>,
     breakdown_flag: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<F> {
     /// Pre-allocate GPU working vectors, reduction scratch, and device scalars for a system of
     /// dimension `n`.
     ///
@@ -1184,7 +1206,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
     /// # Returns
     ///
     /// A reusable [`ComplexPcgSolver`] workspace sized for `n`-element complex vectors.
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         Self {
             r: ComplexDeviceVec::uninit(client, n),
             z: ComplexDeviceVec::uninit(client, n),
@@ -1251,16 +1273,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
     ///   Sections 6.7 and 9.2.
     pub fn solve<Op, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &Op,
         precond: &P,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        Op: ComplexLinearOperator<R, F> + ?Sized,
-        P: ComplexPreconditioner<R, F> + ?Sized,
+        Op: ComplexLinearOperator<F> + ?Sized,
+        P: ComplexPreconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexPcgSolver::solve")?;
@@ -1306,11 +1328,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
         }
 
         unsafe {
-            zero_u32_flag_kernel::launch_unchecked::<R>(
+            zero_u32_flag_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
-                ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                BufferArg::from_raw_parts(self.breakdown_flag.clone(), 1),
             );
         }
 
@@ -1329,13 +1351,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
             )?;
 
             unsafe {
-                zpcg_update_x_r_kernel::launch_unchecked::<F, R>(
+                zpcg_update_x_r_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
                     self.rho_re.as_array_arg(),
                     self.pq_re.as_array_arg(),
-                    ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                    BufferArg::from_raw_parts(self.breakdown_flag.clone(), 1),
                     self.p.re.as_array_arg(),
                     self.p.im.as_array_arg(),
                     self.q.re.as_array_arg(),
@@ -1356,10 +1378,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
                     &mut self.rr_sq,
                     &mut self.scratch.dot_scratch,
                 );
-                let reads = client.read(vec![
-                    self.rr_sq.handle().clone(),
-                    self.breakdown_flag.clone(),
-                ]);
+                let reads = client
+                    .read(vec![
+                        self.rr_sq.handle().clone(),
+                        self.breakdown_flag.clone(),
+                    ])
+                    .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
                 let rr_val = F::from_bytes(&reads[0])
                     .first()
                     .and_then(|v| v.to_f64())
@@ -1402,13 +1426,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
             )?;
 
             unsafe {
-                zpcg_update_p_kernel::launch_unchecked::<F, R>(
+                zpcg_update_p_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
                     self.rho_new_re.as_array_arg(),
                     self.rho_re.as_array_arg(),
-                    ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                    BufferArg::from_raw_parts(self.breakdown_flag.clone(), 1),
                     self.z.re.as_array_arg(),
                     self.z.im.as_array_arg(),
                     self.p.re.as_array_arg(),
@@ -1462,19 +1486,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
 ///   systems*, J. Research Nat. Bur. Standards 49(6), 409–436.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Sections 6.7 and 9.2.
-pub fn zpcg_solve<R, F, Op, P>(
-    client: &ComputeClient<R>,
+pub fn zpcg_solve<F, Op, P>(
+    client: &Client,
     op: &Op,
     precond: &P,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
-    P: ComplexPreconditioner<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
+    P: ComplexPreconditioner<F> + ?Sized,
 {
     let mut solver = ComplexPcgSolver::new(client, op.nrows());
     solver.solve(client, op, precond, b, x, config)
@@ -1528,22 +1551,22 @@ fn complex_givens(a: Complex<f64>, b: Complex<f64>) -> (f64, Complex<f64>, Compl
 ///   solving nonsymmetric linear systems*, SIAM J. Sci. Stat. Comput. 7(3), 856–869.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Sections 6.5 and 9.3.
-pub struct ComplexGmresSolver<R: Runtime, F: Float> {
+pub struct ComplexGmresSolver<F: Float> {
     n: usize,
     restart: usize,
-    v: ComplexDenseMatrix<R, F>,
-    vj: ComplexDeviceVec<R, F>,
-    w: ComplexDeviceVec<R, F>,
-    z: ComplexDeviceVec<R, F>,
-    r: ComplexDeviceVec<R, F>,
-    h_dev: ComplexDeviceVec<R, F>,
-    dh_dev: ComplexDeviceVec<R, F>,
-    bb_sq: DeviceScalar<R, F>,
-    rr_sq: DeviceScalar<R, F>,
-    scratch: ComplexDotScratch<R, F>,
+    v: ComplexDenseMatrix<F>,
+    vj: ComplexDeviceVec<F>,
+    w: ComplexDeviceVec<F>,
+    z: ComplexDeviceVec<F>,
+    r: ComplexDeviceVec<F>,
+    h_dev: ComplexDeviceVec<F>,
+    dh_dev: ComplexDeviceVec<F>,
+    bb_sq: DeviceScalar<F>,
+    rr_sq: DeviceScalar<F>,
+    scratch: ComplexDotScratch<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<F> {
     /// Allocate GPU Arnoldi basis and working buffers for system dimension `n` and Krylov
     /// restart length `restart`.
     ///
@@ -1560,7 +1583,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
     /// # Returns
     ///
     /// A reusable [`ComplexGmresSolver`] workspace.
-    pub fn new(client: &ComputeClient<R>, n: usize, restart: usize) -> Self {
+    pub fn new(client: &Client, n: usize, restart: usize) -> Self {
         let m = restart.max(1);
         Self {
             n,
@@ -1627,16 +1650,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
     ///   Sections 6.5 and 9.3.
     pub fn solve<Op, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &Op,
         precond: &P,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
         config: &GmresConfig,
     ) -> Result<SolveReport>
     where
-        Op: ComplexLinearOperator<R, F> + ?Sized,
-        P: ComplexPreconditioner<R, F> + ?Sized,
+        Op: ComplexLinearOperator<F> + ?Sized,
+        P: ComplexPreconditioner<F> + ?Sized,
     {
         let n = check_dims(op, b, x, "ComplexGmresSolver::solve")?;
         if n == 0 {
@@ -1681,7 +1704,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
             {
                 let (v_re, v_im) = self.v.raw_bufs();
                 unsafe {
-                    zcopy_scale_vec_and_col_kernel::launch_unchecked::<F, R>(
+                    zcopy_scale_vec_and_col_kernel::launch_unchecked::<F>(
                         client,
                         cc_n.clone(),
                         cd_n,
@@ -1691,7 +1714,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
                         self.vj.im.as_array_arg(),
                         v_re.as_arg(),
                         v_im.as_arg(),
-                        inv_r0,
+                        InputScalar::new(inv_r0, F::elem_type_native()),
                         0u32,
                         n as u32,
                     );
@@ -1806,13 +1829,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
                 );
 
                 // Single batched GPU->CPU sync for h_dev, dh_dev, and ||w||^2.
-                let reads = client.read(vec![
-                    self.h_dev.re.handle().clone(),
-                    self.h_dev.im.handle().clone(),
-                    self.dh_dev.re.handle().clone(),
-                    self.dh_dev.im.handle().clone(),
-                    self.rr_sq.handle().clone(),
-                ]);
+                let reads = client
+                    .read(vec![
+                        self.h_dev.re.handle().clone(),
+                        self.h_dev.im.handle().clone(),
+                        self.dh_dev.re.handle().clone(),
+                        self.dh_dev.im.handle().clone(),
+                        self.rr_sq.handle().clone(),
+                    ])
+                    .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
                 let h_re_host = F::from_bytes(&reads[0]);
                 let h_im_host = F::from_bytes(&reads[1]);
                 let dh_re_host = F::from_bytes(&reads[2]);
@@ -1835,7 +1860,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
                     let inv_h = f64_to_scalar::<F>(1.0 / h_next);
                     let (v_re, v_im) = self.v.raw_bufs();
                     unsafe {
-                        zcopy_scale_vec_and_col_kernel::launch_unchecked::<F, R>(
+                        zcopy_scale_vec_and_col_kernel::launch_unchecked::<F>(
                             client,
                             cc_n.clone(),
                             cd_n,
@@ -1845,7 +1870,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
                             self.vj.im.as_array_arg(),
                             v_re.as_arg(),
                             v_im.as_arg(),
-                            inv_h,
+                            InputScalar::new(inv_h, F::elem_type_native()),
                             ((j + 1) * v_ld) as u32,
                             n as u32,
                         );
@@ -1984,19 +2009,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
 ///   solving nonsymmetric linear systems*, SIAM J. Sci. Stat. Comput. 7(3), 856–869.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Sections 6.5 and 9.3.
-pub fn zgmres_solve<R, F, Op, P>(
-    client: &ComputeClient<R>,
+pub fn zgmres_solve<F, Op, P>(
+    client: &Client,
     op: &Op,
     precond: &P,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     config: &GmresConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
-    P: ComplexPreconditioner<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
+    P: ComplexPreconditioner<F> + ?Sized,
 {
     let mut solver = ComplexGmresSolver::new(client, op.nrows(), config.restart);
     solver.solve(client, op, precond, b, x, config)
@@ -2032,23 +2056,23 @@ where
 ///   631–644.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Section 7.4.2.
-pub struct ComplexBiCgStabSolver<R: Runtime, F: Float> {
-    r: ComplexDeviceVec<R, F>,
-    r_hat: ComplexDeviceVec<R, F>,
-    p: ComplexDeviceVec<R, F>,
-    p_hat: ComplexDeviceVec<R, F>,
-    v: ComplexDeviceVec<R, F>,
-    s: ComplexDeviceVec<R, F>,
-    s_hat: ComplexDeviceVec<R, F>,
-    t: ComplexDeviceVec<R, F>,
-    scratch: ComplexDotScratch<R, F>,
-    bb_sq: DeviceScalar<R, F>,
-    rr_sq: DeviceScalar<R, F>,
-    ts_re: DeviceScalar<R, F>,
-    ts_im: DeviceScalar<R, F>,
+pub struct ComplexBiCgStabSolver<F: Float> {
+    r: ComplexDeviceVec<F>,
+    r_hat: ComplexDeviceVec<F>,
+    p: ComplexDeviceVec<F>,
+    p_hat: ComplexDeviceVec<F>,
+    v: ComplexDeviceVec<F>,
+    s: ComplexDeviceVec<F>,
+    s_hat: ComplexDeviceVec<F>,
+    t: ComplexDeviceVec<F>,
+    scratch: ComplexDotScratch<F>,
+    bb_sq: DeviceScalar<F>,
+    rr_sq: DeviceScalar<F>,
+    ts_re: DeviceScalar<F>,
+    ts_im: DeviceScalar<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolver<F> {
     /// Allocate GPU working vectors, reduction scratch, and device scalars for a system of
     /// dimension `n`.
     ///
@@ -2063,7 +2087,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
     /// # Returns
     ///
     /// A reusable [`ComplexBiCgStabSolver`] workspace.
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         Self {
             r: ComplexDeviceVec::uninit(client, n),
             r_hat: ComplexDeviceVec::uninit(client, n),
@@ -2130,16 +2154,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
     ///   Section 7.4.2.
     pub fn solve<Op, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &Op,
         precond: &P,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        Op: ComplexLinearOperator<R, F> + ?Sized,
-        P: ComplexPreconditioner<R, F> + ?Sized,
+        Op: ComplexLinearOperator<F> + ?Sized,
+        P: ComplexPreconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexBiCgStabSolver::solve")?;
@@ -2199,7 +2223,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
                 let omega_f = Complex::<F>::from_c64(omega);
                 // Fused p = r + beta * (p - omega * v) in 1 launch.
                 unsafe {
-                    zbicgstab_update_p_kernel::launch_unchecked::<F, R>(
+                    zbicgstab_update_p_kernel::launch_unchecked::<F>(
                         client,
                         cc_n.clone(),
                         cd_n,
@@ -2209,10 +2233,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
                         self.v.im.as_array_arg(),
                         self.p.re.as_array_arg(),
                         self.p.im.as_array_arg(),
-                        beta_f.re,
-                        beta_f.im,
-                        omega_f.re,
-                        omega_f.im,
+                        InputScalar::new(beta_f.re, F::elem_type_native()),
+                        InputScalar::new(beta_f.im, F::elem_type_native()),
+                        InputScalar::new(omega_f.re, F::elem_type_native()),
+                        InputScalar::new(omega_f.im, F::elem_type_native()),
                         n as u32,
                     );
                 }
@@ -2233,7 +2257,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
 
             // Fused s = r - alpha * v in 1 launch.
             unsafe {
-                zbicgstab_form_s_kernel::launch_unchecked::<F, R>(
+                zbicgstab_form_s_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -2243,8 +2267,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
                     self.v.im.as_array_arg(),
                     self.s.re.as_array_arg(),
                     self.s.im.as_array_arg(),
-                    alpha_f.re,
-                    alpha_f.im,
+                    InputScalar::new(alpha_f.re, F::elem_type_native()),
+                    InputScalar::new(alpha_f.im, F::elem_type_native()),
                     n as u32,
                 );
             }
@@ -2275,11 +2299,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
                 &mut self.ts_im,
                 &mut self.scratch.dot_scratch,
             )?;
-            let reads = client.read(vec![
-                self.rr_sq.handle().clone(),
-                self.ts_re.handle().clone(),
-                self.ts_im.handle().clone(),
-            ]);
+            let reads = client
+                .read(vec![
+                    self.rr_sq.handle().clone(),
+                    self.ts_re.handle().clone(),
+                    self.ts_im.handle().clone(),
+                ])
+                .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
             let tt = F::from_bytes(&reads[0])
                 .first()
                 .and_then(|v| v.to_f64())
@@ -2305,7 +2331,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
 
             // Fused x += alpha * p_hat + omega * s_hat AND r = s - omega * t in 1 launch.
             unsafe {
-                zbicgstab_update_x_r_kernel::launch_unchecked::<F, R>(
+                zbicgstab_update_x_r_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -2321,10 +2347,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
                     x.im.as_array_arg(),
                     self.r.re.as_array_arg(),
                     self.r.im.as_array_arg(),
-                    alpha_f.re,
-                    alpha_f.im,
-                    omega_f.re,
-                    omega_f.im,
+                    InputScalar::new(alpha_f.re, F::elem_type_native()),
+                    InputScalar::new(alpha_f.im, F::elem_type_native()),
+                    InputScalar::new(omega_f.re, F::elem_type_native()),
+                    InputScalar::new(omega_f.im, F::elem_type_native()),
                     n as u32,
                 );
             }
@@ -2395,19 +2421,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
 ///   631–644.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Section 7.4.2.
-pub fn zbicgstab_solve<R, F, Op, P>(
-    client: &ComputeClient<R>,
+pub fn zbicgstab_solve<F, Op, P>(
+    client: &Client,
     op: &Op,
     precond: &P,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
-    P: ComplexPreconditioner<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
+    P: ComplexPreconditioner<F> + ?Sized,
 {
     let mut solver = ComplexBiCgStabSolver::new(client, op.nrows());
     solver.solve(client, op, precond, b, x, config)
@@ -2445,22 +2470,22 @@ where
 ///   equations*, SIAM J. Numer. Anal. 12(4), 617–629.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Sections 6.6 and 9.2.
-pub struct ComplexMinresSolver<R: Runtime, F: Float> {
-    v_prev: ComplexDeviceVec<R, F>,
-    v_curr: ComplexDeviceVec<R, F>,
-    v_next: ComplexDeviceVec<R, F>,
-    z_curr: ComplexDeviceVec<R, F>,
-    z_next: ComplexDeviceVec<R, F>,
-    w_prev2: ComplexDeviceVec<R, F>,
-    w_prev: ComplexDeviceVec<R, F>,
-    w_curr: ComplexDeviceVec<R, F>,
-    r_chk: ComplexDeviceVec<R, F>,
-    scratch: ComplexDotScratch<R, F>,
-    bb_sq: DeviceScalar<R, F>,
-    rr_sq: DeviceScalar<R, F>,
+pub struct ComplexMinresSolver<F: Float> {
+    v_prev: ComplexDeviceVec<F>,
+    v_curr: ComplexDeviceVec<F>,
+    v_next: ComplexDeviceVec<F>,
+    z_curr: ComplexDeviceVec<F>,
+    z_next: ComplexDeviceVec<F>,
+    w_prev2: ComplexDeviceVec<F>,
+    w_prev: ComplexDeviceVec<F>,
+    w_curr: ComplexDeviceVec<F>,
+    r_chk: ComplexDeviceVec<F>,
+    scratch: ComplexDotScratch<F>,
+    bb_sq: DeviceScalar<F>,
+    rr_sq: DeviceScalar<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexMinresSolver<F> {
     /// Allocate GPU Lanczos and direction vectors for a system of dimension `n`.
     ///
     /// If [`solve`](Self::solve) is later called with a different dimension, the workspace is
@@ -2474,7 +2499,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver
     /// # Returns
     ///
     /// A reusable [`ComplexMinresSolver`] workspace.
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         Self {
             v_prev: ComplexDeviceVec::uninit(client, n),
             v_curr: ComplexDeviceVec::uninit(client, n),
@@ -2545,16 +2570,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver
     ///   Sections 6.6 and 9.2.
     pub fn solve<Op, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &Op,
         precond: &P,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        Op: ComplexLinearOperator<R, F> + ?Sized,
-        P: ComplexPreconditioner<R, F> + ?Sized,
+        Op: ComplexLinearOperator<F> + ?Sized,
+        P: ComplexPreconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexMinresSolver::solve")?;
@@ -2678,7 +2703,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver
                 F::zero()
             };
             unsafe {
-                zminres_update_w_x_kernel::launch_unchecked::<F, R>(
+                zminres_update_w_x_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -2692,10 +2717,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver
                     self.w_curr.im.as_array_arg(),
                     x.re.as_array_arg(),
                     x.im.as_array_arg(),
-                    d2_s,
-                    eps_s,
-                    f64_to_scalar::<F>(1.0 / gamma2),
-                    f64_to_scalar::<F>(phi),
+                    InputScalar::new(d2_s, F::elem_type_native()),
+                    InputScalar::new(eps_s, F::elem_type_native()),
+                    InputScalar::new(f64_to_scalar::<F>(1.0 / gamma2), F::elem_type_native()),
+                    InputScalar::new(f64_to_scalar::<F>(phi), F::elem_type_native()),
                     n as u32,
                 );
             }
@@ -2789,19 +2814,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver
 ///   equations*, SIAM J. Numer. Anal. 12(4), 617–629.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
 ///   Sections 6.6 and 9.2.
-pub fn zminres_solve<R, F, Op, P>(
-    client: &ComputeClient<R>,
+pub fn zminres_solve<F, Op, P>(
+    client: &Client,
     op: &Op,
     precond: &P,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
-    P: ComplexPreconditioner<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
+    P: ComplexPreconditioner<F> + ?Sized,
 {
     let mut solver = ComplexMinresSolver::new(client, op.nrows());
     solver.solve(client, op, precond, b, x, config)
@@ -2843,24 +2867,24 @@ where
 /// - H. A. van der Vorst & J. B. M. Melissen (1990), *A Petrov-Galerkin type method for
 ///   solving Ax = b, where A is symmetric complex*, IEEE Trans. Magnetics 26(2), 706–708.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub struct ComplexCocgSolver<R: Runtime, F: Float> {
-    r: ComplexDeviceVec<R, F>,
-    z: ComplexDeviceVec<R, F>,
-    p: ComplexDeviceVec<R, F>,
-    q: ComplexDeviceVec<R, F>,
-    scratch: ComplexDotScratch<R, F>,
-    rho_re: DeviceScalar<R, F>,
-    rho_im: DeviceScalar<R, F>,
-    rho_new_re: DeviceScalar<R, F>,
-    rho_new_im: DeviceScalar<R, F>,
-    pq_re: DeviceScalar<R, F>,
-    pq_im: DeviceScalar<R, F>,
-    bb_sq: DeviceScalar<R, F>,
-    rr_sq: DeviceScalar<R, F>,
+pub struct ComplexCocgSolver<F: Float> {
+    r: ComplexDeviceVec<F>,
+    z: ComplexDeviceVec<F>,
+    p: ComplexDeviceVec<F>,
+    q: ComplexDeviceVec<F>,
+    scratch: ComplexDotScratch<F>,
+    rho_re: DeviceScalar<F>,
+    rho_im: DeviceScalar<F>,
+    rho_new_re: DeviceScalar<F>,
+    rho_new_im: DeviceScalar<F>,
+    pq_re: DeviceScalar<F>,
+    pq_im: DeviceScalar<F>,
+    bb_sq: DeviceScalar<F>,
+    rr_sq: DeviceScalar<F>,
     breakdown_flag: Handle,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<F> {
     /// Pre-allocate GPU working vectors, reduction scratch, and device scalars for a
     /// complex-symmetric system of dimension `n`.
     ///
@@ -2875,7 +2899,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
     /// # Returns
     ///
     /// A reusable [`ComplexCocgSolver`] workspace.
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         Self {
             r: ComplexDeviceVec::uninit(client, n),
             z: ComplexDeviceVec::uninit(client, n),
@@ -2940,16 +2964,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn solve<Op, P>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &Op,
         precond: &P,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        Op: ComplexLinearOperator<R, F> + ?Sized,
-        P: ComplexPreconditioner<R, F> + ?Sized,
+        Op: ComplexLinearOperator<F> + ?Sized,
+        P: ComplexPreconditioner<F> + ?Sized,
     {
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexCocgSolver::solve")?;
@@ -2986,10 +3010,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
             &mut self.rho_im,
             &mut self.scratch.dot_scratch,
         )?;
-        let reads0 = client.read(vec![
-            self.rho_re.handle().clone(),
-            self.rho_im.handle().clone(),
-        ]);
+        let reads0 = client
+            .read(vec![
+                self.rho_re.handle().clone(),
+                self.rho_im.handle().clone(),
+            ])
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
         let rho0 = Complex::new(
             F::from_bytes(&reads0[0])
                 .first()
@@ -3008,11 +3034,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
         }
 
         unsafe {
-            zero_u32_flag_kernel::launch_unchecked::<R>(
+            zero_u32_flag_kernel::launch_unchecked(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
-                ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                BufferArg::from_raw_parts(self.breakdown_flag.clone(), 1),
             );
         }
 
@@ -3031,7 +3057,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
             )?;
 
             unsafe {
-                zcocg_update_x_r_kernel::launch_unchecked::<F, R>(
+                zcocg_update_x_r_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -3039,7 +3065,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
                     self.rho_im.as_array_arg(),
                     self.pq_re.as_array_arg(),
                     self.pq_im.as_array_arg(),
-                    ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                    BufferArg::from_raw_parts(self.breakdown_flag.clone(), 1),
                     self.p.re.as_array_arg(),
                     self.p.im.as_array_arg(),
                     self.q.re.as_array_arg(),
@@ -3060,10 +3086,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
                     &mut self.rr_sq,
                     &mut self.scratch.dot_scratch,
                 );
-                let reads = client.read(vec![
-                    self.rr_sq.handle().clone(),
-                    self.breakdown_flag.clone(),
-                ]);
+                let reads = client
+                    .read(vec![
+                        self.rr_sq.handle().clone(),
+                        self.breakdown_flag.clone(),
+                    ])
+                    .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
                 let rr_val = F::from_bytes(&reads[0])
                     .first()
                     .and_then(|v| v.to_f64())
@@ -3106,7 +3134,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
             )?;
 
             unsafe {
-                zcocg_update_p_kernel::launch_unchecked::<F, R>(
+                zcocg_update_p_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -3114,7 +3142,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
                     self.rho_new_im.as_array_arg(),
                     self.rho_re.as_array_arg(),
                     self.rho_im.as_array_arg(),
-                    ArrayArg::from_raw_parts(self.breakdown_flag.clone(), 1),
+                    BufferArg::from_raw_parts(self.breakdown_flag.clone(), 1),
                     self.z.re.as_array_arg(),
                     self.z.im.as_array_arg(),
                     self.p.re.as_array_arg(),
@@ -3170,19 +3198,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
 /// - H. A. van der Vorst & J. B. M. Melissen (1990), *A Petrov-Galerkin type method for
 ///   solving Ax = b, where A is symmetric complex*, IEEE Trans. Magnetics 26(2), 706–708.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub fn zcocg_solve<R, F, Op, P>(
-    client: &ComputeClient<R>,
+pub fn zcocg_solve<F, Op, P>(
+    client: &Client,
     op: &Op,
     precond: &P,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
-    P: ComplexPreconditioner<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
+    P: ComplexPreconditioner<F> + ?Sized,
 {
     let mut solver = ComplexCocgSolver::new(client, op.nrows());
     solver.solve(client, op, precond, b, x, config)
@@ -3222,21 +3249,21 @@ where
 /// - A. Bunse-Gerstner & R. Stöver (1999), *On a conjugate gradient-type method for solving
 ///   complex symmetric linear systems*, Linear Algebra Appl. 287(1–3), 105–123.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub struct ComplexCsymSolver<R: Runtime, F: Float> {
-    q_prev: ComplexDeviceVec<R, F>,
-    q_curr: ComplexDeviceVec<R, F>,
-    q_conj: ComplexDeviceVec<R, F>,
-    v: ComplexDeviceVec<R, F>,
-    d_prev2: ComplexDeviceVec<R, F>,
-    d_prev: ComplexDeviceVec<R, F>,
-    d_curr: ComplexDeviceVec<R, F>,
-    r_chk: ComplexDeviceVec<R, F>,
-    scratch: ComplexDotScratch<R, F>,
-    bb_sq: DeviceScalar<R, F>,
-    rr_sq: DeviceScalar<R, F>,
+pub struct ComplexCsymSolver<F: Float> {
+    q_prev: ComplexDeviceVec<F>,
+    q_curr: ComplexDeviceVec<F>,
+    q_conj: ComplexDeviceVec<F>,
+    v: ComplexDeviceVec<F>,
+    d_prev2: ComplexDeviceVec<F>,
+    d_prev: ComplexDeviceVec<F>,
+    d_curr: ComplexDeviceVec<F>,
+    r_chk: ComplexDeviceVec<F>,
+    scratch: ComplexDotScratch<F>,
+    bb_sq: DeviceScalar<F>,
+    rr_sq: DeviceScalar<F>,
 }
 
-impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R, F> {
+impl<F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<F> {
     /// Allocate GPU Lanczos basis and direction vectors for a complex-symmetric system of
     /// dimension `n`.
     ///
@@ -3251,7 +3278,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R
     /// # Returns
     ///
     /// A reusable [`ComplexCsymSolver`] workspace.
-    pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
+    pub fn new(client: &Client, n: usize) -> Self {
         Self {
             q_prev: ComplexDeviceVec::uninit(client, n),
             q_curr: ComplexDeviceVec::uninit(client, n),
@@ -3315,14 +3342,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn solve<Op>(
         &mut self,
-        client: &ComputeClient<R>,
+        client: &Client,
         op: &Op,
-        b: &ComplexDeviceVec<R, F>,
-        x: &mut ComplexDeviceVec<R, F>,
+        b: &ComplexDeviceVec<F>,
+        x: &mut ComplexDeviceVec<F>,
         config: &IterativeConfig,
     ) -> Result<SolveReport>
     where
-        Op: ComplexLinearOperator<R, F> + ?Sized,
+        Op: ComplexLinearOperator<F> + ?Sized,
     {
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexCsymSolver::solve")?;
@@ -3422,7 +3449,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R
             let ig_f = Complex::<F>::from_c64(gamma2.inv());
             let phi_f = Complex::<F>::from_c64(phi);
             unsafe {
-                zcsym_update_d_x_kernel::launch_unchecked::<F, R>(
+                zcsym_update_d_x_kernel::launch_unchecked::<F>(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -3436,14 +3463,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R
                     self.d_curr.im.as_array_arg(),
                     x.re.as_array_arg(),
                     x.im.as_array_arg(),
-                    d2_f.re,
-                    d2_f.im,
-                    eps_f.re,
-                    eps_f.im,
-                    ig_f.re,
-                    ig_f.im,
-                    phi_f.re,
-                    phi_f.im,
+                    InputScalar::new(d2_f.re, F::elem_type_native()),
+                    InputScalar::new(d2_f.im, F::elem_type_native()),
+                    InputScalar::new(eps_f.re, F::elem_type_native()),
+                    InputScalar::new(eps_f.im, F::elem_type_native()),
+                    InputScalar::new(ig_f.re, F::elem_type_native()),
+                    InputScalar::new(ig_f.im, F::elem_type_native()),
+                    InputScalar::new(phi_f.re, F::elem_type_native()),
+                    InputScalar::new(phi_f.im, F::elem_type_native()),
                     n as u32,
                 );
             }
@@ -3531,17 +3558,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R
 /// - A. Bunse-Gerstner & R. Stöver (1999), *On a conjugate gradient-type method for solving
 ///   complex symmetric linear systems*, Linear Algebra Appl. 287(1–3), 105–123.
 /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
-pub fn zcsym_solve<R, F, Op>(
-    client: &ComputeClient<R>,
+pub fn zcsym_solve<F, Op>(
+    client: &Client,
     op: &Op,
-    b: &ComplexDeviceVec<R, F>,
-    x: &mut ComplexDeviceVec<R, F>,
+    b: &ComplexDeviceVec<F>,
+    x: &mut ComplexDeviceVec<F>,
     config: &IterativeConfig,
 ) -> Result<SolveReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: ComplexLinearOperator<R, F> + ?Sized,
+    Op: ComplexLinearOperator<F> + ?Sized,
 {
     let mut solver = ComplexCsymSolver::new(client, op.nrows());
     solver.solve(client, op, b, x, config)

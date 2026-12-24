@@ -52,17 +52,17 @@ use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 /// `eigenvectors` holds the generalized eigenvector matrix `X` satisfying the selected
 /// [`GenEigType`] normalization (`Xᴴ B X = I` for `A x = λ B x` and `A B x = λ x`, or
 /// `Xᴴ B⁻¹ X = I` for `B A x = λ x`).
-pub struct ComplexEigenResult<R: Runtime, F: Float> {
+pub struct ComplexEigenResult<F: Float> {
     /// Strictly real eigenvalues sorted in ascending order (`λ₀ ≤ λ₁ ≤ … ≤ λₙ₋₁`),
     /// stored on the device as a vector of length `n`.
-    pub eigenvalues: DeviceVec<R, F>,
+    pub eigenvalues: DeviceVec<F>,
     /// Complex eigenvector matrix (`n × n`) whose `j`-th column corresponds to
     /// `eigenvalues[j]`.
     ///
     /// Populated (`Some`) when [`EigJob::ValuesAndVectors`] is requested and `None` when
     /// [`EigJob::ValuesOnly`] is requested. Unitary (`Qᴴ Q = I`) for [`zheevd`], or
     /// `B`-/`B⁻¹`-orthonormal for [`zhegvd`].
-    pub eigenvectors: Option<ComplexDenseMatrix<R, F>>,
+    pub eigenvectors: Option<ComplexDenseMatrix<F>>,
 }
 
 /// Result of a complex thin Singular Value Decomposition ([`zgesvd`]): `A = U Σ Vᴴ`.
@@ -71,23 +71,23 @@ pub struct ComplexEigenResult<R: Runtime, F: Float> {
 /// holds the real non-negative singular values `σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0` and, when
 /// [`SvdJob::Thin`] is selected, the thin left singular vectors `U` (`m × k`, `Uᴴ U = Iₖ`)
 /// and conjugate-transposed right singular vectors `Vᴴ` (`k × n`, `Vᴴ V = Iₖ`).
-pub struct ComplexSvdResult<R: Runtime, F: Float> {
+pub struct ComplexSvdResult<F: Float> {
     /// Strictly real, non-negative singular values sorted in descending order
     /// (`σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0`), stored on the device as a vector of length `min(m, n)`.
-    pub s: DeviceVec<R, F>,
+    pub s: DeviceVec<F>,
     /// Thin left unitary singular vector matrix `U` of shape `m × min(m, n)` satisfying
     /// `Uᴴ U = I`.
     ///
     /// Populated (`Some`) when [`SvdJob::Thin`] is requested and `None` when
     /// [`SvdJob::ValuesOnly`] is requested.
-    pub u: Option<ComplexDenseMatrix<R, F>>,
+    pub u: Option<ComplexDenseMatrix<F>>,
     /// Conjugate-transposed thin right unitary singular vector matrix `Vᴴ` of shape
     /// `min(m, n) × n` satisfying `Vᴴ V = I`.
     ///
     /// Populated (`Some`) when [`SvdJob::Thin`] is requested and `None` when
     /// [`SvdJob::ValuesOnly`] is requested. Note that rows of `vt` are the conjugate
     /// transposes of the right singular vectors `vⱼ`.
-    pub vt: Option<ComplexDenseMatrix<R, F>>,
+    pub vt: Option<ComplexDenseMatrix<F>>,
 }
 
 // ============================================================================
@@ -99,10 +99,10 @@ pub struct ComplexSvdResult<R: Runtime, F: Float> {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn hermitize_copy_kernel<F: Float>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
     n_u32: u32,
     src_ld_u32: u32,
     dst_ld_u32: u32,
@@ -141,8 +141,8 @@ fn hermitize_copy_kernel<F: Float>(
 /// Zero the strict upper (or strict lower) triangle of a complex matrix in-place.
 #[cube(launch_unchecked)]
 fn zero_strict_tri_kernel<F: Float>(
-    a_re: &mut Array<F>,
-    a_im: &mut Array<F>,
+    a_re: &mut [F],
+    a_im: &mut [F],
     n_u32: u32,
     ld_u32: u32,
     #[comptime] zero_upper: bool,
@@ -165,10 +165,10 @@ fn zero_strict_tri_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn complex_conj_transpose_kernel<F: Float>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
     m_u32: u32,
     n_u32: u32,
     src_ld_u32: u32,
@@ -197,13 +197,13 @@ fn complex_conj_transpose_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zlarfg_vec_kernel<F: Float>(
-    x_re: &mut Array<F>,
-    x_im: &mut Array<F>,
-    v_re: &mut Array<F>,
-    v_im: &mut Array<F>,
-    beta_out: &mut Array<F>,
-    tau_re_out: &mut Array<F>,
-    tau_im_out: &mut Array<F>,
+    x_re: &mut [F],
+    x_im: &mut [F],
+    v_re: &mut [F],
+    v_im: &mut [F],
+    beta_out: &mut [F],
+    tau_re_out: &mut [F],
+    tau_im_out: &mut [F],
     x_off_u32: u32,
     v_off_u32: u32,
     len_u32: u32,
@@ -217,8 +217,8 @@ fn zlarfg_vec_kernel<F: Float>(
     let tid = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
 
-    let mut s_sum = SharedMemory::<F>::new(256usize);
-    let mut s_scale = SharedMemory::<F>::new(2usize);
+    let mut s_sum = Shared::<[F]>::new_slice(256usize);
+    let mut s_scale = Shared::<[F]>::new_slice(2usize);
 
     let mut acc = F::new(0.0);
     let mut i = 1usize + tid;
@@ -299,13 +299,13 @@ fn zlarfg_vec_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zlatrd_update_col_kernel<F: Float>(
-    a_re: &mut Array<F>,
-    a_im: &mut Array<F>,
-    v_re: &Array<F>,
-    v_im: &Array<F>,
-    w_re: &Array<F>,
-    w_im: &Array<F>,
-    d_out: &mut Array<F>,
+    a_re: &mut [F],
+    a_im: &mut [F],
+    v_re: &[F],
+    v_im: &[F],
+    w_re: &[F],
+    w_im: &[F],
+    d_out: &mut [F],
     a_col_off_u32: u32,
     n_rem_u32: u32,
     ld_vw_u32: u32,
@@ -361,12 +361,12 @@ fn zlatrd_update_col_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zlatrd_panel_orth_and_finish_w_kernel<F: Float>(
-    v_re: &Array<F>,
-    v_im: &Array<F>,
-    w_re: &mut Array<F>,
-    w_im: &mut Array<F>,
-    tau_re: &Array<F>,
-    tau_im: &Array<F>,
+    v_re: &[F],
+    v_im: &[F],
+    w_re: &mut [F],
+    w_im: &mut [F],
+    tau_re: &[F],
+    tau_im: &[F],
     row_off_u32: u32,
     vw_col_off_u32: u32,
     len_u32: u32,
@@ -385,14 +385,14 @@ fn zlatrd_panel_orth_and_finish_w_kernel<F: Float>(
     let tr = tau_re[j_u32 as usize];
     let ti = tau_im[j_u32 as usize];
 
-    let mut s1_re = SharedMemory::<F>::new(256usize);
-    let mut s1_im = SharedMemory::<F>::new(256usize);
-    let mut s2_re = SharedMemory::<F>::new(256usize);
-    let mut s2_im = SharedMemory::<F>::new(256usize);
-    let mut u1_re = SharedMemory::<F>::new(32usize);
-    let mut u1_im = SharedMemory::<F>::new(32usize);
-    let mut u2_re = SharedMemory::<F>::new(32usize);
-    let mut u2_im = SharedMemory::<F>::new(32usize);
+    let mut s1_re = Shared::<[F]>::new_slice(256usize);
+    let mut s1_im = Shared::<[F]>::new_slice(256usize);
+    let mut s2_re = Shared::<[F]>::new_slice(256usize);
+    let mut s2_im = Shared::<[F]>::new_slice(256usize);
+    let mut u1_re = Shared::<[F]>::new_slice(32usize);
+    let mut u1_im = Shared::<[F]>::new_slice(32usize);
+    let mut u2_re = Shared::<[F]>::new_slice(32usize);
+    let mut u2_im = Shared::<[F]>::new_slice(32usize);
 
     // Phase 1: Parallel panel inner products u1 = W_{0:k}^H v, u2 = V_{0:k}^H v (8 threads per col).
     if k > 0usize {
@@ -522,10 +522,10 @@ const ZHETRD_NB: usize = 32;
 /// Reduces full Hermitian matrix `a` (`n x n`) to real symmetric tridiagonal `(d, e)` and stores
 /// Householder reflectors in the strict lower subdiagonal `a[j+2..n, j]` with scalars `tau[0..n-1]`.
 #[allow(clippy::type_complexity)]
-fn zhetrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut ComplexDenseMatrix<R, F>,
-) -> Result<(Vec<f64>, Vec<f64>, ComplexDeviceVec<R, F>)> {
+fn zhetrd_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut ComplexDenseMatrix<F>,
+) -> Result<(Vec<f64>, Vec<f64>, ComplexDeviceVec<F>)> {
     let n = a.nrows();
     if n == 0 {
         return Ok((Vec::new(), Vec::new(), ComplexDeviceVec::zeros(client, 0)));
@@ -539,17 +539,17 @@ fn zhetrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         ));
     }
 
-    let d_dev = DeviceVec::<R, F>::zeros(client, n);
-    let e_dev = DeviceVec::<R, F>::zeros(client, n - 1);
-    let tau = ComplexDeviceVec::<R, F>::zeros(client, n - 1);
+    let d_dev = DeviceVec::<F>::zeros(client, n);
+    let e_dev = DeviceVec::<F>::zeros(client, n - 1);
+    let tau = ComplexDeviceVec::<F>::zeros(client, n - 1);
     let (a_re, a_im) = a.raw_bufs();
     let (t_re, t_im) = tau.raw_bufs();
     let lda = a.ld();
 
     // Preallocate panel workspaces once across all panels (zero per-panel allocations).
     let ld_vw = n;
-    let v_mat = ComplexDenseMatrix::<R, F>::uninit(client, ld_vw, ZHETRD_NB);
-    let w_mat = ComplexDenseMatrix::<R, F>::uninit(client, ld_vw, ZHETRD_NB);
+    let v_mat = ComplexDenseMatrix::<F>::uninit(client, ld_vw, ZHETRD_NB);
+    let w_mat = ComplexDenseMatrix::<F>::uninit(client, ld_vw, ZHETRD_NB);
     let (v_re, v_im) = v_mat.raw_bufs();
     let (w_re, w_im) = w_mat.raw_bufs();
 
@@ -568,7 +568,7 @@ fn zhetrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // 1. Update column j with pending 0..k panel updates and extract d[j].
             let (cc, cd) = launch_config_1d(col_len);
             unsafe {
-                zlatrd_update_col_kernel::launch_unchecked::<F, R>(
+                zlatrd_update_col_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -591,7 +591,7 @@ fn zhetrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let sub_len = n - (j + 1);
             let vw_col_off = k + 1 + k * ld_vw;
             unsafe {
-                zlarfg_vec_kernel::launch_unchecked::<F, R>(
+                zlarfg_vec_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(WORKGROUP_SIZE),
@@ -632,7 +632,7 @@ fn zhetrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
             // 4+5 (fused): w -= V_{0:k}(W_{0:k}^H v) + W_{0:k}(V_{0:k}^H v), scale by tau, finish w.
             unsafe {
-                zlatrd_panel_orth_and_finish_w_kernel::launch_unchecked::<F, R>(
+                zlatrd_panel_orth_and_finish_w_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(WORKGROUP_SIZE),
@@ -708,7 +708,7 @@ fn zhetrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Record final diagonal d[n - 1] = Re(A[n - 1, n - 1]).
     unsafe {
-        copy_single_elem_kernel::launch_unchecked::<F, R>(
+        copy_single_elem_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(1),
@@ -727,12 +727,7 @@ fn zhetrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 #[cube(launch_unchecked)]
-fn copy_single_elem_kernel<F: Float>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    src_idx: u32,
-    dst_idx: u32,
-) {
+fn copy_single_elem_kernel<F: Float>(src: &[F], dst: &mut [F], src_idx: u32, dst_idx: u32) {
     if ABSOLUTE_POS == 0 {
         dst[dst_idx as usize] = src[src_idx as usize];
     }
@@ -797,12 +792,12 @@ fn copy_single_elem_kernel<F: Float>(
 /// - E. Anderson, Z. Bai, C. Bischof, S. Blackford, J. Demmel, J. Dongarra, J. Du Croz,
 ///   A. Greenbaum, S. Hammarling, A. McKenney, & D. Sorensen (1999), *LAPACK Users' Guide*
 ///   (3rd ed.), SIAM (`ZHEEVD` / `ZHETRD` / `ZUNMQR`).
-pub fn zheevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zheevd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     uplo: Uplo,
     job: EigJob,
-    a: &ComplexDenseMatrix<R, F>,
-) -> Result<ComplexEigenResult<R, F>> {
+    a: &ComplexDenseMatrix<F>,
+) -> Result<ComplexEigenResult<F>> {
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -834,10 +829,10 @@ pub fn zheevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // 1. Copy active triangle into a full Hermitian workspace matrix H.
-    let mut h = ComplexDenseMatrix::<R, F>::uninit(client, n, n);
+    let mut h = ComplexDenseMatrix::<F>::uninit(client, n, n);
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        hermitize_copy_kernel::launch_unchecked::<F, R>(
+        hermitize_copy_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -866,17 +861,17 @@ pub fn zheevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             })
         }
         EigJob::ValuesAndVectors => {
-            let (vals_f64, z_real) = tridiag_stedc_gpu::<R, F>(client, &d, &e);
+            let (vals_f64, z_real) = tridiag_stedc_gpu::<F>(client, &d, &e);
             let vals_f: Vec<F> = vals_f64.into_iter().map(f64_to_scalar::<F>).collect();
             let evals = DeviceVec::from_slice(client, &vals_f);
 
             // Start Q = Z (real matrix, im = 0), then apply Q_1 to rows 1..n via `zunmqr_submatrix`.
-            let q_im = DenseMatrix::<R, F>::zeros(client, n, n);
+            let q_im = DenseMatrix::<F>::zeros(client, n, n);
             let q = ComplexDenseMatrix::from_parts(z_real, q_im)?;
             let (h_re, h_im) = h.raw_bufs();
             let (t_re, t_im) = tau.raw_bufs();
             let (q_re, q_im_b) = q.raw_bufs();
-            zunmqr_submatrix::<R, F>(
+            zunmqr_submatrix::<F>(
                 client,
                 Side::Left,
                 ComplexOp::NoTrans,
@@ -977,14 +972,14 @@ pub fn zheevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// - E. Anderson, Z. Bai, C. Bischof, S. Blackford, J. Demmel, J. Dongarra, J. Du Croz,
 ///   A. Greenbaum, S. Hammarling, A. McKenney, & D. Sorensen (1999), *LAPACK Users' Guide*
 ///   (3rd ed.), SIAM (`ZHEGVD` / `ZHEGST` / `ZPOTRF` / `ZHEEVD`).
-pub fn zhegvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zhegvd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     itype: GenEigType,
     uplo: Uplo,
     job: EigJob,
-    a: &ComplexDenseMatrix<R, F>,
-    b: &ComplexDenseMatrix<R, F>,
-) -> Result<ComplexEigenResult<R, F>> {
+    a: &ComplexDenseMatrix<F>,
+    b: &ComplexDenseMatrix<F>,
+) -> Result<ComplexEigenResult<F>> {
     let n = a.nrows();
     if a.ncols() != n || b.nrows() != n || b.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -998,12 +993,12 @@ pub fn zhegvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // 1. Build full Hermitian copies of A and B, and factor B = L L^H.
-    let a_full = ComplexDenseMatrix::<R, F>::uninit(client, n, n);
-    let mut b_chol = ComplexDenseMatrix::<R, F>::uninit(client, n, n);
+    let a_full = ComplexDenseMatrix::<F>::uninit(client, n, n);
+    let mut b_chol = ComplexDenseMatrix::<F>::uninit(client, n, n);
     let (cc, cd) = launch_config_1d(n * n);
     let from_lower = uplo == Uplo::Lower;
     unsafe {
-        hermitize_copy_kernel::launch_unchecked::<F, R>(
+        hermitize_copy_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -1016,7 +1011,7 @@ pub fn zhegvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             a_full.ld() as u32,
             from_lower,
         );
-        hermitize_copy_kernel::launch_unchecked::<F, R>(
+        hermitize_copy_kernel::launch_unchecked::<F>(
             client,
             cc.clone(),
             cd,
@@ -1061,7 +1056,7 @@ pub fn zhegvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         GenEigType::AbxEqLambdaX | GenEigType::BaxEqLambdaX => {
             // Zero strict upper triangle of b_chol so b_chol is exact L.
             unsafe {
-                zero_strict_tri_kernel::launch_unchecked::<F, R>(
+                zero_strict_tri_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -1072,8 +1067,8 @@ pub fn zhegvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     true,
                 );
             }
-            let mut tmp = ComplexDenseMatrix::<R, F>::uninit(client, n, n);
-            let mut out = ComplexDenseMatrix::<R, F>::uninit(client, n, n);
+            let mut tmp = ComplexDenseMatrix::<F>::uninit(client, n, n);
+            let mut out = ComplexDenseMatrix::<F>::uninit(client, n, n);
             zgemm(
                 client,
                 ComplexOp::NoTrans,
@@ -1119,7 +1114,7 @@ pub fn zhegvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             }
             GenEigType::BaxEqLambdaX => {
                 // X = L Z (b_chol already has strict upper triangle zeroed)
-                let mut x = ComplexDenseMatrix::<R, F>::uninit(client, n, n);
+                let mut x = ComplexDenseMatrix::<F>::uninit(client, n, n);
                 zgemm(
                     client,
                     ComplexOp::NoTrans,
@@ -1149,16 +1144,16 @@ const ZGEBRD_NB: usize = 32;
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zlabrd_update_col_kernel<F: Float>(
-    a_re: &mut Array<F>,
-    a_im: &mut Array<F>,
-    u_re: &Array<F>,
-    u_im: &Array<F>,
-    y_re: &Array<F>,
-    y_im: &Array<F>,
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    v_re: &Array<F>,
-    v_im: &Array<F>,
+    a_re: &mut [F],
+    a_im: &mut [F],
+    u_re: &[F],
+    u_im: &[F],
+    y_re: &[F],
+    y_im: &[F],
+    x_re: &[F],
+    x_im: &[F],
+    v_re: &[F],
+    v_im: &[F],
     a_col_off_u32: u32,
     col_len_u32: u32,
     ld_u_u32: u32,
@@ -1201,18 +1196,18 @@ fn zlabrd_update_col_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zlabrd_update_row_and_conj_kernel<F: Float>(
-    a_re: &mut Array<F>,
-    a_im: &mut Array<F>,
-    u_re: &Array<F>,
-    u_im: &Array<F>,
-    y_re: &Array<F>,
-    y_im: &Array<F>,
-    x_re: &Array<F>,
-    x_im: &Array<F>,
-    v_re: &Array<F>,
-    v_im: &Array<F>,
-    row_buf_re: &mut Array<F>,
-    row_buf_im: &mut Array<F>,
+    a_re: &mut [F],
+    a_im: &mut [F],
+    u_re: &[F],
+    u_im: &[F],
+    y_re: &[F],
+    y_im: &[F],
+    x_re: &[F],
+    x_im: &[F],
+    v_re: &[F],
+    v_im: &[F],
+    row_buf_re: &mut [F],
+    row_buf_im: &mut [F],
     j_u32: u32,
     lda_u32: u32,
     row_len_u32: u32,
@@ -1274,16 +1269,16 @@ fn zlabrd_update_row_and_conj_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zlabrd_orth_and_scale_kernel<F: Float>(
-    a1_re: &Array<F>,
-    a1_im: &Array<F>,
-    a2_re: &Array<F>,
-    a2_im: &Array<F>,
-    b1_re: &mut Array<F>,
-    b1_im: &mut Array<F>,
-    b2_re: &mut Array<F>,
-    b2_im: &mut Array<F>,
-    tau_re: &Array<F>,
-    tau_im: &Array<F>,
+    a1_re: &[F],
+    a1_im: &[F],
+    a2_re: &[F],
+    a2_im: &[F],
+    b1_re: &mut [F],
+    b1_im: &mut [F],
+    b2_re: &mut [F],
+    b2_im: &mut [F],
+    tau_re: &[F],
+    tau_im: &[F],
     a_row_off_u32: u32,
     b_row_off_u32: u32,
     vec_off_u32: u32,
@@ -1311,14 +1306,14 @@ fn zlabrd_orth_and_scale_kernel<F: Float>(
     let k1 = k1_u32 as usize;
     let k2 = k2_u32 as usize;
 
-    let mut s1_re = SharedMemory::<F>::new(256usize);
-    let mut s1_im = SharedMemory::<F>::new(256usize);
-    let mut s2_re = SharedMemory::<F>::new(256usize);
-    let mut s2_im = SharedMemory::<F>::new(256usize);
-    let mut u1_re = SharedMemory::<F>::new(32usize);
-    let mut u1_im = SharedMemory::<F>::new(32usize);
-    let mut u2_re = SharedMemory::<F>::new(32usize);
-    let mut u2_im = SharedMemory::<F>::new(32usize);
+    let mut s1_re = Shared::<[F]>::new_slice(256usize);
+    let mut s1_im = Shared::<[F]>::new_slice(256usize);
+    let mut s2_re = Shared::<[F]>::new_slice(256usize);
+    let mut s2_im = Shared::<[F]>::new_slice(256usize);
+    let mut u1_re = Shared::<[F]>::new_slice(32usize);
+    let mut u1_im = Shared::<[F]>::new_slice(32usize);
+    let mut u2_re = Shared::<[F]>::new_slice(32usize);
+    let mut u2_im = Shared::<[F]>::new_slice(32usize);
 
     if k1 > 0usize || k2 > 0usize {
         let p = tid >> 3usize;
@@ -1443,10 +1438,10 @@ fn zlabrd_orth_and_scale_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn copy_right_reflector_kernel<F: Float>(
-    v_re: &Array<F>,
-    v_im: &Array<F>,
-    vref_re: &mut Array<F>,
-    vref_im: &mut Array<F>,
+    v_re: &[F],
+    v_im: &[F],
+    vref_re: &mut [F],
+    vref_im: &mut [F],
     v_off_u32: u32,
     vref_off_u32: u32,
     len_u32: u32,
@@ -1463,23 +1458,23 @@ fn copy_right_reflector_kernel<F: Float>(
 /// - Left reflectors `u_j` are stored in strict lower triangle of `a` with `tau_q` (length `n`).
 /// - Right reflectors `v_j` are stored in `v_ref` (`(n-1) x (n-1)` lower triangle) with `tau_p` (length `n - 1`).
 #[allow(clippy::type_complexity)]
-fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &mut ComplexDenseMatrix<R, F>,
+fn zgebrd_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut ComplexDenseMatrix<F>,
 ) -> Result<(
     Vec<f64>,
     Vec<f64>,
-    ComplexDeviceVec<R, F>,
-    ComplexDenseMatrix<R, F>,
-    ComplexDeviceVec<R, F>,
+    ComplexDeviceVec<F>,
+    ComplexDenseMatrix<F>,
+    ComplexDeviceVec<F>,
 )> {
     let m = a.nrows();
     let n = a.ncols();
-    let d_dev = DeviceVec::<R, F>::zeros(client, n);
-    let e_dev = DeviceVec::<R, F>::zeros(client, n.saturating_sub(1));
-    let tau_q = ComplexDeviceVec::<R, F>::zeros(client, n);
-    let tau_p = ComplexDeviceVec::<R, F>::zeros(client, n.saturating_sub(1));
-    let v_ref = ComplexDenseMatrix::<R, F>::zeros(client, n.saturating_sub(1), n.saturating_sub(1));
+    let d_dev = DeviceVec::<F>::zeros(client, n);
+    let e_dev = DeviceVec::<F>::zeros(client, n.saturating_sub(1));
+    let tau_q = ComplexDeviceVec::<F>::zeros(client, n);
+    let tau_p = ComplexDeviceVec::<F>::zeros(client, n.saturating_sub(1));
+    let v_ref = ComplexDenseMatrix::<F>::zeros(client, n.saturating_sub(1), n.saturating_sub(1));
 
     if n == 0 {
         return Ok((Vec::new(), Vec::new(), tau_q, v_ref, tau_p));
@@ -1494,16 +1489,16 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Preallocate panel workspaces once outside the panel loop (zero per-panel allocations).
     let ld_u = m;
     let ld_v = n;
-    let u_mat = ComplexDenseMatrix::<R, F>::uninit(client, ld_u, ZGEBRD_NB);
-    let y_mat = ComplexDenseMatrix::<R, F>::uninit(client, ld_v, ZGEBRD_NB);
-    let x_mat = ComplexDenseMatrix::<R, F>::uninit(client, ld_u, ZGEBRD_NB);
-    let v_mat = ComplexDenseMatrix::<R, F>::uninit(client, ld_v, ZGEBRD_NB);
+    let u_mat = ComplexDenseMatrix::<F>::uninit(client, ld_u, ZGEBRD_NB);
+    let y_mat = ComplexDenseMatrix::<F>::uninit(client, ld_v, ZGEBRD_NB);
+    let x_mat = ComplexDenseMatrix::<F>::uninit(client, ld_u, ZGEBRD_NB);
+    let v_mat = ComplexDenseMatrix::<F>::uninit(client, ld_v, ZGEBRD_NB);
     let (u_re, u_im) = u_mat.raw_bufs();
     let (y_re, y_im) = y_mat.raw_bufs();
     let (x_re, x_im) = x_mat.raw_bufs();
     let (v_re, v_im) = v_mat.raw_bufs();
 
-    let row_buf = ComplexDeviceVec::<R, F>::uninit(client, n);
+    let row_buf = ComplexDeviceVec::<F>::uninit(client, n);
     let (rb_re, rb_im) = row_buf.raw_bufs();
 
     let c_one = Complex::one();
@@ -1523,7 +1518,7 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             if k > 0 {
                 let (cc, cd) = launch_config_1d(col_len);
                 unsafe {
-                    zlabrd_update_col_kernel::launch_unchecked::<F, R>(
+                    zlabrd_update_col_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -1549,7 +1544,7 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             // 2. Left Householder reflector on A[j..m, j] -> d[j], tau_q[j], U[k..m_rem, k].
             let u_col_off = k + k * ld_u;
             unsafe {
-                zlarfg_vec_kernel::launch_unchecked::<F, R>(
+                zlarfg_vec_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1592,7 +1587,7 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 // Fused panel cross-terms + tau_q scaling:
                 // Y[:, k] = tau_q[j] * (Y[:, k] - Y_{0:k}(U_{0:k}^H u_k) - V_{0:k}(X_{0:k}^H u_k))
                 unsafe {
-                    zlabrd_orth_and_scale_kernel::launch_unchecked::<F, R>(
+                    zlabrd_orth_and_scale_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1625,7 +1620,7 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 // 4. Update row j (cols j+1..n) and copy conjugated row into row_buf.
                 let (cc, cd) = launch_config_1d(row_len);
                 unsafe {
-                    zlabrd_update_row_and_conj_kernel::launch_unchecked::<F, R>(
+                    zlabrd_update_row_and_conj_kernel::launch_unchecked::<F>(
                         client,
                         cc.clone(),
                         cd,
@@ -1653,7 +1648,7 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 // 5. Right Householder reflector on row_buf[0..row_len] -> e[j], tau_p[j], V[k+1..n_rem, k].
                 let v_col_off = k + 1 + k * ld_v;
                 unsafe {
-                    zlarfg_vec_kernel::launch_unchecked::<F, R>(
+                    zlarfg_vec_kernel::launch_unchecked::<F>(
                         client,
                         CubeCount::Static(1, 1, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1671,7 +1666,7 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         false,
                     );
                     // Save right reflector column j into v_ref[j..n-1, j].
-                    copy_right_reflector_kernel::launch_unchecked::<F, R>(
+                    copy_right_reflector_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
@@ -1710,7 +1705,7 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     // Fused panel cross-terms + tau_p scaling:
                     // X[:, k] = tau_p[j] * (X[:, k] - U_{0..=k}(Y_{0..=k}^H v_k) - X_{0:k}(V_{0:k}^H v_k))
                     unsafe {
-                        zlabrd_orth_and_scale_kernel::launch_unchecked::<F, R>(
+                        zlabrd_orth_and_scale_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(1, 1, 1),
                             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -1807,10 +1802,10 @@ fn zgebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn extract_upper_r_complex_kernel<F: Float>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
     n_u32: u32,
     src_ld_u32: u32,
     dst_ld_u32: u32,
@@ -1835,10 +1830,10 @@ fn extract_upper_r_complex_kernel<F: Float>(
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn pad_top_rows_complex_kernel<F: Float>(
-    src_re: &Array<F>,
-    src_im: &Array<F>,
-    dst_re: &mut Array<F>,
-    dst_im: &mut Array<F>,
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
     m_u32: u32,
     n_u32: u32,
     src_ld_u32: u32,
@@ -1862,11 +1857,11 @@ fn pad_top_rows_complex_kernel<F: Float>(
     }
 }
 
-fn zgesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+fn zgesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     job: SvdJob,
-    a: &ComplexDenseMatrix<R, F>,
-) -> Result<ComplexSvdResult<R, F>> {
+    a: &ComplexDenseMatrix<F>,
+) -> Result<ComplexSvdResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
     debug_assert!(m >= n);
@@ -1888,10 +1883,10 @@ fn zgesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>
     if m * 5 > n * 8 && n >= 16 {
         let mut qr_mat = a.clone_device(client)?;
         let qr_tau = zgeqrf(client, &mut qr_mat)?;
-        let r_mat = ComplexDenseMatrix::<R, F>::uninit(client, n, n);
+        let r_mat = ComplexDenseMatrix::<F>::uninit(client, n, n);
         let (cc, cd) = launch_config_1d(n * n);
         unsafe {
-            extract_upper_r_complex_kernel::launch_unchecked::<F, R>(
+            extract_upper_r_complex_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
@@ -1906,10 +1901,10 @@ fn zgesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>
         }
         let mut inner = zgesvd_tall_or_square(client, job, &r_mat)?;
         if let Some(u_r) = inner.u {
-            let mut u_full = ComplexDenseMatrix::<R, F>::uninit(client, m, n);
+            let mut u_full = ComplexDenseMatrix::<F>::uninit(client, m, n);
             let (cc_p, cd_p) = launch_config_1d(m * n);
             unsafe {
-                pad_top_rows_complex_kernel::launch_unchecked::<F, R>(
+                pad_top_rows_complex_kernel::launch_unchecked::<F>(
                     client,
                     cc_p,
                     cd_p,
@@ -1940,7 +1935,7 @@ fn zgesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>
     let (d, e, tau_q, v_ref, tau_p) = zgebrd_gpu(client, &mut work)?;
 
     let want_vecs = matches!(job, SvdJob::Thin);
-    let (sigma_f64, u_b_f64, v_b_f64) = bidiag_svd::<R, F>(client, &d, &e, want_vecs);
+    let (sigma_f64, u_b_f64, v_b_f64) = bidiag_svd::<F>(client, &d, &e, want_vecs);
     let sigma_f: Vec<F> = sigma_f64.into_iter().map(f64_to_scalar::<F>).collect();
     let s_dev = DeviceVec::from_slice(client, &sigma_f);
 
@@ -1965,7 +1960,7 @@ fn zgesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>
     let (w_re, w_im) = work.raw_bufs();
     let (tq_re, tq_im) = tau_q.raw_bufs();
     let (u_re, u_im) = u_mat.raw_bufs();
-    zunmqr_submatrix::<R, F>(
+    zunmqr_submatrix::<F>(
         client,
         Side::Left,
         ComplexOp::NoTrans,
@@ -2000,7 +1995,7 @@ fn zgesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>
         let (vr_re, vr_im) = v_ref.raw_bufs();
         let (tp_re, tp_im) = tau_p.raw_bufs();
         let (vt_re, vt_im) = vt_mat.raw_bufs();
-        zunmqr_submatrix::<R, F>(
+        zunmqr_submatrix::<F>(
             client,
             Side::Right,
             ComplexOp::ConjTrans,
@@ -2082,11 +2077,11 @@ fn zgesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>
 /// - E. Anderson, Z. Bai, C. Bischof, S. Blackford, J. Demmel, J. Dongarra, J. Du Croz,
 ///   A. Greenbaum, S. Hammarling, A. McKenney, & D. Sorensen (1999), *LAPACK Users' Guide*
 ///   (3rd ed.), SIAM (`ZGESVD` / `ZGEBRD` / `ZLABRD` / `ZGEQRF` / `ZUNMQR`).
-pub fn zgesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
+pub fn zgesvd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
     job: SvdJob,
-    a: &ComplexDenseMatrix<R, F>,
-) -> Result<ComplexSvdResult<R, F>> {
+    a: &ComplexDenseMatrix<F>,
+) -> Result<ComplexSvdResult<F>> {
     let m = a.nrows();
     let n = a.ncols();
     if m >= n {
@@ -2094,10 +2089,10 @@ pub fn zgesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     // Wide matrix (m < n): compute SVD of A^H (n x m) = U_h * S * V_h^H,
     // then A = V_h * S * U_h^H => U = (V_h^H)^H, V^H = U_h^H.
-    let ah = ComplexDenseMatrix::<R, F>::uninit(client, n, m);
+    let ah = ComplexDenseMatrix::<F>::uninit(client, n, m);
     let (cc, cd) = launch_config_1d(m * n);
     unsafe {
-        complex_conj_transpose_kernel::launch_unchecked::<F, R>(
+        complex_conj_transpose_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -2115,10 +2110,10 @@ pub fn zgesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let (u, vt) = match (res_h.u, res_h.vt) {
         (Some(uh), Some(vth)) => {
             // U = (vth)^H (m x m)
-            let u_out = ComplexDenseMatrix::<R, F>::uninit(client, m, m);
+            let u_out = ComplexDenseMatrix::<F>::uninit(client, m, m);
             let (cc_u, cd_u) = launch_config_1d(m * m);
             unsafe {
-                complex_conj_transpose_kernel::launch_unchecked::<F, R>(
+                complex_conj_transpose_kernel::launch_unchecked::<F>(
                     client,
                     cc_u,
                     cd_u,
@@ -2133,10 +2128,10 @@ pub fn zgesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 );
             }
             // V^H = (uh)^H (m x n)
-            let vt_out = ComplexDenseMatrix::<R, F>::uninit(client, m, n);
+            let vt_out = ComplexDenseMatrix::<F>::uninit(client, m, n);
             let (cc_v, cd_v) = launch_config_1d(n * m);
             unsafe {
-                complex_conj_transpose_kernel::launch_unchecked::<F, R>(
+                complex_conj_transpose_kernel::launch_unchecked::<F>(
                     client,
                     cc_v,
                     cd_v,

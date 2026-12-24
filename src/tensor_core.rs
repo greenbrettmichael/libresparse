@@ -207,13 +207,13 @@ impl TensorCoreCapabilities {
 ///
 /// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
 ///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
-pub fn tensor_core_capabilities<R: Runtime>(client: &ComputeClient<R>) -> TensorCoreCapabilities {
+pub fn tensor_core_capabilities(client: &Client) -> TensorCoreCapabilities {
     let cmma = &client.features().matmul.cmma;
     let has = |ab: FloatKind, cd: FloatKind, k: u32| {
         cmma.contains(&MmaConfig {
-            a_type: ElemType::Float(ab).into(),
-            b_type: ElemType::Float(ab).into(),
-            cd_type: ElemType::Float(cd).into(),
+            a_type: ElemType::Float(ab),
+            b_type: ElemType::Float(ab),
+            cd_type: ElemType::Float(cd),
             m: 16,
             n: 16,
             k,
@@ -248,10 +248,7 @@ pub fn tensor_core_capabilities<R: Runtime>(client: &ComputeClient<R>) -> Tensor
 /// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
 ///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[inline]
-pub fn supports_tensor_core<R: Runtime>(
-    client: &ComputeClient<R>,
-    precision: LowPrecision,
-) -> bool {
+pub fn supports_tensor_core(client: &Client, precision: LowPrecision) -> bool {
     let caps = tensor_core_capabilities(client);
     match precision {
         LowPrecision::F16 => caps.f16_f32,
@@ -261,7 +258,7 @@ pub fn supports_tensor_core<R: Runtime>(
 }
 
 #[inline]
-fn cmma_plane_dim<R: Runtime>(client: &ComputeClient<R>) -> Option<u32> {
+fn cmma_plane_dim(client: &Client) -> Option<u32> {
     let hw = &client.properties().hardware;
     let p = hw.plane_size_min;
     if p >= 16 && p == hw.plane_size_max && p.is_power_of_two() && p <= 64 {
@@ -313,12 +310,7 @@ fn quantize_f32_elem(x: f32, #[comptime] mode: u32) -> f32 {
 }
 
 #[cube(launch_unchecked)]
-fn quantize_f32_array_kernel(
-    src: &Array<f32>,
-    dst: &mut Array<f32>,
-    len_u32: u32,
-    #[comptime] mode: u32,
-) {
+fn quantize_f32_array_kernel(src: &[f32], dst: &mut [f32], len_u32: u32, #[comptime] mode: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
@@ -330,8 +322,8 @@ fn quantize_f32_array_kernel(
 
 #[cube(launch_unchecked)]
 fn quantize_f32_submatrix_kernel(
-    src: &Array<f32>,
-    dst: &mut Array<f32>,
+    src: &[f32],
+    dst: &mut [f32],
     src_off_u32: u32,
     src_ld_u32: u32,
     nrows_u32: u32,
@@ -354,14 +346,14 @@ fn quantize_f32_submatrix_kernel(
 
 /// Quantize a `DenseMatrix<R, f32>` into a freshly allocated `DenseMatrix<R, f32>` whose entries
 /// are exact IEEE-754 `precision` values (portable across all backends including WGSL).
-fn quantize_dense_f32<R: Runtime>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, f32>,
+fn quantize_dense_f32(
+    client: &Client,
+    a: &DenseMatrix<f32>,
     precision: LowPrecision,
-) -> DenseMatrix<R, f32> {
+) -> DenseMatrix<f32> {
     let m = a.nrows();
     let n = a.ncols();
-    let out = DenseMatrix::<R, f32>::uninit(client, m, n);
+    let out = DenseMatrix::<f32>::uninit(client, m, n);
     let total = m * n;
     if total == 0 {
         return out;
@@ -369,7 +361,7 @@ fn quantize_dense_f32<R: Runtime>(
     let (cc, cd) = launch_config_1d(total);
     if a.ld() == m {
         unsafe {
-            quantize_f32_array_kernel::launch_unchecked::<R>(
+            quantize_f32_array_kernel::launch_unchecked(
                 client,
                 cc,
                 cd,
@@ -381,7 +373,7 @@ fn quantize_dense_f32<R: Runtime>(
         }
     } else {
         unsafe {
-            quantize_f32_submatrix_kernel::launch_unchecked::<R>(
+            quantize_f32_submatrix_kernel::launch_unchecked(
                 client,
                 cc,
                 cd,
@@ -399,22 +391,22 @@ fn quantize_dense_f32<R: Runtime>(
 }
 
 /// Quantize a `CsrMatrix<R, f32>` values buffer to `precision` (zero index copy).
-fn quantize_csr_f32<R: Runtime>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, f32>,
+fn quantize_csr_f32(
+    client: &Client,
+    a: &CsrMatrix<f32>,
     precision: LowPrecision,
-) -> CsrMatrix<R, f32> {
+) -> CsrMatrix<f32> {
     let nnz = a.nnz();
     let vals_handle = client.empty(nnz.max(1) * core::mem::size_of::<f32>());
     if nnz > 0 {
         let (cc, cd) = launch_config_1d(nnz);
         unsafe {
-            quantize_f32_array_kernel::launch_unchecked::<R>(
+            quantize_f32_array_kernel::launch_unchecked(
                 client,
                 cc,
                 cd,
                 a.values_arg(),
-                ArrayArg::from_raw_parts(vals_handle.clone(), nnz),
+                BufferArg::from_raw_parts(vals_handle.clone(), nnz),
                 nnz as u32,
                 precision.mode_id(),
             );
@@ -468,9 +460,9 @@ fn gemm_wmma_128_kernel<
     Mma: Float + CubeElement,
     Out: Float + CubeElement,
 >(
-    a: &Array<InA>,
-    b: &Array<InB>,
-    c: &mut Array<Out>,
+    a: &[InA],
+    b: &[InB],
+    c: &mut [Out],
     alpha: f32,
     beta: f32,
     m_u32: u32,
@@ -528,9 +520,9 @@ fn gemm_wmma_128_kernel<
     let ld_sb = comptime!(if trans_b { bn + pad } else { bk + pad });
     let s_b_len = comptime!(if trans_b { bk * ld_sb } else { ld_sb * bn });
 
-    let mut s_a = SharedMemory::<Mma>::new_aligned(s_a_len, 16usize);
-    let mut s_b = SharedMemory::<Mma>::new_aligned(s_b_len, 16usize);
-    let mut s_c = SharedMemory::<f32>::new_aligned(8usize * 256usize, 16usize);
+    let mut s_a = Shared::<[Mma]>::new_aligned_slice(s_a_len, 16usize);
+    let mut s_b = Shared::<[Mma]>::new_aligned_slice(s_b_len, 16usize);
+    let mut s_c = Shared::<[f32]>::new_aligned_slice(8usize * 256usize, 16usize);
 
     let zero_mma = Mma::new(0.0);
 
@@ -786,14 +778,14 @@ fn gemm_wmma_128_kernel<
                 ld_sb as u32,
             );
 
-            cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb0, &acc00, &acc00);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb1, &acc01, &acc01);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb2, &acc02, &acc02);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb3, &acc03, &acc03);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb0, &acc10, &acc10);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb1, &acc11, &acc11);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb2, &acc12, &acc12);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb3, &acc13, &acc13);
+            cmma::execute(&fa0, &fb0, &acc00, &acc00);
+            cmma::execute(&fa0, &fb1, &acc01, &acc01);
+            cmma::execute(&fa0, &fb2, &acc02, &acc02);
+            cmma::execute(&fa0, &fb3, &acc03, &acc03);
+            cmma::execute(&fa1, &fb0, &acc10, &acc10);
+            cmma::execute(&fa1, &fb1, &acc11, &acc11);
+            cmma::execute(&fa1, &fb2, &acc12, &acc12);
+            cmma::execute(&fa1, &fb3, &acc13, &acc13);
         }
 
         sync_cube();
@@ -969,9 +961,9 @@ fn gemm_wmma_64_kernel<
     Mma: Float + CubeElement,
     Out: Float + CubeElement,
 >(
-    a: &Array<InA>,
-    b: &Array<InB>,
-    c: &mut Array<Out>,
+    a: &[InA],
+    b: &[InB],
+    c: &mut [Out],
     alpha: f32,
     beta: f32,
     m_u32: u32,
@@ -1028,9 +1020,9 @@ fn gemm_wmma_64_kernel<
     let ld_sb = comptime!(if trans_b { bn + pad } else { bk + pad });
     let s_b_len = comptime!(if trans_b { bk * ld_sb } else { ld_sb * bn });
 
-    let mut s_a = SharedMemory::<Mma>::new_aligned(s_a_len, 16usize);
-    let mut s_b = SharedMemory::<Mma>::new_aligned(s_b_len, 16usize);
-    let mut s_c = SharedMemory::<f32>::new_aligned(4usize * 256usize, 16usize);
+    let mut s_a = Shared::<[Mma]>::new_aligned_slice(s_a_len, 16usize);
+    let mut s_b = Shared::<[Mma]>::new_aligned_slice(s_b_len, 16usize);
+    let mut s_c = Shared::<[f32]>::new_aligned_slice(4usize * 256usize, 16usize);
 
     let zero_mma = Mma::new(0.0);
 
@@ -1220,10 +1212,10 @@ fn gemm_wmma_64_kernel<
                 ld_sb as u32,
             );
 
-            cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb0, &acc00, &acc00);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb1, &acc01, &acc01);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb0, &acc10, &acc10);
-            cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb1, &acc11, &acc11);
+            cmma::execute(&fa0, &fb0, &acc00, &acc00);
+            cmma::execute(&fa0, &fb1, &acc01, &acc01);
+            cmma::execute(&fa1, &fb0, &acc10, &acc10);
+            cmma::execute(&fa1, &fb1, &acc11, &acc11);
         }
 
         sync_cube();
@@ -1314,11 +1306,11 @@ fn gemm_wmma_64_kernel<
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn store_wmma_tile_epilogue<Out: Float + CubeElement>(
-    s_c: &mut SharedMemory<f32>,
+    s_c: &mut Shared<[f32]>,
     w_base: usize,
     w_end: usize,
     acc: &cmma::Matrix<f32>,
-    c: &mut Array<Out>,
+    c: &mut [Out],
     c_off: usize,
     ldc: usize,
     tile_row: usize,
@@ -1390,21 +1382,21 @@ fn decode_swizzled_block_tc(#[comptime] tri_mode: u32) -> (usize, usize) {
 
 #[cube]
 fn store_vec4_cast<In: Float + CubeElement, Mma: Float + CubeElement>(
-    smem: &mut SharedMemory<Mma>,
+    smem: &mut Shared<[Mma]>,
     dst: usize,
     v: Vector<In, Const<4>>,
 ) {
-    smem[dst] = Mma::cast_from(v[0usize]);
-    smem[dst + 1usize] = Mma::cast_from(v[1usize]);
-    smem[dst + 2usize] = Mma::cast_from(v[2usize]);
-    smem[dst + 3usize] = Mma::cast_from(v[3usize]);
+    smem[dst] = Mma::cast_from(v.extract(0usize));
+    smem[dst + 1usize] = Mma::cast_from(v.extract(1usize));
+    smem[dst + 2usize] = Mma::cast_from(v.extract(2usize));
+    smem[dst + 3usize] = Mma::cast_from(v.extract(3usize));
 }
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn mma_128_stage<Mma: Float + CubeElement>(
-    s_a: &SharedMemory<Mma>,
-    s_b: &SharedMemory<Mma>,
+    s_a: &Shared<[Mma]>,
+    s_b: &Shared<[Mma]>,
     a_stage_base: usize,
     b_stage_base: usize,
     a_stage_end: usize,
@@ -1517,8 +1509,8 @@ fn mma_128_stage<Mma: Float + CubeElement>(
             &s_b.slice(b1_off, b_stage_end),
             ld_sb as u32,
         );
-        cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb0, acc00, acc00);
-        cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb0, acc10, acc10);
+        cmma::execute(&fa0, &fb0, acc00, acc00);
+        cmma::execute(&fa1, &fb0, acc10, acc10);
 
         let fb2 = cmma::Matrix::<Mma>::from_slice(
             cmma::MatrixIdent::B,
@@ -1529,8 +1521,8 @@ fn mma_128_stage<Mma: Float + CubeElement>(
             &s_b.slice(b2_off, b_stage_end),
             ld_sb as u32,
         );
-        cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb1, acc01, acc01);
-        cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb1, acc11, acc11);
+        cmma::execute(&fa0, &fb1, acc01, acc01);
+        cmma::execute(&fa1, &fb1, acc11, acc11);
 
         let fb3 = cmma::Matrix::<Mma>::from_slice(
             cmma::MatrixIdent::B,
@@ -1541,18 +1533,18 @@ fn mma_128_stage<Mma: Float + CubeElement>(
             &s_b.slice(b3_off, b_stage_end),
             ld_sb as u32,
         );
-        cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb2, acc02, acc02);
-        cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb2, acc12, acc12);
-        cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb3, acc03, acc03);
-        cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb3, acc13, acc13);
+        cmma::execute(&fa0, &fb2, acc02, acc02);
+        cmma::execute(&fa1, &fb2, acc12, acc12);
+        cmma::execute(&fa0, &fb3, acc03, acc03);
+        cmma::execute(&fa1, &fb3, acc13, acc13);
     }
 }
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn mma_64_stage<Mma: Float + CubeElement>(
-    s_a: &SharedMemory<Mma>,
-    s_b: &SharedMemory<Mma>,
+    s_a: &Shared<[Mma]>,
+    s_b: &Shared<[Mma]>,
     a_stage_base: usize,
     b_stage_base: usize,
     a_stage_end: usize,
@@ -1647,10 +1639,10 @@ fn mma_64_stage<Mma: Float + CubeElement>(
             &s_b.slice(b1_off, b_stage_end),
             ld_sb as u32,
         );
-        cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb0, acc00, acc00);
-        cmma::execute::<Mma, Mma, f32, f32>(&fa0, &fb1, acc01, acc01);
-        cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb0, acc10, acc10);
-        cmma::execute::<Mma, Mma, f32, f32>(&fa1, &fb1, acc11, acc11);
+        cmma::execute(&fa0, &fb0, acc00, acc00);
+        cmma::execute(&fa0, &fb1, acc01, acc01);
+        cmma::execute(&fa1, &fb0, acc10, acc10);
+        cmma::execute(&fa1, &fb1, acc11, acc11);
     }
 }
 
@@ -1665,9 +1657,9 @@ fn gemm_wmma_128_vec4_kernel<
     Mma: Float + CubeElement,
     Out: Float + CubeElement,
 >(
-    a: &Array<Vector<InA, Const<4>>>,
-    b: &Array<Vector<InB, Const<4>>>,
-    c: &mut Array<Out>,
+    a: &[Vector<InA, Const<4>>],
+    b: &[Vector<InB, Const<4>>],
+    c: &mut [Out],
     alpha: f32,
     beta: f32,
     m_u32: u32,
@@ -1725,10 +1717,10 @@ fn gemm_wmma_128_vec4_kernel<
     let ld_sb = comptime!(if trans_b { bn + pad } else { bk + pad });
     let s_b_stage = comptime!(if trans_b { bk * ld_sb } else { ld_sb * bn });
 
-    let mut s_a = SharedMemory::<Mma>::new_aligned(2usize * s_a_stage, 16usize);
-    let mut s_b = SharedMemory::<Mma>::new_aligned(2usize * s_b_stage, 16usize);
+    let mut s_a = Shared::<[Mma]>::new_aligned_slice(2usize * s_a_stage, 16usize);
+    let mut s_b = Shared::<[Mma]>::new_aligned_slice(2usize * s_b_stage, 16usize);
     // 4-warp epilogue staging buffer (4 KB -> total SMEM <= 44 KB < 48 KB static CUDA limit).
-    let mut s_c = SharedMemory::<f32>::new_aligned(4usize * 256usize, 16usize);
+    let mut s_c = Shared::<[f32]>::new_aligned_slice(4usize * 256usize, 16usize);
 
     let zero_a4 = Vector::<InA, Const<4>>::new(InA::new(0.0));
     let zero_b4 = Vector::<InB, Const<4>>::new(InB::new(0.0));
@@ -2504,9 +2496,9 @@ fn gemm_wmma_64_vec4_kernel<
     Mma: Float + CubeElement,
     Out: Float + CubeElement,
 >(
-    a: &Array<Vector<InA, Const<4>>>,
-    b: &Array<Vector<InB, Const<4>>>,
-    c: &mut Array<Out>,
+    a: &[Vector<InA, Const<4>>],
+    b: &[Vector<InB, Const<4>>],
+    c: &mut [Out],
     alpha: f32,
     beta: f32,
     m_u32: u32,
@@ -2564,9 +2556,9 @@ fn gemm_wmma_64_vec4_kernel<
     let ld_sb = comptime!(if trans_b { bn + pad } else { bk + pad });
     let s_b_stage = comptime!(if trans_b { bk * ld_sb } else { ld_sb * bn });
 
-    let mut s_a = SharedMemory::<Mma>::new_aligned(2usize * s_a_stage, 16usize);
-    let mut s_b = SharedMemory::<Mma>::new_aligned(2usize * s_b_stage, 16usize);
-    let mut s_c = SharedMemory::<f32>::new_aligned(4usize * 256usize, 16usize);
+    let mut s_a = Shared::<[Mma]>::new_aligned_slice(2usize * s_a_stage, 16usize);
+    let mut s_b = Shared::<[Mma]>::new_aligned_slice(2usize * s_b_stage, 16usize);
+    let mut s_c = Shared::<[f32]>::new_aligned_slice(4usize * 256usize, 16usize);
 
     let zero_a4 = Vector::<InA, Const<4>>::new(InA::new(0.0));
     let zero_b4 = Vector::<InB, Const<4>>::new(InB::new(0.0));
@@ -3046,13 +3038,12 @@ fn gemm_wmma_64_vec4_kernel<
 /// Launch hardware Tensor Core GEMM (`tri_mode == 0`) or SYRK (`1` lower, `2` upper).
 #[allow(clippy::too_many_arguments)]
 fn launch_wmma_gemm<
-    R: Runtime,
     InA: Float + CubeElement,
     InB: Float + CubeElement,
     Mma: Float + CubeElement,
     Out: Float + CubeElement,
 >(
-    client: &ComputeClient<R>,
+    client: &Client,
     plane_dim: u32,
     trans_a: Transpose,
     trans_b: Transpose,
@@ -3113,7 +3104,7 @@ fn launch_wmma_gemm<
         if use_vec4 && max_smem >= 29_696 {
             let bk_steps = if max_smem >= 46_080 { 2usize } else { 1usize };
             unsafe {
-                gemm_wmma_128_vec4_kernel::launch_unchecked::<InA, InB, Mma, Out, R>(
+                gemm_wmma_128_vec4_kernel::launch_unchecked::<InA, InB, Mma, Out>(
                     client,
                     cube_count,
                     CubeDim::new_2d(32, 8),
@@ -3142,7 +3133,7 @@ fn launch_wmma_gemm<
             }
         } else {
             unsafe {
-                gemm_wmma_128_kernel::launch_unchecked::<InA, InB, Mma, Out, R>(
+                gemm_wmma_128_kernel::launch_unchecked::<InA, InB, Mma, Out>(
                     client,
                     cube_count,
                     CubeDim::new_2d(plane_dim, 8),
@@ -3178,7 +3169,7 @@ fn launch_wmma_gemm<
         };
         if use_vec4 && max_smem >= 25_600 {
             unsafe {
-                gemm_wmma_64_vec4_kernel::launch_unchecked::<InA, InB, Mma, Out, R>(
+                gemm_wmma_64_vec4_kernel::launch_unchecked::<InA, InB, Mma, Out>(
                     client,
                     cube_count,
                     CubeDim::new_2d(32, 4),
@@ -3207,7 +3198,7 @@ fn launch_wmma_gemm<
             }
         } else {
             unsafe {
-                gemm_wmma_64_kernel::launch_unchecked::<InA, InB, Mma, Out, R>(
+                gemm_wmma_64_kernel::launch_unchecked::<InA, InB, Mma, Out>(
                     client,
                     cube_count,
                     CubeDim::new_2d(plane_dim, 4),
@@ -3240,8 +3231,8 @@ fn launch_wmma_gemm<
 /// Internal submatrix GEMM accelerated via hardware Tensor Cores (`f16` / `bf16` / `tf32`) when
 /// supported, with seamless quantized `f32` fallback on backends without CMMA.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_submatrix_lowp<R: Runtime>(
-    client: &ComputeClient<R>,
+pub(crate) fn gemm_submatrix_lowp(
+    client: &Client,
     precision: LowPrecision,
     trans_a: Transpose,
     trans_b: Transpose,
@@ -3272,15 +3263,15 @@ pub(crate) fn gemm_submatrix_lowp<R: Runtime>(
         && supports_tensor_core(client, precision)
     {
         match precision {
-            LowPrecision::F16 => launch_wmma_gemm::<R, f32, f32, f16, f32>(
+            LowPrecision::F16 => launch_wmma_gemm::<f32, f32, f16, f32>(
                 client, plane_dim, trans_a, trans_b, m, n, k, alpha, a, a_offset, lda, b, b_offset,
                 ldb, beta, c, c_offset, ldc, 16, 8, 0,
             ),
-            LowPrecision::Bf16 => launch_wmma_gemm::<R, f32, f32, bf16, f32>(
+            LowPrecision::Bf16 => launch_wmma_gemm::<f32, f32, bf16, f32>(
                 client, plane_dim, trans_a, trans_b, m, n, k, alpha, a, a_offset, lda, b, b_offset,
                 ldb, beta, c, c_offset, ldc, 16, 8, 0,
             ),
-            LowPrecision::Tf32 => launch_wmma_gemm::<R, f32, f32, tf32, f32>(
+            LowPrecision::Tf32 => launch_wmma_gemm::<f32, f32, tf32, f32>(
                 client, plane_dim, trans_a, trans_b, m, n, k, alpha, a, a_offset, lda, b, b_offset,
                 ldb, beta, c, c_offset, ldc, 8, 4, 0,
             ),
@@ -3298,11 +3289,11 @@ pub(crate) fn gemm_submatrix_lowp<R: Runtime>(
         Transpose::NoTrans => (k, n),
         Transpose::Trans => (n, k),
     };
-    let aq = DenseMatrix::<R, f32>::uninit(client, ar, ac);
-    let bq = DenseMatrix::<R, f32>::uninit(client, br, bc);
+    let aq = DenseMatrix::<f32>::uninit(client, ar, ac);
+    let bq = DenseMatrix::<f32>::uninit(client, br, bc);
     let (cca, cda) = launch_config_1d(ar * ac);
     unsafe {
-        quantize_f32_submatrix_kernel::launch_unchecked::<R>(
+        quantize_f32_submatrix_kernel::launch_unchecked(
             client,
             cca,
             cda,
@@ -3317,7 +3308,7 @@ pub(crate) fn gemm_submatrix_lowp<R: Runtime>(
     }
     let (ccb, cdb) = launch_config_1d(br * bc);
     unsafe {
-        quantize_f32_submatrix_kernel::launch_unchecked::<R>(
+        quantize_f32_submatrix_kernel::launch_unchecked(
             client,
             ccb,
             cdb,
@@ -3354,8 +3345,8 @@ pub(crate) fn gemm_submatrix_lowp<R: Runtime>(
 /// Internal submatrix symmetric rank-`k` update (`syrk`) accelerated via hardware Tensor Cores
 /// (`f16` / `bf16` / `tf32`) when supported, with seamless quantized `f32` fallback.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn syrk_submatrix_lowp<R: Runtime>(
-    client: &ComputeClient<R>,
+pub(crate) fn syrk_submatrix_lowp(
+    client: &Client,
     precision: LowPrecision,
     uplo: Uplo,
     trans: Transpose,
@@ -3392,15 +3383,15 @@ pub(crate) fn syrk_submatrix_lowp<R: Runtime>(
             Uplo::Upper => 2u32,
         };
         match precision {
-            LowPrecision::F16 => launch_wmma_gemm::<R, f32, f32, f16, f32>(
+            LowPrecision::F16 => launch_wmma_gemm::<f32, f32, f16, f32>(
                 client, plane_dim, ta, tb, n, n, k, alpha, a, a_offset, lda, a, a_offset, lda,
                 beta, c, c_offset, ldc, 16, 8, tri_mode,
             ),
-            LowPrecision::Bf16 => launch_wmma_gemm::<R, f32, f32, bf16, f32>(
+            LowPrecision::Bf16 => launch_wmma_gemm::<f32, f32, bf16, f32>(
                 client, plane_dim, ta, tb, n, n, k, alpha, a, a_offset, lda, a, a_offset, lda,
                 beta, c, c_offset, ldc, 16, 8, tri_mode,
             ),
-            LowPrecision::Tf32 => launch_wmma_gemm::<R, f32, f32, tf32, f32>(
+            LowPrecision::Tf32 => launch_wmma_gemm::<f32, f32, tf32, f32>(
                 client, plane_dim, ta, tb, n, n, k, alpha, a, a_offset, lda, a, a_offset, lda,
                 beta, c, c_offset, ldc, 8, 4, tri_mode,
             ),
@@ -3412,10 +3403,10 @@ pub(crate) fn syrk_submatrix_lowp<R: Runtime>(
         Transpose::NoTrans => (n, k),
         Transpose::Trans => (k, n),
     };
-    let aq = DenseMatrix::<R, f32>::uninit(client, ar, ac);
+    let aq = DenseMatrix::<f32>::uninit(client, ar, ac);
     let (cc, cd) = launch_config_1d(ar * ac);
     unsafe {
-        quantize_f32_submatrix_kernel::launch_unchecked::<R>(
+        quantize_f32_submatrix_kernel::launch_unchecked(
             client,
             cc,
             cd,
@@ -3527,16 +3518,16 @@ fn validate_gemm_dims(
 /// - A. Haidar, S. Tomov, J. Dongarra, and N. J. Higham, "Harnessing GPU Tensor Cores for Fast
 ///   FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers," *SC18*, 2018.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_mixed<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn gemm_mixed(
+    client: &Client,
     precision: LowPrecision,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, f32>,
-    b: &DenseMatrix<R, f32>,
+    a: &DenseMatrix<f32>,
+    b: &DenseMatrix<f32>,
     beta: f32,
-    c: &mut DenseMatrix<R, f32>,
+    c: &mut DenseMatrix<f32>,
 ) -> Result<()> {
     let (m, n, k) = validate_gemm_dims(
         "gemm_mixed",
@@ -3611,15 +3602,15 @@ pub fn gemm_mixed<R: Runtime>(
 ///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
 ///   41(4):A2536–A2551, 2019.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_f16<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn gemm_f16(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, f16>,
-    b: &DenseMatrix<R, f16>,
+    a: &DenseMatrix<f16>,
+    b: &DenseMatrix<f16>,
     beta: f32,
-    c: &mut DenseMatrix<R, f32>,
+    c: &mut DenseMatrix<f32>,
 ) -> Result<()> {
     let (m, n, k) = validate_gemm_dims(
         "gemm_f16",
@@ -3642,7 +3633,7 @@ pub fn gemm_f16<R: Runtime>(
     if let Some(plane_dim) = cmma_plane_dim(client)
         && supports_tensor_core(client, LowPrecision::F16)
     {
-        launch_wmma_gemm::<R, f16, f16, f16, f32>(
+        launch_wmma_gemm::<f16, f16, f16, f32>(
             client,
             plane_dim,
             trans_a,
@@ -3667,8 +3658,8 @@ pub fn gemm_f16<R: Runtime>(
         );
         return Ok(());
     }
-    let a32 = cast_dense::<R, f16, f32>(client, a);
-    let b32 = cast_dense::<R, f16, f32>(client, b);
+    let a32 = cast_dense::<f16, f32>(client, a);
+    let b32 = cast_dense::<f16, f32>(client, b);
     crate::blas3::gemm(client, trans_a, trans_b, alpha, &a32, &b32, beta, c)
 }
 
@@ -3712,15 +3703,15 @@ pub fn gemm_f16<R: Runtime>(
 ///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
 ///   41(4):A2536–A2551, 2019.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_f16_out_f16<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn gemm_f16_out_f16(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, f16>,
-    b: &DenseMatrix<R, f16>,
+    a: &DenseMatrix<f16>,
+    b: &DenseMatrix<f16>,
     beta: f32,
-    c: &mut DenseMatrix<R, f16>,
+    c: &mut DenseMatrix<f16>,
 ) -> Result<()> {
     let (m, n, k) = validate_gemm_dims(
         "gemm_f16_out_f16",
@@ -3741,7 +3732,7 @@ pub fn gemm_f16_out_f16<R: Runtime>(
         && k > 0
         && alpha != 0.0f32
     {
-        launch_wmma_gemm::<R, f16, f16, f16, f16>(
+        launch_wmma_gemm::<f16, f16, f16, f16>(
             client,
             plane_dim,
             trans_a,
@@ -3767,12 +3758,12 @@ pub fn gemm_f16_out_f16<R: Runtime>(
         return Ok(());
     }
     let mut c32 = if beta == 0.0f32 {
-        DenseMatrix::<R, f32>::zeros(client, m, n)
+        DenseMatrix::<f32>::zeros(client, m, n)
     } else {
-        cast_dense::<R, f16, f32>(client, c)
+        cast_dense::<f16, f32>(client, c)
     };
     gemm_f16(client, trans_a, trans_b, alpha, a, b, beta, &mut c32)?;
-    let out = cast_dense::<R, f32, f16>(client, &c32);
+    let out = cast_dense::<f32, f16>(client, &c32);
     c.copy_from(client, &out)
 }
 
@@ -3815,15 +3806,15 @@ pub fn gemm_f16_out_f16<R: Runtime>(
 ///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
 ///   41(4):A2536–A2551, 2019.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_bf16<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn gemm_bf16(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, bf16>,
-    b: &DenseMatrix<R, bf16>,
+    a: &DenseMatrix<bf16>,
+    b: &DenseMatrix<bf16>,
     beta: f32,
-    c: &mut DenseMatrix<R, f32>,
+    c: &mut DenseMatrix<f32>,
 ) -> Result<()> {
     let (m, n, k) = validate_gemm_dims(
         "gemm_bf16",
@@ -3846,7 +3837,7 @@ pub fn gemm_bf16<R: Runtime>(
     if let Some(plane_dim) = cmma_plane_dim(client)
         && supports_tensor_core(client, LowPrecision::Bf16)
     {
-        launch_wmma_gemm::<R, bf16, bf16, bf16, f32>(
+        launch_wmma_gemm::<bf16, bf16, bf16, f32>(
             client,
             plane_dim,
             trans_a,
@@ -3871,8 +3862,8 @@ pub fn gemm_bf16<R: Runtime>(
         );
         return Ok(());
     }
-    let a32 = cast_dense::<R, bf16, f32>(client, a);
-    let b32 = cast_dense::<R, bf16, f32>(client, b);
+    let a32 = cast_dense::<bf16, f32>(client, a);
+    let b32 = cast_dense::<bf16, f32>(client, b);
     crate::blas3::gemm(client, trans_a, trans_b, alpha, &a32, &b32, beta, c)
 }
 
@@ -3915,15 +3906,15 @@ pub fn gemm_bf16<R: Runtime>(
 ///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
 ///   41(4):A2536–A2551, 2019.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_bf16_out_bf16<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn gemm_bf16_out_bf16(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, bf16>,
-    b: &DenseMatrix<R, bf16>,
+    a: &DenseMatrix<bf16>,
+    b: &DenseMatrix<bf16>,
     beta: f32,
-    c: &mut DenseMatrix<R, bf16>,
+    c: &mut DenseMatrix<bf16>,
 ) -> Result<()> {
     let (m, n, k) = validate_gemm_dims(
         "gemm_bf16_out_bf16",
@@ -3944,7 +3935,7 @@ pub fn gemm_bf16_out_bf16<R: Runtime>(
         && k > 0
         && alpha != 0.0f32
     {
-        launch_wmma_gemm::<R, bf16, bf16, bf16, bf16>(
+        launch_wmma_gemm::<bf16, bf16, bf16, bf16>(
             client,
             plane_dim,
             trans_a,
@@ -3970,12 +3961,12 @@ pub fn gemm_bf16_out_bf16<R: Runtime>(
         return Ok(());
     }
     let mut c32 = if beta == 0.0f32 {
-        DenseMatrix::<R, f32>::zeros(client, m, n)
+        DenseMatrix::<f32>::zeros(client, m, n)
     } else {
-        cast_dense::<R, bf16, f32>(client, c)
+        cast_dense::<bf16, f32>(client, c)
     };
     gemm_bf16(client, trans_a, trans_b, alpha, a, b, beta, &mut c32)?;
-    let out = cast_dense::<R, f32, bf16>(client, &c32);
+    let out = cast_dense::<f32, bf16>(client, &c32);
     c.copy_from(client, &out)
 }
 
@@ -4025,11 +4016,11 @@ fn csr_spmm_wmma_kernel<
     Mma: Float + CubeElement,
     Out: Float + CubeElement,
 >(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<InA>,
-    b: &Array<InB>,
-    c: &mut Array<Out>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[InA],
+    b: &[InB],
+    c: &mut [Out],
     alpha: f32,
     beta: f32,
     m_u32: u32,
@@ -4059,11 +4050,11 @@ fn csr_spmm_wmma_kernel<
     let s_a_len = comptime!(16usize * k_wmma);
     let s_b_len = comptime!(ld_sb * 64usize);
 
-    let mut s_a = SharedMemory::<Mma>::new_aligned(s_a_len, 16usize);
-    let mut s_b = SharedMemory::<Mma>::new_aligned(s_b_len, 16usize);
-    let mut s_cols = SharedMemory::<u32>::new(k_wmma);
-    let mut s_c = SharedMemory::<f32>::new_aligned(4usize * 256usize, 16usize);
-    let mut s_active = SharedMemory::<u32>::new(1usize);
+    let mut s_a = Shared::<[Mma]>::new_aligned_slice(s_a_len, 16usize);
+    let mut s_b = Shared::<[Mma]>::new_aligned_slice(s_b_len, 16usize);
+    let mut s_cols = Shared::<[u32]>::new_slice(k_wmma);
+    let mut s_c = Shared::<[f32]>::new_aligned_slice(4usize * 256usize, 16usize);
+    let mut s_active = Shared::<[u32]>::new_slice(1usize);
 
     let inf_col = 0xffff_ffffu32;
     let zero_mma = Mma::new(0.0);
@@ -4176,7 +4167,7 @@ fn csr_spmm_wmma_kernel<
             &s_b.slice(b_off, s_b_len),
             comptime!((k_wmma + pad) as u32),
         );
-        cmma::execute::<Mma, Mma, f32, f32>(&fa, &fb, &acc, &acc);
+        cmma::execute(&fa, &fb, &acc, &acc);
         sync_cube();
     }
 
@@ -4207,11 +4198,11 @@ fn csr_spmm_wmma_kernel<
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn csr_spmm_lowp_col4_kernel<InA: Float + CubeElement, InB: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<InA>,
-    b: &Array<InB>,
-    c: &mut Array<f32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[InA],
+    b: &[InB],
+    c: &mut [f32],
     alpha: f32,
     beta: f32,
     m_u32: u32,
@@ -4323,17 +4314,16 @@ fn validate_spmm_dims(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_csr_spmm_wmma<
-    R: Runtime,
     InA: Float + CubeElement,
     InB: Float + CubeElement,
     Mma: Float + CubeElement,
 >(
-    client: &ComputeClient<R>,
+    client: &Client,
     alpha: f32,
-    a: &CsrMatrix<R, InA>,
-    b: &DenseMatrix<R, InB>,
+    a: &CsrMatrix<InA>,
+    b: &DenseMatrix<InB>,
     beta: f32,
-    c: &mut DenseMatrix<R, f32>,
+    c: &mut DenseMatrix<f32>,
     k_wmma: usize,
     pad: usize,
 ) -> bool {
@@ -4346,7 +4336,7 @@ fn launch_csr_spmm_wmma<
     }
     let beta_is_zero = beta == 0.0f32;
     unsafe {
-        csr_spmm_wmma_kernel::launch_unchecked::<InA, InB, Mma, f32, R>(
+        csr_spmm_wmma_kernel::launch_unchecked::<InA, InB, Mma, f32>(
             client,
             CubeCount::Static(gx, gy, 1),
             CubeDim::new_2d(32, 4),
@@ -4411,15 +4401,15 @@ fn launch_csr_spmm_wmma<
 /// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
 ///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
-pub fn csr_spmm_mixed<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn csr_spmm_mixed(
+    client: &Client,
     precision: LowPrecision,
     trans_a: Transpose,
     alpha: f32,
-    a: &CsrMatrix<R, f32>,
-    b: &DenseMatrix<R, f32>,
+    a: &CsrMatrix<f32>,
+    b: &DenseMatrix<f32>,
     beta: f32,
-    c: &mut DenseMatrix<R, f32>,
+    c: &mut DenseMatrix<f32>,
 ) -> Result<()> {
     let (m, n, _k) = validate_spmm_dims(
         "csr_spmm_mixed",
@@ -4459,13 +4449,13 @@ pub fn csr_spmm_mixed<R: Runtime>(
     {
         let launched = match precision {
             LowPrecision::F16 => {
-                launch_csr_spmm_wmma::<R, f32, f32, f16>(client, alpha, a_eff, b, beta, c, 16, 8)
+                launch_csr_spmm_wmma::<f32, f32, f16>(client, alpha, a_eff, b, beta, c, 16, 8)
             }
             LowPrecision::Bf16 => {
-                launch_csr_spmm_wmma::<R, f32, f32, bf16>(client, alpha, a_eff, b, beta, c, 16, 8)
+                launch_csr_spmm_wmma::<f32, f32, bf16>(client, alpha, a_eff, b, beta, c, 16, 8)
             }
             LowPrecision::Tf32 => {
-                launch_csr_spmm_wmma::<R, f32, f32, tf32>(client, alpha, a_eff, b, beta, c, 8, 4)
+                launch_csr_spmm_wmma::<f32, f32, tf32>(client, alpha, a_eff, b, beta, c, 8, 4)
             }
         };
         if launched {
@@ -4520,14 +4510,14 @@ pub fn csr_spmm_mixed<R: Runtime>(
 /// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
 ///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
-pub fn csr_spmm_f16<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn csr_spmm_f16(
+    client: &Client,
     trans_a: Transpose,
     alpha: f32,
-    a: &CsrMatrix<R, f16>,
-    b: &DenseMatrix<R, f16>,
+    a: &CsrMatrix<f16>,
+    b: &DenseMatrix<f16>,
     beta: f32,
-    c: &mut DenseMatrix<R, f32>,
+    c: &mut DenseMatrix<f32>,
 ) -> Result<()> {
     let (m, n, _k) = validate_spmm_dims(
         "csr_spmm_f16",
@@ -4549,9 +4539,9 @@ pub fn csr_spmm_f16<R: Runtime>(
 
     // For Trans on native f16, cast via f32 transpose if needed (csr_transpose needs num_traits::Float).
     if matches!(trans_a, Transpose::Trans) {
-        let a32 = csr_cast_values::<R, f16, f32>(client, a);
+        let a32 = csr_cast_values::<f16, f32>(client, a);
         let at32 = csr_transpose(client, &a32)?;
-        let at16 = csr_cast_values::<R, f32, f16>(client, &at32);
+        let at16 = csr_cast_values::<f32, f16>(client, &at32);
         return csr_spmm_f16(client, Transpose::NoTrans, alpha, &at16, b, beta, c);
     }
 
@@ -4559,7 +4549,7 @@ pub fn csr_spmm_f16<R: Runtime>(
         && n >= 16
         && plane_reduction_dim(client) == Some(32)
         && supports_tensor_core(client, LowPrecision::F16)
-        && launch_csr_spmm_wmma::<R, f16, f16, f16>(client, alpha, a, b, beta, c, 16, 8)
+        && launch_csr_spmm_wmma::<f16, f16, f16>(client, alpha, a, b, beta, c, 16, 8)
     {
         return Ok(());
     }
@@ -4568,7 +4558,7 @@ pub fn csr_spmm_f16<R: Runtime>(
     let gy = n.div_ceil(4) as u32;
     if gx <= MAX_GRID_BLOCKS && gy <= MAX_GRID_BLOCKS {
         unsafe {
-            csr_spmm_lowp_col4_kernel::launch_unchecked::<f16, f16, R>(
+            csr_spmm_lowp_col4_kernel::launch_unchecked::<f16, f16>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -4588,8 +4578,8 @@ pub fn csr_spmm_f16<R: Runtime>(
         }
         return Ok(());
     }
-    let a32 = csr_cast_values::<R, f16, f32>(client, a);
-    let b32 = cast_dense::<R, f16, f32>(client, b);
+    let a32 = csr_cast_values::<f16, f32>(client, a);
+    let b32 = cast_dense::<f16, f32>(client, b);
     csr_spmm(client, Transpose::NoTrans, alpha, &a32, &b32, beta, c)
 }
 
@@ -4634,14 +4624,14 @@ pub fn csr_spmm_f16<R: Runtime>(
 /// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
 ///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
-pub fn csr_spmm_bf16<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn csr_spmm_bf16(
+    client: &Client,
     trans_a: Transpose,
     alpha: f32,
-    a: &CsrMatrix<R, bf16>,
-    b: &DenseMatrix<R, bf16>,
+    a: &CsrMatrix<bf16>,
+    b: &DenseMatrix<bf16>,
     beta: f32,
-    c: &mut DenseMatrix<R, f32>,
+    c: &mut DenseMatrix<f32>,
 ) -> Result<()> {
     let (m, n, _k) = validate_spmm_dims(
         "csr_spmm_bf16",
@@ -4662,9 +4652,9 @@ pub fn csr_spmm_bf16<R: Runtime>(
     }
 
     if matches!(trans_a, Transpose::Trans) {
-        let a32 = csr_cast_values::<R, bf16, f32>(client, a);
+        let a32 = csr_cast_values::<bf16, f32>(client, a);
         let at32 = csr_transpose(client, &a32)?;
-        let at16 = csr_cast_values::<R, f32, bf16>(client, &at32);
+        let at16 = csr_cast_values::<f32, bf16>(client, &at32);
         return csr_spmm_bf16(client, Transpose::NoTrans, alpha, &at16, b, beta, c);
     }
 
@@ -4672,7 +4662,7 @@ pub fn csr_spmm_bf16<R: Runtime>(
         && n >= 16
         && plane_reduction_dim(client) == Some(32)
         && supports_tensor_core(client, LowPrecision::Bf16)
-        && launch_csr_spmm_wmma::<R, bf16, bf16, bf16>(client, alpha, a, b, beta, c, 16, 8)
+        && launch_csr_spmm_wmma::<bf16, bf16, bf16>(client, alpha, a, b, beta, c, 16, 8)
     {
         return Ok(());
     }
@@ -4681,7 +4671,7 @@ pub fn csr_spmm_bf16<R: Runtime>(
     let gy = n.div_ceil(4) as u32;
     if gx <= MAX_GRID_BLOCKS && gy <= MAX_GRID_BLOCKS {
         unsafe {
-            csr_spmm_lowp_col4_kernel::launch_unchecked::<bf16, bf16, R>(
+            csr_spmm_lowp_col4_kernel::launch_unchecked::<bf16, bf16>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
@@ -4701,8 +4691,8 @@ pub fn csr_spmm_bf16<R: Runtime>(
         }
         return Ok(());
     }
-    let a32 = csr_cast_values::<R, bf16, f32>(client, a);
-    let b32 = cast_dense::<R, bf16, f32>(client, b);
+    let a32 = csr_cast_values::<bf16, f32>(client, a);
+    let b32 = cast_dense::<bf16, f32>(client, b);
     csr_spmm(client, Transpose::NoTrans, alpha, &a32, &b32, beta, c)
 }
 
@@ -4725,11 +4715,11 @@ fn csr_sddmm_wmma_kernel<
     InB: Float + CubeElement,
     Mma: Float + CubeElement,
 >(
-    a: &Array<InA>,
-    b: &Array<InB>,
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    c_vals: &mut Array<f32>,
+    a: &[InA],
+    b: &[InB],
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    c_vals: &mut [f32],
     alpha: f32,
     beta: f32,
     m_u32: u32,
@@ -4766,12 +4756,12 @@ fn csr_sddmm_wmma_kernel<
     let s_a_len = comptime!(16usize * k_wmma);
     let s_b_len = comptime!(ld_sb * 64usize);
 
-    let mut s_a = SharedMemory::<Mma>::new_aligned(s_a_len, 16usize);
-    let mut s_b = SharedMemory::<Mma>::new_aligned(s_b_len, 16usize);
-    let mut s_cols = SharedMemory::<u32>::new(64usize);
-    let mut s_nz = SharedMemory::<u32>::new(16usize * 64usize);
-    let mut s_c = SharedMemory::<f32>::new_aligned(4usize * 256usize, 16usize);
-    let mut s_active = SharedMemory::<u32>::new(1usize);
+    let mut s_a = Shared::<[Mma]>::new_aligned_slice(s_a_len, 16usize);
+    let mut s_b = Shared::<[Mma]>::new_aligned_slice(s_b_len, 16usize);
+    let mut s_cols = Shared::<[u32]>::new_slice(64usize);
+    let mut s_nz = Shared::<[u32]>::new_slice(16usize * 64usize);
+    let mut s_c = Shared::<[f32]>::new_aligned_slice(4usize * 256usize, 16usize);
+    let mut s_active = Shared::<[u32]>::new_slice(1usize);
 
     let inf_col = 0xffff_ffffu32;
     let zero_mma = Mma::new(0.0);
@@ -4914,7 +4904,7 @@ fn csr_sddmm_wmma_kernel<
                 &s_b.slice(b_off, s_b_len),
                 comptime!((k_wmma + pad) as u32),
             );
-            cmma::execute::<Mma, Mma, f32, f32>(&fa, &fb, &acc, &acc);
+            cmma::execute(&fa, &fb, &acc, &acc);
             sync_cube();
 
             k0 += k_wmma;
@@ -4954,11 +4944,11 @@ fn csr_sddmm_wmma_kernel<
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn csr_sddmm_lowp_scalar_kernel<InA: Float + CubeElement, InB: Float + CubeElement>(
-    a: &Array<InA>,
-    b: &Array<InB>,
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    c_vals: &mut Array<f32>,
+    a: &[InA],
+    b: &[InB],
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    c_vals: &mut [f32],
     alpha: f32,
     beta: f32,
     m_u32: u32,
@@ -5046,19 +5036,18 @@ fn validate_sddmm_dims(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_csr_sddmm_wmma<
-    R: Runtime,
     InA: Float + CubeElement,
     InB: Float + CubeElement,
     Mma: Float + CubeElement,
 >(
-    client: &ComputeClient<R>,
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, InA>,
-    b: &DenseMatrix<R, InB>,
+    a: &DenseMatrix<InA>,
+    b: &DenseMatrix<InB>,
     beta: f32,
-    c: &mut CsrMatrix<R, f32>,
+    c: &mut CsrMatrix<f32>,
     m: usize,
     k: usize,
     k_wmma: usize,
@@ -5067,7 +5056,7 @@ fn launch_csr_sddmm_wmma<
     let num_ctas = m.div_ceil(16).max(1);
     let (grid, grid_x) = grid_2d_for_blocks(num_ctas);
     unsafe {
-        csr_sddmm_wmma_kernel::launch_unchecked::<InA, InB, Mma, R>(
+        csr_sddmm_wmma_kernel::launch_unchecked::<InA, InB, Mma>(
             client,
             grid,
             CubeDim::new_2d(32, 4),
@@ -5135,16 +5124,16 @@ fn launch_csr_sddmm_wmma<
 /// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
 ///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
-pub fn csr_sddmm_mixed<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn csr_sddmm_mixed(
+    client: &Client,
     precision: LowPrecision,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, f32>,
-    b: &DenseMatrix<R, f32>,
+    a: &DenseMatrix<f32>,
+    b: &DenseMatrix<f32>,
     beta: f32,
-    c: &mut CsrMatrix<R, f32>,
+    c: &mut CsrMatrix<f32>,
 ) -> Result<()> {
     let (m, _n, k) = validate_sddmm_dims(
         "csr_sddmm_mixed",
@@ -5167,13 +5156,13 @@ pub fn csr_sddmm_mixed<R: Runtime>(
         && supports_tensor_core(client, precision)
     {
         match precision {
-            LowPrecision::F16 => launch_csr_sddmm_wmma::<R, f32, f32, f16>(
+            LowPrecision::F16 => launch_csr_sddmm_wmma::<f32, f32, f16>(
                 client, trans_a, trans_b, alpha, a, b, beta, c, m, k, 16, 8,
             ),
-            LowPrecision::Bf16 => launch_csr_sddmm_wmma::<R, f32, f32, bf16>(
+            LowPrecision::Bf16 => launch_csr_sddmm_wmma::<f32, f32, bf16>(
                 client, trans_a, trans_b, alpha, a, b, beta, c, m, k, 16, 8,
             ),
-            LowPrecision::Tf32 => launch_csr_sddmm_wmma::<R, f32, f32, tf32>(
+            LowPrecision::Tf32 => launch_csr_sddmm_wmma::<f32, f32, tf32>(
                 client, trans_a, trans_b, alpha, a, b, beta, c, m, k, 8, 4,
             ),
         }
@@ -5225,15 +5214,15 @@ pub fn csr_sddmm_mixed<R: Runtime>(
 /// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
 ///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
-pub fn csr_sddmm_f16<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn csr_sddmm_f16(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, f16>,
-    b: &DenseMatrix<R, f16>,
+    a: &DenseMatrix<f16>,
+    b: &DenseMatrix<f16>,
     beta: f32,
-    c: &mut CsrMatrix<R, f32>,
+    c: &mut CsrMatrix<f32>,
 ) -> Result<()> {
     let (m, _n, k) = validate_sddmm_dims(
         "csr_sddmm_f16",
@@ -5255,7 +5244,7 @@ pub fn csr_sddmm_f16<R: Runtime>(
         && plane_reduction_dim(client) == Some(32)
         && supports_tensor_core(client, LowPrecision::F16)
     {
-        launch_csr_sddmm_wmma::<R, f16, f16, f16>(
+        launch_csr_sddmm_wmma::<f16, f16, f16>(
             client, trans_a, trans_b, alpha, a, b, beta, c, m, k, 16, 8,
         );
         return Ok(());
@@ -5263,7 +5252,7 @@ pub fn csr_sddmm_f16<R: Runtime>(
 
     let (cc, cd) = launch_config_1d(m);
     unsafe {
-        csr_sddmm_lowp_scalar_kernel::launch_unchecked::<f16, f16, R>(
+        csr_sddmm_lowp_scalar_kernel::launch_unchecked::<f16, f16>(
             client,
             cc,
             cd,
@@ -5327,15 +5316,15 @@ pub fn csr_sddmm_f16<R: Runtime>(
 /// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
 ///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
-pub fn csr_sddmm_bf16<R: Runtime>(
-    client: &ComputeClient<R>,
+pub fn csr_sddmm_bf16(
+    client: &Client,
     trans_a: Transpose,
     trans_b: Transpose,
     alpha: f32,
-    a: &DenseMatrix<R, bf16>,
-    b: &DenseMatrix<R, bf16>,
+    a: &DenseMatrix<bf16>,
+    b: &DenseMatrix<bf16>,
     beta: f32,
-    c: &mut CsrMatrix<R, f32>,
+    c: &mut CsrMatrix<f32>,
 ) -> Result<()> {
     let (m, _n, k) = validate_sddmm_dims(
         "csr_sddmm_bf16",
@@ -5357,7 +5346,7 @@ pub fn csr_sddmm_bf16<R: Runtime>(
         && plane_reduction_dim(client) == Some(32)
         && supports_tensor_core(client, LowPrecision::Bf16)
     {
-        launch_csr_sddmm_wmma::<R, bf16, bf16, bf16>(
+        launch_csr_sddmm_wmma::<bf16, bf16, bf16>(
             client, trans_a, trans_b, alpha, a, b, beta, c, m, k, 16, 8,
         );
         return Ok(());
@@ -5365,7 +5354,7 @@ pub fn csr_sddmm_bf16<R: Runtime>(
 
     let (cc, cd) = launch_config_1d(m);
     unsafe {
-        csr_sddmm_lowp_scalar_kernel::launch_unchecked::<bf16, bf16, R>(
+        csr_sddmm_lowp_scalar_kernel::launch_unchecked::<bf16, bf16>(
             client,
             cc,
             cd,
@@ -5549,8 +5538,8 @@ impl From<LowPrecisionRefinementConfig> for RefinementConfig {
 
 #[cube(launch_unchecked)]
 fn dense_spd_inv_sqrt_diag_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    d: &mut Array<F>,
+    a: &[F],
+    d: &mut [F],
     n_u32: u32,
     ld_u32: u32,
 ) {
@@ -5571,10 +5560,10 @@ fn dense_spd_inv_sqrt_diag_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn csr_spd_inv_sqrt_diag_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    d: &mut Array<F>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    d: &mut [F],
     n_u32: u32,
 ) {
     let mut i = ABSOLUTE_POS;
@@ -5604,8 +5593,8 @@ fn csr_spd_inv_sqrt_diag_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn dense_row_inf_scale_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    dr: &mut Array<F>,
+    a: &[F],
+    dr: &mut [F],
     n_u32: u32,
     ld_u32: u32,
 ) {
@@ -5634,9 +5623,9 @@ fn dense_row_inf_scale_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn dense_col_inf_scale_after_row_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    dr: &Array<F>,
-    dc: &mut Array<F>,
+    a: &[F],
+    dr: &[F],
+    dc: &mut [F],
     n_u32: u32,
     ld_u32: u32,
 ) {
@@ -5665,10 +5654,10 @@ fn dense_col_inf_scale_after_row_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn dense_scale_cast_f32_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dr: &Array<F>,
-    dc: &Array<F>,
-    dst: &mut Array<f32>,
+    src: &[F],
+    dr: &[F],
+    dc: &[F],
+    dst: &mut [f32],
     n_u32: u32,
     src_ld_u32: u32,
     #[comptime] do_scale: bool,
@@ -5695,12 +5684,12 @@ fn dense_scale_cast_f32_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn csr_scale_cast_f32_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &Array<F>,
-    dr: &Array<F>,
-    dc: &Array<F>,
-    dst_vals: &mut Array<f32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    dr: &[F],
+    dc: &[F],
+    dst_vals: &mut [f32],
     n_u32: u32,
     #[comptime] do_scale: bool,
     #[comptime] mode: u32,
@@ -5734,9 +5723,9 @@ fn csr_scale_cast_f32_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn csr_row_inf_scale_kernel<F: Float + CubeElement>(
-    row_ptr: &Array<i32>,
-    values: &Array<F>,
-    dr: &mut Array<F>,
+    row_ptr: &[i32],
+    values: &[F],
+    dr: &mut [F],
     n_u32: u32,
 ) {
     let mut r = ABSOLUTE_POS;
@@ -5765,9 +5754,9 @@ fn csr_row_inf_scale_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn csr_add_diag_shift_f32_kernel(
-    row_ptr: &Array<i32>,
-    col_ind: &Array<i32>,
-    values: &mut Array<f32>,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &mut [f32],
     shift: f32,
     n_u32: u32,
 ) {
@@ -5792,9 +5781,9 @@ fn csr_add_diag_shift_f32_kernel(
 
 #[cube(launch_unchecked)]
 fn vec_mul_cast_to_f32_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    scale: &Array<F>,
-    dst: &mut Array<f32>,
+    src: &[F],
+    scale: &[F],
+    dst: &mut [f32],
     n_u32: u32,
     #[comptime] do_scale: bool,
 ) {
@@ -5814,9 +5803,9 @@ fn vec_mul_cast_to_f32_kernel<F: Float + CubeElement>(
 
 #[cube(launch_unchecked)]
 fn vec_unscale_from_f32_kernel<F: Float + CubeElement>(
-    src: &Array<f32>,
-    scale: &Array<F>,
-    dst: &mut Array<F>,
+    src: &[f32],
+    scale: &[F],
+    dst: &mut [F],
     n_u32: u32,
     #[comptime] do_scale: bool,
     #[comptime] add_inplace: bool,
@@ -5841,33 +5830,27 @@ fn vec_unscale_from_f32_kernel<F: Float + CubeElement>(
 
 /// Equilibrated low-precision direct preconditioner adapter for Carson–Higham GMRES-IR targeting
 /// either `f32` or `f64` working precision.
-struct EquilibratedLowpPrecond<'a, R: Runtime, F: Float + CubeElement, SolveFn> {
+struct EquilibratedLowpPrecond<'a, F: Float + CubeElement, SolveFn> {
     solve_f32: RefCell<SolveFn>,
-    dr: Option<&'a DeviceVec<R, F>>,
-    dc: Option<&'a DeviceVec<R, F>>,
-    buf_f32: RefCell<DeviceVec<R, f32>>,
-    out_f32: RefCell<DeviceVec<R, f32>>,
+    dr: Option<&'a DeviceVec<F>>,
+    dc: Option<&'a DeviceVec<F>>,
+    buf_f32: RefCell<DeviceVec<f32>>,
+    out_f32: RefCell<DeviceVec<f32>>,
     n: usize,
 }
 
-impl<R, F, SolveFn> Preconditioner<R, F> for EquilibratedLowpPrecond<'_, R, F, SolveFn>
+impl<F, SolveFn> Preconditioner<F> for EquilibratedLowpPrecond<'_, F, SolveFn>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    SolveFn: FnMut(&ComputeClient<R>, &DeviceVec<R, f32>, &mut DeviceVec<R, f32>) -> Result<()>,
+    SolveFn: FnMut(&Client, &DeviceVec<f32>, &mut DeviceVec<f32>) -> Result<()>,
 {
-    fn apply(
-        &self,
-        client: &ComputeClient<R>,
-        r: &DeviceVec<R, F>,
-        z: &mut DeviceVec<R, F>,
-    ) -> Result<()> {
+    fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
         let mut r32 = self.buf_f32.borrow_mut();
         let mut z32 = self.out_f32.borrow_mut();
         let (cc, cd) = launch_config_1d(self.n);
         if let Some(dr) = self.dr {
             unsafe {
-                vec_mul_cast_to_f32_kernel::launch_unchecked::<F, R>(
+                vec_mul_cast_to_f32_kernel::launch_unchecked::<F>(
                     client,
                     cc.clone(),
                     cd,
@@ -5884,7 +5867,7 @@ where
         (self.solve_f32.borrow_mut())(client, &r32, &mut z32)?;
         if let Some(dc) = self.dc {
             unsafe {
-                vec_unscale_from_f32_kernel::launch_unchecked::<F, R>(
+                vec_unscale_from_f32_kernel::launch_unchecked::<F>(
                     client,
                     cc,
                     cd,
@@ -5906,31 +5889,30 @@ where
 /// Shared driver executing either Classical IR or Carson–Higham GMRES-IR in working precision `F`
 /// (`f32` or `f64`) given a pre-factored equilibrated low-precision solve closure.
 #[allow(clippy::too_many_arguments)]
-fn run_lowp_refinement<R, F, Op, SolveFn>(
-    client: &ComputeClient<R>,
+fn run_lowp_refinement<F, Op, SolveFn>(
+    client: &Client,
     op: &Op,
-    dr: Option<&DeviceVec<R, F>>,
-    dc: Option<&DeviceVec<R, F>>,
+    dr: Option<&DeviceVec<F>>,
+    dc: Option<&DeviceVec<F>>,
     mut solve_f32: SolveFn,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &LowPrecisionRefinementConfig,
 ) -> Result<RefinementReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
-    Op: crate::traits::LinearOperator<R, F> + ?Sized,
-    SolveFn: FnMut(&ComputeClient<R>, &DeviceVec<R, f32>, &mut DeviceVec<R, f32>) -> Result<()>,
+    Op: crate::traits::LinearOperator<F> + ?Sized,
+    SolveFn: FnMut(&Client, &DeviceVec<f32>, &mut DeviceVec<f32>) -> Result<()>,
 {
     let n = op.nrows();
     let (cc, cd) = launch_config_1d(n);
-    let mut r32 = DeviceVec::<R, f32>::uninit(client, n);
-    let mut z32 = DeviceVec::<R, f32>::uninit(client, n);
+    let mut r32 = DeviceVec::<f32>::uninit(client, n);
+    let mut z32 = DeviceVec::<f32>::uninit(client, n);
 
     // 1. Seed x with the initial low-precision equilibrated solve.
     if let Some(dr_v) = dr {
         unsafe {
-            vec_mul_cast_to_f32_kernel::launch_unchecked::<F, R>(
+            vec_mul_cast_to_f32_kernel::launch_unchecked::<F>(
                 client,
                 cc.clone(),
                 cd,
@@ -5947,7 +5929,7 @@ where
     solve_f32(client, &r32, &mut z32)?;
     if let Some(dc_v) = dc {
         unsafe {
-            vec_unscale_from_f32_kernel::launch_unchecked::<F, R>(
+            vec_unscale_from_f32_kernel::launch_unchecked::<F>(
                 client,
                 cc.clone(),
                 cd,
@@ -6002,8 +5984,8 @@ where
         RefinementStrategy::Classical => {
             let b_norm = nrm2(client, b)?.to_f64().unwrap_or(0.0);
             let tol = config.atol.max(eff_rtol * b_norm);
-            let mut r = DeviceVec::<R, F>::uninit(client, n);
-            let mut ax = DeviceVec::<R, F>::uninit(client, n);
+            let mut r = DeviceVec::<F>::uninit(client, n);
+            let mut ax = DeviceVec::<F>::uninit(client, n);
             let mut last_resid = f64::INFINITY;
             for iter in 0..=config.max_iters {
                 op.apply(client, x, &mut ax)?;
@@ -6027,7 +6009,7 @@ where
 
                 if let Some(dr_v) = dr {
                     unsafe {
-                        vec_mul_cast_to_f32_kernel::launch_unchecked::<F, R>(
+                        vec_mul_cast_to_f32_kernel::launch_unchecked::<F>(
                             client,
                             cc.clone(),
                             cd,
@@ -6044,7 +6026,7 @@ where
                 solve_f32(client, &r32, &mut z32)?;
                 if let Some(dc_v) = dc {
                     unsafe {
-                        vec_unscale_from_f32_kernel::launch_unchecked::<F, R>(
+                        vec_unscale_from_f32_kernel::launch_unchecked::<F>(
                             client,
                             cc.clone(),
                             cd,
@@ -6059,7 +6041,7 @@ where
                 } else {
                     let dummy = x.clone_device(client);
                     unsafe {
-                        vec_unscale_from_f32_kernel::launch_unchecked::<F, R>(
+                        vec_unscale_from_f32_kernel::launch_unchecked::<F>(
                             client,
                             cc.clone(),
                             cd,
@@ -6138,15 +6120,14 @@ where
 /// - [`LibreSparseError::EmptyInput`]: if `n == 0`.
 /// - [`LibreSparseError::NotPositiveDefinite`] / [`LibreSparseError::DeviceError`]: if Cholesky
 ///   factorization still fails after all diagonal-shift retries or a device operation fails.
-pub fn mixed_precision_dense_cholesky_lowp_solve<R, F>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+pub fn mixed_precision_dense_cholesky_lowp_solve<F>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &LowPrecisionRefinementConfig,
 ) -> Result<RefinementReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
 {
     let n = a.nrows();
@@ -6172,9 +6153,9 @@ where
 
     let (cc_n, cd_n) = launch_config_1d(n);
     let diag_scale = if config.equilibrate {
-        let d = DeviceVec::<R, F>::uninit(client, n);
+        let d = DeviceVec::<F>::uninit(client, n);
         unsafe {
-            dense_spd_inv_sqrt_diag_kernel::launch_unchecked::<F, R>(
+            dense_spd_inv_sqrt_diag_kernel::launch_unchecked::<F>(
                 client,
                 cc_n,
                 cd_n,
@@ -6190,7 +6171,7 @@ where
     };
 
     let build_scaled_a = || {
-        let out = DenseMatrix::<R, f32>::uninit(client, n, n);
+        let out = DenseMatrix::<f32>::uninit(client, n, n);
         let (cc_nn, cd_nn) = launch_config_1d(n * n);
         let dummy = b;
         let d_arg = diag_scale
@@ -6200,7 +6181,7 @@ where
             .as_ref()
             .map_or_else(|| dummy.as_array_arg(), DeviceVec::as_array_arg);
         unsafe {
-            dense_scale_cast_f32_kernel::launch_unchecked::<F, R>(
+            dense_scale_cast_f32_kernel::launch_unchecked::<F>(
                 client,
                 cc_nn,
                 cd_nn,
@@ -6311,15 +6292,14 @@ where
 /// - [`LibreSparseError::EmptyInput`]: if `n == 0`.
 /// - [`LibreSparseError::SingularMatrix`] / [`LibreSparseError::DeviceError`]: if the
 ///   low-precision LU factorization encounters a zero pivot or a device operation fails.
-pub fn mixed_precision_dense_lu_lowp_solve<R, F>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+pub fn mixed_precision_dense_lu_lowp_solve<F>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &LowPrecisionRefinementConfig,
 ) -> Result<RefinementReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
 {
     let n = a.nrows();
@@ -6345,10 +6325,10 @@ where
 
     let (cc_n, cd_n) = launch_config_1d(n);
     let (dr_opt, dc_opt) = if config.equilibrate {
-        let dr = DeviceVec::<R, F>::uninit(client, n);
-        let dc = DeviceVec::<R, F>::uninit(client, n);
+        let dr = DeviceVec::<F>::uninit(client, n);
+        let dc = DeviceVec::<F>::uninit(client, n);
         unsafe {
-            dense_row_inf_scale_kernel::launch_unchecked::<F, R>(
+            dense_row_inf_scale_kernel::launch_unchecked::<F>(
                 client,
                 cc_n.clone(),
                 cd_n,
@@ -6357,7 +6337,7 @@ where
                 n as u32,
                 a.ld() as u32,
             );
-            dense_col_inf_scale_after_row_kernel::launch_unchecked::<F, R>(
+            dense_col_inf_scale_after_row_kernel::launch_unchecked::<F>(
                 client,
                 cc_n,
                 cd_n,
@@ -6373,7 +6353,7 @@ where
         (None, None)
     };
 
-    let mut lu_f32 = DenseMatrix::<R, f32>::uninit(client, n, n);
+    let mut lu_f32 = DenseMatrix::<f32>::uninit(client, n, n);
     let (cc_nn, cd_nn) = launch_config_1d(n * n);
     let dr_arg = dr_opt
         .as_ref()
@@ -6382,7 +6362,7 @@ where
         .as_ref()
         .map_or_else(|| b.as_array_arg(), DeviceVec::as_array_arg);
     unsafe {
-        dense_scale_cast_f32_kernel::launch_unchecked::<F, R>(
+        dense_scale_cast_f32_kernel::launch_unchecked::<F>(
             client,
             cc_nn,
             cd_nn,
@@ -6468,16 +6448,15 @@ where
 /// - [`LibreSparseError::NotPositiveDefinite`] / [`LibreSparseError::DeviceError`]: propagated if
 ///   Cholesky factorization still fails after all diagonal-shift retries or if a device operation
 ///   fails.
-pub fn mixed_precision_sparse_cholesky_lowp_solve<R, F>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    solver_f32: &mut SparseCholesky<R, f32>,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+pub fn mixed_precision_sparse_cholesky_lowp_solve<F>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    solver_f32: &mut SparseCholesky<f32>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &LowPrecisionRefinementConfig,
 ) -> Result<RefinementReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
 {
     let n = a.nrows();
@@ -6507,9 +6486,9 @@ where
 
     let (cc_n, cd_n) = launch_config_1d(n);
     let diag_scale = if config.equilibrate {
-        let d = DeviceVec::<R, F>::uninit(client, n);
+        let d = DeviceVec::<F>::uninit(client, n);
         unsafe {
-            csr_spd_inv_sqrt_diag_kernel::launch_unchecked::<F, R>(
+            csr_spd_inv_sqrt_diag_kernel::launch_unchecked::<F>(
                 client,
                 cc_n.clone(),
                 cd_n,
@@ -6534,7 +6513,7 @@ where
             .as_ref()
             .map_or_else(|| b.as_array_arg(), DeviceVec::as_array_arg);
         unsafe {
-            csr_scale_cast_f32_kernel::launch_unchecked::<F, R>(
+            csr_scale_cast_f32_kernel::launch_unchecked::<F>(
                 client,
                 cc_n.clone(),
                 cd_n,
@@ -6543,7 +6522,7 @@ where
                 a.values_arg(),
                 d_arg,
                 d_arg2,
-                ArrayArg::from_raw_parts(vals_handle.clone(), a.nnz().max(1)),
+                BufferArg::from_raw_parts(vals_handle.clone(), a.nnz().max(1)),
                 n as u32,
                 config.equilibrate,
                 config.precision.mode_id(),
@@ -6576,7 +6555,7 @@ where
         let cand = build_scaled_csr();
         if mu > 0.0f32 {
             unsafe {
-                csr_add_diag_shift_f32_kernel::launch_unchecked::<R>(
+                csr_add_diag_shift_f32_kernel::launch_unchecked(
                     client,
                     cc_n.clone(),
                     cd_n,
@@ -6665,16 +6644,15 @@ where
 /// - [`LibreSparseError::EmptyInput`]: if `n == 0`.
 /// - [`LibreSparseError::SingularMatrix`] / [`LibreSparseError::DeviceError`]: propagated if the
 ///   low-precision sparse LU factorization encounters a singular pivot or a device operation fails.
-pub fn mixed_precision_sparse_lu_lowp_solve<R, F>(
-    client: &ComputeClient<R>,
-    a: &CsrMatrix<R, F>,
-    solver_f32: &mut SparseLu<R, f32>,
-    b: &DeviceVec<R, F>,
-    x: &mut DeviceVec<R, F>,
+pub fn mixed_precision_sparse_lu_lowp_solve<F>(
+    client: &Client,
+    a: &CsrMatrix<F>,
+    solver_f32: &mut SparseLu<f32>,
+    b: &DeviceVec<F>,
+    x: &mut DeviceVec<F>,
     config: &LowPrecisionRefinementConfig,
 ) -> Result<RefinementReport>
 where
-    R: Runtime,
     F: Float + CubeElement + num_traits::Float,
 {
     let n = a.nrows();
@@ -6704,9 +6682,9 @@ where
 
     let (cc_n, cd_n) = launch_config_1d(n);
     let dr_opt = if config.equilibrate {
-        let dr = DeviceVec::<R, F>::uninit(client, n);
+        let dr = DeviceVec::<F>::uninit(client, n);
         unsafe {
-            csr_row_inf_scale_kernel::launch_unchecked::<F, R>(
+            csr_row_inf_scale_kernel::launch_unchecked::<F>(
                 client,
                 cc_n.clone(),
                 cd_n,
@@ -6721,13 +6699,13 @@ where
         None
     };
 
-    let ones = DeviceVec::<R, F>::fill(client, n, F::new(1.0));
+    let ones = DeviceVec::<F>::fill(client, n, F::new(1.0));
     let vals_handle = client.empty(a.nnz().max(1) * core::mem::size_of::<f32>());
     let dr_arg = dr_opt
         .as_ref()
         .map_or_else(|| ones.as_array_arg(), DeviceVec::as_array_arg);
     unsafe {
-        csr_scale_cast_f32_kernel::launch_unchecked::<F, R>(
+        csr_scale_cast_f32_kernel::launch_unchecked::<F>(
             client,
             cc_n,
             cd_n,
@@ -6736,7 +6714,7 @@ where
             a.values_arg(),
             dr_arg,
             ones.as_array_arg(),
-            ArrayArg::from_raw_parts(vals_handle.clone(), a.nnz().max(1)),
+            BufferArg::from_raw_parts(vals_handle.clone(), a.nnz().max(1)),
             n as u32,
             config.equilibrate,
             config.precision.mode_id(),

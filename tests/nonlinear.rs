@@ -55,18 +55,15 @@ mod suite {
     }
 
     #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> ComputeClient<cubecl::wgpu::WgpuRuntime> {
+    fn shared_wgpu_client() -> Client {
         use std::sync::OnceLock;
-        static CLIENT: OnceLock<ComputeClient<cubecl::wgpu::WgpuRuntime>> = OnceLock::new();
+        static CLIENT: OnceLock<Client> = OnceLock::new();
         CLIENT
-            .get_or_init(|| cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default()))
+            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
             .clone()
     }
 
-    fn vec_to_f64<R: Runtime, F: TestFloat>(
-        client: &ComputeClient<R>,
-        v: &DeviceVec<R, F>,
-    ) -> Vec<f64> {
+    fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
@@ -140,7 +137,7 @@ mod suite {
 
     /// 2D Nonlinear Bratu PDE: $F(u) = A u - \lambda e^u - f = 0$ with known manufactured solution
     /// $u^*(x, y) = \sin(\pi x)\sin(\pi y)$ on an `nx x ny` interior grid.
-    struct Bratu2dSystem<R: Runtime, F: TestFloat> {
+    struct Bratu2dSystem<F: TestFloat> {
         nx: usize,
         ny: usize,
         lambda: f64,
@@ -151,11 +148,11 @@ mod suite {
         u_true: Vec<f64>,
         use_analytic_jvp: bool,
         /// Optional lagging `SparseLu` updated via `update_preconditioner` hook.
-        lagging_lu: Option<Rc<RefCell<SparseLu<R, F>>>>,
+        lagging_lu: Option<Rc<RefCell<SparseLu<F>>>>,
         precond_refreshes: usize,
     }
 
-    impl<R: Runtime, F: TestFloat> Bratu2dSystem<R, F> {
+    impl<F: TestFloat> Bratu2dSystem<F> {
         fn new(nx: usize, ny: usize, lambda: f64) -> Self {
             let (rp, ci, a_vals) = laplacian_2d_host(nx, ny);
             let n = nx * ny;
@@ -193,11 +190,7 @@ mod suite {
             }
         }
 
-        fn build_jacobian_csr(
-            &self,
-            client: &ComputeClient<R>,
-            u_host: &[f64],
-        ) -> Result<CsrMatrix<R, F>> {
+        fn build_jacobian_csr(&self, client: &Client, u_host: &[f64]) -> Result<CsrMatrix<F>> {
             let n = self.nx * self.ny;
             let mut vals = Vec::with_capacity(self.a_vals.len());
             for (i, &ui) in u_host.iter().enumerate().take(n) {
@@ -214,15 +207,15 @@ mod suite {
         }
     }
 
-    impl<R: Runtime, F: TestFloat> NonlinearSystem<R, F> for Bratu2dSystem<R, F> {
+    impl<F: TestFloat> NonlinearSystem<F> for Bratu2dSystem<F> {
         fn dim(&self) -> usize {
             self.nx * self.ny
         }
         fn eval_residual(
             &mut self,
-            client: &ComputeClient<R>,
-            x: &DeviceVec<R, F>,
-            f_out: &mut DeviceVec<R, F>,
+            client: &Client,
+            x: &DeviceVec<F>,
+            f_out: &mut DeviceVec<F>,
         ) -> Result<()> {
             let n = self.dim();
             let xh = vec_to_f64(client, x);
@@ -240,10 +233,10 @@ mod suite {
         }
         fn eval_jvp(
             &mut self,
-            client: &ComputeClient<R>,
-            x: &DeviceVec<R, F>,
-            v: &DeviceVec<R, F>,
-            jv_out: &mut DeviceVec<R, F>,
+            client: &Client,
+            x: &DeviceVec<F>,
+            v: &DeviceVec<F>,
+            jv_out: &mut DeviceVec<F>,
         ) -> Result<bool> {
             if !self.use_analytic_jvp {
                 return Ok(false);
@@ -265,9 +258,9 @@ mod suite {
         }
         fn update_preconditioner(
             &mut self,
-            client: &ComputeClient<R>,
-            x: &DeviceVec<R, F>,
-            _f: &DeviceVec<R, F>,
+            client: &Client,
+            x: &DeviceVec<F>,
+            _f: &DeviceVec<F>,
             _iter: usize,
         ) -> Result<()> {
             self.precond_refreshes += 1;
@@ -281,17 +274,12 @@ mod suite {
     }
 
     /// Thin `Preconditioner` adapter around a lagging `Rc<RefCell<SparseLu>>`.
-    struct LaggingSparseLuPrecond<R: Runtime, F: TestFloat> {
-        lu: Rc<RefCell<SparseLu<R, F>>>,
+    struct LaggingSparseLuPrecond<F: TestFloat> {
+        lu: Rc<RefCell<SparseLu<F>>>,
     }
 
-    impl<R: Runtime, F: TestFloat> Preconditioner<R, F> for LaggingSparseLuPrecond<R, F> {
-        fn apply(
-            &self,
-            client: &ComputeClient<R>,
-            r: &DeviceVec<R, F>,
-            z: &mut DeviceVec<R, F>,
-        ) -> Result<()> {
+    impl<F: TestFloat> Preconditioner<F> for LaggingSparseLuPrecond<F> {
+        fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
             self.lu.borrow_mut().solve(client, r, z)
         }
     }
@@ -300,7 +288,7 @@ mod suite {
     // Pillar 2 Test Suite: JFNK & Anderson Acceleration
     // ============================================================================
 
-    fn check_pillar2_nonlinear<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    fn check_pillar2_nonlinear<F: TestFloat>(client: &Client) {
         let nx = 10;
         let ny = 10;
         let n = nx * ny;
@@ -310,8 +298,8 @@ mod suite {
         let rtol = if F::is_f64() { 1e-8 } else { 1e-4 };
 
         // 1. Unpreconditioned JFNK (Choice2, Forward FD, GMRES)
-        let mut sys = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
-        let mut u = DeviceVec::<R, F>::zeros(client, n);
+        let mut sys = Bratu2dSystem::<F>::new(nx, ny, lambda);
+        let mut u = DeviceVec::<F>::zeros(client, n);
         let cfg_unprec = JfnkConfig {
             max_iters: 30,
             atol,
@@ -335,10 +323,10 @@ mod suite {
         );
 
         // 2. Choice1 + Central FD + FGMRES + AMG Preconditioner (should use far fewer Krylov iters)
-        let mut sys_amg = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
+        let mut sys_amg = Bratu2dSystem::<F>::new(nx, ny, lambda);
         let j0_csr = sys_amg.build_jacobian_csr(client, &vec![0.0; n]).unwrap();
         let amg = AmgPreconditioner::from_csr(client, &j0_csr).unwrap();
-        let mut u_amg = DeviceVec::<R, F>::zeros(client, n);
+        let mut u_amg = DeviceVec::<F>::zeros(client, n);
         let cfg_amg = JfnkConfig {
             max_iters: 30,
             atol,
@@ -369,10 +357,10 @@ mod suite {
         );
 
         // 3. ParILU(0) Preconditioner + BiCGSTAB + Analytic JVP override
-        let mut sys_ilu = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
+        let mut sys_ilu = Bratu2dSystem::<F>::new(nx, ny, lambda);
         sys_ilu.use_analytic_jvp = true;
         let par_ilu = ParIlu0Preconditioner::from_csr(client, &j0_csr).unwrap();
-        let mut u_ilu = DeviceVec::<R, F>::zeros(client, n);
+        let mut u_ilu = DeviceVec::<F>::zeros(client, n);
         let cfg_ilu = JfnkConfig {
             max_iters: 30,
             atol,
@@ -391,7 +379,7 @@ mod suite {
         assert!(rel_l2_err(&vec_to_f64(client, &u_ilu), &sys_ilu.u_true) < sol_tol);
 
         // 4. Additive Schwarz (2-level RAS) Preconditioner
-        let mut sys_ras = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
+        let mut sys_ras = Bratu2dSystem::<F>::new(nx, ny, lambda);
         let ras = AdditiveSchwarzPreconditioner::build(
             client,
             &j0_csr,
@@ -407,7 +395,7 @@ mod suite {
             },
         )
         .unwrap();
-        let mut u_ras = DeviceVec::<R, F>::zeros(client, n);
+        let mut u_ras = DeviceVec::<F>::zeros(client, n);
         let rep_ras =
             JfnkSolver::solve(client, &mut sys_ras, &ras, &mut u_ras, &cfg_unprec).unwrap();
         assert!(
@@ -417,13 +405,13 @@ mod suite {
         assert!(rel_l2_err(&vec_to_f64(client, &u_ras), &sys_ras.u_true) < sol_tol);
 
         // 5. Lagging SparseLu Preconditioner refreshed via update_preconditioner hook
-        let mut sys_lu = Bratu2dSystem::<R, F>::new(nx, ny, lambda);
+        let mut sys_lu = Bratu2dSystem::<F>::new(nx, ny, lambda);
         let mut lu = SparseLu::analyze_csr(client, &j0_csr, Ordering::Amd).unwrap();
         lu.factorize(client, &j0_csr).unwrap();
         let lu_rc = Rc::new(RefCell::new(lu));
         sys_lu.lagging_lu = Some(Rc::clone(&lu_rc));
         let lu_prec = LaggingSparseLuPrecond { lu: lu_rc };
-        let mut u_lu = DeviceVec::<R, F>::zeros(client, n);
+        let mut u_lu = DeviceVec::<F>::zeros(client, n);
         let cfg_lu = JfnkConfig {
             max_iters: 20,
             atol,
@@ -443,17 +431,14 @@ mod suite {
 
         // 6. GPU Anderson Acceleration on fixed-point Bratu map: u = g(u) = A^{-1}(lambda * exp(u) + f)
         // Use lambda = 4.0 (stronger nonlinearity where Picard is slow and AA shines!)
-        let bratu_fp = Bratu2dSystem::<R, F>::new(nx, ny, 4.0);
+        let bratu_fp = Bratu2dSystem::<F>::new(nx, ny, 4.0);
         let a_vals_f: Vec<F> = bratu_fp.a_vals.iter().map(|&v| F::from_f64(v)).collect();
         let a_csr =
             CsrMatrix::from_host(client, n, n, &bratu_fp.rp, &bratu_fp.ci, &a_vals_f).unwrap();
         let mut a_chol = SparseCholesky::analyze_csr(client, &a_csr, Ordering::Amd).unwrap();
         a_chol.factorize(client, &a_csr).unwrap();
 
-        let mut eval_g = |cl: &ComputeClient<R>,
-                          x: &DeviceVec<R, F>,
-                          g_out: &mut DeviceVec<R, F>|
-         -> Result<()> {
+        let mut eval_g = |cl: &Client, x: &DeviceVec<F>, g_out: &mut DeviceVec<F>| -> Result<()> {
             let xh = vec_to_f64(cl, x);
             let rhs_f: Vec<F> = (0..n)
                 .map(|i| {
@@ -467,7 +452,7 @@ mod suite {
         };
 
         // Pure Picard (history = 0, beta = 0.5)
-        let mut picard = AndersonAccelerator::<R, F>::new(
+        let mut picard = AndersonAccelerator::<F>::new(
             client,
             n,
             AndersonConfig {
@@ -480,12 +465,12 @@ mod suite {
             },
         )
         .unwrap();
-        let mut u_picard = DeviceVec::<R, F>::zeros(client, n);
+        let mut u_picard = DeviceVec::<F>::zeros(client, n);
         let rep_pic = picard.solve(client, &mut eval_g, &mut u_picard).unwrap();
         assert!(rep_pic.converged, "Picard baseline failed: {rep_pic:?}");
 
         // Anderson AA(8)
-        let mut aa = AndersonAccelerator::<R, F>::new(
+        let mut aa = AndersonAccelerator::<F>::new(
             client,
             n,
             AndersonConfig {
@@ -500,7 +485,7 @@ mod suite {
             },
         )
         .unwrap();
-        let mut u_aa = DeviceVec::<R, F>::zeros(client, n);
+        let mut u_aa = DeviceVec::<F>::zeros(client, n);
         let rep_aa = aa.solve(client, &mut eval_g, &mut u_aa).unwrap();
         assert!(rep_aa.converged, "Anderson AA(8) failed: {rep_aa:?}");
         assert!(
@@ -517,9 +502,9 @@ mod suite {
         // Test incremental .step() & .reset()
         aa.reset();
         assert_eq!(aa.depth(), 0);
-        let mut x_inc = DeviceVec::<R, F>::zeros(client, n);
-        let mut g_inc = DeviceVec::<R, F>::zeros(client, n);
-        let mut x_next = DeviceVec::<R, F>::zeros(client, n);
+        let mut x_inc = DeviceVec::<F>::zeros(client, n);
+        let mut g_inc = DeviceVec::<F>::zeros(client, n);
+        let mut x_next = DeviceVec::<F>::zeros(client, n);
         let mut last_res = f64::INFINITY;
         for _ in 0..30 {
             eval_g(client, &x_inc, &mut g_inc).unwrap();
@@ -535,8 +520,8 @@ mod suite {
         );
     }
 
-    pub fn check_nonlinear<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-        check_pillar2_nonlinear::<R, F>(client);
+    pub fn check_nonlinear<F: TestFloat>(client: &Client) {
+        check_pillar2_nonlinear::<F>(client);
     }
 }
 
@@ -545,12 +530,12 @@ macro_rules! backend_suite {
         mod $mod_name {
             use super::*;
             #[allow(unused_imports)]
-            use cubecl::Runtime;
+            use cubecl::__private::Runtime;
 
             #[test]
             fn jfnk_and_anderson() {
                 let client = $get_client;
-                suite::check_nonlinear::<$runtime, $float>(&client);
+                suite::check_nonlinear::<$float>(&client);
             }
         }
     };
@@ -560,7 +545,7 @@ macro_rules! backend_suite {
 backend_suite!(
     cuda_f64,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
@@ -568,7 +553,7 @@ backend_suite!(
 backend_suite!(
     cuda_f32,
     cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 

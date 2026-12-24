@@ -131,12 +131,12 @@ impl Default for RiccatiConfig {
 /// Contains the stabilizing symmetric cost-to-go (or error-covariance) matrix `X`, the
 /// corresponding optimal state-feedback gain `K` for LQR/Kalman-filtering controllers, and
 /// convergence diagnostics.
-pub struct RiccatiResult<R: Runtime, F: Float> {
+pub struct RiccatiResult<F: Float> {
     /// Stabilizing symmetric positive-semidefinite solution matrix `X ∈ ℝ^(n × n)`.
-    pub x: DenseMatrix<R, F>,
+    pub x: DenseMatrix<F>,
     /// Optimal state-feedback gain matrix `K ∈ ℝ^(m × n)` (`K = R⁻¹ Bᵀ X` for [`care`],
     /// `K = (R + Bᵀ X B)⁻¹ Bᵀ X A` for [`dare`], or `0 × n` when `m == 0`).
-    pub gain: DenseMatrix<R, F>,
+    pub gain: DenseMatrix<F>,
     /// Relative Riccati equation residual norm `‖R(X)‖_F / max(‖Q‖_F, ‖X‖_F, 1)`.
     pub residual_norm: f64,
     /// Number of solver iterations performed (Sign Function / SDA iterations, `1` for Schur,
@@ -154,10 +154,10 @@ pub struct RiccatiResult<R: Runtime, F: Float> {
 /// layout on GPU.
 #[cube(launch_unchecked)]
 fn assemble_hamiltonian_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    g: &Array<F>,
-    q: &Array<F>,
-    h: &mut Array<F>,
+    a: &[F],
+    g: &[F],
+    q: &[F],
+    h: &mut [F],
     n_u32: u32,
 ) {
     let mut idx = ABSOLUTE_POS;
@@ -187,9 +187,9 @@ fn assemble_hamiltonian_kernel<F: Float + CubeElement>(
 /// `L = [W₁₂; W₂₂ + I]`, `R = -[W₁₁ + I; W₂₁]`.
 #[cube(launch_unchecked)]
 fn extract_sign_ls_kernel<F: Float + CubeElement>(
-    w: &Array<F>,
-    lhs: &mut Array<F>,
-    rhs: &mut Array<F>,
+    w: &[F],
+    lhs: &mut [F],
+    rhs: &mut [F],
     n_u32: u32,
 ) {
     let mut idx = ABSOLUTE_POS;
@@ -224,7 +224,7 @@ fn extract_sign_ls_kernel<F: Float + CubeElement>(
 
 /// Set an `n × n` column-major matrix to the identity matrix `I_n`.
 #[cube(launch_unchecked)]
-fn riccati_set_eye_kernel<F: Float + CubeElement>(a: &mut Array<F>, n_u32: u32) {
+fn riccati_set_eye_kernel<F: Float + CubeElement>(a: &mut [F], n_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -240,12 +240,14 @@ fn riccati_set_eye_kernel<F: Float + CubeElement>(a: &mut Array<F>, n_u32: u32) 
 /// Elementwise `y = alpha * x + beta * y`.
 #[cube(launch_unchecked)]
 fn riccati_axpby_kernel<F: Float + CubeElement>(
-    x: &Array<F>,
-    y: &mut Array<F>,
-    alpha: F,
-    beta: F,
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
     total_u32: u32,
 ) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;
@@ -257,11 +259,7 @@ fn riccati_axpby_kernel<F: Float + CubeElement>(
 
 /// Extract diagonal entries `diag[i] = A[i, i]` of a square column-major matrix.
 #[cube(launch_unchecked)]
-fn riccati_extract_diag_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    diag: &mut Array<F>,
-    n_u32: u32,
-) {
+fn riccati_extract_diag_kernel<F: Float + CubeElement>(a: &[F], diag: &mut [F], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -273,7 +271,8 @@ fn riccati_extract_diag_kernel<F: Float + CubeElement>(
 
 /// Add scalar `shift` to the diagonal of an `n × n` column-major matrix in place.
 #[cube(launch_unchecked)]
-fn riccati_add_diag_kernel<F: Float + CubeElement>(a: &mut Array<F>, shift: F, n_u32: u32) {
+fn riccati_add_diag_kernel<F: Float + CubeElement>(a: &mut [F], shift: InputScalar, n_u32: u32) {
+    let shift = shift.get::<F>();
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -286,8 +285,8 @@ fn riccati_add_diag_kernel<F: Float + CubeElement>(a: &mut Array<F>, shift: F, n
 /// Partial sum of squares for Frobenius norm `||A||_F^2`.
 #[cube(launch_unchecked)]
 fn riccati_fro_sq_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    partials: &mut Array<F>,
+    a: &[F],
+    partials: &mut [F],
     total_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -311,9 +310,9 @@ fn riccati_fro_sq_kernel<F: Float + CubeElement>(
 /// Partial sum of squared differences for `||A - B||_F^2`.
 #[cube(launch_unchecked)]
 fn riccati_diff_fro_sq_kernel<F: Float + CubeElement>(
-    a: &Array<F>,
-    b: &Array<F>,
-    partials: &mut Array<F>,
+    a: &[F],
+    b: &[F],
+    partials: &mut [F],
     total_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
@@ -339,33 +338,24 @@ fn f_from<F: Float + CubeElement + num_traits::Float>(v: f64) -> F {
     <F as num_traits::NumCast>::from(v).unwrap_or_else(|| F::new(0.0))
 }
 
-fn dense_eye_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
-    n: usize,
-) -> DenseMatrix<R, F> {
-    let out = DenseMatrix::<R, F>::zeros(client, n, n);
+fn dense_eye_gpu<F: Float + CubeElement>(client: &Client, n: usize) -> DenseMatrix<F> {
+    let out = DenseMatrix::<F>::zeros(client, n, n);
     if n == 0 {
         return out;
     }
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        riccati_set_eye_kernel::launch_unchecked::<F, R>(
-            client,
-            cc,
-            cd,
-            out.as_array_arg(),
-            n as u32,
-        );
+        riccati_set_eye_kernel::launch_unchecked::<F>(client, cc, cd, out.as_array_arg(), n as u32);
     }
     out
 }
 
-fn dense_axpby_gpu<R: Runtime, F: Float + CubeElement>(
-    client: &ComputeClient<R>,
+fn dense_axpby_gpu<F: Float + CubeElement>(
+    client: &Client,
     alpha: F,
-    x: &DenseMatrix<R, F>,
+    x: &DenseMatrix<F>,
     beta: F,
-    y: &mut DenseMatrix<R, F>,
+    y: &mut DenseMatrix<F>,
 ) {
     let total = y.nrows() * y.ncols();
     if total == 0 {
@@ -373,22 +363,22 @@ fn dense_axpby_gpu<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        riccati_axpby_kernel::launch_unchecked::<F, R>(
+        riccati_axpby_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
             x.as_array_arg(),
             y.as_array_arg(),
-            alpha,
-            beta,
+            InputScalar::new(alpha, F::elem_type_native()),
+            InputScalar::new(beta, F::elem_type_native()),
             total as u32,
         );
     }
 }
 
-fn dense_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
+fn dense_fro_norm_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
 ) -> Result<f64> {
     let total = a.nrows() * a.ncols();
     if total == 0 {
@@ -396,9 +386,9 @@ fn dense_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (use_plane, num_warps) = plane_reduce_params(client);
     let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 1024);
-    let partials = DeviceVec::<R, F>::zeros(client, num_blocks);
+    let partials = DeviceVec::<F>::zeros(client, num_blocks);
     unsafe {
-        riccati_fro_sq_kernel::launch_unchecked::<F, R>(
+        riccati_fro_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(num_blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -418,10 +408,10 @@ fn dense_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(sum_sq.max(0.0).sqrt())
 }
 
-fn dense_diff_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
+fn dense_diff_fro_norm_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
 ) -> Result<f64> {
     let total = a.nrows() * a.ncols();
     if total == 0 {
@@ -429,9 +419,9 @@ fn dense_diff_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
     let (use_plane, num_warps) = plane_reduce_params(client);
     let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 1024);
-    let partials = DeviceVec::<R, F>::zeros(client, num_blocks);
+    let partials = DeviceVec::<F>::zeros(client, num_blocks);
     unsafe {
-        riccati_diff_fro_sq_kernel::launch_unchecked::<F, R>(
+        riccati_diff_fro_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(num_blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -452,18 +442,18 @@ fn dense_diff_fro_norm_gpu<R: Runtime, F: Float + CubeElement + num_traits::Floa
     Ok(sum_sq.max(0.0).sqrt())
 }
 
-fn log_abs_det_from_lu_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    lu: &DenseMatrix<R, F>,
+fn log_abs_det_from_lu_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    lu: &DenseMatrix<F>,
 ) -> Result<Option<f64>> {
     let n = lu.nrows();
     if n == 0 {
         return Ok(Some(0.0));
     }
-    let diag = DeviceVec::<R, F>::zeros(client, n);
+    let diag = DeviceVec::<F>::zeros(client, n);
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        riccati_extract_diag_kernel::launch_unchecked::<F, R>(
+        riccati_extract_diag_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -485,14 +475,14 @@ fn log_abs_det_from_lu_gpu<R: Runtime, F: Float + CubeElement + num_traits::Floa
 }
 
 /// Compute CARE residual matrix `R(X) = Aᵀ X + X A - X G X + Q` on GPU and its relative norm.
-fn care_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    g: &DenseMatrix<R, F>,
-    q: &DenseMatrix<R, F>,
-    x: &DenseMatrix<R, F>,
+fn care_residual_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    g: &DenseMatrix<F>,
+    q: &DenseMatrix<F>,
+    x: &DenseMatrix<F>,
     q_norm: f64,
-) -> Result<(DenseMatrix<R, F>, f64)> {
+) -> Result<(DenseMatrix<F>, f64)> {
     let n = a.nrows();
     let one = F::new(1.0);
     let zero = F::new(0.0);
@@ -519,7 +509,7 @@ fn care_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         one,
         &mut res,
     )?;
-    let mut gx = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut gx = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -549,22 +539,22 @@ fn care_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
 /// Compute DARE residual norm `‖Aᵀ X A - X - (Aᵀ X B)(R + Bᵀ X B)⁻¹(Bᵀ X A) + Q‖_F / scale`
 /// and optimal gain `K = (R + Bᵀ X B)⁻¹ Bᵀ X A` on GPU.
-fn dare_gain_and_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-    q: &DenseMatrix<R, F>,
-    r_mat: &DenseMatrix<R, F>,
-    x: &DenseMatrix<R, F>,
+fn dare_gain_and_residual_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+    q: &DenseMatrix<F>,
+    r_mat: &DenseMatrix<F>,
+    x: &DenseMatrix<F>,
     q_norm: f64,
-) -> Result<(DenseMatrix<R, F>, f64)> {
+) -> Result<(DenseMatrix<F>, f64)> {
     let n = a.nrows();
     let m = b.ncols();
     let one = F::new(1.0);
     let zero = F::new(0.0);
 
     // XB = X * B (`n x m`)
-    let mut xb = DenseMatrix::<R, F>::zeros(client, n, m);
+    let mut xb = DenseMatrix::<F>::zeros(client, n, m);
     gemm(
         client,
         Transpose::NoTrans,
@@ -591,7 +581,7 @@ fn dare_gain_and_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::F
     let mut s_sym = symmetrize_dense_gpu(client, &s_mat);
 
     // rhs = B^T * X * A = (XB)^T * A (`m x n`)
-    let mut btxa = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut btxa = DenseMatrix::<F>::zeros(client, m, n);
     gemm(
         client,
         Transpose::Trans,
@@ -614,7 +604,7 @@ fn dare_gain_and_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::F
     }
 
     // res = Q - X + A^T * (X * A) - (B^T X A)^T * K
-    let mut xa = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut xa = DenseMatrix::<F>::zeros(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -658,11 +648,11 @@ fn dare_gain_and_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::F
 // CARE Sub-Solvers: Laub Hamiltonian Schur & GPU Matrix Sign Function
 // ============================================================================
 
-fn care_schur_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    h: &DenseMatrix<R, F>,
+fn care_schur_solve<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    h: &DenseMatrix<F>,
     n: usize,
-) -> Result<DenseMatrix<R, F>> {
+) -> Result<DenseMatrix<F>> {
     let n2 = 2 * n;
     let schur = gees(client, h, SchurJob::SchurAndVectors)?;
     let u_dev = schur
@@ -695,22 +685,22 @@ fn care_schur_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    let mut lhs = f64_col_major_to_dense::<R, F>(client, n, n, &u11_t)?;
-    let mut x = f64_col_major_to_dense::<R, F>(client, n, n, &u21_t)?;
+    let mut lhs = f64_col_major_to_dense::<F>(client, n, n, &u11_t)?;
+    let mut x = f64_col_major_to_dense::<F>(client, n, n, &u21_t)?;
     let piv = getrf(client, &mut lhs)?;
     getrs(client, Transpose::NoTrans, &lhs, &piv, &mut x)?;
     Ok(symmetrize_dense_gpu(client, &x))
 }
 
-fn care_sign_function_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    h: &DenseMatrix<R, F>,
+fn care_sign_function_solve<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    h: &DenseMatrix<F>,
     n: usize,
     tol: f64,
     max_iters: usize,
-) -> Result<(DenseMatrix<R, F>, usize, bool)> {
+) -> Result<(DenseMatrix<F>, usize, bool)> {
     let n2 = 2 * n;
-    let eye = dense_eye_gpu::<R, F>(client, n2);
+    let eye = dense_eye_gpu::<F>(client, n2);
     let mut w = h.clone_device(client);
 
     let mut converged = false;
@@ -753,11 +743,11 @@ fn care_sign_function_solve<R: Runtime, F: Float + CubeElement + num_traits::Flo
 
     // Form overdetermined 2n x n least-squares system:
     //   [ W12; W22 + I ] * X = -[ W11 + I; W21 ]
-    let lhs = DenseMatrix::<R, F>::zeros(client, n2, n);
-    let rhs = DenseMatrix::<R, F>::zeros(client, n2, n);
+    let lhs = DenseMatrix::<F>::zeros(client, n2, n);
+    let rhs = DenseMatrix::<F>::zeros(client, n2, n);
     let (cc, cd) = launch_config_1d(n2 * n);
     unsafe {
-        extract_sign_ls_kernel::launch_unchecked::<F, R>(
+        extract_sign_ls_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -842,14 +832,14 @@ fn care_sign_function_solve<R: Runtime, F: Float + CubeElement + num_traits::Flo
 /// - D. L. Kleinman (1968), *On an Iterative Technique for Riccati Equation Computations*,
 ///   IEEE Transactions on Automatic Control 13(1), 114–115.
 /// - B. N. Datta (2004), *Numerical Methods for Linear Control Systems*, Elsevier.
-pub fn care<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-    q: &DenseMatrix<R, F>,
-    r_mat: &DenseMatrix<R, F>,
+pub fn care<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+    q: &DenseMatrix<F>,
+    r_mat: &DenseMatrix<F>,
     config: &RiccatiConfig,
-) -> Result<RiccatiResult<R, F>> {
+) -> Result<RiccatiResult<F>> {
     let n = a.nrows();
     let m = b.ncols();
     if a.ncols() != n {
@@ -907,8 +897,8 @@ pub fn care<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     // Compute R^{-1} B^T (`m x n`) and G = B R^{-1} B^T (`n x n`, symmetric).
     let (r_inv_bt, g_sym) = if m == 0 {
         (
-            DenseMatrix::<R, F>::zeros(client, 0, n),
-            DenseMatrix::<R, F>::zeros(client, n, n),
+            DenseMatrix::<F>::zeros(client, 0, n),
+            DenseMatrix::<F>::zeros(client, n, n),
         )
     } else {
         let mut r_chol = symmetrize_dense_gpu(client, r_mat);
@@ -916,7 +906,7 @@ pub fn care<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let mut r_inv_bt = dense_transpose_gpu(client, b);
         potrs_uplo(client, Uplo::Lower, &r_chol, &mut r_inv_bt)?;
 
-        let mut g_raw = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut g_raw = DenseMatrix::<F>::zeros(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -932,10 +922,10 @@ pub fn care<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Assemble 2n x 2n Hamiltonian H = [A, -G; -Q, -A^T] on GPU.
     let n2 = 2 * n;
-    let h = DenseMatrix::<R, F>::zeros(client, n2, n2);
+    let h = DenseMatrix::<F>::zeros(client, n2, n2);
     let (cc, cd) = launch_config_1d(n2 * n2);
     unsafe {
-        assemble_hamiltonian_kernel::launch_unchecked::<F, R>(
+        assemble_hamiltonian_kernel::launch_unchecked::<F>(
             client,
             cc,
             cd,
@@ -1006,7 +996,7 @@ pub fn care<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     // Optimal feedback gain K = R^{-1} B^T X (`m x n`).
-    let mut gain = DenseMatrix::<R, F>::zeros(client, m, n);
+    let mut gain = DenseMatrix::<F>::zeros(client, m, n);
     if m > 0 {
         gemm(
             client,
@@ -1093,14 +1083,14 @@ pub fn care<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 ///   Journal of Control 77(8), 767–788.
 /// - T.-M. Huang, R.-C. Li & W.-W. Lin (2018), *Structure-Preserving Doubling Algorithms
 ///   for Nonlinear Matrix Equations*, SIAM.
-pub fn dare<R: Runtime, F: Float + CubeElement + num_traits::Float>(
-    client: &ComputeClient<R>,
-    a: &DenseMatrix<R, F>,
-    b: &DenseMatrix<R, F>,
-    q: &DenseMatrix<R, F>,
-    r_mat: &DenseMatrix<R, F>,
+pub fn dare<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+    b: &DenseMatrix<F>,
+    q: &DenseMatrix<F>,
+    r_mat: &DenseMatrix<F>,
     config: &RiccatiConfig,
-) -> Result<RiccatiResult<R, F>> {
+) -> Result<RiccatiResult<F>> {
     let n = a.nrows();
     let m = b.ncols();
     if a.ncols() != n {
@@ -1159,13 +1149,13 @@ pub fn dare<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // G_0 = B R^{-1} B^T (`n x n`, symmetric PSD)
     let mut g_k = if m == 0 {
-        DenseMatrix::<R, F>::zeros(client, n, n)
+        DenseMatrix::<F>::zeros(client, n, n)
     } else {
         let mut r_chol = r_sym.clone_device(client);
         potrf_uplo(client, Uplo::Lower, &mut r_chol)?;
         let mut r_inv_bt = dense_transpose_gpu(client, b);
         potrs_uplo(client, Uplo::Lower, &r_chol, &mut r_inv_bt)?;
-        let mut g_raw = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut g_raw = DenseMatrix::<F>::zeros(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -1183,9 +1173,9 @@ pub fn dare<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let mut h_k = q_sym.clone_device(client);
 
     // Reusable GPU scratch buffers for SDA.
-    let mut m_lu = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut tmp_n = DenseMatrix::<R, F>::zeros(client, n, n);
-    let mut a_next = DenseMatrix::<R, F>::zeros(client, n, n);
+    let mut m_lu = DenseMatrix::<F>::zeros(client, n, n);
+    let mut tmp_n = DenseMatrix::<F>::zeros(client, n, n);
+    let mut a_next = DenseMatrix::<F>::zeros(client, n, n);
 
     let mut converged = false;
     let mut iters = 0usize;
@@ -1206,12 +1196,12 @@ pub fn dare<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         )?;
         let (cc_d, cd_d) = launch_config_1d(n);
         unsafe {
-            riccati_add_diag_kernel::launch_unchecked::<F, R>(
+            riccati_add_diag_kernel::launch_unchecked::<F>(
                 client,
                 cc_d,
                 cd_d,
                 m_lu.as_array_arg(),
-                one,
+                InputScalar::new(one, F::elem_type_native()),
                 n as u32,
             );
         }
@@ -1302,7 +1292,7 @@ pub fn dare<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let (gain, rel_res) = if m == 0 {
         // Pure discrete Lyapunov fallback residual: ||A^T X A - X + Q||_F / scale
-        let mut xa = DenseMatrix::<R, F>::zeros(client, n, n);
+        let mut xa = DenseMatrix::<F>::zeros(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
