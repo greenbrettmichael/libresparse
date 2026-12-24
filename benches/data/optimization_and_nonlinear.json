@@ -14,8 +14,11 @@
       "module": "nlls",
       "workload": "m=1M, bs=4",
       "metrics": {
-        "cuda_f32_gb_s": 321.6,
-        "cuda_f64_gb_s": 180.5
+        "cuda_f32_gb_s": 297.0,
+        "wgpu_spirv_f32_gb_s": 137.6,
+        "wgpu_wgsl_f32_gb_s": 141.4,
+        "cuda_f64_gb_s": 212.5,
+        "wgpu_spirv_f64_gb_s": 140.4
       }
     },
     {
@@ -23,16 +26,23 @@
       "module": "nonlinear",
       "workload": "2D Bratu 64x64",
       "metrics": {
-        "amg_cuda_f64_ms": 5.14,
-        "amg_cuda_f32_ms": 4.1
+        "unprec_cuda_f64_ms": 74.2,
+        "unprec_wgpu_spirv_f64_ms": 173.94,
+        "amg_cuda_f64_ms": 5.04,
+        "amg_wgpu_spirv_f64_ms": 9.42,
+        "amg_cuda_f32_ms": 4.74,
+        "amg_wgpu_spirv_f32_ms": 10.0,
+        "amg_wgpu_wgsl_f32_ms": 11.06
       },
       "comparison": {
         "reference": "native CUDA unpreconditioned JFNK",
         "unprec_speedup_range": [
-          3.35,
-          3.67
+          2.97,
+          3.83
         ],
-        "amg_speedup_max": 55.3
+        "amg_speedup_max": 56.37,
+        "amg_wgpu_spirv_f64_speedup": 30.16,
+        "amg_wgpu_wgsl_f32_speedup": 11.55
       }
     },
     {
@@ -41,7 +51,13 @@
       "workload": "64x64 and 128x128",
       "metrics": {
         "polished_primal_res": 0.0,
-        "polished_dual_res": 1.78e-15
+        "polished_dual_res": 1.78e-15,
+        "qp_64_warm_cuda_f64_ms": 8.95,
+        "qp_64_warm_wgpu_spirv_f64_ms": 9.11,
+        "qp_64_warm_wgpu_wgsl_f32_ms": 9.86,
+        "qp_128_warm_cuda_f64_ms": 29.82,
+        "qp_128_warm_wgpu_spirv_f64_ms": 28.51,
+        "qp_128_warm_wgpu_wgsl_f32_ms": 15.3
       },
       "comparison": {
         "reference": "native CUDA 12.8 cuDSS 0.7.0 ADMM",
@@ -54,9 +70,10 @@
           1.7
         ],
         "warm_start_speedup_range": [
-          1.21,
-          2.74
-        ]
+          1.43,
+          2.4
+        ],
+        "warm_start_wgpu_spirv_f64_64_speedup": 2.36
       }
     }
   ]

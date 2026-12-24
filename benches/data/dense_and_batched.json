@@ -68,15 +68,21 @@
       "module": "geev",
       "workload": "n=256",
       "metrics": {
-        "cuda_f64_ms": 24.3,
+        "cuda_f64_ms": 23.65,
         "native_f64_ms": 46.02,
-        "cuda_f32_ms": 18.95,
-        "native_f32_ms": 22.86
+        "cuda_f32_ms": 18.45,
+        "native_f32_ms": 22.86,
+        "wgpu_spirv_f64_ms": 23.87,
+        "wgpu_spirv_f32_ms": 18.7,
+        "wgpu_wgsl_f32_ms": 18.57
       },
       "comparison": {
         "reference": "cuSOLVER cusolverDnXgeev",
-        "cuda_f64_speedup": 1.89,
-        "cuda_f32_speedup": 1.21
+        "cuda_f64_speedup": 1.95,
+        "cuda_f32_speedup": 1.24,
+        "wgpu_spirv_f64_speedup": 1.93,
+        "wgpu_spirv_f32_speedup": 1.22,
+        "wgpu_wgsl_f32_speedup": 1.23
       }
     },
     {
@@ -85,9 +91,9 @@
       "workload": "n=512, 1024, 2048",
       "metrics": {
         "cuda_f64_ms": [
-          4.37,
-          13.18,
-          35.15
+          3.1,
+          8.94,
+          29.18
         ],
         "native_f64_ms": [
           10.02,
@@ -95,31 +101,54 @@
           49.01
         ],
         "cuda_f32_ms": [
-          2.07,
-          6.99,
-          18.32
+          1.62,
+          4.28,
+          12.34
         ],
         "native_f32_ms": [
           9.27,
           18.55,
           37.28
+        ],
+        "wgpu_spirv_f64_ms": [
+          3.7,
+          10.05,
+          32.12
+        ],
+        "wgpu_spirv_f32_ms": [
+          2.22,
+          6.25,
+          16.27
+        ],
+        "wgpu_wgsl_f32_ms": [
+          2.42,
+          5.93,
+          16.56
         ]
       },
       "comparison": {
         "reference": "cuSOLVER cusolverDn{D,S}sytrf",
         "cuda_f64_speedup_range": [
-          1.39,
-          2.29
+          1.68,
+          3.23
         ],
         "cuda_f32_speedup_range": [
-          2.03,
-          4.48
+          3.02,
+          5.72
         ],
         "wgpu_wgsl_f32_speedup_range": [
-          1.7,
-          3.71
+          2.25,
+          3.83
         ],
-        "sytrs_cuda_f64_speedup_max": 1.89
+        "sytrs_cuda_f64_speedup_max": 1.89,
+        "wgpu_spirv_f64_speedup_range": [
+          1.53,
+          2.71
+        ],
+        "wgpu_spirv_f32_speedup_range": [
+          2.29,
+          4.18
+        ]
       }
     },
     {
@@ -128,12 +157,16 @@
       "workload": "n=2048",
       "precision": "f64",
       "metrics": {
-        "cuda_ms": 2.745,
-        "own_full_potrf_ms": 7.949
+        "cuda_ms": 2.798,
+        "own_full_potrf_ms": 7.679,
+        "wgpu_spirv_ms": 4.564,
+        "wgpu_spirv_full_potrf_ms": 10.109,
+        "wgpu_wgsl_f32_ms": 3.109
       },
       "comparison": {
-        "reference_own_potrf_speedup": 2.9,
-        "reference_cusolver_dpotrf_speedup": 2.72
+        "reference_own_potrf_speedup": 2.74,
+        "reference_cusolver_dpotrf_speedup": 2.72,
+        "wgpu_spirv_own_potrf_speedup": 2.21
       }
     },
     {
@@ -141,12 +174,24 @@
       "module": "rank_updates",
       "workload": "n=2048",
       "comparison": {
-        "rank1_vs_own_geqrf_f64_speedup": 8.67,
-        "rank1_vs_own_geqrf_f32_speedup": 5.23,
-        "insert_col_vs_own_geqrf_f64_speedup": 33.2,
-        "insert_col_vs_own_geqrf_f32_speedup": 22.7,
+        "rank1_vs_own_geqrf_f64_speedup": 8.65,
+        "rank1_vs_own_geqrf_f32_speedup": 5.67,
+        "insert_col_vs_own_geqrf_f64_speedup": 33.5,
+        "insert_col_vs_own_geqrf_f32_speedup": 23.6,
         "insert_col_vs_cusolver_geqrf_f64_speedup": 24.5,
-        "insert_col_vs_cusolver_geqrf_f32_speedup": 8.69
+        "insert_col_vs_cusolver_geqrf_f32_speedup": 8.69,
+        "wgpu_spirv_insert_col_vs_own_geqrf_f64_speedup": 24.5,
+        "wgpu_wgsl_insert_col_vs_own_geqrf_f32_speedup": 19.1
+      },
+      "metrics": {
+        "cuda_f64_qr_r1_ms": 6.732,
+        "cuda_f64_qr_ins_ms": 1.737,
+        "wgpu_spirv_f64_qr_r1_ms": 9.114,
+        "wgpu_spirv_f64_qr_ins_ms": 2.519,
+        "wgpu_spirv_f32_qr_r1_ms": 6.222,
+        "wgpu_spirv_f32_qr_ins_ms": 1.55,
+        "wgpu_wgsl_f32_qr_r1_ms": 5.974,
+        "wgpu_wgsl_f32_qr_ins_ms": 1.61
       }
     },
     {
@@ -168,6 +213,43 @@
           "potrf": 1.91,
           "getrf": 1.2,
           "geqrf": 2.97
+        }
+      },
+      "metrics": {
+        "cuda_f64_ms": {
+          "gemm": 0.238,
+          "trsm": 0.133,
+          "potrf": 0.212,
+          "getrf": 0.382,
+          "geqrf": 1.2
+        },
+        "wgpu_spirv_f64_ms": {
+          "gemm": 0.29,
+          "trsm": 0.191,
+          "potrf": 0.25,
+          "getrf": 0.495,
+          "geqrf": 1.493
+        },
+        "cuda_f32_ms": {
+          "gemm": 0.041,
+          "trsm": 0.053,
+          "potrf": 0.077,
+          "getrf": 0.178,
+          "geqrf": 0.907
+        },
+        "wgpu_spirv_f32_ms": {
+          "gemm": 0.083,
+          "trsm": 0.085,
+          "potrf": 0.124,
+          "getrf": 0.232,
+          "geqrf": 1.066
+        },
+        "wgpu_wgsl_f32_ms": {
+          "gemm": 0.103,
+          "trsm": 0.107,
+          "potrf": 0.124,
+          "getrf": 0.236,
+          "geqrf": 1.051
         }
       }
     },

@@ -208,8 +208,13 @@ def gen_dense_and_tensor_core(bd: dict, tc: dict) -> None:
 
     # Endpoint callouts at N=8192
     last = gemm_f64[-1]
-    parts.append(f'  <text x="{xs[-1] - 4:.1f}" y="{ly0 + lh - (last["cuda"] / ymax_l) * lh - 9:.1f}" text-anchor="end" class="val" style="fill:{C_CUDA}">728 GF/s (1.14×)</text>')
-    parts.append(f'  <text x="{xs[-1] - 4:.1f}" y="{ly0 + lh - (last["native_cuda"] / ymax_l) * lh + 14:.1f}" text-anchor="end" class="val" style="fill:{C_NATIVE}">640 GF/s cuBLAS</text>')
+    gemm_sp = last["cuda"] / last["native_cuda"]
+    parts.append(
+        f'  <text x="{xs[-1] - 4:.1f}" y="{ly0 + lh - (last["cuda"] / ymax_l) * lh - 9:.1f}" text-anchor="end" class="val" style="fill:{C_CUDA}">{last["cuda"]:.0f} GF/s ({gemm_sp:.2f}×)</text>'
+    )
+    parts.append(
+        f'  <text x="{xs[-1] - 4:.1f}" y="{ly0 + lh - (last["native_cuda"] / ymax_l) * lh + 14:.1f}" text-anchor="end" class="val" style="fill:{C_NATIVE}">{last["native_cuda"]:.0f} GF/s cuBLAS</text>'
+    )
 
     # --- Right panel: Tensor Core GEMM grouped bar chart ---
     rx0, ry0, rw, rh = 540, 108, 395, 240
@@ -223,8 +228,8 @@ def gen_dense_and_tensor_core(bd: dict, tc: dict) -> None:
 
     tc_names = [("dense_gemm_1024", "1024³"), ("dense_gemm_2048", "2048³"), ("dense_gemm_4096", "4096³")]
     tc_map = {b["name"]: b["metrics"] for b in tc["benchmarks"]}
-    ymax_r = 80.0
-    for tick in [0, 20, 40, 60, 80]:
+    ymax_r = 100.0
+    for tick in [0, 20, 40, 60, 80, 100]:
         ty = ry0 + rh - (tick / ymax_r) * rh
         parts.append(f'  <line x1="{rx0}" y1="{ty:.1f}" x2="{rx0 + rw}" y2="{ty:.1f}" stroke="{C_GRID}"/>')
         parts.append(f'  <text x="{rx0 - 8}" y="{ty + 3.5:.1f}" text-anchor="end" class="tick">{tick}</text>')
@@ -250,10 +255,15 @@ def gen_dense_and_tensor_core(bd: dict, tc: dict) -> None:
             by = ry0 + rh - bh
             parts.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bw}" height="{bh:.1f}" rx="3" fill="{color}"/>')
             parts.append(f'  <text x="{bx + bw / 2:.1f}" y="{by - 4:.1f}" text-anchor="middle" class="val">{v:.1f}</text>')
-    parts.append(f'  <text x="{rx0 + rw / 2:.1f}" y="{ry0 + rh + 34}" text-anchor="middle" class="label-muted">Dense GEMM shape (3.59× speedup F16 vs F32 at 4096³)</text>')
+    m4096 = tc_map["dense_gemm_4096"]
+    best_tc = max(m4096["cuda_bf16_gemm_to_f32_tflops"], m4096["cuda_f16_gemm_to_f32_tflops"])
+    tc_sp = best_tc / m4096["cuda_f32_gemm_tflops"]
+    parts.append(
+        f'  <text x="{rx0 + rw / 2:.1f}" y="{ry0 + rh + 34}" text-anchor="middle" class="label-muted">Dense GEMM shape (up to {best_tc:.1f} TFLOP/s, {tc_sp:.2f}× vs f32 at 4096³)</text>'
+    )
 
     parts.append(
-        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/blas_and_dense.json &amp; benches/data/tensor_core.json · RTX 4090 Laptop GPU (CUDA 12.8)</text>'
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/blas_and_dense.json &amp; benches/data/tensor_core.json · RTX 4090 Laptop GPU (CUDA 12.8, CubeCL 0.11)</text>'
     )
     write_svg("dense_blas_and_tensor_core.svg", parts)
 
@@ -336,8 +346,9 @@ def gen_memory_bandwidth(bd: dict, bc: dict) -> None:
             if j == 1:
                 parts.append(f'  <text x="{bx + bw / 2:.1f}" y="{ry0 + rh - bh - 4:.1f}" text-anchor="middle" class="val">{v:.0f}</text>')
 
+    cx_spmv_bw = next(r["cuda"] for r in spmv_f64 if "Complex" in r["op"])
     parts.append(
-        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · RTX 4090 Laptop VRAM bandwidth ~576 GB/s (L2-cached Complex 512² hits 827 GB/s)</text>'
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · RTX 4090 Laptop VRAM bandwidth ~576 GB/s (L2-cached Complex 512² hits {cx_spmv_bw:.0f} GB/s)</text>'
     )
     write_svg("memory_bandwidth_blas1_spmv.svg", parts)
 
@@ -397,8 +408,11 @@ def gen_sparse_formats(bc: dict) -> None:
     draw_panel(24, "Double Precision (f64)", rows_f64, 9.0, False)
     draw_panel(496, "Single Precision (f32)", rows_f32, 4.2, True)
 
+    bell = next(r for r in rows_f64 if r["op"] == "Blocked-ELL b=16 x 32")
+    bell_cuda_sp = bell["native_cuda"] / bell["cuda"]
+    bell_spirv_sp = bell["native_cuda"] / bell["wgpu_spirv"]
     parts.append(
-        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/backend_comparisons.json · Blocked-ELL b=16 K=32 reaches 8.50× vs cuSPARSE BLOCKED_ELL (6.85× on Vulkan SPIR-V)</text>'
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/backend_comparisons.json · Blocked-ELL b=16 K=32 reaches {bell_cuda_sp:.2f}× vs cuSPARSE BLOCKED_ELL ({bell_spirv_sp:.2f}× on Vulkan SPIR-V)</text>'
     )
     write_svg("sparse_formats_and_spmm.svg", parts)
 
@@ -482,8 +496,10 @@ def gen_sparse_direct_and_amg(bc: dict) -> None:
             lbl = f"{ms:.0f} ms" if ms >= 100 else f"{ms:.1f} ms"
             parts.append(f'  <text x="{rx0 + bw + 4:.1f}" y="{by + 8:.1f}" class="val">{lbl}</text>')
 
+    amg_2d_sp = amg_f64[0]["native_cusparse_ic0_pcg"] / amg_f64[0]["cuda"]
+    amg_3d_sp = amg_f64[1]["native_cudss_fac_slv"] / amg_f64[1]["cuda"]
     parts.append(
-        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · SA-AMG beats cuSPARSE IC(0)-PCG by 404× on 2D 1024² (1.05M DOFs) &amp; cuDSS by 60.9× on 3D 80³</text>'
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · SA-AMG beats cuSPARSE IC(0)-PCG by {amg_2d_sp:.0f}× on 2D 1024² (1.05M DOFs) &amp; cuDSS by {amg_3d_sp:.1f}× on 3D 80³</text>'
     )
     write_svg("sparse_direct_and_amg.svg", parts)
 
@@ -497,7 +513,7 @@ def gen_complex_and_batched(bc: dict, bd: dict) -> None:
         w,
         h,
         "Complex Arithmetic (4096²) & Strided-Batched (Bundle Adjustment) Speedup vs Native CUDA",
-        "Left: Split-SoA Complex<f64> ops vs cuBLAS / cuSPARSE / cuSOLVER · Right: Strided-batched f64 ops vs cuBLAS / cuSOLVER",
+        "Left: Split-SoA Complex<f64> ops vs cuBLAS / cuSPARSE / cuSOLVER · Right: Strided-Batched f64 ops vs cuBLAS / cuSOLVER",
     )
     draw_legend(parts, 24, 74, [("libresparse CUDA", C_CUDA), ("libresparse Vulkan SPIR-V", C_SPIRV)])
 
@@ -505,7 +521,7 @@ def gen_complex_and_batched(bc: dict, bd: dict) -> None:
     cx_rows = bc["complex_scaled_ms"]["f64"]
     lx0, ly0, lw, lh = 166, 114, 250, 250
     parts.append(f'  <text x="24" y="100" class="panel-title">Complex&lt;f64&gt; Speedup vs Native CUDA</text>')
-    max_l = 3.0
+    max_l = 3.2
     for tick in [0, 1, 2, 3]:
         tx = lx0 + (tick / max_l) * lw
         if tick == 1:
@@ -529,7 +545,7 @@ def gen_complex_and_batched(bc: dict, bd: dict) -> None:
     bat_rows = next(b for b in bd["benchmarks"] if b["name"] == "strided_batched_bundle_adjustment")["f64"]
     rx0, ry0, rw, rh_tot = 640, 114, 265, 250
     parts.append(f'  <text x="492" y="100" class="panel-title">Strided-Batched f64 Speedup vs cuBLAS/cuSOLVER</text>')
-    max_r = 8.5
+    max_r = 9.0
     for tick in [0, 1, 2, 4, 6, 8]:
         tx = rx0 + (tick / max_r) * rw
         if tick == 1:
@@ -549,8 +565,10 @@ def gen_complex_and_batched(bc: dict, bd: dict) -> None:
             parts.append(f'  <rect x="{rx0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="9" rx="2.5" fill="{c}"/>')
             parts.append(f'  <text x="{rx0 + bw + 4:.1f}" y="{by + 8:.1f}" class="val">{sp:.2f}×</text>')
 
+    zgemm_sp = cx_rows[0]["native_cuda"] / cx_rows[0]["cuda"]
+    zspmm_sp = cx_rows[-1]["native_cuda"] / cx_rows[-1]["cuda"]
     parts.append(
-        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · Split-SoA Complex zgemm hits 967.5 GF/s (1.51× cuBLAS) on both CUDA and Vulkan SPIR-V</text>'
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · Split-SoA Complex zgemm reaches {zgemm_sp:.2f}× cuBLAS &amp; zcsr_spmm hits {zspmm_sp:.2f}× cuSPARSE</text>'
     )
     write_svg("complex_and_batched.svg", parts)
 
@@ -635,7 +653,11 @@ def gen_multi_gpu_a100(dist: dict) -> None:
 # 8. Matrix Functions, Control & Optimization vs Native CUDA
 # ---------------------------------------------------------------------------
 def gen_matfun_and_opt(bc: dict) -> None:
-    rows = [r for r in bc["matfun_control_and_opt_ms"]["f64"] if "+AMG" not in r["op"]]
+    all_f64 = bc["matfun_control_and_opt_ms"]["f64"]
+    rows = [r for r in all_f64 if "+AMG" not in r["op"]]
+    amg_row = next(r for r in all_f64 if "+AMG" in r["op"])
+    amg_sp = amg_row["native_cuda"] / amg_row["cuda"]
+    amg_spirv_sp = amg_row["native_cuda"] / amg_row["wgpu_spirv"]
     w = 960
     row_h = 33
     top = 92
@@ -644,13 +666,13 @@ def gen_matfun_and_opt(bc: dict) -> None:
     left = 232
     right = 900
     plot_w = right - left
-    max_val = 4.2
+    max_val = 4.5
 
     parts = svg_header(
         w,
         h,
         "Matrix Functions, Control & Optimization Speedup vs Native CUDA 12.8 (f64)",
-        "Higher is better (>1.0× beats native cuBLAS / cuSOLVER / cuDSS 0.7.0; JFNK+AMG reaches 55.3× vs unpreconditioned native)",
+        f"Higher is better (>1.0× beats native cuBLAS / cuSOLVER / cuDSS 0.7.0; JFNK+AMG reaches {amg_sp:.1f}× CUDA / {amg_spirv_sp:.1f}× SPIR-V)",
     )
     draw_legend(parts, 24, 74, [("libresparse CUDA", C_CUDA), ("libresparse Vulkan SPIR-V", C_SPIRV)])
 
@@ -685,11 +707,104 @@ def gen_matfun_and_opt(bc: dict) -> None:
     write_svg("matrix_functions_and_opt.svg", parts)
 
 
+# ---------------------------------------------------------------------------
+# 9. Deep Solvers Cross-Backend (Tensor Core, Nyström, ID/CUR, Tensor, Trace)
+# ---------------------------------------------------------------------------
+def gen_deep_solvers_cross_backend(tc: dict, nys: dict, idc: dict, ten: dict, trc: dict) -> None:
+    w, h = 960, 440
+    parts = svg_header(
+        w,
+        h,
+        "Cross-Backend Deep Solvers: Tensor Cores, Nyström, ID/CUR, Tensors & Trace",
+        "Left: 4096³ Tensor Core / Cooperative Matrix GEMM (TFLOP/s) · Right: Deep solver f32 latency across CUDA, Vulkan SPIR-V & WebGPU WGSL",
+    )
+    draw_legend(
+        parts,
+        24,
+        74,
+        [("libresparse CUDA", C_CUDA), ("Vulkan SPIR-V", C_SPIRV), ("WebGPU (WGSL)", C_WGSL)],
+    )
+
+    # Left panel: 4096^3 GEMM across CUDA / SPIR-V / WGSL
+    g4096 = next(b for b in tc["benchmarks"] if b["name"] == "dense_gemm_4096")["metrics"]
+    lx0, ly0, lw, lh = 64, 118, 385, 240
+    parts.append(f'  <text x="{lx0}" y="102" class="panel-title">4096³ Tensor Core / CoopMat GEMM (TFLOP/s)</text>')
+    ymax_l = 100.0
+    for tick in [0, 20, 40, 60, 80, 100]:
+        ty = ly0 + lh - (tick / ymax_l) * lh
+        parts.append(f'  <line x1="{lx0}" y1="{ty:.1f}" x2="{lx0 + lw}" y2="{ty:.1f}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{lx0 - 8}" y="{ty + 3.5:.1f}" text-anchor="end" class="tick">{tick}</text>')
+
+    groups = [
+        ("f32 SIMT", g4096["cuda_f32_gemm_tflops"], g4096["wgpu_spirv_f32_gemm_tflops"], g4096["wgpu_wgsl_f32_gemm_tflops"]),
+        ("F16→f32", g4096["cuda_f16_gemm_to_f32_tflops"], g4096["wgpu_spirv_f16_gemm_to_f32_tflops"], g4096["wgpu_wgsl_f16_gemm_to_f32_tflops"]),
+        ("F16→f16", g4096["cuda_f16_gemm_to_f16_tflops"], g4096["wgpu_spirv_f16_gemm_to_f16_tflops"], g4096["wgpu_wgsl_f16_gemm_to_f16_tflops"]),
+        ("BF16→f32", g4096["cuda_bf16_gemm_to_f32_tflops"], g4096["wgpu_spirv_bf16_gemm_to_f32_tflops"], g4096["wgpu_wgsl_bf16_gemm_mixed_tflops"]),
+    ]
+    gw = lw / len(groups)
+    bw = 22
+    gap = 4
+    tot = 3 * bw + 2 * gap
+    for i, (lbl, vc, vs, vw) in enumerate(groups):
+        gx = lx0 + i * gw + (gw - tot) / 2.0
+        parts.append(f'  <text x="{lx0 + (i + 0.5) * gw:.1f}" y="{ly0 + lh + 18}" text-anchor="middle" class="label">{esc(lbl)}</text>')
+        for j, (v, c) in enumerate([(vc, C_CUDA), (vs, C_SPIRV), (vw, C_WGSL)]):
+            bh = (v / ymax_l) * lh
+            bx = gx + j * (bw + gap)
+            by = ly0 + lh - bh
+            parts.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bw}" height="{bh:.1f}" rx="3" fill="{c}"/>')
+            parts.append(f'  <text x="{bx + bw / 2:.1f}" y="{by - 4:.1f}" text-anchor="middle" class="val">{v:.1f}</text>')
+
+    # Right panel: Deep Solvers f32 latency (ms, lower is better)
+    nys4 = next(b for b in nys["benchmarks"] if b["name"] == "rbf_krr_n4096")["metrics"]
+    id2 = next(b for b in idc["benchmarks"] if b["name"] == "rbf_2048x2048_k64")["metrics"]
+    t128 = next(b for b in ten["benchmarks"] if b["name"] == "tensor_3d_128x128x128")["metrics"]
+    tt32 = next(b for b in ten["benchmarks"] if b["name"] == "tt_smooth_4d_32x32x32x32")["metrics"]
+    tr3d = next(b for b in trc["benchmarks"] if b["name"] == "laplacian_3d_24x24x24_csr")["metrics"]
+
+    deep_rows = [
+        ("Nyström-PCG 4096²", nys4["cuda_f32_gaussian_total_ms"], nys4["wgpu_spirv_f32_gaussian_total_ms"], nys4["wgpu_wgsl_f32_gaussian_total_ms"]),
+        ("Rand ID 2048² (k=64)", id2["cuda_f32_id_rand_q2_col_ms"], id2["wgpu_spirv_f32_id_rand_q2_col_ms"], id2["wgpu_wgsl_f32_id_rand_q2_col_ms"]),
+        ("Rand CUR 2048² (LS)", id2["cuda_f32_cur_rand_q2_ls_ms"], id2["wgpu_spirv_f32_cur_rand_q2_ls_ms"], id2["wgpu_wgsl_f32_cur_rand_q2_ls_ms"]),
+        ("ST-HOSVD 128³ (rSVD)", t128["cuda_f32_hosvd_rsvd_r8_ms"], t128["wgpu_spirv_f32_hosvd_rsvd_r8_ms"], t128["wgpu_wgsl_f32_hosvd_rsvd_r8_ms"]),
+        ("CP-ALS 128³ (20 swp)", t128["cuda_f32_cp_als_20sweeps_r8_ms"], t128["wgpu_spirv_f32_cp_als_20sweeps_r8_ms"], t128["wgpu_wgsl_f32_cp_als_20sweeps_r8_ms"]),
+        ("4D 32⁴ TT-SVD", tt32["cuda_f32_tt_svd_tol1e4_ms"], tt32["wgpu_spirv_f32_tt_svd_tol1e4_ms"], tt32["wgpu_wgsl_f32_tt_svd_tol1e4_ms"]),
+        ("SLQ logdet 3D 24³", tr3d["cuda_f32_hutchpp_slq_logdet_ms"], tr3d["wgpu_spirv_f32_hutchpp_slq_logdet_ms"], tr3d["wgpu_wgsl_f32_hutchpp_slq_logdet_ms"]),
+    ]
+
+    rx0, ry0, rw, rh_tot = 640, 118, 255, 255
+    parts.append(f'  <text x="488" y="102" class="panel-title">Deep Solvers Cross-Backend Latency (f32, ms, lower is better)</text>')
+    max_ms = 30.0
+    for tick in [0, 5, 10, 15, 20, 25, 30]:
+        tx = rx0 + (tick / max_ms) * rw
+        parts.append(f'  <line x1="{tx:.1f}" y1="{ry0}" x2="{tx:.1f}" y2="{ry0 + rh_tot}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{tx:.1f}" y="{ry0 + rh_tot + 16}" text-anchor="middle" class="tick">{tick} ms</text>')
+
+    rh = rh_tot / len(deep_rows)
+    for i, (lbl, vc, vs, vw) in enumerate(deep_rows):
+        ry = ry0 + i * rh
+        parts.append(f'  <text x="{rx0 - 8}" y="{ry + rh / 2 + 4:.1f}" text-anchor="end" class="label">{esc(lbl)}</text>')
+        for j, (v, c) in enumerate([(vc, C_CUDA), (vs, C_SPIRV), (vw, C_WGSL)]):
+            bw_bar = max(2.0, (min(v, max_ms) / max_ms) * rw)
+            by = ry + 4 + j * 9.5
+            parts.append(f'  <rect x="{rx0:.1f}" y="{by:.1f}" width="{bw_bar:.1f}" height="7.5" rx="2" fill="{c}"/>')
+            parts.append(f'  <text x="{rx0 + bw_bar + 4:.1f}" y="{by + 6.8:.1f}" class="val">{v:.1f}</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/{{tensor_core,nystrom,id_cur,tensor,trace}}.json · RTX 4090 Laptop GPU (CUDA 12.8 CMMA, Vulkan SPIR-V CoopMat, WebGPU WGSL)</text>'
+    )
+    write_svg("deep_solvers_cross_backend.svg", parts)
+
+
 def main() -> None:
     bc = load_json("backend_comparisons.json")
     bd = load_json("blas_and_dense.json")
     tc = load_json("tensor_core.json")
     dist = load_json("distributed.json")
+    nys = load_json("nystrom.json")
+    idc = load_json("id_cur.json")
+    ten = load_json("tensor.json")
+    trc = load_json("trace.json")
 
     gen_headline_speedup(bc)
     gen_dense_and_tensor_core(bd, tc)
@@ -699,6 +814,7 @@ def main() -> None:
     gen_complex_and_batched(bc, bd)
     gen_multi_gpu_a100(dist)
     gen_matfun_and_opt(bc)
+    gen_deep_solvers_cross_backend(tc, nys, idc, ten, trc)
 
 
 if __name__ == "__main__":

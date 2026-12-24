@@ -15,45 +15,56 @@
       "name": "zgemm",
       "module": "complex",
       "metrics": {
-        "cuda_f64_gflops": 915.0,
-        "wgpu_spirv_f64_gflops": 919.0,
-        "cuda_f32_tflops": 23.05,
-        "wgpu_spirv_f32_tflops": 23.6,
-        "wgpu_wgsl_f32_tflops": 19.01
+        "cuda_f64_gflops": 968.2,
+        "wgpu_spirv_f64_gflops": 956.8,
+        "cuda_f32_tflops": 32.0,
+        "wgpu_spirv_f32_tflops": 24.71,
+        "wgpu_wgsl_f32_tflops": 24.49
       },
       "comparison": {
-        "reference": "cuBLAS Zgemm",
-        "f64_speedup_range": [
-          1.42,
-          1.43
-        ]
+        "reference": "cuBLAS Zgemm / Cgemm (4096^2)",
+        "f64_cuda_speedup": 1.51,
+        "f64_wgpu_spirv_speedup": 1.49,
+        "f32_cuda_speedup": 1.75,
+        "f32_wgpu_spirv_speedup": 1.35,
+        "f32_wgpu_wgsl_speedup": 1.34
       }
     },
     {
       "name": "zherk_and_ztrsm",
       "module": "complex",
       "metrics": {
-        "ztrsm_cuda_f64_gflops": 551.3
+        "ztrsm_cuda_f64_gflops": 729.0,
+        "ztrsm_wgpu_spirv_f64_gflops": 706.9,
+        "ctrsm_wgpu_wgsl_f32_gflops": 9527.7
       },
       "comparison": {
-        "zherk_f64_cuda_speedup": 1.23,
-        "zherk_f64_spirv_speedup": 1.13,
-        "zherk_f32_ratio": 0.99,
-        "ztrsm_f64_cuda_speedup": 1.07
+        "zherk_f64_cuda_speedup": 1.14,
+        "zherk_f64_spirv_speedup": 1.12,
+        "cherk_f32_cuda_speedup": 1.05,
+        "cherk_f32_spirv_speedup": 1.08,
+        "cherk_f32_wgsl_speedup": 1.09,
+        "ztrsm_f64_cuda_speedup": 1.5,
+        "ztrsm_f64_spirv_speedup": 1.46
       }
     },
     {
       "name": "zcsr_spmv_and_spmm",
       "module": "complex",
       "metrics": {
-        "zcsr_spmv_cuda_f64_gb_s": 414.3
+        "zcsr_spmv_cuda_f64_gb_s": 792.7,
+        "zcsr_spmv_wgpu_spirv_f64_gb_s": 473.1,
+        "ccsr_spmv_cuda_f32_gb_s": 748.9,
+        "ccsr_spmv_wgpu_spirv_f32_gb_s": 379.6,
+        "ccsr_spmv_wgpu_wgsl_f32_gb_s": 348.1
       },
       "comparison": {
-        "reference": "cuSPARSE",
-        "zcsr_spmv_f64_speedup": 1.38,
-        "zcsr_spmv_f32_ratio": 1.0,
-        "zcsr_spmm_f64_cuda_speedup": 2.65,
-        "zcsr_spmm_f64_spirv_speedup": 2.0
+        "reference": "cuSPARSE (512^2 x 32)",
+        "zcsr_spmm_f64_cuda_speedup": 3.04,
+        "zcsr_spmm_f64_spirv_speedup": 2.67,
+        "ccsr_spmm_f32_cuda_speedup": 1.53,
+        "ccsr_spmm_f32_spirv_speedup": 1.47,
+        "ccsr_spmm_f32_wgsl_speedup": 1.1
       }
     },
     {
@@ -61,20 +72,26 @@
       "module": "complex_dense",
       "workload": "4096x4096",
       "metrics": {
-        "zpotrf_cuda_f64_gflops": 567.2,
-        "zpotrf_f32_tflops_range": [
-          5.77,
-          6.9
-        ],
-        "zgetrf_cuda_f64_ms": 275.5,
-        "zgetrf_cuda_f64_gflops": 665.1,
-        "zgetrf_spirv_f64_ms": 280.4,
-        "zgetrf_spirv_f64_gflops": 653.5,
-        "zgeqrf_f64_gflops": 435.3,
-        "zgeqrf_f32_tflops": 3.4
+        "zpotrf_cuda_f64_gflops": 570.8,
+        "zpotrf_wgpu_spirv_f64_gflops": 553.1,
+        "cpotrf_cuda_f32_tflops": 7.73,
+        "cpotrf_wgpu_spirv_f32_tflops": 6.33,
+        "cpotrf_wgpu_wgsl_f32_tflops": 6.84,
+        "zgetrf_cuda_f64_ms": 274.6,
+        "zgetrf_cuda_f64_gflops": 667.3,
+        "zgetrf_wgpu_spirv_f64_ms": 280.49,
+        "zgetrf_wgpu_spirv_f64_gflops": 653.3,
+        "cgetrf_cuda_f32_ms": 28.48,
+        "cgetrf_wgpu_spirv_f32_ms": 38.26,
+        "cgetrf_wgpu_wgsl_f32_ms": 35.38,
+        "zgeqrf_cuda_f64_gflops": 443.6,
+        "zgeqrf_wgpu_spirv_f64_gflops": 428.7,
+        "cgeqrf_cuda_f32_tflops": 3.11,
+        "cgeqrf_wgpu_wgsl_f32_tflops": 3.12
       },
       "comparison": {
-        "zpotrf_vs_cusolver_f64_ratio": 0.92,
+        "zpotrf_vs_cusolver_f64_cuda_ratio": 0.92,
+        "zpotrf_vs_cusolver_f64_spirv_ratio": 0.9,
         "zgetrf_vs_cusolver_f64_cuda_speedup": 1.2,
         "zgetrf_vs_cusolver_f64_spirv_speedup": 1.18
       }
@@ -84,19 +101,26 @@
       "module": "complex_spectral",
       "workload": "512^2 and 1024^2",
       "metrics": {
-        "512_sq_f64_cuda_ms": 87.58,
+        "512_sq_f64_cuda_ms": 86.75,
         "512_sq_f64_native_ms": 121.96,
-        "1024_sq_f64_cuda_ms": 337.17,
+        "1024_sq_f64_cuda_ms": 346.5,
         "1024_sq_f64_native_ms": 488.65,
-        "1024_sq_f32_cuda_ms": 102.76,
-        "1024_sq_f32_native_ms": 115.81
+        "1024_sq_f32_cuda_ms": 109.39,
+        "1024_sq_f32_native_ms": 115.81,
+        "512_sq_f64_wgpu_spirv_ms": 90.45,
+        "1024_sq_f64_wgpu_spirv_ms": 334.15,
+        "1024_sq_f32_wgpu_spirv_ms": 141.54,
+        "1024_sq_f32_wgpu_wgsl_ms": 171.39
       },
       "comparison": {
         "reference": "cuSOLVER Zgesvd/Cgesvd",
-        "512_sq_f64_speedup": 1.39,
-        "1024_sq_f64_cuda_speedup": 1.45,
-        "1024_sq_f64_spirv_speedup": 1.43,
-        "1024_sq_f32_cuda_speedup": 1.13
+        "512_sq_f64_cuda_speedup": 1.41,
+        "512_sq_f64_spirv_speedup": 1.35,
+        "1024_sq_f64_cuda_speedup": 1.41,
+        "1024_sq_f64_spirv_speedup": 1.46,
+        "1024_sq_f32_cuda_speedup": 1.06,
+        "1024_sq_f32_spirv_speedup": 0.82,
+        "1024_sq_f32_wgsl_speedup": 0.68
       }
     },
     {
@@ -108,37 +132,52 @@
           3.89
         ],
         "cholesky_3d_24_cubed_factor_f64_f32_ms": [
-          50.54,
-          18.48
+          49.01,
+          17.83
         ],
         "ldlt_herm_4k_factor_f64_f32_ms": [
           7.12,
           3.28
         ],
         "ldlt_herm_16k_factor_f64_f32_ms": [
-          16.78,
-          7.27
+          15.8,
+          7.01
         ],
         "ldlt_herm_3d_16_cubed_factor_f64_f32_ms": [
-          18.2,
-          9.31
+          17.07,
+          9.1
         ],
         "ldlt_sym_4k_factor_f64_f32_ms": [
           9.54,
           3.94
         ],
         "ldlt_sym_16k_spirv_factor_f64_f32_ms": [
-          20.84,
-          9.92
+          21.68,
+          10.96
         ],
         "lu_10k_factor_f64_f32_ms": [
           13.55,
           6.98
         ],
         "lu_3d_20_cubed_factor_f64_f32_ms": [
-          48.74,
-          19.49
-        ]
+          47.98,
+          18.9
+        ],
+        "cholesky_3d_24_cubed_wgpu_spirv_f64_f32_ms": [
+          58.7,
+          26.0
+        ],
+        "cholesky_3d_24_cubed_wgpu_wgsl_f32_ms": 29.83,
+        "ldlt_herm_16k_wgpu_spirv_f64_f32_ms": [
+          17.66,
+          10.07
+        ],
+        "ldlt_herm_16k_wgpu_wgsl_f32_ms": 12.18,
+        "lu_3d_20_cubed_wgpu_spirv_f64_f32_ms": [
+          51.4,
+          25.52
+        ],
+        "lu_3d_20_cubed_wgpu_wgsl_f32_ms": 32.71
       }
     }
   ]

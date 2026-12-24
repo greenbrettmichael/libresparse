@@ -16,12 +16,17 @@
       "workload": "n=512",
       "precision": "f64",
       "metrics": {
-        "cuda_ms": 7.602,
-        "native_ms": 7.866
+        "cuda_ms": 7.668,
+        "native_ms": 7.866,
+        "wgpu_spirv_ms": 8.133,
+        "cuda_f32_ms": 1.987,
+        "wgpu_spirv_f32_ms": 6.476,
+        "wgpu_wgsl_f32_ms": 2.46
       },
       "comparison": {
         "reference": "cuBLAS+cuSOLVER",
-        "cuda_speedup": 1.03
+        "cuda_speedup": 1.03,
+        "wgpu_spirv_speedup": 0.97
       }
     },
     {
@@ -30,39 +35,55 @@
       "workload": "256x256 and 512x256",
       "metrics": {
         "cuda_f64_ms": [
-          8.8,
-          10.84
+          6.73,
+          9.07
         ],
         "native_f64_ms": [
           23.84,
           23.3
         ],
         "cuda_f32_ms": [
-          2.69,
-          3.08
+          2.55,
+          2.98
         ],
         "native_f32_ms": [
           10.68,
           11.81
+        ],
+        "wgpu_spirv_f64_ms": [
+          7.89,
+          9.49
+        ],
+        "wgpu_spirv_f32_ms": [
+          22.63,
+          5.74
+        ],
+        "wgpu_wgsl_f32_ms": [
+          3.53,
+          4.01
         ]
       },
       "comparison": {
         "reference": "cuSOLVER gesvd",
         "cuda_f64_speedup_range": [
-          2.15,
-          2.71
+          2.57,
+          3.54
         ],
         "wgpu_spirv_f64_speedup_range": [
-          1.83,
-          2.26
+          2.46,
+          3.02
         ],
         "cuda_f32_speedup_range": [
-          3.83,
-          3.97
+          3.96,
+          4.19
         ],
         "wgpu_wgsl_f32_speedup_range": [
-          2.35,
-          2.42
+          2.95,
+          3.03
+        ],
+        "wgpu_spirv_f32_speedup_range": [
+          0.47,
+          2.06
         ]
       }
     },
@@ -72,15 +93,19 @@
       "workload": "n=128 and n=512",
       "precision": "f64",
       "metrics": {
-        "n128_cuda_ms": 0.867,
+        "n128_cuda_ms": 0.871,
         "n128_native_ms": 1.217,
-        "n512_cuda_ms": 12.481,
-        "n512_native_ms": 13.597
+        "n512_cuda_ms": 12.557,
+        "n512_native_ms": 13.597,
+        "n128_wgpu_spirv_ms": 1.213,
+        "n512_wgpu_spirv_ms": 13.894,
+        "n512_wgpu_wgsl_f32_ms": 2.368
       },
       "comparison": {
         "reference": "cuBLAS+cuSOLVER",
         "n128_speedup": 1.4,
-        "n512_speedup": 1.09
+        "n512_speedup": 1.08,
+        "n512_wgpu_spirv_speedup": 0.98
       }
     },
     {
@@ -89,11 +114,16 @@
       "workload": "n=128 and n=256",
       "precision": "f64",
       "metrics": {
-        "n256_residual": 1.16e-15
+        "n256_residual": 1.16e-15,
+        "n128_cuda_ms": 9.388,
+        "n256_cuda_ms": 25.25,
+        "n256_wgpu_spirv_ms": 27.038,
+        "n256_wgpu_wgsl_f32_ms": 12.043
       },
       "comparison": {
         "n128_vs_hamiltonian_schur_speedup": 6.3,
-        "n256_vs_cublas_cusolver_ratio": 0.92
+        "n256_vs_cublas_cusolver_ratio": 0.92,
+        "n256_wgpu_spirv_ratio": 0.86
       }
     },
     {
@@ -107,13 +137,18 @@
           2e-16,
           3.5e-16
         ],
-        "n128_cuda_ms": 6.571,
-        "n128_native_ms": 6.564
+        "n128_cuda_ms": 5.667,
+        "n128_native_ms": 6.564,
+        "n128_wgpu_spirv_ms": 8.074,
+        "n256_cuda_ms": 14.35,
+        "n256_wgpu_spirv_ms": 17.38,
+        "n256_wgpu_wgsl_f32_ms": 7.989
       },
       "comparison": {
         "reference": "cuBLAS+cuSOLVER",
-        "n128_ratio": 1.0,
-        "n256_ratio": 0.94
+        "n128_ratio": 1.16,
+        "n256_ratio": 1.03,
+        "n256_wgpu_spirv_ratio": 0.85
       }
     },
     {
@@ -121,13 +156,16 @@
       "module": "sparse_lyap",
       "workload": "10000-state 2D Laplacian",
       "metrics": {
-        "cuda_f64_ms": 71.3,
+        "cuda_f64_ms": 68.7,
         "cuda_f64_residual": 4.4e-07,
-        "cuda_f32_ms": 31.9
+        "cuda_f32_ms": 32.0,
+        "wgpu_spirv_f64_ms": 86.5,
+        "wgpu_spirv_f32_ms": 41.4,
+        "wgpu_wgsl_f32_ms": 43.4
       },
       "comparison": {
         "reference": "cuDSS 0.7.0 + cuSPARSE + cuBLAS core",
-        "cuda_f32_e2e_speedup": 1.13
+        "cuda_f32_e2e_speedup": 1.12
       }
     },
     {
@@ -135,9 +173,12 @@
       "module": "sparse_lyap",
       "workload": "10000-state 2D Laplacian",
       "metrics": {
-        "cuda_f64_ms": 64.3,
+        "cuda_f64_ms": 61.0,
         "cuda_f64_residual": 7.9e-07,
-        "cuda_f32_ms": 38.8
+        "cuda_f32_ms": 38.8,
+        "wgpu_spirv_f64_ms": 76.7,
+        "wgpu_spirv_f32_ms": 41.4,
+        "wgpu_wgsl_f32_ms": 43.5
       },
       "comparison": {
         "reference": "cuDSS 0.7.0 core",

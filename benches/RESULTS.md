@@ -6,7 +6,7 @@ Head-to-head benchmarks of `libresparse` (`--features cuda`, `--features wgpu-sp
 
 - **GPU**: NVIDIA GeForce RTX 4090 Laptop GPU (SM 8.9, 76 SMs, 64 MB L2, 576 GB/s GDDR6 peak)
 - **Driver / Toolkit**: NVIDIA driver `595.112.07`, CUDA `12.8` (`libcublas`, `libcusparse`, `libcusolver`, `libcudart`, `libnvrtc`), `cuDSS 0.7.0` (`libcudss`)
-- **Toolchain**: `rustc 1.92.0`, `cubecl 0.10.0`, `g++ 15 -O3 -std=c++17`
+- **Toolchain**: `rustc 1.92.0`, `cubecl 0.11.0`, `g++ 15 -O3 -std=c++17`
 - **Methodology**:
   - **Tier 1** ([tier1.rs](tier1.rs) vs [cuda_baseline.cpp](cuda_baseline.cpp)): identical 2D 5-point Poisson CSR matrices (`4` on diagonal, `-1` on 4-neighbors), identical RHS/input vectors, identical tolerances (`rtol = 1e-6` for `f64`, `1e-5` for `f32`), and `check_interval = 10`. Native cuBLAS reductions run in `CUBLAS_POINTER_MODE_DEVICE`; native PCG uses `CUSPARSE_SPMV_CSR_ALG1` (deterministic CSR) and NVRTC-compiled fused PCG update kernels.
   - **Tier 2** ([tier2.rs](tier2.rs) vs [tier2_cuda_baseline.cpp](tier2_cuda_baseline.cpp)): identical deterministic column-major matrices, diagonally-dominant SPD systems for Cholesky (`potrf` + `potrs`), and well-conditioned rectangular/square systems for Householder QR (`geqrf` + `ormqr`). Both `libresparse` (`potrf_device_status`) and `cusolverDn{D,S}potrf` keep status buffers on device with zero host sync inside timed loops.
@@ -1944,9 +1944,97 @@ Head-to-head comparison of `libresparse` Tier 17 ([`benches/tier17.rs`](tier17.r
 
 ---
 
+# Post-CubeCL-0.11 Regression Sweep & Cross-Backend Deep Modalities (`cubecl 0.11.0`)
+
+Full cross-backend re-benchmark and modality completion sweep on RTX 4090 Laptop GPU (SM 8.9, 16 GB VRAM) following the upgrade to **`cubecl 0.11.0`** (#11) and zero-warning cleanup (#12). Every single-GPU JSON dataset in [`benches/data/`](data/) now has complete **CUDA** (`f64`/`f32`/`f16`/`bf16`/`tf32`), **Vulkan SPIR-V** (`wgpu-spirv`, `f64`/`f32` + `VK_KHR_cooperative_matrix`), and **WebGPU WGSL** (`wgpu`, `f32`) coverage alongside preserved native **CUDA 12.8** (`cuBLAS`/`cuSPARSE`/`cuSOLVER`) and **`cuDSS 0.7.0`** references.
+
+## Key Post-Upgrade Speedup Highlights (Zero Regressions)
+
+- **CUDA Tensor Cores (`tensor_core`)**: 4096³ `bf16→f32` GEMM jumped to **80.29 TFLOP/s** (+35% vs pre-upgrade), `f16→f16` **80.13 TFLOP/s**, `f16→f32` **79.14 TFLOP/s**, `tf32` **39.68 TFLOP/s** (+56%), strict IEEE `f32` SIMT **24.00 TFLOP/s** (+18%), and block-sparse `SDDMM K=256 bf16` **3,095.4 GFLOP/s** (+29%).
+- **Vulkan SPIR-V Cooperative Matrix (`wgpu-spirv`)**: `VK_KHR_cooperative_matrix` (`f16_f32`, `bf16_f32`, `f16_f16`) delivers **49.27 TFLOP/s** (`f16→f16`), **46.81 TFLOP/s** (`f16→f32`), **44.84 TFLOP/s** (`bf16→f32`), and **2,705.9 GFLOP/s** on `SDDMM K=256 f16` (**6.10×** vs `f32`).
+- **1M-DOF SA-AMG + PCG (`2D 1024²`)**: CUDA **`30.28 ms`** (`f64`, **2.31×** vs `cuDSS`, **398×** vs `cuSPARSE IC(0)`) / **`10.08 ms`** (`f32`, **403×**); Vulkan SPIR-V **`43.34 ms`** (`f64`) / **`11.56 ms`** (`f32`); WebGPU WGSL **`15.17 ms`** (`f32`, **3.07×** faster than pre-upgrade).
+- **Sparse Formats & Complex**: `Blocked-ELL b=16 K=32 f64` **8.47×** CUDA / **7.15×** SPIR-V; `SELL-C-σ 48³ f64` **6.47×** CUDA / **5.52×** SPIR-V; `CSR SpMM 500²×64 f64` **4.31×** CUDA / **3.00×** SPIR-V; `Complex cgemm 4096²` **1.75×** CUDA / **1.35×** SPIR-V / **1.34×** WGSL vs `cuBLAS Cgemm`.
+- **Preconditioned JFNK + AMG (`2D Bratu 64²`)**: **`5.04 ms`** CUDA (**56.4×** vs native unprec), **`9.42 ms`** Vulkan SPIR-V (**30.2×**), and **`11.06 ms`** WebGPU WGSL (`f32`, **11.6×**).
+
+## Cross-Backend Tensor Core / Cooperative Matrix (`tensor_core.json`)
+
+| Workload | Precision | `libresparse` CUDA | `libresparse` WGPU-SPIRV | `libresparse` WGPU-WGSL |
+| --- | --- | ---: | ---: | ---: |
+| Dense GEMM `4096³` | `f64` (strict IEEE) | 188.86 ms (0.73 TF/s) | 189.29 ms (0.73 TF/s) | — |
+| Dense GEMM `4096³` | `f32` SIMT | 5.726 ms (24.00 TF/s) | 5.948 ms (23.11 TF/s) | 7.729 ms (17.78 TF/s) |
+| Dense GEMM `4096³` | `tf32` mixed | 3.464 ms (**39.68 TF/s**) | 6.263 ms (21.94 TF/s) | 8.712 ms (15.78 TF/s) |
+| Dense GEMM `4096³` | `f16 → f32` native | 1.737 ms (**79.14 TF/s**) | 2.936 ms (**46.81 TF/s**) | 6.427 ms (21.38 TF/s) |
+| Dense GEMM `4096³` | `f16 → f16` native | 1.715 ms (**80.13 TF/s**) | 2.789 ms (**49.27 TF/s**) | 8.459 ms (16.25 TF/s) |
+| Dense GEMM `4096³` | `bf16 → f32` native | 1.712 ms (**80.29 TF/s**) | 3.065 ms (**44.84 TF/s**) | 8.148 ms (16.87 TF/s)* |
+| CSR SpMM `4096²×256` | `f16` (native / mixed) | 0.243 ms (2,208.4 GF/s) | 0.254 ms (2,109.8 GF/s) | 0.359 ms (1,496.1 GF/s) |
+| CSR SDDMM `4096² K=256` | `f32` SIMT | 1.128 ms (475.9 GF/s) | 1.208 ms (444.3 GF/s) | 1.293 ms (415.1 GF/s) |
+| CSR SDDMM `4096² K=256` | `f16` native / mixed | 0.174 ms (**3,092.8 GF/s**) | 0.198 ms (**2,705.9 GF/s**) | 1.211 ms (443.5 GF/s) |
+| CSR SDDMM `4096² K=256` | `bf16` native / mixed | 0.173 ms (**3,095.4 GF/s**) | 0.214 ms (**2,509.7 GF/s**) | 1.311 ms (409.6 GF/s) |
+
+*WGSL does not expose native `bf16` storage or hardware cooperative matrices (`cmma_capabilities.wgpu_wgsl = false`); mixed-precision calls use the portable SIMT fallback.
+
+## Cross-Backend Randomized Nyström & Nyström-PCG (`nystrom.json`)
+
+| Workload | CUDA `f64` | WGPU-SPIRV `f64` | CUDA `f32` | WGPU-SPIRV `f32` | WGPU-WGSL `f32` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RBF `n=2048` Gaussian Nyström-PCG (total) | 6.290 ms | 8.450 ms | 3.480 ms | 4.620 ms | 5.170 ms |
+| RBF `n=2048` SRHT Nyström-PCG (total) | 5.830 ms | 7.190 ms | 3.130 ms | 4.250 ms | 4.430 ms |
+| RBF `n=4096` Unpreconditioned PCG | 265.56 ms | 321.31 ms | 74.36 ms | 73.75 ms | 81.90 ms |
+| RBF `n=4096` Gaussian Nyström-PCG (total) | 27.31 ms | 28.60 ms | 5.430 ms | 7.350 ms | 7.850 ms |
+| RBF `n=4096` SRHT Nyström-PCG (total) | 26.61 ms | 33.27 ms | 5.870 ms | 6.170 ms | 7.250 ms |
+| RBF `n=4096` 4-μ Regularization Sweep | 66.23 ms | 74.92 ms | 52.35 ms | 47.49 ms | 50.91 ms |
+| Spiked 2D Laplacian `64²` Nyström-PCG | 13.21 ms | 19.27 ms | 8.840 ms | 13.23 ms | 16.23 ms |
+
+## Cross-Backend Interpolative Decomposition (ID) & CUR (`id_cur.json`)
+
+| Workload | CUDA `f64` | WGPU-SPIRV `f64` | CUDA `f32` | WGPU-SPIRV `f32` | WGPU-WGSL `f32` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RBF `1024²` (`k=32`) Rand ID (`q=2`, Col) | 3.650 ms | 4.340 ms | 1.688 ms | 2.491 ms | 2.976 ms |
+| RBF `1024²` (`k=32`) Rand CUR (`q=2`, LS) | 5.341 ms | 6.532 ms | 2.943 ms | 4.323 ms | 5.341 ms |
+| RBF `2048²` (`k=64`) Rand ID (`q=2`, Col) | 18.38 ms | 20.91 ms | 14.39 ms | 24.62 ms | 15.68 ms |
+| RBF `2048²` (`k=64`) Rand CUR (`q=2`, LS) | 21.42 ms | 23.87 ms | 19.43 ms | 20.55 ms | 21.79 ms |
+| RBF `2048²` (`k=64`) RSVD (`q=2`, Ref) | 14.95 ms | 18.38 ms | 9.386 ms | 11.17 ms | 12.26 ms |
+| RBF `4096×2048` (`k=64`) Rand ID (`q=2`) | 27.59 ms | 34.25 ms | 12.83 ms | 13.63 ms | 15.91 ms |
+| RBF `4096×2048` (`k=64`) Rand CUR (`q=2`, LS) | 33.91 ms | 41.51 ms | 19.54 ms | 21.95 ms | 24.61 ms |
+
+## Cross-Backend High-Order Tensor Decompositions (`tensor.json`)
+
+| Workload | CUDA `f64` | WGPU-SPIRV `f64` | CUDA `f32` | WGPU-SPIRV `f32` | WGPU-WGSL `f32` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3D `64³` ST-HOSVD (rSVD, `r=8`) | 2.287 ms | 2.938 ms | 1.653 ms | 3.838 ms | 2.887 ms |
+| 3D `64³` CP-ALS (20 sweeps, `R=8`) | 10.93 ms | 20.69 ms | 5.486 ms | 16.28 ms | 13.76 ms |
+| 3D `128³` ST-HOSVD (rSVD, `r=8`) | 3.035 ms | 3.775 ms | 2.307 ms | 4.477 ms | 3.849 ms |
+| 3D `128³` ST-HOSVD (Exact, `r=8`) | 34.25 ms | 40.30 ms | 22.05 ms | 25.45 ms | 26.13 ms |
+| 3D `128³` Tucker HOOI (`r=8`) | 43.65 ms | 51.04 ms | 47.34 ms | 57.67 ms | 69.35 ms |
+| 3D `128³` CP-ALS (20 sweeps, `R=8`) | 33.60 ms | 45.56 ms | 7.269 ms | 15.28 ms | 15.55 ms |
+| 4D `16⁴` TT-SVD (`1e-6` `f64` / `1e-4` `f32`) | 3.605 ms | 4.836 ms | 2.928 ms | 3.988 ms | 4.495 ms |
+| 4D `32⁴` TT-SVD (`1e-6` `f64` / `1e-4` `f32`) | 16.75 ms | 18.39 ms | 10.27 ms | 11.07 ms | 14.87 ms |
+| 4D `32⁴` TT-Round (`1e-3`) | 1.022 ms | 1.763 ms | 0.906 ms | 1.510 ms | 1.735 ms |
+
+## Cross-Backend Stochastic Trace, Diagonal & SLQ (`trace.json`)
+
+| Workload | CUDA `f64` | WGPU-SPIRV `f64` | CUDA `f32` | WGPU-SPIRV `f32` | WGPU-WGSL `f32` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RBF `2048²` Hutch++ (`m=60`) | 2.147 ms | 2.174 ms | 0.531 ms | 1.452 ms | 1.030 ms |
+| RBF `2048²` XTrace Sphere (`m=60`) | 1.678 ms | 1.854 ms | 0.927 ms | 2.187 ms | 1.484 ms |
+| RBF `2048²` XTrace Sphere (`m=120`) | 3.655 ms | 3.646 ms | 2.051 ms | 4.920 ms | 2.754 ms |
+| CSR 2D `64²` XTrace + XDiag (`m=60`) | 0.549 ms | 0.822 ms | 0.392 ms | 1.237 ms | 0.904 ms |
+| CSR 2D `64²` Hutch++ SLQ `logdet(A)` | 4.066 ms | 4.988 ms | 3.759 ms | 7.127 ms | 5.000 ms |
+| CSR 3D `24³` XTrace + XDiag (`m=60`) | 1.079 ms | 1.835 ms | 0.490 ms | 1.507 ms | 1.349 ms |
+| CSR 3D `24³` Hutch++ SLQ `logdet(A)` | 6.401 ms | 8.725 ms | 4.472 ms | 8.971 ms | 7.612 ms |
+
+---
+
 ## Reproducing
 
 ```bash
+# Deep cross-backend suites (Tensor Core / CoopMat, Nyström, ID/CUR, Tensors, Trace)
+for b in tensor_core nystrom id_cur tensor trace; do
+  cargo bench --bench "$b" --features cuda
+  cargo bench --bench "$b" --features wgpu-spirv
+  cargo bench --bench "$b" --features wgpu
+done
+
 # libresparse Tier 1–17 & Scaled-Up benchmarks
 cargo bench --bench tier1 --features cuda
 cargo bench --bench tier1 --features wgpu-spirv

@@ -4,6 +4,10 @@ import backendComparisons from '@bench-data/backend_comparisons.json'
 import blasAndDense from '@bench-data/blas_and_dense.json'
 import tensorCore from '@bench-data/tensor_core.json'
 import distributed from '@bench-data/distributed.json'
+import nystrom from '@bench-data/nystrom.json'
+import idCur from '@bench-data/id_cur.json'
+import tensorBench from '@bench-data/tensor.json'
+import traceBench from '@bench-data/trace.json'
 
 type DatasetId =
   | 'headline'
@@ -11,6 +15,7 @@ type DatasetId =
   | 'blas1_bw'
   | 'batched'
   | 'tensor_core'
+  | 'tensor_core_backends'
   | 'spmv_bw'
   | 'spmm'
   | 'sparse_direct'
@@ -18,6 +23,10 @@ type DatasetId =
   | 'complex'
   | 'spectral'
   | 'matfun_opt'
+  | 'nystrom'
+  | 'id_cur'
+  | 'tensor'
+  | 'trace'
   | 'distributed_pcg'
 
 const props = defineProps<{
@@ -78,6 +87,10 @@ const supportsPrecision = computed(() =>
     'complex',
     'spectral',
     'matfun_opt',
+    'nystrom',
+    'id_cur',
+    'tensor',
+    'trace',
   ].includes(props.dataset),
 )
 
@@ -98,9 +111,17 @@ const supportsSpeedupToggle = computed(() => isLatencyDataset.value)
 
 const unitLabel = computed(() => {
   if (props.dataset === 'headline') return '× speedup vs native CUDA'
-  if (props.dataset === 'tensor_core') return 'TFLOP/s'
+  if (props.dataset === 'tensor_core' || props.dataset === 'tensor_core_backends') return 'TFLOP/s'
   if (props.dataset === 'blas1_bw' || props.dataset === 'spmv_bw') return 'GB/s'
-  if (props.dataset === 'distributed_pcg') return 'ms (lower is better)'
+  if (
+    props.dataset === 'distributed_pcg' ||
+    props.dataset === 'nystrom' ||
+    props.dataset === 'id_cur' ||
+    props.dataset === 'tensor' ||
+    props.dataset === 'trace'
+  ) {
+    return 'ms (lower is better)'
+  }
   if (supportsSpeedupToggle.value && viewMode.value === 'speedup') {
     return '× speedup vs native CUDA (>1.0× faster)'
   }
@@ -133,9 +154,10 @@ const parsedData = computed<{ rows: BarRow[]; keys: string[]; lowerIsBetter: boo
     return {
       rows: names.map(([id, label]) => {
         const m = (map.get(id) as any).metrics
+        const best = Math.max(m.cuda_bf16_gemm_to_f32_tflops, m.cuda_f16_gemm_to_f32_tflops)
         return {
           label,
-          sub: `F16 vs F32: ${(m.cuda_f16_gemm_to_f32_tflops / m.cuda_f32_gemm_tflops).toFixed(2)}×`,
+          sub: `Peak CMMA vs F32: ${(best / m.cuda_f32_gemm_tflops).toFixed(2)}×`,
           values: {
             f32: m.cuda_f32_gemm_tflops,
             tf32: m.cuda_tf32_gemm_mixed_tflops,
@@ -146,6 +168,170 @@ const parsedData = computed<{ rows: BarRow[]; keys: string[]; lowerIsBetter: boo
       }),
       keys: ['f32', 'tf32', 'bf16', 'f16'],
       lowerIsBetter: false,
+    }
+  }
+
+  if (props.dataset === 'tensor_core_backends') {
+    const map = new Map(tensorCore.benchmarks.map((b: any) => [b.name, b]))
+    const g4096 = (map.get('dense_gemm_4096') as any).metrics
+    const sddmm = (map.get('sparse_csr_sddmm_4096') as any).metrics
+    return {
+      rows: [
+        {
+          label: 'GEMM 4096³ (f32 SIMT)',
+          sub: 'Strict IEEE-754 f32 baseline',
+          values: {
+            cuda: g4096.cuda_f32_gemm_tflops,
+            wgpu_spirv: g4096.wgpu_spirv_f32_gemm_tflops,
+            wgpu_wgsl: g4096.wgpu_wgsl_f32_gemm_tflops,
+          },
+        },
+        {
+          label: 'GEMM 4096³ (F16→f32)',
+          sub: 'CUDA CMMA / SPIR-V CoopMat / WGSL',
+          values: {
+            cuda: g4096.cuda_f16_gemm_to_f32_tflops,
+            wgpu_spirv: g4096.wgpu_spirv_f16_gemm_to_f32_tflops,
+            wgpu_wgsl: g4096.wgpu_wgsl_f16_gemm_to_f32_tflops,
+          },
+        },
+        {
+          label: 'GEMM 4096³ (F16→f16)',
+          sub: 'Native half-precision output',
+          values: {
+            cuda: g4096.cuda_f16_gemm_to_f16_tflops,
+            wgpu_spirv: g4096.wgpu_spirv_f16_gemm_to_f16_tflops,
+            wgpu_wgsl: g4096.wgpu_wgsl_f16_gemm_to_f16_tflops,
+          },
+        },
+        {
+          label: 'GEMM 4096³ (BF16→f32)',
+          sub: 'BFloat16 Tensor Core / CoopMat',
+          values: {
+            cuda: g4096.cuda_bf16_gemm_to_f32_tflops,
+            wgpu_spirv: g4096.wgpu_spirv_bf16_gemm_to_f32_tflops,
+            wgpu_wgsl: g4096.wgpu_wgsl_bf16_gemm_mixed_tflops,
+          },
+        },
+        {
+          label: 'SDDMM K=256 (F16)',
+          sub: 'Block-sparse 4096² (1.05M nnz)',
+          values: {
+            cuda: +(sddmm.cuda_k256_f16_native_gflops / 1000).toFixed(2),
+            wgpu_spirv: +(sddmm.wgpu_spirv_k256_f16_native_gflops / 1000).toFixed(2),
+            wgpu_wgsl: +(sddmm.wgpu_wgsl_k256_f16_mixed_gflops / 1000).toFixed(2),
+          },
+        },
+      ],
+      keys: ['cuda', 'wgpu_spirv', 'wgpu_wgsl'],
+      lowerIsBetter: false,
+    }
+  }
+
+  if (props.dataset === 'nystrom') {
+    const map = new Map(nystrom.benchmarks.map((b: any) => [b.name, b]))
+    const n2048 = (map.get('rbf_krr_n2048') as any).metrics
+    const n4096 = (map.get('rbf_krr_n4096') as any).metrics
+    const spike = (map.get('spiked_2d_laplacian_64x64') as any).metrics
+    const keys = p === 'f32' ? ['cuda', 'wgpu_spirv', 'wgpu_wgsl'] : ['cuda', 'wgpu_spirv']
+    const get = (m: any, suffix: string) => ({
+      cuda: m[`cuda_${p}_${suffix}`] ?? null,
+      wgpu_spirv: m[`wgpu_spirv_${p}_${suffix}`] ?? null,
+      wgpu_wgsl: p === 'f32' ? (m[`wgpu_wgsl_f32_${suffix}`] ?? null) : null,
+    })
+    return {
+      rows: [
+        { label: 'RBF n=2048 Gaussian-PCG', sub: `${n2048[`cuda_${p}_gaussian_iters`]} iters (setup+solve)`, values: get(n2048, 'gaussian_total_ms') },
+        { label: 'RBF n=2048 SRHT-PCG', sub: `${n2048[`cuda_${p}_srht_iters`]} iters (setup+solve)`, values: get(n2048, 'srht_total_ms') },
+        { label: 'RBF n=4096 Gaussian-PCG', sub: `${n4096[`cuda_${p}_gaussian_iters`]} iters (vs unprec ${n4096[`cuda_${p}_unprecond_ms`]} ms)`, values: get(n4096, 'gaussian_total_ms') },
+        { label: 'RBF n=4096 SRHT-PCG', sub: `${n4096[`cuda_${p}_srht_iters`]} iters (setup+solve)`, values: get(n4096, 'srht_total_ms') },
+        { label: 'RBF n=4096 4-μ Reg Sweep', sub: '1 shared sketch, 4 μ solves', values: get(n4096, '4mu_reg_sweep_ms') },
+        { label: 'Spiked 2D Laplacian 64²', sub: `Matrix-free (${spike[`cuda_${p}_nystrom_iters`]} iters)`, values: get(spike, 'nystrom_total_ms') },
+      ],
+      keys,
+      lowerIsBetter: true,
+    }
+  }
+
+  if (props.dataset === 'id_cur') {
+    const map = new Map(idCur.benchmarks.map((b: any) => [b.name, b]))
+    const b1 = (map.get('rbf_1024x1024_k32') as any).metrics
+    const b2 = (map.get('rbf_2048x2048_k64') as any).metrics
+    const b3 = (map.get('rbf_4096x2048_k64') as any).metrics
+    const keys = p === 'f32' ? ['cuda', 'wgpu_spirv', 'wgpu_wgsl'] : ['cuda', 'wgpu_spirv']
+    const get = (m: any, suffix: string) => ({
+      cuda: m[`cuda_${p}_${suffix}`] ?? null,
+      wgpu_spirv: m[`wgpu_spirv_${p}_${suffix}`] ?? null,
+      wgpu_wgsl: p === 'f32' ? (m[`wgpu_wgsl_f32_${suffix}`] ?? null) : null,
+    })
+    return {
+      rows: [
+        { label: '1024² Rand ID (q=2, Col)', sub: 'k=32, rel_err=1.9e-3', values: get(b1, 'id_rand_q2_col_ms') },
+        { label: '1024² Rand CUR (q=2, LS)', sub: 'k=32, rel_err=2.8e-3', values: get(b1, 'cur_rand_q2_ls_ms') },
+        { label: '2048² Rand ID (q=2, Col)', sub: 'k=64, rel_err=6.7e-5', values: get(b2, 'id_rand_q2_col_ms') },
+        { label: '2048² Rand CUR (q=2, LS)', sub: 'k=64, rel_err=9.2e-5', values: get(b2, 'cur_rand_q2_ls_ms') },
+        { label: '2048² RSVD (q=2, Ref)', sub: 'k=64 dense reference', values: get(b2, 'rsvd_q2_ref_ms') },
+        { label: '4096×2048 Rand ID (q=2)', sub: 'k=64 rectangular', values: get(b3, 'id_rand_q2_col_ms') },
+        { label: '4096×2048 Rand CUR (LS)', sub: 'k=64 rectangular', values: get(b3, 'cur_rand_q2_ls_ms') },
+      ],
+      keys,
+      lowerIsBetter: true,
+    }
+  }
+
+  if (props.dataset === 'tensor') {
+    const map = new Map(tensorBench.benchmarks.map((b: any) => [b.name, b]))
+    const t64 = (map.get('tensor_3d_64x64x64') as any).metrics
+    const t128 = (map.get('tensor_3d_128x128x128') as any).metrics
+    const tt16 = (map.get('tt_smooth_4d_16x16x16x16') as any).metrics
+    const tt32 = (map.get('tt_smooth_4d_32x32x32x32') as any).metrics
+    const keys = p === 'f32' ? ['cuda', 'wgpu_spirv', 'wgpu_wgsl'] : ['cuda', 'wgpu_spirv']
+    const tol = p === 'f64' ? 'tol1e6' : 'tol1e4'
+    const get = (m: any, suffix: string) => ({
+      cuda: m[`cuda_${p}_${suffix}`] ?? null,
+      wgpu_spirv: m[`wgpu_spirv_${p}_${suffix}`] ?? null,
+      wgpu_wgsl: p === 'f32' ? (m[`wgpu_wgsl_f32_${suffix}`] ?? null) : null,
+    })
+    return {
+      rows: [
+        { label: '3D 64³ ST-HOSVD (rSVD)', sub: 'r=8, 128× compression', values: get(t64, 'hosvd_rsvd_r8_ms') },
+        { label: '3D 64³ CP-ALS (20 sweeps)', sub: 'R=8 canonical polyadic', values: get(t64, 'cp_als_20sweeps_r8_ms') },
+        { label: '3D 128³ ST-HOSVD (rSVD)', sub: '2.1M elems, 585× compression', values: get(t128, 'hosvd_rsvd_r8_ms') },
+        { label: '3D 128³ ST-HOSVD (Exact)', sub: 'Full GPU SVD reference', values: get(t128, 'hosvd_exact_r8_ms') },
+        { label: '3D 128³ CP-ALS (20 sweeps)', sub: 'R=8 canonical polyadic', values: get(t128, 'cp_als_20sweeps_r8_ms') },
+        { label: '4D 16⁴ TT-SVD', sub: '85–98× compression', values: get(tt16, `tt_svd_${tol}_ms`) },
+        { label: '4D 32⁴ TT-SVD', sub: '1.05M elems, 683–780× comp', values: get(tt32, `tt_svd_${tol}_ms`) },
+        { label: '4D 32⁴ TT-Round (1e-3)', sub: '1,311× compression', values: get(tt32, 'tt_round_tol1e3_ms') },
+      ],
+      keys,
+      lowerIsBetter: true,
+    }
+  }
+
+  if (props.dataset === 'trace') {
+    const map = new Map(traceBench.benchmarks.map((b: any) => [b.name, b]))
+    const rbf = (map.get('rbf_2048x2048') as any).metrics
+    const l2d = (map.get('laplacian_2d_64x64_csr') as any).metrics
+    const l3d = (map.get('laplacian_3d_24x24x24_csr') as any).metrics
+    const keys = p === 'f32' ? ['native_cuda', 'cuda', 'wgpu_spirv', 'wgpu_wgsl'] : ['native_cuda', 'cuda', 'wgpu_spirv']
+    const get = (m: any, suffix: string) => ({
+      native_cuda: m[`native_cuda_${p}_${suffix}`] ?? null,
+      cuda: m[`cuda_${p}_${suffix}`] ?? null,
+      wgpu_spirv: m[`wgpu_spirv_${p}_${suffix}`] ?? null,
+      wgpu_wgsl: p === 'f32' ? (m[`wgpu_wgsl_f32_${suffix}`] ?? null) : null,
+    })
+    return {
+      rows: [
+        { label: 'RBF 2048² Hutch++ (m=60)', sub: 'Dense trace (rel_err ~1e-7)', values: get(rbf, 'hutchpp_m60_ms') },
+        { label: 'RBF 2048² XTrace (m=60)', sub: 'Exchangeable sphere probes', values: get(rbf, 'xtrace_sphere_m60_ms') },
+        { label: 'RBF 2048² XTrace (m=120)', sub: 'rel_err ~1e-7', values: get(rbf, 'xtrace_sphere_m120_ms') },
+        { label: 'CSR 2D 64² XTrace+XDiag', sub: 'm=60 trace + diagonal', values: get(l2d, 'xtrace_xdiag_rad_m60_ms') },
+        { label: 'CSR 2D 64² SLQ logdet(A)', sub: 'Hutch++ SLQ (1,584 matvecs)', values: get(l2d, 'hutchpp_slq_logdet_ms') },
+        { label: 'CSR 3D 24³ XTrace+XDiag', sub: 'n=13,824, m=60', values: get(l3d, 'xtrace_xdiag_rad_m60_ms') },
+        { label: 'CSR 3D 24³ SLQ logdet(A)', sub: 'Hutch++ SLQ (1,584 matvecs)', values: get(l3d, 'hutchpp_slq_logdet_ms') },
+      ],
+      keys,
+      lowerIsBetter: true,
     }
   }
 
@@ -285,7 +471,7 @@ function formatVal(val: number | null): string {
     return `${val.toFixed(2)}×`
   }
   if (props.dataset === 'blas1_bw' || props.dataset === 'spmv_bw') return `${val.toFixed(0)} GB/s`
-  if (props.dataset === 'tensor_core') return `${val.toFixed(1)} TF/s`
+  if (props.dataset === 'tensor_core' || props.dataset === 'tensor_core_backends') return `${val.toFixed(1)} TF/s`
   return val >= 100 ? `${val.toFixed(1)} ms` : `${val.toFixed(2)} ms`
 }
 

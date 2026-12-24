@@ -32,40 +32,40 @@
   <line x1="388.0" y1="114" x2="388.0" y2="364" stroke="#e2e8f0"/>
   <text x="388.0" y="380" text-anchor="middle" class="tick">1.5×</text>
   <text x="170" y="143.0" text-anchor="end" class="label">Cholesky 2D 500²</text>
-  <rect x="178.0" y="120.0" width="143.8" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="325.8" y="128.0" class="val">1.03×</text>
-  <rect x="178.0" y="131.0" width="83.4" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="265.4" y="139.0" class="val">0.60×</text>
-  <rect x="178.0" y="142.0" width="114.9" height="9" rx="2.5" fill="#9333ea"/>
-  <text x="296.9" y="150.0" class="val">0.82×</text>
+  <rect x="178.0" y="120.0" width="139.1" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="321.1" y="128.0" class="val">0.99×</text>
+  <rect x="178.0" y="131.0" width="32.2" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="214.2" y="139.0" class="val">0.23×</text>
+  <rect x="178.0" y="142.0" width="109.9" height="9" rx="2.5" fill="#9333ea"/>
+  <text x="291.9" y="150.0" class="val">0.78×</text>
   <text x="170" y="193.0" text-anchor="end" class="label">Cholesky 3D 32³</text>
-  <rect x="178.0" y="170.0" width="167.6" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="349.6" y="178.0" class="val">1.20×</text>
-  <rect x="178.0" y="181.0" width="113.6" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="295.6" y="189.0" class="val">0.81×</text>
-  <rect x="178.0" y="192.0" width="121.4" height="9" rx="2.5" fill="#9333ea"/>
-  <text x="303.4" y="200.0" class="val">0.87×</text>
+  <rect x="178.0" y="170.0" width="157.7" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="339.7" y="178.0" class="val">1.13×</text>
+  <rect x="178.0" y="181.0" width="147.8" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="329.8" y="189.0" class="val">1.06×</text>
+  <rect x="178.0" y="192.0" width="129.2" height="9" rx="2.5" fill="#9333ea"/>
+  <text x="311.2" y="200.0" class="val">0.92×</text>
   <text x="170" y="243.0" text-anchor="end" class="label">Cholesky 3D 40³</text>
-  <rect x="178.0" y="220.0" width="210.9" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="392.9" y="228.0" class="val">1.51×</text>
-  <rect x="178.0" y="231.0" width="169.5" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="351.5" y="239.0" class="val">1.21×</text>
-  <rect x="178.0" y="242.0" width="138.3" height="9" rx="2.5" fill="#9333ea"/>
-  <text x="320.3" y="250.0" class="val">0.99×</text>
+  <rect x="178.0" y="220.0" width="188.3" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="370.3" y="228.0" class="val">1.34×</text>
+  <rect x="178.0" y="231.0" width="181.5" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="363.5" y="239.0" class="val">1.30×</text>
+  <rect x="178.0" y="242.0" width="159.8" height="9" rx="2.5" fill="#9333ea"/>
+  <text x="341.8" y="250.0" class="val">1.14×</text>
   <text x="170" y="293.0" text-anchor="end" class="label">LDL^T 2D 200²</text>
-  <rect x="178.0" y="270.0" width="73.4" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="255.4" y="278.0" class="val">0.52×</text>
-  <rect x="178.0" y="281.0" width="63.4" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="245.4" y="289.0" class="val">0.45×</text>
-  <rect x="178.0" y="292.0" width="62.0" height="9" rx="2.5" fill="#9333ea"/>
-  <text x="244.0" y="300.0" class="val">0.44×</text>
+  <rect x="178.0" y="270.0" width="95.1" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="277.1" y="278.0" class="val">0.68×</text>
+  <rect x="178.0" y="281.0" width="89.5" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="271.5" y="289.0" class="val">0.64×</text>
+  <rect x="178.0" y="292.0" width="89.5" height="9" rx="2.5" fill="#9333ea"/>
+  <text x="271.5" y="300.0" class="val">0.64×</text>
   <text x="170" y="343.0" text-anchor="end" class="label">LDL^T 3D 24³</text>
-  <rect x="178.0" y="320.0" width="108.7" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="290.7" y="328.0" class="val">0.78×</text>
-  <rect x="178.0" y="331.0" width="107.5" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="289.5" y="339.0" class="val">0.77×</text>
-  <rect x="178.0" y="342.0" width="100.3" height="9" rx="2.5" fill="#9333ea"/>
-  <text x="282.3" y="350.0" class="val">0.72×</text>
+  <rect x="178.0" y="320.0" width="112.6" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="294.6" y="328.0" class="val">0.80×</text>
+  <rect x="178.0" y="331.0" width="122.4" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="304.4" y="339.0" class="val">0.87×</text>
+  <rect x="178.0" y="342.0" width="113.1" height="9" rx="2.5" fill="#9333ea"/>
+  <text x="295.1" y="350.0" class="val">0.81×</text>
   <text x="488" y="100" class="panel-title">Large-Scale Preconditioned Solve Time (f64, ms, log)</text>
   <line x1="656.0" y1="114" x2="656.0" y2="364" stroke="#e2e8f0"/>
   <text x="656.0" y="380" text-anchor="middle" class="tick">10</text>
@@ -78,37 +78,37 @@
   <text x="648" y="143.0" text-anchor="end" class="label">SA-AMG 2D 1024²</text>
   <rect x="656.0" y="120.0" width="242.8" height="9" rx="2.5" fill="#76b900"/>
   <text x="902.8" y="128.0" class="val">12053 ms</text>
-  <rect x="656.0" y="131.0" width="52.4" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="712.4" y="139.0" class="val">46.3 ms</text>
-  <rect x="656.0" y="142.0" width="72.4" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="732.4" y="150.0" class="val">82.9 ms</text>
+  <rect x="656.0" y="131.0" width="37.9" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="697.9" y="139.0" class="val">30.3 ms</text>
+  <rect x="656.0" y="142.0" width="50.2" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="710.2" y="150.0" class="val">43.3 ms</text>
   <text x="648" y="193.0" text-anchor="end" class="label">SA-AMG 3D 80³</text>
   <rect x="656.0" y="170.0" width="75.5" height="9" rx="2.5" fill="#76b900"/>
   <text x="735.5" y="178.0" class="val">90.7 ms</text>
-  <rect x="656.0" y="181.0" width="49.9" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="709.9" y="189.0" class="val">43.0 ms</text>
-  <rect x="656.0" y="192.0" width="65.6" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="725.6" y="200.0" class="val">68.1 ms</text>
+  <rect x="656.0" y="181.0" width="34.0" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="694.0" y="189.0" class="val">27.1 ms</text>
+  <rect x="656.0" y="192.0" width="41.6" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="701.6" y="200.0" class="val">33.7 ms</text>
   <text x="648" y="243.0" text-anchor="end" class="label">ParIC(0) 2D 512²</text>
   <rect x="656.0" y="220.0" width="185.2" height="9" rx="2.5" fill="#76b900"/>
   <text x="845.2" y="228.0" class="val">2244 ms</text>
-  <rect x="656.0" y="231.0" width="70.6" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="730.6" y="239.0" class="val">78.7 ms</text>
-  <rect x="656.0" y="242.0" width="96.6" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="756.6" y="250.0" class="val">168 ms</text>
+  <rect x="656.0" y="231.0" width="71.9" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="731.9" y="239.0" class="val">81.7 ms</text>
+  <rect x="656.0" y="242.0" width="88.8" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="748.8" y="250.0" class="val">134 ms</text>
   <text x="648" y="293.0" text-anchor="end" class="label">SPAI 2D 1024²</text>
   <rect x="656.0" y="270.0" width="242.9" height="9" rx="2.5" fill="#76b900"/>
   <text x="902.9" y="278.0" class="val">12115 ms</text>
-  <rect x="656.0" y="281.0" width="147.1" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="807.1" y="289.0" class="val">736 ms</text>
-  <rect x="656.0" y="292.0" width="161.3" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="821.3" y="300.0" class="val">1114 ms</text>
+  <rect x="656.0" y="281.0" width="147.9" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="807.9" y="289.0" class="val">754 ms</text>
+  <rect x="656.0" y="292.0" width="154.5" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="814.5" y="300.0" class="val">913 ms</text>
   <text x="648" y="343.0" text-anchor="end" class="label">AINV 2D CD 512²</text>
   <rect x="656.0" y="320.0" width="187.8" height="9" rx="2.5" fill="#76b900"/>
   <text x="847.8" y="328.0" class="val">2419 ms</text>
-  <rect x="656.0" y="331.0" width="107.9" height="9" rx="2.5" fill="#2563eb"/>
-  <text x="767.9" y="339.0" class="val">234 ms</text>
-  <rect x="656.0" y="342.0" width="123.2" height="9" rx="2.5" fill="#ea580c"/>
-  <text x="783.2" y="350.0" class="val">366 ms</text>
-  <text x="24" y="416" class="footnote">Source: benches/data/ · SA-AMG beats cuSPARSE IC(0)-PCG by 404× on 2D 1024² (1.05M DOFs) &amp; cuDSS by 60.9× on 3D 80³</text>
+  <rect x="656.0" y="331.0" width="106.1" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="766.1" y="339.0" class="val">222 ms</text>
+  <rect x="656.0" y="342.0" width="116.1" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="776.1" y="350.0" class="val">297 ms</text>
+  <text x="24" y="416" class="footnote">Source: benches/data/ · SA-AMG beats cuSPARSE IC(0)-PCG by 398× on 2D 1024² (1.05M DOFs) &amp; cuDSS by 96.8× on 3D 80³</text>
 </svg>

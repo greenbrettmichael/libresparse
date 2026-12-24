@@ -7,7 +7,7 @@
 - **Coarsening**: Smoothed Aggregation (`SA-AMG`) and Parallel Maximal Independent Set (`PMIS-AMG`).
 - **Smoothers**: Polynomial Chebyshev, L1-Jacobi (`L1JacobiSmoother`), Weighted Jacobi, and GPU Multicolor Gauss–Seidel (`MulticolorGsSmoother` via GPU Jones–Plassmann–Luby graph coloring `gpu_graph_coloring`).
 - **Cycles & Refactor**: V-cycle, W-cycle, K-cycle, plus fast numeric-only `update_values` refactorization.
-- **Performance**: On 2D $1024^2$ (`1.05M` DOFs, `f64`), SA-AMG + PCG solves in **46.3 ms** (refac + 16 iters) — **404× faster** than native `cuSPARSE IC(0)-PCG` and **1.51× faster** than `cuDSS 0.7.0` (and **60.9× faster** than `cuDSS` on 3D $80^3$).
+- **Performance**: On 2D $1024^2$ (`1.05M` DOFs, `f64`), SA-AMG + PCG solves in **30.3 ms** (**43.3 ms** on Vulkan SPIR-V) — **398× faster** than native `cuSPARSE IC(0)-PCG` and **2.31× faster** than `cuDSS 0.7.0` (and **96.8× faster** than `cuDSS` on 3D $80^3$; `f32` reaches **10.1 ms** CUDA / **11.6 ms** SPIR-V / **15.2 ms** WGSL).
 
 ## Domain Decomposition (`AdditiveSchwarzPreconditioner`)
 

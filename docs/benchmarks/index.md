@@ -27,7 +27,7 @@ Click backend chips to toggle series, hover any bar for details, or open the **D
 
 ## Deep-Dive Benchmark Sections
 
-- [Dense, Batched & Tensor Cores](/benchmarks/dense) — BLAS-1/2/3 scaling, Dense Cholesky/LU/QR/SVD, Strided-Batched, Mixed-Precision IR & SM 8.9 Tensor Cores (up to **72.99 TFLOP/s**)
+- [Dense, Batched & Tensor Cores](/benchmarks/dense) — BLAS-1/2/3 scaling, Dense Cholesky/LU/QR/SVD, Strided-Batched, Mixed-Precision IR & SM 8.9 Tensor Cores / Vulkan Cooperative Matrix (up to **80.29 TFLOP/s** CUDA / **49.27 TFLOP/s** Vulkan SPIR-V)
 - [Sparse, Formats, Direct & AMG](/benchmarks/sparse) — Out-of-L2 SpMV bandwidth, CSR/BSR/SELL-C-σ/Blocked-ELL SpMM, Sparse Direct vs `cuDSS 0.7.0`, 1M-DOF SA-AMG & async preconditioners
-- [Spectral, Complex, Matrix Functions & Optimization](/benchmarks/advanced) — Scaled Complex `4096²`, Sparse/Dense rSVD, `expm`/`polar`/`care`/`dare`, `JFNK+AMG` & `ADMM QP`
+- [Spectral, Complex, Matrix Functions, Tensors & Optimization](/benchmarks/advanced) — Scaled Complex `4096²`, Sparse/Dense rSVD, `expm`/`polar`/`care`/`dare`, `JFNK+AMG` & `ADMM QP`, plus cross-backend **Nyström-PCG**, **ID/CUR**, **Tensor Decompositions**, and **Stochastic Trace / SLQ**
 - [Multi-GPU Scaling (4× A100 NVLink)](/benchmarks/distributed) — Real 4× A100-SXM4-80GB NVLink scaling across SpMV, SpMM, PCG, and Multi-GPU Cholesky/LDL^T/LU

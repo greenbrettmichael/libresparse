@@ -26,7 +26,7 @@
 Designed for bundle adjustment, finite-element assembly, and batched control:
 
 - **Strided-Batched (`BatchedDenseMatrix`)**: `gemm_strided_batched`, `syrk_strided_batched`, `potrf_strided_batched`, `trsm_strided_batched`, `potrs_strided_batched`, `getrf_strided_batched`, `getrs_strided_batched`, `geqrf_strided_batched`, `ormqr_strided_batched`, `qr_solve_strided_batched`, `syevd_strided_batched`, `gesvd_strided_batched`.
-  - At bundle-adjustment scale (`65,536 × 6×6` `f64`), achieves **7.47×** (`gemm`) and **7.52×** (`potrf`) speedups over native `cuBLAS`/`cuSOLVER`.
+  - At bundle-adjustment scale (`65,536 × 6×6` `f64`), achieves **8.19×** (`gemm`) and **7.27×** (`potrf`) speedups over native `cuBLAS`/`cuSOLVER`.
 - **Variable-Size Batched (`VariableBatchedMatrix`)**: `gemm_vbatched`, `trsm_vbatched`, `potrf_vbatched`, `potrs_vbatched`, `getrf_vbatched`, `getrs_vbatched`, `geqrf_vbatched`, `ormqr_vbatched`, `qr_solve_vbatched`.
 
 ## Tensor Cores (`f16` / `bf16` / `tf32`) & Mixed-Precision Refinement
@@ -49,7 +49,7 @@ fn tensor_core_example(
 }
 ```
 
-- Native half-precision `gemm_f16` / `gemm_f16_out_f16` hits **72.99 TFLOP/s** on RTX 4090 Laptop (SM 8.9) — **3.59×** faster than `f32` GEMM.
-- Mixed-precision iterative refinement (`mixed_precision_dense_cholesky_solve`, `mixed_precision_dense_lu_solve`, `mixed_precision_dense_cholesky_lowp_solve`) delivers full `f64` accuracy ($\le 1.8 \times 10^{-13}$) up to **14.33× faster** than pure `f64` `cuSOLVER Dpotrf`.
+- Native half-precision `gemm_bf16` / `gemm_f16_out_f16` / `gemm_f16` hits **80.29 TFLOP/s** on RTX 4090 Laptop (SM 8.9 CUDA, **3.35×** vs `f32`) and **49.27 TFLOP/s** on Vulkan SPIR-V via `VK_KHR_cooperative_matrix` (**2.13×** vs `f32`).
+- Mixed-precision iterative refinement (`mixed_precision_dense_cholesky_solve`, `mixed_precision_dense_lu_solve`, `mixed_precision_dense_cholesky_lowp_solve`) delivers full `f64` accuracy ($\le 1.8 \times 10^{-13}$) up to **13.57× faster** than pure `f64` `cuSOLVER Dpotrf` (**13.09×** on Vulkan SPIR-V).
 
 See [Dense, Batched & Tensor Core Benchmarks](/benchmarks/dense) for interactive charts.

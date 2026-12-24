@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Cross-Backend Deep Solvers: Tensor Cores, Nyström, ID/CUR, Tensors &amp; Trace">
+  <title>Cross-Backend Deep Solvers: Tensor Cores, Nyström, ID/CUR, Tensors &amp; Trace</title>
+  <style>
+    .title { font: 700 16px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .subtitle { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .panel-title { font: 600 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label-muted { font: 400 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .tick { font: 400 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+    .val { font: 600 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f172a; }
+    .legend { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .footnote { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="439" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="24" y="30" class="title">Cross-Backend Deep Solvers: Tensor Cores, Nyström, ID/CUR, Tensors &amp; Trace</text>
+  <text x="24" y="48" class="subtitle">Left: 4096³ Tensor Core / Cooperative Matrix GEMM (TFLOP/s) · Right: Deep solver f32 latency across CUDA, Vulkan SPIR-V &amp; WebGPU WGSL</text>
+  <rect x="24.0" y="65.0" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="40.0" y="74.0" class="legend">libresparse CUDA</text>
+  <rect x="154.0" y="65.0" width="11" height="11" rx="2.5" fill="#ea580c"/>
+  <text x="170.0" y="74.0" class="legend">Vulkan SPIR-V</text>
+  <rect x="264.5" y="65.0" width="11" height="11" rx="2.5" fill="#9333ea"/>
+  <text x="280.5" y="74.0" class="legend">WebGPU (WGSL)</text>
+  <text x="64" y="102" class="panel-title">4096³ Tensor Core / CoopMat GEMM (TFLOP/s)</text>
+  <line x1="64" y1="358.0" x2="449" y2="358.0" stroke="#e2e8f0"/>
+  <text x="56" y="361.5" text-anchor="end" class="tick">0</text>
+  <line x1="64" y1="310.0" x2="449" y2="310.0" stroke="#e2e8f0"/>
+  <text x="56" y="313.5" text-anchor="end" class="tick">20</text>
+  <line x1="64" y1="262.0" x2="449" y2="262.0" stroke="#e2e8f0"/>
+  <text x="56" y="265.5" text-anchor="end" class="tick">40</text>
+  <line x1="64" y1="214.0" x2="449" y2="214.0" stroke="#e2e8f0"/>
+  <text x="56" y="217.5" text-anchor="end" class="tick">60</text>
+  <line x1="64" y1="166.0" x2="449" y2="166.0" stroke="#e2e8f0"/>
+  <text x="56" y="169.5" text-anchor="end" class="tick">80</text>
+  <line x1="64" y1="118.0" x2="449" y2="118.0" stroke="#e2e8f0"/>
+  <text x="56" y="121.5" text-anchor="end" class="tick">100</text>
+  <text x="112.1" y="376" text-anchor="middle" class="label">f32 SIMT</text>
+  <rect x="75.1" y="300.4" width="22" height="57.6" rx="3" fill="#2563eb"/>
+  <text x="86.1" y="296.4" text-anchor="middle" class="val">24.0</text>
+  <rect x="101.1" y="302.5" width="22" height="55.5" rx="3" fill="#ea580c"/>
+  <text x="112.1" y="298.5" text-anchor="middle" class="val">23.1</text>
+  <rect x="127.1" y="315.3" width="22" height="42.7" rx="3" fill="#9333ea"/>
+  <text x="138.1" y="311.3" text-anchor="middle" class="val">17.8</text>
+  <text x="208.4" y="376" text-anchor="middle" class="label">F16→f32</text>
+  <rect x="171.4" y="168.1" width="22" height="189.9" rx="3" fill="#2563eb"/>
+  <text x="182.4" y="164.1" text-anchor="middle" class="val">79.1</text>
+  <rect x="197.4" y="245.7" width="22" height="112.3" rx="3" fill="#ea580c"/>
+  <text x="208.4" y="241.7" text-anchor="middle" class="val">46.8</text>
+  <rect x="223.4" y="306.7" width="22" height="51.3" rx="3" fill="#9333ea"/>
+  <text x="234.4" y="302.7" text-anchor="middle" class="val">21.4</text>
+  <text x="304.6" y="376" text-anchor="middle" class="label">F16→f16</text>
+  <rect x="267.6" y="165.7" width="22" height="192.3" rx="3" fill="#2563eb"/>
+  <text x="278.6" y="161.7" text-anchor="middle" class="val">80.1</text>
+  <rect x="293.6" y="239.8" width="22" height="118.2" rx="3" fill="#ea580c"/>
+  <text x="304.6" y="235.8" text-anchor="middle" class="val">49.3</text>
+  <rect x="319.6" y="319.0" width="22" height="39.0" rx="3" fill="#9333ea"/>
+  <text x="330.6" y="315.0" text-anchor="middle" class="val">16.2</text>
+  <text x="400.9" y="376" text-anchor="middle" class="label">BF16→f32</text>
+  <rect x="363.9" y="165.3" width="22" height="192.7" rx="3" fill="#2563eb"/>
+  <text x="374.9" y="161.3" text-anchor="middle" class="val">80.3</text>
+  <rect x="389.9" y="250.4" width="22" height="107.6" rx="3" fill="#ea580c"/>
+  <text x="400.9" y="246.4" text-anchor="middle" class="val">44.8</text>
+  <rect x="415.9" y="317.5" width="22" height="40.5" rx="3" fill="#9333ea"/>
+  <text x="426.9" y="313.5" text-anchor="middle" class="val">16.9</text>
+  <text x="488" y="102" class="panel-title">Deep Solvers Cross-Backend Latency (f32, ms, lower is better)</text>
+  <line x1="640.0" y1="118" x2="640.0" y2="373" stroke="#e2e8f0"/>
+  <text x="640.0" y="389" text-anchor="middle" class="tick">0 ms</text>
+  <line x1="682.5" y1="118" x2="682.5" y2="373" stroke="#e2e8f0"/>
+  <text x="682.5" y="389" text-anchor="middle" class="tick">5 ms</text>
+  <line x1="725.0" y1="118" x2="725.0" y2="373" stroke="#e2e8f0"/>
+  <text x="725.0" y="389" text-anchor="middle" class="tick">10 ms</text>
+  <line x1="767.5" y1="118" x2="767.5" y2="373" stroke="#e2e8f0"/>
+  <text x="767.5" y="389" text-anchor="middle" class="tick">15 ms</text>
+  <line x1="810.0" y1="118" x2="810.0" y2="373" stroke="#e2e8f0"/>
+  <text x="810.0" y="389" text-anchor="middle" class="tick">20 ms</text>
+  <line x1="852.5" y1="118" x2="852.5" y2="373" stroke="#e2e8f0"/>
+  <text x="852.5" y="389" text-anchor="middle" class="tick">25 ms</text>
+  <line x1="895.0" y1="118" x2="895.0" y2="373" stroke="#e2e8f0"/>
+  <text x="895.0" y="389" text-anchor="middle" class="tick">30 ms</text>
+  <text x="632" y="140.2" text-anchor="end" class="label">Nyström-PCG 4096²</text>
+  <rect x="640.0" y="122.0" width="46.2" height="7.5" rx="2" fill="#2563eb"/>
+  <text x="690.2" y="128.8" class="val">5.4</text>
+  <rect x="640.0" y="131.5" width="62.5" height="7.5" rx="2" fill="#ea580c"/>
+  <text x="706.5" y="138.3" class="val">7.3</text>
+  <rect x="640.0" y="141.0" width="66.7" height="7.5" rx="2" fill="#9333ea"/>
+  <text x="710.7" y="147.8" class="val">7.8</text>
+  <text x="632" y="176.6" text-anchor="end" class="label">Rand ID 2048² (k=64)</text>
+  <rect x="640.0" y="158.4" width="122.3" height="7.5" rx="2" fill="#2563eb"/>
+  <text x="766.3" y="165.2" class="val">14.4</text>
+  <rect x="640.0" y="167.9" width="209.3" height="7.5" rx="2" fill="#ea580c"/>
+  <text x="853.3" y="174.7" class="val">24.6</text>
+  <rect x="640.0" y="177.4" width="133.3" height="7.5" rx="2" fill="#9333ea"/>
+  <text x="777.3" y="184.2" class="val">15.7</text>
+  <text x="632" y="213.1" text-anchor="end" class="label">Rand CUR 2048² (LS)</text>
+  <rect x="640.0" y="194.9" width="165.2" height="7.5" rx="2" fill="#2563eb"/>
+  <text x="809.2" y="201.7" class="val">19.4</text>
+  <rect x="640.0" y="204.4" width="174.7" height="7.5" rx="2" fill="#ea580c"/>
+  <text x="818.7" y="211.2" class="val">20.6</text>
+  <rect x="640.0" y="213.9" width="185.2" height="7.5" rx="2" fill="#9333ea"/>
+  <text x="829.2" y="220.7" class="val">21.8</text>
+  <text x="632" y="249.5" text-anchor="end" class="label">ST-HOSVD 128³ (rSVD)</text>
+  <rect x="640.0" y="231.3" width="19.6" height="7.5" rx="2" fill="#2563eb"/>
+  <text x="663.6" y="238.1" class="val">2.3</text>
+  <rect x="640.0" y="240.8" width="38.1" height="7.5" rx="2" fill="#ea580c"/>
+  <text x="682.1" y="247.6" class="val">4.5</text>
+  <rect x="640.0" y="250.3" width="32.7" height="7.5" rx="2" fill="#9333ea"/>
+  <text x="676.7" y="257.1" class="val">3.8</text>
+  <text x="632" y="285.9" text-anchor="end" class="label">CP-ALS 128³ (20 swp)</text>
+  <rect x="640.0" y="267.7" width="61.8" height="7.5" rx="2" fill="#2563eb"/>
+  <text x="705.8" y="274.5" class="val">7.3</text>
+  <rect x="640.0" y="277.2" width="129.9" height="7.5" rx="2" fill="#ea580c"/>
+  <text x="773.9" y="284.0" class="val">15.3</text>
+  <rect x="640.0" y="286.7" width="132.1" height="7.5" rx="2" fill="#9333ea"/>
+  <text x="776.1" y="293.5" class="val">15.5</text>
+  <text x="632" y="322.4" text-anchor="end" class="label">4D 32⁴ TT-SVD</text>
+  <rect x="640.0" y="304.1" width="87.3" height="7.5" rx="2" fill="#2563eb"/>
+  <text x="731.3" y="310.9" class="val">10.3</text>
+  <rect x="640.0" y="313.6" width="94.1" height="7.5" rx="2" fill="#ea580c"/>
+  <text x="738.1" y="320.4" class="val">11.1</text>
+  <rect x="640.0" y="323.1" width="126.4" height="7.5" rx="2" fill="#9333ea"/>
+  <text x="770.4" y="329.9" class="val">14.9</text>
+  <text x="632" y="358.8" text-anchor="end" class="label">SLQ logdet 3D 24³</text>
+  <rect x="640.0" y="340.6" width="38.0" height="7.5" rx="2" fill="#2563eb"/>
+  <text x="682.0" y="347.4" class="val">4.5</text>
+  <rect x="640.0" y="350.1" width="76.3" height="7.5" rx="2" fill="#ea580c"/>
+  <text x="720.3" y="356.9" class="val">9.0</text>
+  <rect x="640.0" y="359.6" width="64.7" height="7.5" rx="2" fill="#9333ea"/>
+  <text x="708.7" y="366.4" class="val">7.6</text>
+  <text x="24" y="426" class="footnote">Source: benches/data/{tensor_core,nystrom,id_cur,tensor,trace}.json · RTX 4090 Laptop GPU (CUDA 12.8 CMMA, Vulkan SPIR-V CoopMat, WebGPU WGSL)</text>
+</svg>

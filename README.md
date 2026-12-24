@@ -19,16 +19,16 @@ Head-to-head against native **NVIDIA CUDA 12.8** (`cuBLAS`, `cuSPARSE`, `cuSOLVE
 
 | Workload | Native NVIDIA CUDA | `libresparse` CUDA | `libresparse` Vulkan SPIR-V | `libresparse` WebGPU (WGSL) | CUDA vs Native |
 |---|---:|---:|---:|---:|---:|
-| Dense `f64` GEMM (`8192²`) | `1716.8 ms` (`640 GF/s`) | **`1511.4 ms`** (`728 GF/s`) | **`1509.8 ms`** (`728 GF/s`) | — | **1.14×** |
-| Tensor Core `f16` GEMM (`4096³`) | — | **`1.88 ms`** (**`72.99 TF/s`**) | — | — | **3.59×** vs `f32` |
-| Dense `f32` Cholesky `potrf` (`8192`) | `18.40 ms` (`9.96 TF/s`) | **`14.29 ms`** (`12.82 TF/s`) | `18.46 ms` (`9.93 TF/s`) | **`15.83 ms`** (`11.58 TF/s`) | **1.29×** (WGSL **1.16×**) |
-| Mixed-Prec Dense Cholesky (`8192`, `1e-13`) | `298.82 ms` (`Dpotrf`) | **`20.85 ms`** | **`24.42 ms`** | — | **14.33×** |
-| Strided-Batched `65K × 6×6` `potrf` (`f64`) | `0.902 ms` | **`0.120 ms`** | **`0.213 ms`** | — | **7.52×** |
-| Blocked-ELL `b=16` SpMM (`K=32`, `f64`) | `2.330 ms` (`cuSPARSE`) | **`0.274 ms`** | **`0.340 ms`** | — | **8.50×** (SPIR-V **6.85×**) |
-| CSR SpMM (`500² × 64`, `f64`) | `2.282 ms` (`cuSPARSE`) | **`0.607 ms`** | **`0.973 ms`** | — | **3.76×** |
-| Sparse Cholesky `3D 40³` (`f32`, `64K`) | `14.70 ms` (`cuDSS 0.7`) | **`9.76 ms`** | **`12.14 ms`** | `14.88 ms` | **1.51×** (SPIR-V **1.21×**) |
-| 1M-DOF SA-AMG + PCG (`2D 1024²`, `f64`) | `69.84 ms` (`cuDSS`) / `12.1 s` (`IC0`) | **`46.28 ms`** (`16 it`) | `82.90 ms` | — | **1.51×** vs `cuDSS` / **404×** vs `IC0` |
-| Complex `zgemm` (`4096²`, `f64`) | `858.4 ms` (`641 GF/s`) | **`568.2 ms`** (`968 GF/s`) | **`568.5 ms`** (`967 GF/s`) | — | **1.51×** |
+| Dense `f64` GEMM (`8192²`) | `1716.8 ms` (`640 GF/s`) | **`1509.1 ms`** (`729 GF/s`) | **`1506.1 ms`** (`730 GF/s`) | — | **1.14×** |
+| Tensor Core `bf16`/`f16` GEMM (`4096³`) | — | **`1.71 ms`** (**`80.29 TF/s`**) | **`2.79 ms`** (**`49.27 TF/s`**) | `6.43 ms` (`21.38 TF/s`) | **3.35×** vs `f32` (SPIR-V **2.13×**) |
+| Dense `f32` Cholesky `potrf` (`8192`) | `18.40 ms` (`9.96 TF/s`) | **`15.07 ms`** (`12.16 TF/s`) | **`18.12 ms`** (`10.11 TF/s`) | `20.13 ms` (`9.10 TF/s`) | **1.22×** (SPIR-V **1.02×**) |
+| Mixed-Prec Dense Cholesky (`8192`, `1e-13`) | `298.82 ms` (`Dpotrf`) | **`22.02 ms`** | **`22.83 ms`** | — | **13.57×** (SPIR-V **13.09×**) |
+| Strided-Batched `65K × 6×6` `gemm` (`f64`) | `0.680 ms` | **`0.083 ms`** | **`0.187 ms`** | — | **8.19×** (`potrf` **7.27×**) |
+| Blocked-ELL `b=16` SpMM (`K=32`, `f64`) | `2.330 ms` (`cuSPARSE`) | **`0.275 ms`** | **`0.326 ms`** | — | **8.47×** (SPIR-V **7.15×**) |
+| CSR SpMM (`500² × 64`, `f64`) | `2.282 ms` (`cuSPARSE`) | **`0.530 ms`** | **`0.760 ms`** | — | **4.31×** (SPIR-V **3.00×**) |
+| Sparse Cholesky `3D 40³` (`f32`, `64K`) | `14.70 ms` (`cuDSS 0.7`) | **`10.93 ms`** | **`11.34 ms`** | **`12.88 ms`** | **1.34×** (WGSL **1.14×**) |
+| 1M-DOF SA-AMG + PCG (`2D 1024²`, `f64`) | `69.84 ms` (`cuDSS`) / `12.1 s` (`IC0`) | **`30.28 ms`** | **`43.34 ms`** | `15.17 ms` (`f32`) | **2.31×** vs `cuDSS` / **398×** vs `IC0` |
+| Complex `zgemm` (`4096²`, `f64`) | `858.4 ms` (`641 GF/s`) | **`567.8 ms`** (`968 GF/s`) | **`574.6 ms`** (`957 GF/s`) | `22.44 ms` (`cgemm` `f32`) | **1.51×** (`cgemm` **1.75×**) |
 | 4× A100-SXM4 NVLink PCG (`2D 512²`, `f64`) | — | `155.8 ms` (`P=1`) → **`82.0 ms`** (`P=4`) | — | — | **1.90×** (**2.22×**/iter) |
 
 Explore all interactive multi-backend charts on the **[GitHub Pages Benchmark Explorer](https://greenbrettmichael.github.io/libresparse/benchmarks/)** or inspect raw tables in [`benches/RESULTS.md`](benches/RESULTS.md) and [`benches/data/`](benches/data/).
