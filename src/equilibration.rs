@@ -632,9 +632,9 @@ fn equil_row_step_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
-    let tiny = F::new(1.0e-30);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let tiny = F::new(1.0e-30_f32);
 
     while row < nrows {
         let start = row_ptr[row] as usize;
@@ -684,9 +684,9 @@ fn equil_sym_step_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
-    let tiny = F::new(1.0e-30);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let tiny = F::new(1.0e-30_f32);
 
     while row < nrows {
         let start = row_ptr[row] as usize;
@@ -736,9 +736,9 @@ fn equil_eval_imbalance_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
-    let tiny = F::new(1.0e-30);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let tiny = F::new(1.0e-30_f32);
 
     while row < nrows {
         let start = row_ptr[row] as usize;

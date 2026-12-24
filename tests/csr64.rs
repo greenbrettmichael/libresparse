@@ -6,17 +6,12 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod csr64_basic_suite {
     use cubecl::prelude::*;
-    use libresparse::low_level::nested_dissection_order;
+
     use libresparse::{
-        BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec,
-        EigJob, IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig,
-        Ordering, SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv,
-        bsr_spmv_op, bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm,
-        gesvd, getrf, getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve,
-        potrf_uplo, potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
+        CsrMatrix, CsrMatrix64, DeviceVec, IdentityPreconditioner, IterativeConfig, csr_spmv,
+        csr_spmv_i64, pcg_solve,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -111,45 +106,6 @@ mod csr64_basic_suite {
         (n, rp, ci, vals)
     }
 
-    fn build_grid_3d_pattern(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>) {
-        let n = nx * ny * nz;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        rp.push(0);
-        for iz in 0..nz {
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let r = (iz * ny + iy) * nx + ix;
-                    let mut cols = vec![r];
-                    if ix > 0 {
-                        cols.push(r - 1);
-                    }
-                    if ix + 1 < nx {
-                        cols.push(r + 1);
-                    }
-                    if iy > 0 {
-                        cols.push(r - nx);
-                    }
-                    if iy + 1 < ny {
-                        cols.push(r + nx);
-                    }
-                    if iz > 0 {
-                        cols.push(r - nx * ny);
-                    }
-                    if iz + 1 < nz {
-                        cols.push(r + nx * ny);
-                    }
-                    cols.sort_unstable();
-                    for c in cols {
-                        ci.push(c as i32);
-                    }
-                    rp.push(ci.len() as i32);
-                }
-            }
-        }
-        (n, rp, ci)
-    }
-
     // ------------------------------------------------------------------------------------------------
     // 2. 64-bit index CSR (CsrMatrix64) + csr_spmv_i64 + PCG
     // ------------------------------------------------------------------------------------------------
@@ -214,16 +170,13 @@ mod csr64_basic_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod csr64_full_suite {
     use cubecl::prelude::*;
     use libresparse::{
-        Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, CsrMatrix, CsrMatrix64,
-        CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, ExpmvConfig, LdltConfig, Ordering,
-        PolarConfig, SparseCholesky64, SparseLdlt64, SparseLu64, SparseLuConfig, SparseQr64,
-        SqrtmConfig, Transpose, Uplo, csr_geam_i64, csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64,
-        csr_sptrsv_i64, csr_transpose_i64, expm, expmv, expmv_symmetric, gemm, polar, sqrtm, zexpm,
-        zexpmv, zgemm, zsqrtm,
+        CsrMatrix64, CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, LdltConfig, Ordering,
+        SparseCholesky64, SparseLdlt64, SparseLu64, SparseLuConfig, SparseQr64, Transpose, Uplo,
+        csr_geam_i64, csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64, csr_sptrsv_i64,
+        csr_transpose_i64,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -254,14 +207,6 @@ mod csr64_full_suite {
         fn is_f64() -> bool {
             true
         }
-    }
-
-    fn lcg_next(state: &mut u64) -> f64 {
-        *state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bits = (*state >> 11) as f64 / ((1u64 << 53) as f64);
-        2.0 * bits - 1.0
     }
 
     fn mat_fro_diff(a: &[f64], b: &[f64]) -> f64 {
@@ -740,8 +685,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn csr64_spmv() {

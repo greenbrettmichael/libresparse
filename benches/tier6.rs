@@ -15,8 +15,6 @@
     allow(dead_code)
 )]
 
-#[allow(unused_imports)]
-use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -612,15 +610,13 @@ fn run_suite<F: BenchFloat>(client: &Client, backend: &str) {
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        use cubecl::cuda::{CudaDevice, CudaRuntime};
-        let client = CudaRuntime::client(&CudaDevice::default());
+        let client = libresparse::GpuContext::cuda_default().into_client();
         run_suite::<f64>(&client, "CUDA");
         run_suite::<f32>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
         let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f64>(&client, "WGPU-SPIRV");
         run_suite::<f32>(&client, "WGPU-SPIRV");
@@ -628,7 +624,6 @@ fn main() {
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
         let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f32>(&client, "WGPU-WGSL");
     }

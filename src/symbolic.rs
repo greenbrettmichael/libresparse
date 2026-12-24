@@ -1039,7 +1039,6 @@ pub fn column_counts(n: usize, parent: &[usize], lower_adj: &[Vec<usize>]) -> Ve
 
 /// Relaxed supernode amalgamation preserving contiguous post-ordered columns and the
 /// multifrontal subset invariant `U_c ⊆ R_{parent(c)}`.
-#[allow(clippy::type_complexity)]
 fn amalgamate_supernodes(
     raw_starts: Vec<usize>,
     raw_ncols: Vec<usize>,

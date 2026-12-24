@@ -516,7 +516,7 @@ fn bsr_spmv_row_kernel<F: Float + CubeElement>(
         let start = row_ptr[brow] as usize;
         let end = row_ptr[brow + 1] as usize;
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut blk = start;
         while blk < end {
             let x_base = (col_ind[blk] as usize) * b;
@@ -605,7 +605,7 @@ fn bsr_spmv_b4_warp_kernel<F: Float + CubeElement>(
     while brow < mb {
         let start = row_ptr[brow] as usize;
         let end = row_ptr[brow + 1] as usize;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut blk = start;
         while blk < end {
             let bc = col_ind[blk] as usize;
@@ -942,7 +942,7 @@ macro_rules! define_bsr_spmm_coln_kernel {
             let start = row_ptr[brow] as usize;
             let end = row_ptr[brow + 1usize] as usize;
 
-            $(let mut $acc = F::new(0.0);)+
+            $(let mut $acc = F::new(0.0_f32);)+
 
             let b_base0 = col0 * ldb;
             let full_tile = col0 + $nc <= n;
@@ -1186,7 +1186,7 @@ fn bsr_spmm_col1_kernel<F: Float + CubeElement>(
         let lr = row - brow * bs;
         let start = row_ptr[brow] as usize;
         let end = row_ptr[brow + 1] as usize;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut blk = start;
         while blk < end {
             let x_base = (col_ind[blk] as usize) * bs + b_col;
@@ -1719,7 +1719,7 @@ fn bsr_sptrsv_solve_block_row<F: Float>(
                 let v_blk = blk * b2;
                 let mut r = 0usize;
                 while r < b {
-                    let mut sum = F::new(0.0);
+                    let mut sum = F::new(0.0_f32);
                     let v_row = v_blk + r * b;
                     let mut c = 0usize;
                     while c < b {
@@ -2158,8 +2158,8 @@ fn bsr_ic0_factorize_block_row<F: Float>(
     let row_start = l_row_ptr[brow] as usize;
     let row_end = l_row_ptr[brow + 1] as usize;
     let row_diag = row_end - 1;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
 
     // 1. Strictly lower off-diagonal blocks p = (brow, j), j < brow.
     let mut p = row_start;
@@ -2773,8 +2773,8 @@ fn bsr_ilu0_factorize_block_row<F: Float>(
     let row_end = lu_row_ptr[brow + 1] as usize;
     let row_diag = diag_pos[brow] as usize;
     let row_diag_off = row_diag * b2;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
 
     let mut p = row_start;
     while p < row_end {
@@ -3406,7 +3406,7 @@ fn bsr_spgemm_numeric_kernel<F: Float + CubeElement>(
         let a_start = a_row_ptr[brow] as usize;
         let a_end = a_row_ptr[brow + 1] as usize;
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut pa = a_start;
         while pa < a_end {
             let k = a_col_ind[pa] as usize;

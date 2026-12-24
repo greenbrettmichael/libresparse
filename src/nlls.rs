@@ -56,7 +56,7 @@ use crate::qr::qr_solve;
 use crate::sparse_cholesky::SparseCholesky;
 use crate::sparse_qr::SparseQr;
 use crate::spgemm::CsrSpgemmPlan;
-use crate::spmm::{CsrTransposePlan, csr_spmv_op};
+use crate::spmm::CsrTransposePlan;
 use crate::spmv::csr_spmv;
 use crate::traits::RectangularOperator;
 use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
@@ -78,17 +78,17 @@ const LOSS_TUKEY: u32 = 5;
 /// and degree-19 `atanh` series (full 53-bit IEEE `f64` accuracy using only `+,-,*,/,sqrt`).
 #[cube]
 fn ln_ge_one<F: Float + CubeElement>(x: F, ln2: F) -> F {
-    let one = F::new(1.0);
-    let two = F::new(2.0);
-    let half = F::new(0.5);
-    let sixteen = F::new(16.0);
-    let inv16 = F::new(0.0625);
+    let one = F::new(1.0_f32);
+    let two = F::new(2.0_f32);
+    let half = F::new(0.5_f32);
+    let sixteen = F::new(16.0_f32);
+    let inv16 = F::new(0.0625_f32);
     let mut t = x;
-    let mut k = F::new(0.0);
+    let mut k = F::new(0.0_f32);
     let mut guard = 0u32;
     while t >= sixteen && guard < 260u32 {
         t *= inv16;
-        k += F::new(4.0);
+        k += F::new(4.0_f32);
         guard += 1u32;
     }
     let mut guard2 = 0u32;
@@ -104,15 +104,15 @@ fn ln_ge_one<F: Float + CubeElement>(x: F, ln2: F) -> F {
     }
     let z = (t - one) / (t + one);
     let z2 = z * z;
-    let mut p = one / F::new(19.0);
-    p = p * z2 + one / F::new(17.0);
-    p = p * z2 + one / F::new(15.0);
-    p = p * z2 + one / F::new(13.0);
-    p = p * z2 + one / F::new(11.0);
-    p = p * z2 + one / F::new(9.0);
-    p = p * z2 + one / F::new(7.0);
-    p = p * z2 + one / F::new(5.0);
-    p = p * z2 + one / F::new(3.0);
+    let mut p = one / F::new(19.0_f32);
+    p = p * z2 + one / F::new(17.0_f32);
+    p = p * z2 + one / F::new(15.0_f32);
+    p = p * z2 + one / F::new(13.0_f32);
+    p = p * z2 + one / F::new(11.0_f32);
+    p = p * z2 + one / F::new(9.0_f32);
+    p = p * z2 + one / F::new(7.0_f32);
+    p = p * z2 + one / F::new(5.0_f32);
+    p = p * z2 + one / F::new(3.0_f32);
     p = p * z2 + one;
     k * ln2 + two * z * p
 }
@@ -121,22 +121,22 @@ fn ln_ge_one<F: Float + CubeElement>(x: F, ln2: F) -> F {
 /// and degree-15 alternating Taylor series (full 53-bit IEEE `f64` accuracy).
 #[cube]
 fn atan_nonneg<F: Float + CubeElement>(u: F, half_pi: F) -> F {
-    let one = F::new(1.0);
+    let one = F::new(1.0_f32);
     let inverted = u > one;
     let v0 = if inverted { one / u } else { u };
     let v1 = v0 / (one + F::sqrt(one + v0 * v0));
     let v2 = v1 / (one + F::sqrt(one + v1 * v1));
     let v3 = v2 / (one + F::sqrt(one + v2 * v2));
     let w = v3 * v3;
-    let mut p = -one / F::new(15.0);
-    p = p * w + one / F::new(13.0);
-    p = p * w - one / F::new(11.0);
-    p = p * w + one / F::new(9.0);
-    p = p * w - one / F::new(7.0);
-    p = p * w + one / F::new(5.0);
-    p = p * w - one / F::new(3.0);
+    let mut p = -one / F::new(15.0_f32);
+    p = p * w + one / F::new(13.0_f32);
+    p = p * w - one / F::new(11.0_f32);
+    p = p * w + one / F::new(9.0_f32);
+    p = p * w - one / F::new(7.0_f32);
+    p = p * w + one / F::new(5.0_f32);
+    p = p * w - one / F::new(3.0_f32);
     p = p * w + one;
-    let ang = F::new(8.0) * v3 * p;
+    let ang = F::new(8.0_f32) * v3 * p;
     if inverted { half_pi - ang } else { ang }
 }
 
@@ -169,13 +169,13 @@ fn irls_robust_loss_kernel<F: Float + CubeElement>(
     let nb = num_blocks as usize;
     let bs = block_size as usize;
 
-    let half = F::new(0.5);
-    let one = F::new(1.0);
-    let two = F::new(2.0);
-    let zero = F::new(0.0);
+    let half = F::new(0.5_f32);
+    let one = F::new(1.0_f32);
+    let two = F::new(2.0_f32);
+    let zero = F::new(0.0_f32);
     let inv_ds = one / delta_sq;
     let delta = F::sqrt(delta_sq);
-    let third = one / F::new(3.0);
+    let third = one / F::new(3.0_f32);
 
     let mut local_cost = zero;
     let mut b = ABSOLUTE_POS;
@@ -361,7 +361,7 @@ fn dense_col_norms_sq_kernel<F: Float + CubeElement>(
     let n = ncols as usize;
     while c < n {
         let base = c * m;
-        let mut s = F::new(0.0);
+        let mut s = F::new(0.0_f32);
         for r in 0..m {
             let v = a[base + r];
             s += v * v;
@@ -395,7 +395,7 @@ fn csr_row_norms_sq_kernel<F: Float + CubeElement>(
     while r < m {
         let start = row_ptr[r] as usize;
         let end = row_ptr[r + 1] as usize;
-        let mut s = F::new(0.0);
+        let mut s = F::new(0.0_f32);
         for k in start..end {
             let v = vals[k];
             s += v * v;
@@ -443,10 +443,10 @@ fn sqrt_scaled_vec_kernel<F: Float + CubeElement>(
     let n = len as usize;
     while i < n {
         let v = lambda * d2[i];
-        out[i] = if v > F::new(0.0) {
+        out[i] = if v > F::new(0.0_f32) {
             F::sqrt(v)
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         i += stride;
     }
@@ -475,7 +475,7 @@ fn build_augmented_dense_kernel<F: Float + CubeElement>(
         } else if r - m == c {
             aug[idx] = damp[c];
         } else {
-            aug[idx] = F::new(0.0);
+            aug[idx] = F::new(0.0_f32);
         }
         idx += stride;
     }
@@ -497,7 +497,7 @@ fn build_augmented_rhs_kernel<F: Float + CubeElement>(
         if i < m {
             rhs[i] = -rw[i];
         } else {
-            rhs[i] = F::new(0.0);
+            rhs[i] = F::new(0.0_f32);
         }
         i += stride;
     }
@@ -1396,32 +1396,6 @@ fn scale_csr_rows<F: Float + CubeElement>(
     ))
 }
 
-/// Fast GPU row-scaling of a CSR matrix directly into a reusable `CsrMatrix` whose sparsity matches `src`.
-fn scale_csr_rows_into<F: Float + CubeElement>(
-    client: &Client,
-    src: &CsrMatrix<F>,
-    row_w: &DeviceVec<F>,
-    dst: &mut CsrMatrix<F>,
-) {
-    let m = src.nrows();
-    if m == 0 || src.nnz() == 0 {
-        return;
-    }
-    let (cc, cd) = launch_config_1d(m);
-    unsafe {
-        scale_csr_rows_kernel::launch_unchecked::<F>(
-            client,
-            cc,
-            cd,
-            src.row_ptr_arg(),
-            src.values_arg(),
-            row_w.as_array_arg(),
-            dst.values_arg(),
-            m as u32,
-        );
-    }
-}
-
 /// Ensure a square CSR matrix has explicit diagonal entries in every row (inserting `0.0` where absent)
 /// so `factorize_shifted_diag` can add arbitrary diagonal damping on GPU with zero reanalysis.
 fn ensure_csr_full_diagonal<F: Float + CubeElement + num_traits::Float>(
@@ -1634,18 +1608,17 @@ fn resolve_linear_solver<F: Float + CubeElement + num_traits::Float>(
 
 /// Prepared weighted Jacobian state at the current accepted iterate `x_k`, allowing multiple
 /// damping trials (`λ₁, λ₂, …`) without recomputing `J_w`, `J_wᵀ J_w`, or `g`.
-#[allow(clippy::large_enum_variant)]
 enum PreparedIteration<F: Float + CubeElement + num_traits::Float> {
     Dense {
-        jw: DenseMatrix<F>,
+        jw: Box<DenseMatrix<F>>,
         /// Optional precomputed normal matrix `H = J_wᵀ J_w` (formed once for `DenseCholesky`).
-        h: Option<DenseMatrix<F>>,
+        h: Option<Box<DenseMatrix<F>>>,
         d2: DeviceVec<F>,
         g: DeviceVec<F>,
     },
     Sparse {
-        jw: CsrMatrix<F>,
-        jwt: Option<CsrMatrix<F>>,
+        jw: Box<CsrMatrix<F>>,
+        jwt: Option<Box<CsrMatrix<F>>>,
         d2: DeviceVec<F>,
         g: DeviceVec<F>,
         /// True when `cached_sparse` holds the current `H = J_wᵀ J_w`.
@@ -1700,11 +1673,16 @@ where
                     F::new(0.0),
                     &mut h_mat,
                 )?;
-                Some(h_mat)
+                Some(Box::new(h_mat))
             } else {
                 None
             };
-            Ok(PreparedIteration::Dense { jw, h, d2, g })
+            Ok(PreparedIteration::Dense {
+                jw: Box::new(jw),
+                h,
+                d2,
+                g,
+            })
         }
         NllsJacobian::Sparse(j_csr) => {
             let n = j_csr.ncols();
@@ -1746,7 +1724,7 @@ where
                 let mut g = DeviceVec::<F>::zeros(client, n);
                 csr_spmv(client, F::new(1.0), &c.jt, rw, F::new(0.0), &mut g)?;
                 Ok(PreparedIteration::Sparse {
-                    jw,
+                    jw: Box::new(jw),
                     jwt: None,
                     d2,
                     g,
@@ -1763,10 +1741,10 @@ where
                     max_diag,
                 );
                 let mut g = DeviceVec::<F>::zeros(client, n);
-                csr_spmv(client, F::new(1.0), &jwt, rw, F::new(0.0), &mut g)?;
+                csr_spmv(client, F::new(1.0_f32), &jwt, rw, F::new(0.0_f32), &mut g)?;
                 Ok(PreparedIteration::Sparse {
-                    jw,
-                    jwt: Some(jwt),
+                    jw: Box::new(jw),
+                    jwt: Some(Box::new(jwt)),
                     d2,
                     g,
                     uses_cached_h: false,
@@ -1844,7 +1822,7 @@ where
     match (solver_kind, prep) {
         (NllsLinearSolver::DenseCholesky, PreparedIteration::Dense { h, d2, g, .. }) => {
             let n = g.len();
-            let h_src = h.as_ref().expect("DenseCholesky requires precomputed H");
+            let h_src = h.as_deref().expect("DenseCholesky requires precomputed H");
             let mut h_damp = DenseMatrix::<F>::uninit(client, n, n);
             h_damp.copy_from(client, h_src)?;
             if lambda > 0.0 {
@@ -3071,26 +3049,4 @@ impl DoglegSolver {
             final_trust_param: radius,
         })
     }
-}
-
-// Keep `scale_csr_rows_into` and `csr_spmv_op` available for future zero-alloc Jacobian updates.
-#[allow(dead_code)]
-fn _keep_helpers_wired<F: Float + CubeElement + num_traits::Float>(
-    client: &Client,
-    a: &CsrMatrix<F>,
-    w: &DeviceVec<F>,
-    dst: &mut CsrMatrix<F>,
-    x: &DeviceVec<F>,
-    y: &mut DeviceVec<F>,
-) -> Result<()> {
-    scale_csr_rows_into(client, a, w, dst);
-    csr_spmv_op(
-        client,
-        Transpose::NoTrans,
-        F::new(1.0),
-        a,
-        x,
-        F::new(0.0),
-        y,
-    )
 }

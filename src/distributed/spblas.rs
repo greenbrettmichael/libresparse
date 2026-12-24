@@ -2180,13 +2180,12 @@ pub enum BlockJacobiLocalSolver {
     Lu,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum LocalSubdomainSolver<F: Float + CubeElement> {
     Empty,
-    Ic0(Ic0Preconditioner<F>),
-    Ilu0(Ilu0Preconditioner<F>),
-    Cholesky(Mutex<SparseCholesky<F>>),
-    Lu(Mutex<SparseLu<F>>),
+    Ic0(Box<Ic0Preconditioner<F>>),
+    Ilu0(Box<Ilu0Preconditioner<F>>),
+    Cholesky(Box<Mutex<SparseCholesky<F>>>),
+    Lu(Box<Mutex<SparseLu<F>>>),
 }
 
 /// Communication-free distributed Block-Jacobi preconditioner (`M = block_diag(A_00, …, A_{P-1,P-1})`).
@@ -2242,20 +2241,20 @@ impl<F: Float + CubeElement + num_traits::Float> DistBlockJacobiPreconditioner<F
         let d = a.diag_matrix();
         let solver = match mode {
             BlockJacobiLocalSolver::Ic0 => {
-                LocalSubdomainSolver::Ic0(Ic0Preconditioner::from_csr(client, d)?)
+                LocalSubdomainSolver::Ic0(Box::new(Ic0Preconditioner::from_csr(client, d)?))
             }
             BlockJacobiLocalSolver::Ilu0 => {
-                LocalSubdomainSolver::Ilu0(Ilu0Preconditioner::from_csr(client, d)?)
+                LocalSubdomainSolver::Ilu0(Box::new(Ilu0Preconditioner::from_csr(client, d)?))
             }
             BlockJacobiLocalSolver::Cholesky => {
                 let mut chol = SparseCholesky::analyze_csr(client, d, Ordering::Amd)?;
                 chol.factorize(client, d)?;
-                LocalSubdomainSolver::Cholesky(Mutex::new(chol))
+                LocalSubdomainSolver::Cholesky(Box::new(Mutex::new(chol)))
             }
             BlockJacobiLocalSolver::Lu => {
                 let mut lu = SparseLu::analyze_csr(client, d, Ordering::Amd)?;
                 lu.factorize(client, d)?;
-                LocalSubdomainSolver::Lu(Mutex::new(lu))
+                LocalSubdomainSolver::Lu(Box::new(Mutex::new(lu)))
             }
         };
         Ok(Self { solver })

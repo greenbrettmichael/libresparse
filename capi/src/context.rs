@@ -9,7 +9,7 @@ use libresparse_core::{
     dense_add_diagonal,
 };
 
-#[allow(unused_imports)]
+#[cfg(not(all(feature = "cuda", feature = "wgpu-spirv")))]
 use crate::error::LS_ERR_BACKEND_UNAVAILABLE;
 use crate::error::{
     FfiError, FfiResult, LS_ERR_DIMENSION_MISMATCH, LsStatus, destroy_handle, ffi_exec, mut_or_err,

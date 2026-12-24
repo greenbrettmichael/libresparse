@@ -8,15 +8,12 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod suite {
     use cubecl::prelude::*;
     use libresparse::{
-        CareMethod, Complex, ComplexDenseMatrix, CsrMatrix, DenseMatrix, EksmConfig, GeevJob,
-        LogmConfig, LowRankAdiConfig, Ordering, PowmConfig, RiccatiConfig, Transpose, care, dare,
-        dlyap, dsylvester, expm, expm_frechet, geev, gemm, logm, lyap, lyap_chol,
-        lyap_low_rank_adi, lyap_low_rank_eksm, powm, sylvester, sylvester_low_rank_eksm, zexpm,
-        zgemm, zlogm, zpowm,
+        CareMethod, CsrMatrix, DenseMatrix, EksmConfig, GeevJob, LowRankAdiConfig, Ordering,
+        RiccatiConfig, Transpose, care, dare, dlyap, dsylvester, geev, gemm, lyap, lyap_chol,
+        lyap_low_rank_adi, lyap_low_rank_eksm, sylvester, sylvester_low_rank_eksm,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -762,8 +759,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn dense_matrix_equations() {

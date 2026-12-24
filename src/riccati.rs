@@ -205,7 +205,7 @@ fn extract_sign_ls_kernel<F: Float + CubeElement>(
             lhs[idx] = w[r + (c + n) * n2];
             let mut rv = w[r + c * n2];
             if r == c {
-                rv += F::new(1.0);
+                rv += F::new(1.0_f32);
             }
             rhs[idx] = -rv;
         } else {
@@ -213,7 +213,7 @@ fn extract_sign_ls_kernel<F: Float + CubeElement>(
             let r2 = r - n;
             let mut lv = w[r + (c + n) * n2];
             if r2 == c {
-                lv += F::new(1.0);
+                lv += F::new(1.0_f32);
             }
             lhs[idx] = lv;
             rhs[idx] = -w[r + c * n2];
@@ -232,7 +232,11 @@ fn riccati_set_eye_kernel<F: Float + CubeElement>(a: &mut [F], n_u32: u32) {
     while idx < total {
         let r = idx % n;
         let c = idx / n;
-        a[idx] = if r == c { F::new(1.0) } else { F::new(0.0) };
+        a[idx] = if r == c {
+            F::new(1.0_f32)
+        } else {
+            F::new(0.0_f32)
+        };
         idx += stride;
     }
 }
@@ -292,7 +296,7 @@ fn riccati_fro_sq_kernel<F: Float + CubeElement>(
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;
@@ -318,7 +322,7 @@ fn riccati_diff_fro_sq_kernel<F: Float + CubeElement>(
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;

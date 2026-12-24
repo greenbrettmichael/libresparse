@@ -1399,45 +1399,43 @@ fn check_rsvd_dense_and_sparse<F: TestFloat>(client: &Client) {
 // ============================================================================
 
 macro_rules! sparse_spectral_suite {
-    ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
+    ($mod_name:ident, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn lobpcg_standard_and_preconditioners() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_lobpcg_standard_and_preconditioners::<$float>(&client);
             }
 
             #[test]
             fn lobpcg_generalized() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_lobpcg_generalized::<$float>(&client);
             }
 
             #[test]
             fn lanczos_all_targets() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_lanczos_all_targets::<$float>(&client);
             }
 
             #[test]
             fn arnoldi_nonsym_real_and_complex() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_arnoldi_nonsym_real_and_complex::<$float>(&client);
             }
 
             #[test]
             fn shift_invert_sym_and_nonsym() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_shift_invert_sym_and_nonsym::<$float>(&client);
             }
 
             #[test]
             fn rsvd_dense_and_sparse() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_rsvd_dense_and_sparse::<$float>(&client);
             }
         }
@@ -1447,31 +1445,23 @@ macro_rules! sparse_spectral_suite {
 #[cfg(feature = "cuda")]
 sparse_spectral_suite!(
     cuda_f64,
-    cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaDevice::new(0),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
 #[cfg(feature = "cuda")]
 sparse_spectral_suite!(
     cuda_f32,
-    cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaDevice::new(0),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 
 #[cfg(feature = "wgpu-spirv")]
 sparse_spectral_suite!(
     wgpu_spirv_f64,
-    cubecl::wgpu::WgpuRuntime,
-    cubecl::wgpu::WgpuDevice::default(),
+    libresparse::GpuContext::wgpu().into_client(),
     f64
 );
 
 #[cfg(feature = "wgpu")]
-sparse_spectral_suite!(
-    wgpu_f32,
-    cubecl::wgpu::WgpuRuntime,
-    cubecl::wgpu::WgpuDevice::default(),
-    f32
-);
+sparse_spectral_suite!(wgpu_f32, libresparse::GpuContext::wgpu().into_client(), f32);

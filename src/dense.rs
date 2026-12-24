@@ -15,7 +15,7 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::error::{LibreSparseError, Result};
-use crate::types::{DeviceVec, WORKGROUP_SIZE, best_vector_size, launch_config_1d};
+use crate::types::{DeviceVec, best_vector_size, launch_config_1d};
 
 #[cube(launch_unchecked)]
 fn dense_fill_kernel<F: Float + CubeElement, N: Size>(
@@ -44,7 +44,11 @@ fn dense_identity_kernel<F: Float>(out: &mut [F], n: u32, ld: u32) {
     while idx < total {
         let row = idx % n_usize;
         let col = idx / n_usize;
-        let val = if row == col { F::new(1.0) } else { F::new(0.0) };
+        let val = if row == col {
+            F::new(1.0_f32)
+        } else {
+            F::new(0.0_f32)
+        };
         out[row + col * ld_usize] = val;
         idx += stride;
     }
@@ -95,7 +99,7 @@ fn dense_scale_submatrix_kernel<F: Float + CubeElement>(
         let col = idx / m;
         let pos = base + row + col * ldu;
         if comptime!(zero_overwrite) {
-            a[pos] = F::new(0.0);
+            a[pos] = F::new(0.0_f32);
         } else {
             a[pos] *= alpha;
         }
@@ -689,16 +693,6 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
             let _ = out.copy_from(client, self);
         }
         out
-    }
-
-    /// Launch configuration helper for 1D elementwise dense operations.
-    #[allow(dead_code)]
-    pub(crate) fn block_1d(n: usize) -> (CubeCount, CubeDim) {
-        let blocks = (n as u64).div_ceil(WORKGROUP_SIZE as u64).max(1) as u32;
-        (
-            CubeCount::Static(blocks, 1, 1),
-            CubeDim::new_1d(WORKGROUP_SIZE),
-        )
     }
 }
 

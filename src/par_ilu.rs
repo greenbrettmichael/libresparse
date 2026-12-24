@@ -142,8 +142,8 @@ fn par_ic_gather_a_kernel<F: Float + CubeElement>(
     let diag_shift = diag_shift.get::<F>();
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let l_nnz = l_nnz_u32 as usize;
-    let zero = F::new(0.0);
-    let eps = F::new(1.0e-12);
+    let zero = F::new(0.0_f32);
+    let eps = F::new(1.0e-12_f32);
 
     let mut p = ABSOLUTE_POS;
     while p < l_nnz {
@@ -212,9 +212,9 @@ fn par_ic_sweep_kernel<F: Float>(
     let l_nnz = l_nnz_u32 as usize;
     let n = n_u32 as usize;
     let diag_off = n + 1;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
-    let floor_rel = F::new(1.0e-12);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let floor_rel = F::new(1.0e-12_f32);
 
     while p < l_nnz {
         let i = l_rc[2 * p] as usize;
@@ -282,7 +282,7 @@ fn par_ic_residual_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let l_nnz = l_nnz_u32 as usize;
     let diag_off = (n_u32 as usize) + 1;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
 
     while p < l_nnz {
         let i = l_rc[2 * p] as usize;
@@ -332,8 +332,8 @@ fn par_ilu_init_u_kernel<F: Float + CubeElement>(
     let mut q = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let u_nnz = u_nnz_u32 as usize;
-    let zero = F::new(0.0);
-    let eps = F::new(1.0e-12);
+    let zero = F::new(0.0_f32);
+    let eps = F::new(1.0e-12_f32);
 
     while q < u_nnz {
         let s = u_src_map[q];
@@ -379,7 +379,7 @@ fn par_ilu_init_l_kernel<F: Float>(
     let mut p = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let l_nnz = l_nnz_u32 as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     while p < l_nnz {
         let s = l_src_map[p];
         let v = if s >= 0i32 {
@@ -415,9 +415,9 @@ fn par_ilu_sweep_u_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let u_nnz = u_nnz_u32 as usize;
     let u_ptr_off = (n_u32 as usize) + 1;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
-    let eps = F::new(1.0e-12);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let eps = F::new(1.0e-12_f32);
 
     while q < u_nnz {
         let i = u_rc[2 * q] as usize;
@@ -482,7 +482,7 @@ fn par_ilu_sweep_l_kernel<F: Float>(
     let n = n_u32 as usize;
     let u_ptr_off = n + 1;
     let u_diag_off = 2 * (n + 1);
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
 
     while p < l_nnz {
         let i = l_rc[2 * p] as usize;
@@ -530,7 +530,7 @@ fn par_ilu_res_u_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let u_nnz = u_nnz_u32 as usize;
     let u_ptr_off = (n_u32 as usize) + 1;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
 
     while q < u_nnz {
         let i = u_rc[2 * q] as usize;
@@ -578,7 +578,7 @@ fn par_ilu_res_l_kernel<F: Float>(
     let n = n_u32 as usize;
     let u_ptr_off = n + 1;
     let u_diag_off = 2 * (n + 1);
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
 
     while p < l_nnz {
         let i = l_rc[2 * p] as usize;
@@ -664,7 +664,7 @@ fn jacobi_trsv_sweep_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     while row < n {
         let start = t_row_ptr[row] as usize;
         let end = t_row_ptr[row + 1] as usize;

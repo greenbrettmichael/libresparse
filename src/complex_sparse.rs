@@ -165,8 +165,8 @@ fn level_fwd_gather_sub_complex_kernel<F: Float>(
         let start = row_ptr[t] as usize;
         let end = row_ptr[t + 1usize] as usize;
         let w_col = col * (work_ld_u32 as usize);
-        let mut sum_r = F::new(0.0);
-        let mut sum_i = F::new(0.0);
+        let mut sum_r = F::new(0.0_f32);
+        let mut sum_i = F::new(0.0_f32);
         let mut p = start;
         while p < end {
             let s_idx = src_indices[p] as usize + w_col;
@@ -228,7 +228,7 @@ fn zinv_re<F: Float>(ar: F, ai: F) -> F {
     let bb = F::abs(ai);
     if aa >= bb {
         let r = ai / ar;
-        F::new(1.0) / (ar + ai * r)
+        F::new(1.0_f32) / (ar + ai * r)
     } else {
         let r = ar / ai;
         r / (ai + ar * r)
@@ -245,7 +245,7 @@ fn zinv_im<F: Float>(ar: F, ai: F) -> F {
         -r / (ar + ai * r)
     } else {
         let r = ar / ai;
-        F::new(-1.0) / (ai + ar * r)
+        F::new(-1.0_f32) / (ai + ar * r)
     }
 }
 
@@ -271,8 +271,8 @@ fn batched_zero_complex_cb_kernel<F: Float>(
     let mut idx = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     while idx < cb_elems {
-        cb_re[cb_off + idx] = F::new(0.0);
-        cb_im[cb_off + idx] = F::new(0.0);
+        cb_re[cb_off + idx] = F::new(0.0_f32);
+        cb_im[cb_off + idx] = F::new(0.0_f32);
         idx += stride;
     }
 }
@@ -327,7 +327,7 @@ fn batched_extend_add_hermitian_cb_kernel<F: Float>(
                 let l_idx = p_l_off + pr + pc * p_nrows;
                 l_re[l_idx] = l_re[l_idx] - vr;
                 if comptime!(is_herm) && pr == pc {
-                    l_im[l_idx] = F::new(0.0);
+                    l_im[l_idx] = F::new(0.0_f32);
                 } else {
                     l_im[l_idx] = l_im[l_idx] - vi;
                 }
@@ -335,7 +335,7 @@ fn batched_extend_add_hermitian_cb_kernel<F: Float>(
                 let cb_idx = p_cb_off + (pr - p_ncols) + (pc - p_ncols) * p_m_off;
                 cb_re[cb_idx] = cb_re[cb_idx] + vr;
                 if comptime!(is_herm) && pr == pc {
-                    cb_im[cb_idx] = F::new(0.0);
+                    cb_im[cb_idx] = F::new(0.0_f32);
                 } else {
                     cb_im[cb_idx] = cb_im[cb_idx] + vi;
                 }
@@ -397,16 +397,16 @@ fn batched_zchol_small_snode_kernel<F: Float>(
     while j < k_s {
         if tid == 0 {
             let d = s_re[j + j * SMALL_CHOL_SMEM_STRIDE];
-            if d > F::new(0.0) {
+            if d > F::new(0.0_f32) {
                 let sq = F::sqrt(d);
                 s_re[j + j * SMALL_CHOL_SMEM_STRIDE] = sq;
-                s_im[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(0.0);
-                inv_d[j] = F::new(1.0) / sq;
+                s_im[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(0.0_f32);
+                inv_d[j] = F::new(1.0_f32) / sq;
             } else {
                 info[0] = (col_start + j + 1usize) as u32;
-                s_re[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(1.0);
-                s_im[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(0.0);
-                inv_d[j] = F::new(1.0);
+                s_re[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(1.0_f32);
+                s_im[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(0.0_f32);
+                inv_d[j] = F::new(1.0_f32);
             }
         }
         sync_cube();
@@ -437,7 +437,7 @@ fn batched_zchol_small_snode_kernel<F: Float>(
                 // L[r, c] -= L[r, j] * conj(L[c, j])
                 s_re[dst] = s_re[dst] - (lr * cr + li * ci);
                 if r == c {
-                    s_im[dst] = F::new(0.0);
+                    s_im[dst] = F::new(0.0_f32);
                 } else {
                     s_im[dst] = s_im[dst] - (li * cr - lr * ci);
                 }
@@ -497,8 +497,8 @@ fn batched_zchol_small_snode_kernel<F: Float>(
             let r = cidx % m_off;
             let c = cidx / m_off;
             if r >= c {
-                let mut acc_r = F::new(0.0);
-                let mut acc_i = F::new(0.0);
+                let mut acc_r = F::new(0.0_f32);
+                let mut acc_i = F::new(0.0_f32);
                 let mut p = 0usize;
                 while p < k_s {
                     let base = val_off + k_s + p * nrows;
@@ -514,7 +514,7 @@ fn batched_zchol_small_snode_kernel<F: Float>(
                 let dst = cb_off + r + c * m_off;
                 cb_re[dst] = cb_re[dst] + acc_r;
                 if r == c {
-                    cb_im[dst] = F::new(0.0);
+                    cb_im[dst] = F::new(0.0_f32);
                 } else {
                     cb_im[dst] = cb_im[dst] + acc_i;
                 }
@@ -595,8 +595,8 @@ fn batched_zchol_fwd_snode_kernel<F: Float>(
         let fw_base = fwd_off + rhs * (work_ld_u32 as usize);
         let mut r = tid;
         while r < m_off {
-            let mut acc_r = F::new(0.0);
-            let mut acc_i = F::new(0.0);
+            let mut acc_r = F::new(0.0_f32);
+            let mut acc_i = F::new(0.0_f32);
             let mut p = 0usize;
             while p < k_s {
                 let g = val_off + k_s + r + p * nrows;
@@ -650,8 +650,8 @@ fn batched_zchol_bwd_snode_kernel<F: Float>(
     let mut s_im = Shared::<[F]>::new_slice(256usize);
 
     // 1. Subtract L_21^H * y_off directly (4 threads/col if k_s <= 64, 1 thread/col if 64 < k_s <= 256).
-    let mut acc_r = F::new(0.0);
-    let mut acc_i = F::new(0.0);
+    let mut acc_r = F::new(0.0_f32);
+    let mut acc_i = F::new(0.0_f32);
     if k_s <= 64usize {
         let c_idx = tid >> 2usize;
         let lane = tid & 3usize;
@@ -1957,17 +1957,17 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
     // 1. Load lower triangle of F_00 into padded 16x17 SMEM.
     if tid < k_s {
         s_perm[tid] = tid as u32;
-        s_d_re[tid] = F::new(0.0);
-        s_d_im[tid] = F::new(0.0);
-        s_sub_re[tid] = F::new(0.0);
-        s_sub_im[tid] = F::new(0.0);
+        s_d_re[tid] = F::new(0.0_f32);
+        s_d_im[tid] = F::new(0.0_f32);
+        s_sub_re[tid] = F::new(0.0_f32);
+        s_sub_im[tid] = F::new(0.0_f32);
         s_dtype[tid] = 0u32;
         let mut c = 0usize;
         while c <= tid {
             let g = val_off + tid + c * nrows;
             s_re[c * SMALL_LDLT_SMEM_STRIDE + tid] = l_re[g];
             if comptime!(is_herm) && c == tid {
-                s_im[c * SMALL_LDLT_SMEM_STRIDE + tid] = F::new(0.0);
+                s_im[c * SMALL_LDLT_SMEM_STRIDE + tid] = F::new(0.0_f32);
             } else {
                 s_im[c * SMALL_LDLT_SMEM_STRIDE + tid] = l_im[g];
             }
@@ -1985,7 +1985,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
         if tid == 0 {
             let djr = s_re[j * SMALL_LDLT_SMEM_STRIDE + j];
             let dji = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 s_im[j * SMALL_LDLT_SMEM_STRIDE + j]
             };
@@ -1995,7 +1995,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                 F::sqrt(djr * djr + dji * dji)
             };
 
-            let mut omega1 = F::new(0.0);
+            let mut omega1 = F::new(0.0_f32);
             let mut r = j;
             let mut i = j + 1usize;
             while i < k_s {
@@ -2021,7 +2021,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
             } else {
                 let drr = s_re[r * SMALL_LDLT_SMEM_STRIDE + r];
                 let dri = if comptime!(is_herm) {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 } else {
                     s_im[r * SMALL_LDLT_SMEM_STRIDE + r]
                 };
@@ -2030,7 +2030,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                 } else {
                     F::sqrt(drr * drr + dri * dri)
                 };
-                let mut omega_r = F::new(0.0);
+                let mut omega_r = F::new(0.0_f32);
                 let mut ii = j;
                 while ii < k_s {
                     if ii != r {
@@ -2082,66 +2082,66 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
         if mode == 0u32 {
             if tid == 0 {
                 let orig_r = s_re[j * SMALL_LDLT_SMEM_STRIDE + j];
-                if static_reg > F::new(0.0) {
-                    let reg = if orig_r < F::new(0.0) {
-                        F::new(0.0) - static_reg
+                if static_reg > F::new(0.0_f32) {
+                    let reg = if orig_r < F::new(0.0_f32) {
+                        F::new(0.0_f32) - static_reg
                     } else {
                         static_reg
                     };
                     s_d_re[j] = reg;
-                    s_d_im[j] = F::new(0.0);
-                    s_sub_re[j] = F::new(0.0);
-                    s_sub_im[j] = F::new(0.0);
+                    s_d_im[j] = F::new(0.0_f32);
+                    s_sub_re[j] = F::new(0.0_f32);
+                    s_sub_im[j] = F::new(0.0_f32);
                     s_dtype[j] = 1u32;
                     if comptime!(is_herm) {
-                        if reg > F::new(0.0) {
+                        if reg > F::new(0.0_f32) {
                             s_ctrl[3] += 1u32;
                         } else {
                             s_ctrl[4] += 1u32;
                         }
                     }
                 } else {
-                    s_d_re[j] = F::new(0.0);
-                    s_d_im[j] = F::new(0.0);
-                    s_sub_re[j] = F::new(0.0);
-                    s_sub_im[j] = F::new(0.0);
+                    s_d_re[j] = F::new(0.0_f32);
+                    s_d_im[j] = F::new(0.0_f32);
+                    s_sub_re[j] = F::new(0.0_f32);
+                    s_sub_im[j] = F::new(0.0_f32);
                     s_dtype[j] = 0u32;
                     s_ctrl[5] += 1u32;
                 }
-                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0);
-                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0);
+                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0_f32);
+                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0_f32);
             }
             if tid > j && tid < k_s {
-                s_re[j * SMALL_LDLT_SMEM_STRIDE + tid] = F::new(0.0);
-                s_im[j * SMALL_LDLT_SMEM_STRIDE + tid] = F::new(0.0);
+                s_re[j * SMALL_LDLT_SMEM_STRIDE + tid] = F::new(0.0_f32);
+                s_im[j * SMALL_LDLT_SMEM_STRIDE + tid] = F::new(0.0_f32);
             }
             sync_cube();
             j += 1usize;
         } else if mode == 1u32 {
             let dr = s_re[j * SMALL_LDLT_SMEM_STRIDE + j];
             let di = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 s_im[j * SMALL_LDLT_SMEM_STRIDE + j]
             };
             let inv_r = if comptime!(is_herm) {
-                F::new(1.0) / dr
+                F::new(1.0_f32) / dr
             } else {
                 zinv_re::<F>(dr, di)
             };
             let inv_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 zinv_im::<F>(dr, di)
             };
             if tid == 0 {
                 s_d_re[j] = dr;
                 s_d_im[j] = di;
-                s_sub_re[j] = F::new(0.0);
-                s_sub_im[j] = F::new(0.0);
+                s_sub_re[j] = F::new(0.0_f32);
+                s_sub_im[j] = F::new(0.0_f32);
                 s_dtype[j] = 1u32;
                 if comptime!(is_herm) {
-                    if dr > F::new(0.0) {
+                    if dr > F::new(0.0_f32) {
                         s_ctrl[3] += 1u32;
                     } else {
                         s_ctrl[4] += 1u32;
@@ -2157,8 +2157,8 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
             }
             sync_cube();
             if tid == 0 {
-                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0);
-                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0);
+                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0_f32);
+                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0_f32);
             }
 
             if tid > j && tid < k_s {
@@ -2176,7 +2176,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                     let pos = c * SMALL_LDLT_SMEM_STRIDE + tid;
                     s_re[pos] = s_re[pos] - (wr * lcr - wi * lci);
                     if comptime!(is_herm) && c == tid {
-                        s_im[pos] = F::new(0.0);
+                        s_im[pos] = F::new(0.0_f32);
                     } else {
                         s_im[pos] = s_im[pos] - (wr * lci + wi * lcr);
                     }
@@ -2189,7 +2189,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
             // 2x2 pivot block on (j, j+1).
             let d11r = s_re[j * SMALL_LDLT_SMEM_STRIDE + j];
             let d11i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 s_im[j * SMALL_LDLT_SMEM_STRIDE + j]
             };
@@ -2199,7 +2199,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
             let d12i = if comptime!(is_herm) { -d21i } else { d21i };
             let d22r = s_re[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)];
             let d22i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 s_im[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)]
             };
@@ -2210,17 +2210,17 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                 (d11r * d22r - d11i * d22i) - (d21r * d21r - d21i * d21i)
             };
             let det_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
-                (d11r * d22i + d11i * d22r) - F::new(2.0) * d21r * d21i
+                (d11r * d22i + d11i * d22r) - F::new(2.0_f32) * d21r * d21i
             };
             let inv_det_r = if comptime!(is_herm) {
-                F::new(1.0) / det_r
+                F::new(1.0_f32) / det_r
             } else {
                 zinv_re::<F>(det_r, det_i)
             };
             let inv_det_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 zinv_im::<F>(det_r, det_i)
             };
@@ -2238,19 +2238,19 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                 s_dtype[j + 1usize] = 3u32;
 
                 if comptime!(is_herm) {
-                    if det_r < F::new(0.0) {
+                    if det_r < F::new(0.0_f32) {
                         s_ctrl[3] += 1u32;
                         s_ctrl[4] += 1u32;
-                    } else if det_r > F::new(0.0) {
-                        if d11r + d22r > F::new(0.0) {
+                    } else if det_r > F::new(0.0_f32) {
+                        if d11r + d22r > F::new(0.0_f32) {
                             s_ctrl[3] += 2u32;
                         } else {
                             s_ctrl[4] += 2u32;
                         }
-                    } else if d11r + d22r > F::new(0.0) {
+                    } else if d11r + d22r > F::new(0.0_f32) {
                         s_ctrl[3] += 1u32;
                         s_ctrl[5] += 1u32;
-                    } else if d11r + d22r < F::new(0.0) {
+                    } else if d11r + d22r < F::new(0.0_f32) {
                         s_ctrl[4] += 1u32;
                         s_ctrl[5] += 1u32;
                     } else {
@@ -2278,12 +2278,12 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
             }
             sync_cube();
             if tid == 0 {
-                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0);
-                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0);
-                s_re[j * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
-                s_im[j * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
-                s_re[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(1.0);
-                s_im[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
+                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0_f32);
+                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0_f32);
+                s_re[j * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0_f32);
+                s_im[j * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0_f32);
+                s_re[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(1.0_f32);
+                s_im[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0_f32);
             }
 
             if tid > j + 1usize && tid < k_s {
@@ -2313,7 +2313,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                     let ui = (u0r * lc0i + u0i * lc0r) + (u1r * lc1i + u1i * lc1r);
                     s_re[pos] = s_re[pos] - ur;
                     if comptime!(is_herm) && col == tid {
-                        s_im[pos] = F::new(0.0);
+                        s_im[pos] = F::new(0.0_f32);
                     } else {
                         s_im[pos] = s_im[pos] - ui;
                     }
@@ -2402,12 +2402,12 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                     let dr = s_d_re[c];
                     let di = s_d_im[c];
                     let inv_r = if comptime!(is_herm) {
-                        F::new(1.0) / dr
+                        F::new(1.0_f32) / dr
                     } else {
                         zinv_re::<F>(dr, di)
                     };
                     let inv_i = if comptime!(is_herm) {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     } else {
                         zinv_im::<F>(dr, di)
                     };
@@ -2431,17 +2431,17 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                         (d11r * d22r - d11i * d22i) - (d21r * d21r - d21i * d21i)
                     };
                     let det_i = if comptime!(is_herm) {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     } else {
-                        (d11r * d22i + d11i * d22r) - F::new(2.0) * d21r * d21i
+                        (d11r * d22i + d11i * d22r) - F::new(2.0_f32) * d21r * d21i
                     };
                     let inv_det_r = if comptime!(is_herm) {
-                        F::new(1.0) / det_r
+                        F::new(1.0_f32) / det_r
                     } else {
                         zinv_re::<F>(det_r, det_i)
                     };
                     let inv_det_i = if comptime!(is_herm) {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     } else {
                         zinv_im::<F>(det_r, det_i)
                     };
@@ -2459,8 +2459,8 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                     l_im[row_g + (c + 1usize) * nrows] = n1r * inv_det_i + n1i * inv_det_r;
                     c += 2usize;
                 } else {
-                    l_re[row_g + c * nrows] = F::new(0.0);
-                    l_im[row_g + c * nrows] = F::new(0.0);
+                    l_re[row_g + c * nrows] = F::new(0.0_f32);
+                    l_im[row_g + c * nrows] = F::new(0.0_f32);
                     c += 1usize;
                 }
             }
@@ -2475,8 +2475,8 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
             let r = idx % m_off;
             let c = idx / m_off;
             if r >= c {
-                let mut acc_r = F::new(0.0);
-                let mut acc_i = F::new(0.0);
+                let mut acc_r = F::new(0.0_f32);
+                let mut acc_i = F::new(0.0_f32);
                 let mut p = 0usize;
                 while p < k_s {
                     let dt = s_dtype[p];
@@ -2533,7 +2533,7 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                 let dst = cb_off + r + c * m_off;
                 cb_re[dst] = cb_re[dst] + acc_r;
                 if comptime!(is_herm) && r == c {
-                    cb_im[dst] = F::new(0.0);
+                    cb_im[dst] = F::new(0.0_f32);
                 } else {
                     cb_im[dst] = cb_im[dst] + acc_i;
                 }
@@ -2590,7 +2590,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
     while ii < k_s {
         p_meta[(col_start + ii) * 2usize + 1usize] = ii as u32;
         if comptime!(is_herm) {
-            l_im[val_off + ii + ii * nrows] = F::new(0.0);
+            l_im[val_off + ii + ii * nrows] = F::new(0.0_f32);
         }
         ii += nthreads;
     }
@@ -2602,7 +2602,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
     let mut j = 0usize;
     while j < k_s {
         // 1. Parallel max-norm scan of column j (rows j+1..k_s).
-        let mut best_v = F::new(-1.0);
+        let mut best_v = F::new(-1.0_f32);
         let mut best_i = k_s as u32;
         let mut row = j + 1usize + tid;
         while row < k_s {
@@ -2639,7 +2639,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
         if tid == 0 {
             let djr = l_re[val_off + j + j * nrows];
             let dji = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 l_im[val_off + j + j * nrows]
             };
@@ -2648,10 +2648,10 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
             } else {
                 F::sqrt(djr * djr + dji * dji)
             };
-            let omega1 = if j + 1usize < k_s && s_max_val[0] > F::new(0.0) {
+            let omega1 = if j + 1usize < k_s && s_max_val[0] > F::new(0.0_f32) {
                 s_max_val[0]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let r_cand = if j + 1usize < k_s {
                 s_max_idx[0]
@@ -2680,7 +2680,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
         let need_r = s_ctrl[6];
         if need_r != 0u32 {
             let r_idx = s_ctrl[7] as usize;
-            let mut best_rv = F::new(0.0);
+            let mut best_rv = F::new(0.0_f32);
             let mut idx = j + tid;
             while idx < k_s {
                 if idx != r_idx {
@@ -2716,7 +2716,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
             if tid == 0 {
                 let drr = l_re[val_off + r_idx + r_idx * nrows];
                 let dri = if comptime!(is_herm) {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 } else {
                     l_im[val_off + r_idx + r_idx * nrows]
                 };
@@ -2755,39 +2755,39 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
             if tid == 0 {
                 let gcol = col_start + j;
                 let orig_r = l_re[val_off + j + j * nrows];
-                if static_reg > F::new(0.0) {
-                    let reg = if orig_r < F::new(0.0) {
-                        F::new(0.0) - static_reg
+                if static_reg > F::new(0.0_f32) {
+                    let reg = if orig_r < F::new(0.0_f32) {
+                        F::new(0.0_f32) - static_reg
                     } else {
                         static_reg
                     };
                     d_data[gcol * 4usize] = reg;
-                    d_data[gcol * 4usize + 1usize] = F::new(0.0);
-                    d_data[gcol * 4usize + 2usize] = F::new(0.0);
-                    d_data[gcol * 4usize + 3usize] = F::new(0.0);
+                    d_data[gcol * 4usize + 1usize] = F::new(0.0_f32);
+                    d_data[gcol * 4usize + 2usize] = F::new(0.0_f32);
+                    d_data[gcol * 4usize + 3usize] = F::new(0.0_f32);
                     p_meta[gcol * 2usize] = 1u32;
                     if comptime!(is_herm) {
-                        if reg > F::new(0.0) {
+                        if reg > F::new(0.0_f32) {
                             s_ctrl[3] += 1u32;
                         } else {
                             s_ctrl[4] += 1u32;
                         }
                     }
                 } else {
-                    d_data[gcol * 4usize] = F::new(0.0);
-                    d_data[gcol * 4usize + 1usize] = F::new(0.0);
-                    d_data[gcol * 4usize + 2usize] = F::new(0.0);
-                    d_data[gcol * 4usize + 3usize] = F::new(0.0);
+                    d_data[gcol * 4usize] = F::new(0.0_f32);
+                    d_data[gcol * 4usize + 1usize] = F::new(0.0_f32);
+                    d_data[gcol * 4usize + 2usize] = F::new(0.0_f32);
+                    d_data[gcol * 4usize + 3usize] = F::new(0.0_f32);
                     p_meta[gcol * 2usize] = 0u32;
                     s_ctrl[5] += 1u32;
                 }
-                l_re[val_off + j + j * nrows] = F::new(1.0);
-                l_im[val_off + j + j * nrows] = F::new(0.0);
+                l_re[val_off + j + j * nrows] = F::new(1.0_f32);
+                l_im[val_off + j + j * nrows] = F::new(0.0_f32);
             }
             let mut r = j + 1usize + tid;
             while r < k_s {
-                l_re[val_off + r + j * nrows] = F::new(0.0);
-                l_im[val_off + r + j * nrows] = F::new(0.0);
+                l_re[val_off + r + j * nrows] = F::new(0.0_f32);
+                l_im[val_off + r + j * nrows] = F::new(0.0_f32);
                 r += nthreads;
             }
             sync_cube();
@@ -2795,17 +2795,17 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
         } else if mode == 1u32 {
             let dr = l_re[val_off + j + j * nrows];
             let di = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 l_im[val_off + j + j * nrows]
             };
             let inv_r = if comptime!(is_herm) {
-                F::new(1.0) / dr
+                F::new(1.0_f32) / dr
             } else {
                 zinv_re::<F>(dr, di)
             };
             let inv_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 zinv_im::<F>(dr, di)
             };
@@ -2813,11 +2813,11 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                 let gcol = col_start + j;
                 d_data[gcol * 4usize] = dr;
                 d_data[gcol * 4usize + 1usize] = di;
-                d_data[gcol * 4usize + 2usize] = F::new(0.0);
-                d_data[gcol * 4usize + 3usize] = F::new(0.0);
+                d_data[gcol * 4usize + 2usize] = F::new(0.0_f32);
+                d_data[gcol * 4usize + 3usize] = F::new(0.0_f32);
                 p_meta[gcol * 2usize] = 1u32;
                 if comptime!(is_herm) {
-                    if dr > F::new(0.0) {
+                    if dr > F::new(0.0_f32) {
                         s_ctrl[3] += 1u32;
                     } else {
                         s_ctrl[4] += 1u32;
@@ -2843,8 +2843,8 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
             }
             sync_cube();
             if tid == 0 {
-                l_re[val_off + j + j * nrows] = F::new(1.0);
-                l_im[val_off + j + j * nrows] = F::new(0.0);
+                l_re[val_off + j + j * nrows] = F::new(1.0_f32);
+                l_im[val_off + j + j * nrows] = F::new(0.0_f32);
             }
 
             // Coalesced 1-warp-per-column lower-triangle rank-1 update:
@@ -2869,7 +2869,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                         let dst = col_off + gr;
                         l_re[dst] = l_re[dst] - (lr * vcr - li * vci);
                         if comptime!(is_herm) && gr == gc {
-                            l_im[dst] = F::new(0.0);
+                            l_im[dst] = F::new(0.0_f32);
                         } else {
                             l_im[dst] = l_im[dst] - (lr * vci + li * vcr);
                         }
@@ -2896,7 +2896,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                         let dst = col_off + gr;
                         l_re[dst] = l_re[dst] - (lr * vcr - li * vci);
                         if comptime!(is_herm) && gr == gc {
-                            l_im[dst] = F::new(0.0);
+                            l_im[dst] = F::new(0.0_f32);
                         } else {
                             l_im[dst] = l_im[dst] - (lr * vci + li * vcr);
                         }
@@ -2911,7 +2911,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
             // 2x2 pivot on (j, j+1).
             let d11r = l_re[val_off + j + j * nrows];
             let d11i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 l_im[val_off + j + j * nrows]
             };
@@ -2921,7 +2921,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
             let d12i = if comptime!(is_herm) { -d21i } else { d21i };
             let d22r = l_re[val_off + (j + 1usize) + (j + 1usize) * nrows];
             let d22i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 l_im[val_off + (j + 1usize) + (j + 1usize) * nrows]
             };
@@ -2931,17 +2931,17 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                 (d11r * d22r - d11i * d22i) - (d21r * d21r - d21i * d21i)
             };
             let det_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
-                (d11r * d22i + d11i * d22r) - F::new(2.0) * d21r * d21i
+                (d11r * d22i + d11i * d22r) - F::new(2.0_f32) * d21r * d21i
             };
             let inv_det_r = if comptime!(is_herm) {
-                F::new(1.0) / det_r
+                F::new(1.0_f32) / det_r
             } else {
                 zinv_re::<F>(det_r, det_i)
             };
             let inv_det_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 zinv_im::<F>(det_r, det_i)
             };
@@ -2960,19 +2960,19 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                 d_data[g1 * 4usize + 3usize] = d21i;
                 p_meta[g1 * 2usize] = 3u32;
                 if comptime!(is_herm) {
-                    if det_r < F::new(0.0) {
+                    if det_r < F::new(0.0_f32) {
                         s_ctrl[3] += 1u32;
                         s_ctrl[4] += 1u32;
-                    } else if det_r > F::new(0.0) {
-                        if d11r + d22r > F::new(0.0) {
+                    } else if det_r > F::new(0.0_f32) {
+                        if d11r + d22r > F::new(0.0_f32) {
                             s_ctrl[3] += 2u32;
                         } else {
                             s_ctrl[4] += 2u32;
                         }
-                    } else if d11r + d22r > F::new(0.0) {
+                    } else if d11r + d22r > F::new(0.0_f32) {
                         s_ctrl[3] += 1u32;
                         s_ctrl[5] += 1u32;
-                    } else if d11r + d22r < F::new(0.0) {
+                    } else if d11r + d22r < F::new(0.0_f32) {
                         s_ctrl[4] += 1u32;
                         s_ctrl[5] += 1u32;
                     } else {
@@ -3013,12 +3013,12 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
             }
             sync_cube();
             if tid == 0 {
-                l_re[val_off + j + j * nrows] = F::new(1.0);
-                l_im[val_off + j + j * nrows] = F::new(0.0);
-                l_re[val_off + (j + 1usize) + j * nrows] = F::new(0.0);
-                l_im[val_off + (j + 1usize) + j * nrows] = F::new(0.0);
-                l_re[val_off + (j + 1usize) + (j + 1usize) * nrows] = F::new(1.0);
-                l_im[val_off + (j + 1usize) + (j + 1usize) * nrows] = F::new(0.0);
+                l_re[val_off + j + j * nrows] = F::new(1.0_f32);
+                l_im[val_off + j + j * nrows] = F::new(0.0_f32);
+                l_re[val_off + (j + 1usize) + j * nrows] = F::new(0.0_f32);
+                l_im[val_off + (j + 1usize) + j * nrows] = F::new(0.0_f32);
+                l_re[val_off + (j + 1usize) + (j + 1usize) * nrows] = F::new(1.0_f32);
+                l_im[val_off + (j + 1usize) + (j + 1usize) * nrows] = F::new(0.0_f32);
             }
 
             // Coalesced 1-warp-per-column lower-triangle rank-2 update:
@@ -3050,7 +3050,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                         let dst = col_off + gr;
                         l_re[dst] = l_re[dst] - ((l0r * v0r - l0i * v0i) + (l1r * v1r - l1i * v1i));
                         if comptime!(is_herm) && gr == gc {
-                            l_im[dst] = F::new(0.0);
+                            l_im[dst] = F::new(0.0_f32);
                         } else {
                             l_im[dst] =
                                 l_im[dst] - ((l0r * v0i + l0i * v0r) + (l1r * v1i + l1i * v1r));
@@ -3086,7 +3086,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                         let dst = col_off + gr;
                         l_re[dst] = l_re[dst] - ((l0r * v0r - l0i * v0i) + (l1r * v1r - l1i * v1i));
                         if comptime!(is_herm) && gr == gc {
-                            l_im[dst] = F::new(0.0);
+                            l_im[dst] = F::new(0.0_f32);
                         } else {
                             l_im[dst] =
                                 l_im[dst] - ((l0r * v0i + l0i * v0r) + (l1r * v1i + l1i * v1r));
@@ -3178,12 +3178,12 @@ fn zldlt_scale_w_to_l_kernel<F: Float>(
             let dr = d_data[gcol * 4usize];
             let di = d_data[gcol * 4usize + 1usize];
             let inv_r = if comptime!(is_herm) {
-                F::new(1.0) / dr
+                F::new(1.0_f32) / dr
             } else {
                 zinv_re::<F>(dr, di)
             };
             let inv_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 zinv_im::<F>(dr, di)
             };
@@ -3207,17 +3207,17 @@ fn zldlt_scale_w_to_l_kernel<F: Float>(
                 (d11r * d22r - d11i * d22i) - (d21r * d21r - d21i * d21i)
             };
             let det_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
-                (d11r * d22i + d11i * d22r) - F::new(2.0) * d21r * d21i
+                (d11r * d22i + d11i * d22r) - F::new(2.0_f32) * d21r * d21i
             };
             let inv_det_r = if comptime!(is_herm) {
-                F::new(1.0) / det_r
+                F::new(1.0_f32) / det_r
             } else {
                 zinv_re::<F>(det_r, det_i)
             };
             let inv_det_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 zinv_im::<F>(det_r, det_i)
             };
@@ -3234,10 +3234,10 @@ fn zldlt_scale_w_to_l_kernel<F: Float>(
             l_re[l_base + (c + 1usize) * nrows] = n1r * inv_det_r - n1i * inv_det_i;
             l_im[l_base + (c + 1usize) * nrows] = n1r * inv_det_i + n1i * inv_det_r;
         } else if dt == 0u32 {
-            l_re[l_base + c * nrows] = F::new(0.0);
-            l_im[l_base + c * nrows] = F::new(0.0);
-            w_re[r + c * m_off] = F::new(0.0);
-            w_im[r + c * m_off] = F::new(0.0);
+            l_re[l_base + c * nrows] = F::new(0.0_f32);
+            l_im[l_base + c * nrows] = F::new(0.0_f32);
+            w_re[r + c * m_off] = F::new(0.0_f32);
+            w_im[r + c * m_off] = F::new(0.0_f32);
         }
     }
 }
@@ -3311,8 +3311,8 @@ fn batched_zldlt_fwd_snode_kernel<F: Float>(
         let fw_base = fwd_off + rhs * (work_ld_u32 as usize);
         let mut r = tid;
         while r < m_off {
-            let mut acc_r = F::new(0.0);
-            let mut acc_i = F::new(0.0);
+            let mut acc_r = F::new(0.0_f32);
+            let mut acc_i = F::new(0.0_f32);
             let mut p = 0usize;
             while p < k_s {
                 let g = val_off + k_s + r + p * nrows;
@@ -3355,12 +3355,12 @@ fn zldlt_diag_solve_kernel<F: Float>(
             let dr = d_data[c * 4usize];
             let di = d_data[c * 4usize + 1usize];
             let inv_r = if comptime!(is_herm) {
-                F::new(1.0) / dr
+                F::new(1.0_f32) / dr
             } else {
                 zinv_re::<F>(dr, di)
             };
             let inv_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 zinv_im::<F>(dr, di)
             };
@@ -3384,17 +3384,17 @@ fn zldlt_diag_solve_kernel<F: Float>(
                 (d11r * d22r - d11i * d22i) - (d21r * d21r - d21i * d21i)
             };
             let det_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
-                (d11r * d22i + d11i * d22r) - F::new(2.0) * d21r * d21i
+                (d11r * d22i + d11i * d22r) - F::new(2.0_f32) * d21r * d21i
             };
             let inv_det_r = if comptime!(is_herm) {
-                F::new(1.0) / det_r
+                F::new(1.0_f32) / det_r
             } else {
                 zinv_re::<F>(det_r, det_i)
             };
             let inv_det_i = if comptime!(is_herm) {
-                F::new(0.0)
+                F::new(0.0_f32)
             } else {
                 zinv_im::<F>(det_r, det_i)
             };
@@ -3412,8 +3412,8 @@ fn zldlt_diag_solve_kernel<F: Float>(
             y_re[base + c1] = n1r * inv_det_r - n1i * inv_det_i;
             y_im[base + c1] = n1r * inv_det_i + n1i * inv_det_r;
         } else if dt == 0u32 {
-            y_re[base + c] = F::new(0.0);
-            y_im[base + c] = F::new(0.0);
+            y_re[base + c] = F::new(0.0_f32);
+            y_im[base + c] = F::new(0.0_f32);
         }
     }
 }
@@ -3454,8 +3454,8 @@ fn batched_zldlt_bwd_snode_kernel<F: Float>(
     let mut s_re = Shared::<[F]>::new_slice(256usize);
     let mut s_im = Shared::<[F]>::new_slice(256usize);
 
-    let mut acc_r = F::new(0.0);
-    let mut acc_i = F::new(0.0);
+    let mut acc_r = F::new(0.0_f32);
+    let mut acc_i = F::new(0.0_f32);
     if k_s <= 64usize {
         let c_idx = tid >> 2usize;
         let lane = tid & 3usize;
@@ -5057,10 +5057,10 @@ fn batched_zlu_small_snode_kernel<F: Float>(
             }
             spiv[j] = best_r as u32;
             pivots[col_start + j] = best_r as i32;
-            if best_v == F::new(0.0) {
+            if best_v == F::new(0.0_f32) {
                 info[0] = (col_start + j + 1usize) as u32;
-                inv_re[j] = F::new(1.0);
-                inv_im[j] = F::new(0.0);
+                inv_re[j] = F::new(1.0_f32);
+                inv_im[j] = F::new(0.0_f32);
             } else {
                 let pr = s_re[best_r + j * SMALL_LU_SMEM_STRIDE];
                 let pi = s_im[best_r + j * SMALL_LU_SMEM_STRIDE];
@@ -5199,8 +5199,8 @@ fn batched_zlu_small_snode_kernel<F: Float>(
             let row = idx % m_off;
             let col = idx / m_off;
             let col_u = u_off + col * k_s;
-            let mut acc_r = F::new(0.0);
-            let mut acc_i = F::new(0.0);
+            let mut acc_r = F::new(0.0_f32);
+            let mut acc_i = F::new(0.0_f32);
             let mut p = 0usize;
             while p < k_s {
                 let ar = l_re[val_off + k_s + row + p * nrows];
@@ -5350,8 +5350,8 @@ fn batched_zlu_fwd_snode_kernel<F: Float>(
         let fw_base = fwd_off + rhs * (work_ld_u32 as usize);
         let mut r = tid;
         while r < m_off {
-            let mut acc_r = F::new(0.0);
-            let mut acc_i = F::new(0.0);
+            let mut acc_r = F::new(0.0_f32);
+            let mut acc_i = F::new(0.0_f32);
             let mut p = 0usize;
             while p < k_s {
                 let xr = sy_re[p];
@@ -5423,8 +5423,8 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
     let mut s_im = Shared::<[F]>::new_slice(256usize);
 
     // 1. Subtract off-diagonal block * y_off directly (4 threads/row if k_s <= 64, 1 thread/row if 64 < k_s <= 256).
-    let mut acc_r = F::new(0.0);
-    let mut acc_i = F::new(0.0);
+    let mut acc_r = F::new(0.0_f32);
+    let mut acc_i = F::new(0.0_f32);
     if k_s <= 64usize {
         let c_idx = tid >> 2usize;
         let lane = tid & 3usize;
@@ -6905,8 +6905,8 @@ const SMALL_QR_BWD_K: usize = 256;
 fn zero_complex_raw_kernel<F: Float>(re: &mut [F], im: &mut [F], len_u32: u32) {
     let tid = ABSOLUTE_POS;
     if tid < len_u32 as usize {
-        re[tid] = F::new(0.0);
-        im[tid] = F::new(0.0);
+        re[tid] = F::new(0.0_f32);
+        im[tid] = F::new(0.0_f32);
     }
 }
 
@@ -6984,7 +6984,7 @@ fn batched_zqr_small_front_kernel<F: Float>(
     let mut k = 0usize;
     while k < p_s {
         let col_k = front_off + k * h_s;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut r = k + 1usize + tid;
         while r < h_s {
             let ar = front_re[col_k + r];
@@ -7007,16 +7007,16 @@ fn batched_zqr_small_front_kernel<F: Float>(
             let sigma = s_re[0];
             let x0r = front_re[col_k + k];
             let x0i = front_im[col_k + k];
-            if sigma == F::new(0.0) && x0i == F::new(0.0) {
-                tau_re[tau_off + k] = F::new(0.0);
-                tau_im[tau_off + k] = F::new(0.0);
-                s_scalars[0] = F::new(0.0);
-                s_scalars[1] = F::new(0.0);
-                s_scalars[2] = F::new(0.0);
-                s_scalars[3] = F::new(0.0);
+            if sigma == F::new(0.0_f32) && x0i == F::new(0.0_f32) {
+                tau_re[tau_off + k] = F::new(0.0_f32);
+                tau_im[tau_off + k] = F::new(0.0_f32);
+                s_scalars[0] = F::new(0.0_f32);
+                s_scalars[1] = F::new(0.0_f32);
+                s_scalars[2] = F::new(0.0_f32);
+                s_scalars[3] = F::new(0.0_f32);
             } else {
                 let norm = F::sqrt(x0r * x0r + x0i * x0i + sigma);
-                let beta = if x0r >= F::new(0.0) { -norm } else { norm };
+                let beta = if x0r >= F::new(0.0_f32) { -norm } else { norm };
                 let tr = (beta - x0r) / beta;
                 let ti = -x0i / beta;
                 let dr = x0r - beta;
@@ -7024,7 +7024,7 @@ fn batched_zqr_small_front_kernel<F: Float>(
                 let sr = zinv_re::<F>(dr, di);
                 let si = zinv_im::<F>(dr, di);
                 front_re[col_k + k] = beta;
-                front_im[col_k + k] = F::new(0.0);
+                front_im[col_k + k] = F::new(0.0_f32);
                 tau_re[tau_off + k] = tr;
                 tau_im[tau_off + k] = ti;
                 s_scalars[0] = tr;
@@ -7040,7 +7040,7 @@ fn batched_zqr_small_front_kernel<F: Float>(
         let sr = s_scalars[2];
         let si = s_scalars[3];
 
-        if tr != F::new(0.0) || ti != F::new(0.0) {
+        if tr != F::new(0.0_f32) || ti != F::new(0.0_f32) {
             let mut rr = k + 1usize + tid;
             while rr < h_s {
                 let ar = front_re[col_k + rr];
@@ -7060,8 +7060,8 @@ fn batched_zqr_small_front_kernel<F: Float>(
             let mut c_base = k + 1usize;
             while c_base < w_s {
                 let c = c_base + col_grp;
-                let mut dot_r = F::new(0.0);
-                let mut dot_i = F::new(0.0);
+                let mut dot_r = F::new(0.0_f32);
+                let mut dot_i = F::new(0.0_f32);
                 if c < w_s {
                     let col_c = front_off + c * h_s;
                     if lane == 0 {
@@ -7193,10 +7193,10 @@ fn batched_zqr_apply_qh_small_kernel<F: Float>(
     while k < p_s {
         let tr = tau_re[tau_off + k];
         let ti = tau_im[tau_off + k];
-        if tr != F::new(0.0) || ti != F::new(0.0) {
+        if tr != F::new(0.0_f32) || ti != F::new(0.0_f32) {
             let col_k = front_off + k * h_s;
-            let mut dot_r = F::new(0.0);
-            let mut dot_i = F::new(0.0);
+            let mut dot_r = F::new(0.0_f32);
+            let mut dot_i = F::new(0.0_f32);
             if tid == 0 {
                 dot_r = sx_re[k];
                 dot_i = sx_im[k];
@@ -8565,9 +8565,4 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
         let (x_re, x_im) = x.raw_bufs();
         self.solve_raw(client, b.ncols(), b_re, b_im, b.ld(), x_re, x_im, x.ld())
     }
-}
-
-#[allow(dead_code)]
-fn _keep_f64_scalar_import<F: Float + num_traits::Float>(v: f64) -> F {
-    f64_to_scalar::<F>(v)
 }

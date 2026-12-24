@@ -732,8 +732,10 @@ impl PyDeviceVec {
                             let mut bytes = vec![0u8; n * 4];
                             unsafe { cuda_memcpy_dtoh(&mut bytes, ptr) }.map_err(map_err)?;
                             let vals: Vec<f32> = bytes
-                                .chunks_exact(4)
-                                .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|&c| f32::from_ne_bytes(c))
                                 .collect();
                             Self::from_f32_slice(ctx, &vals)
                         }
@@ -741,12 +743,10 @@ impl PyDeviceVec {
                             let mut bytes = vec![0u8; n * 8];
                             unsafe { cuda_memcpy_dtoh(&mut bytes, ptr) }.map_err(map_err)?;
                             let vals: Vec<f64> = bytes
-                                .chunks_exact(8)
-                                .map(|c| {
-                                    f64::from_ne_bytes([
-                                        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-                                    ])
-                                })
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
+                                .map(|&c| f64::from_ne_bytes(c))
                                 .collect();
                             Self::from_f64_slice(ctx, &vals)?
                         }
@@ -1309,8 +1309,10 @@ impl PyDenseMatrix {
                             let mut bytes = vec![0u8; n * 4];
                             unsafe { cuda_memcpy_dtoh(&mut bytes, ptr) }.map_err(map_err)?;
                             let raw: Vec<f32> = bytes
-                                .chunks_exact(4)
-                                .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|&c| f32::from_ne_bytes(c))
                                 .collect();
                             let col = if order == MatrixOrder::ColMajor {
                                 raw
@@ -1329,12 +1331,10 @@ impl PyDenseMatrix {
                             let mut bytes = vec![0u8; n * 8];
                             unsafe { cuda_memcpy_dtoh(&mut bytes, ptr) }.map_err(map_err)?;
                             let raw: Vec<f64> = bytes
-                                .chunks_exact(8)
-                                .map(|c| {
-                                    f64::from_ne_bytes([
-                                        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-                                    ])
-                                })
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
+                                .map(|&c| f64::from_ne_bytes(c))
                                 .collect();
                             let col = if order == MatrixOrder::ColMajor {
                                 raw

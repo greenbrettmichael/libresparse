@@ -7,18 +7,14 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod suite {
     use cubecl::prelude::*;
     use libresparse::{
-        AmgConfig, AmgCycle, AmgPreconditioner, AmgSmootherKind, BsrIc0Preconditioner,
-        BsrIlu0Preconditioner, BsrMatrix, BsrSpgemmPlan, BsrTriangularAnalysis, ChebyshevConfig,
-        ChebyshevSmoother, CoarseSolverKind, CsrMatrix, DenseMatrix, DeviceVec, Diag, FcgConfig,
-        GmresConfig, IdentityPreconditioner, IterativeConfig, L1JacobiSmoother, LibreSparseError,
-        MulticolorGsConfig, MulticolorGsSmoother, Preconditioner, Smoother, SweepDirection,
-        Transpose, Uplo, bicgstab_solve, bsr_gram, bsr_spgemm, bsr_spmm, bsr_spmv, bsr_sptrsv,
-        csr_gram, csr_spgemm, csr_spmv, estimate_spectral_radius, fcg_solve, fgmres_solve,
-        gmres_solve, gpu_graph_coloring, nrm2, pcg_solve,
+        AmgConfig, AmgCycle, AmgPreconditioner, AmgSmootherKind, ChebyshevConfig,
+        ChebyshevSmoother, CoarseSolverKind, CsrMatrix, DeviceVec, FcgConfig, GmresConfig,
+        IterativeConfig, L1JacobiSmoother, LibreSparseError, MulticolorGsConfig,
+        MulticolorGsSmoother, Preconditioner, Smoother, SweepDirection, csr_spmv,
+        estimate_spectral_radius, fcg_solve, fgmres_solve, gpu_graph_coloring, nrm2, pcg_solve,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -166,133 +162,6 @@ mod suite {
             }
         }
         CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap()
-    }
-
-    /// Build a coupled multi-DOF 2D block-SPD BSR matrix (e.g., 2D vector PDE / elasticity stencil)
-    /// with `nx x ny` nodes and `b x b` blocks per node.
-    fn build_block_2d_spd<F: TestFloat>(
-        client: &Client,
-        nx: usize,
-        ny: usize,
-        b: usize,
-        scale: f64,
-    ) -> BsrMatrix<F> {
-        let mb = nx * ny;
-        let b2 = b * b;
-        let mut rp = Vec::with_capacity(mb + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-
-        // Off-diagonal symmetric coupling block K_off (negative definite-like).
-        let mut k_off = vec![0.0f64; b2];
-        for r in 0..b {
-            for c in 0..b {
-                k_off[r * b + c] = if r == c {
-                    -scale
-                } else {
-                    -0.15 * scale / (b as f64)
-                };
-            }
-        }
-        // Diagonal SPD block K_diag = 4.5 * I + cross-DOF coupling (strictly block diagonally dominant).
-        let mut k_diag = vec![0.0f64; b2];
-        for r in 0..b {
-            for c in 0..b {
-                k_diag[r * b + c] = if r == c {
-                    (4.6 + 0.2 * (r as f64)) * scale
-                } else {
-                    0.25 * scale / (b as f64)
-                };
-            }
-        }
-
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let brow = iy * nx + ix;
-                let mut nbs = Vec::with_capacity(5);
-                if iy > 0 {
-                    nbs.push(((iy - 1) * nx + ix, false));
-                }
-                if ix > 0 {
-                    nbs.push((iy * nx + (ix - 1), false));
-                }
-                nbs.push((brow, true));
-                if ix + 1 < nx {
-                    nbs.push((iy * nx + (ix + 1), false));
-                }
-                if iy + 1 < ny {
-                    nbs.push(((iy + 1) * nx + ix, false));
-                }
-                nbs.sort_unstable_by_key(|&(c, _)| c);
-                for (c, is_diag) in nbs {
-                    ci.push(c as i32);
-                    let blk = if is_diag { &k_diag } else { &k_off };
-                    for &v in blk {
-                        vals.push(F::from_f64_lossy(v));
-                    }
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-
-        BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap()
-    }
-
-    /// Build a non-symmetric block-structured 2D convection-diffusion BSR matrix.
-    fn build_block_2d_nonsym<F: TestFloat>(
-        client: &Client,
-        nx: usize,
-        ny: usize,
-        b: usize,
-        conv: f64,
-    ) -> BsrMatrix<F> {
-        let mb = nx * ny;
-        let mut rp = Vec::with_capacity(mb + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let brow = iy * nx + ix;
-                let mut nbs: Vec<(usize, f64)> = Vec::with_capacity(5);
-                if iy > 0 {
-                    nbs.push(((iy - 1) * nx + ix, -1.0 - conv));
-                }
-                if ix > 0 {
-                    nbs.push((iy * nx + (ix - 1), -1.0 - 0.5 * conv));
-                }
-                nbs.push((brow, 4.5 + 1.5 * conv));
-                if ix + 1 < nx {
-                    nbs.push((iy * nx + (ix + 1), -1.0 + 0.5 * conv));
-                }
-                if iy + 1 < ny {
-                    nbs.push(((iy + 1) * nx + ix, -1.0 + conv));
-                }
-                nbs.sort_unstable_by_key(|&(c, _)| c);
-                for (c, w) in nbs {
-                    ci.push(c as i32);
-                    for r in 0..b {
-                        for col in 0..b {
-                            let v = if r == col {
-                                w
-                            } else if c == brow {
-                                if r < col { 0.35 } else { -0.15 }
-                            } else if r < col {
-                                -0.08
-                            } else {
-                                0.05
-                            };
-                            vals.push(F::from_f64_lossy(v));
-                        }
-                    }
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-
-        BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap()
     }
 
     fn build_rhs_from_true<F: TestFloat>(
@@ -743,8 +612,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn graph_coloring_and_spectral() {

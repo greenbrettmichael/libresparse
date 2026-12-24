@@ -271,7 +271,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
 
     if tid < 16 {
         s_imeta[tid] = 0u32;
-        s_fmeta[tid] = F::new(0.0);
+        s_fmeta[tid] = F::new(0.0_f32);
     }
     sync_cube();
 
@@ -291,7 +291,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
         }
         sync_cube();
 
-        let mut local_max = F::new(-1.0);
+        let mut local_max = F::new(-1.0_f32);
         let mut local_idx = 0xffff_ffffu32;
         if active {
             let col_g = k0 + j;
@@ -332,8 +332,8 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
         if tid == 0 {
             if active {
                 let absakk = F::abs(w_buf[k_pad + j + j * ldw]);
-                let colmax = if colmax_raw < F::new(0.0) {
-                    F::new(0.0)
+                let colmax = if colmax_raw < F::new(0.0_f32) {
+                    F::new(0.0_f32)
                 } else {
                     colmax_raw
                 };
@@ -342,7 +342,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                 s_imeta[2] = imax_raw;
 
                 let max_val = if absakk > colmax { absakk } else { colmax };
-                if max_val == F::new(0.0) {
+                if max_val == F::new(0.0_f32) {
                     // Exact singular 1x1 pivot.
                     s_imeta[3] = 0u32; // need_imax
                     s_imeta[4] = 1u32; // step
@@ -375,7 +375,7 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
         }
         sync_cube();
 
-        let mut local_rmax = F::new(0.0);
+        let mut local_rmax = F::new(0.0_f32);
         if active && need_imax {
             let g_imax = k0 + imax;
             let mut r = j + tid;
@@ -544,19 +544,19 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                     let d11 = w_buf[k_pad + j + j * ldw];
                     a[(k0 + j) + (k0 + j) * lda] = d11;
                     s_fmeta[2] = d11;
-                    if d11 == F::new(0.0) {
+                    if d11 == F::new(0.0_f32) {
                         s_imeta[9] = s_imeta[9] + 1u32;
                         if s_imeta[10] == 0u32 {
                             s_imeta[10] = (k0 + j + 1) as u32;
                         }
-                        s_fmeta[3] = F::new(0.0);
+                        s_fmeta[3] = F::new(0.0_f32);
                     } else {
-                        if d11 > F::new(0.0) {
+                        if d11 > F::new(0.0_f32) {
                             s_imeta[7] = s_imeta[7] + 1u32;
                         } else {
                             s_imeta[8] = s_imeta[8] + 1u32;
                         }
-                        s_fmeta[3] = F::new(1.0) / d11;
+                        s_fmeta[3] = F::new(1.0_f32) / d11;
                     }
                     ipiv_out[k0 + j] = (k0 + kp + 1) as i32;
                 }
@@ -572,22 +572,22 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
 
                     // Overflow-safe 2x2 inverse parameters (LAPACK dlasyf):
                     // t = 1 / ((d11/d21)*(d22/d21) - 1), d21_inv = 1 / d21.
-                    let d21_inv = F::new(1.0) / d21;
+                    let d21_inv = F::new(1.0_f32) / d21;
                     let d11_s = d11 * d21_inv;
                     let d22_s = d22 * d21_inv;
-                    let denom = d11_s * d22_s - F::new(1.0);
-                    let t_val = F::new(1.0) / denom;
+                    let denom = d11_s * d22_s - F::new(1.0_f32);
+                    let t_val = F::new(1.0_f32) / denom;
                     s_fmeta[2] = d11_s;
                     s_fmeta[3] = d22_s;
                     s_fmeta[4] = t_val * d21_inv;
 
                     // Exact inertia of 2x2 symmetric block [[d11, d21], [d21, d22]]:
                     // sign(det) == sign(denom) since det = d21^2 * denom and d21 != 0.
-                    if denom < F::new(0.0) {
+                    if denom < F::new(0.0_f32) {
                         s_imeta[7] = s_imeta[7] + 1u32;
                         s_imeta[8] = s_imeta[8] + 1u32;
-                    } else if denom > F::new(0.0) {
-                        if d11 + d22 > F::new(0.0) {
+                    } else if denom > F::new(0.0_f32) {
+                        if d11 + d22 > F::new(0.0_f32) {
                             s_imeta[7] = s_imeta[7] + 2u32;
                         } else {
                             s_imeta[8] = s_imeta[8] + 2u32;
@@ -598,9 +598,9 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                         if s_imeta[10] == 0u32 {
                             s_imeta[10] = (k0 + j + 1) as u32;
                         }
-                        if d11 + d22 > F::new(0.0) {
+                        if d11 + d22 > F::new(0.0_f32) {
                             s_imeta[7] = s_imeta[7] + 1u32;
-                        } else if d11 + d22 < F::new(0.0) {
+                        } else if d11 + d22 < F::new(0.0_f32) {
                             s_imeta[8] = s_imeta[8] + 1u32;
                         } else {
                             s_imeta[9] = s_imeta[9] + 1u32;
@@ -621,9 +621,9 @@ fn sytrf_lower_panel_cta_kernel<F: Float + CubeElement>(
                 let mut r_sc = j + 1 + tid;
                 while r_sc < m {
                     let wv = w_buf[k_pad + r_sc + j * ldw];
-                    if inv_d == F::new(0.0) {
-                        a[(k0 + r_sc) + (k0 + j) * lda] = F::new(0.0);
-                        w_buf[k_pad + r_sc + j * ldw] = F::new(0.0);
+                    if inv_d == F::new(0.0_f32) {
+                        a[(k0 + r_sc) + (k0 + j) * lda] = F::new(0.0_f32);
+                        w_buf[k_pad + r_sc + j * ldw] = F::new(0.0_f32);
                     } else {
                         a[(k0 + r_sc) + (k0 + j) * lda] = wv * inv_d;
                     }
@@ -989,10 +989,10 @@ fn sytrs_diag_solve_kernel<F: Float>(
 
         if bs == 1u32 {
             let d = factor[k + k * lda];
-            if d != F::new(0.0) {
+            if d != F::new(0.0_f32) {
                 b[k + b_col] = b[k + b_col] / d;
             } else {
-                b[k + b_col] = F::new(0.0);
+                b[k + b_col] = F::new(0.0_f32);
             }
         } else {
             let d11 = factor[k + k * lda];
@@ -1004,12 +1004,12 @@ fn sytrs_diag_solve_kernel<F: Float>(
             };
             let y0 = b[k + b_col];
             let y1 = b[(k + 1) + b_col];
-            let d21_inv = F::new(1.0) / d21;
+            let d21_inv = F::new(1.0_f32) / d21;
             let ak = d11 * d21_inv;
             let akp1 = d22 * d21_inv;
             let bk = y0 * d21_inv;
             let bkp1 = y1 * d21_inv;
-            let denom = ak * akp1 - F::new(1.0);
+            let denom = ak * akp1 - F::new(1.0_f32);
             b[k + b_col] = (akp1 * bk - bkp1) / denom;
             b[(k + 1) + b_col] = (ak * bkp1 - bk) / denom;
         }

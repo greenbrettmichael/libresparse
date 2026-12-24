@@ -20,14 +20,12 @@
     allow(dead_code, unused_imports)
 )]
 
-#[allow(unused_imports)]
-use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
 use libresparse::{
-    Backend, CurConfig, CurCoreMethod, DenseMatrix, DeviceVec, IdConfig, IdMethod, IdSide,
-    RsvdConfig, Scalar, Transpose, cur_decomp, gemv, interpolative_decomp, rsvd_dense,
+    CurConfig, CurCoreMethod, DenseMatrix, DeviceVec, IdConfig, IdMethod, IdSide, RsvdConfig,
+    Scalar, Transpose, cur_decomp, gemv, interpolative_decomp, rsvd_dense,
 };
 
 trait BenchFloat: Scalar {
@@ -421,22 +419,19 @@ fn run_suite<F: BenchFloat>(backend_name: &str, client: &Client) {
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let device = libresparse::CudaDevice::new(0);
-        let client = libresparse::CudaRuntime::client(&device);
+        let client = libresparse::GpuContext::cuda_default().into_client();
         run_suite::<f64>("CUDA", &client);
         run_suite::<f32>("CUDA", &client);
     }
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let device = libresparse::WgpuDevice::default();
-        let client = libresparse::WgpuRuntime::client(&device);
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f64>("WGPU-SPIRV", &client);
         run_suite::<f32>("WGPU-SPIRV", &client);
     }
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let device = libresparse::WgpuDevice::default();
-        let client = libresparse::WgpuRuntime::client(&device);
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f32>("WGPU", &client);
     }
 }

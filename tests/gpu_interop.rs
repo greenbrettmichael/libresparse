@@ -5,22 +5,13 @@
 
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
-#[allow(dead_code, unused_imports)]
 mod suite {
     use cubecl::prelude::*;
-    use libresparse::{
-        Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, CsrMatrix, CsrMatrix64,
-        CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, ExpmvConfig, LdltConfig, Ordering,
-        PolarConfig, SparseCholesky64, SparseLdlt64, SparseLu64, SparseLuConfig, SparseQr64,
-        SqrtmConfig, Transpose, Uplo, csr_geam_i64, csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64,
-        csr_sptrsv_i64, csr_transpose_i64, expm, expmv, expmv_symmetric, gemm, polar, sqrtm, zexpm,
-        zexpmv, zgemm, zsqrtm,
-    };
+    use libresparse::{CsrMatrix, CsrMatrix64};
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
         fn from_f64(v: f64) -> Self;
         fn to_f64_val(self) -> f64;
-        fn is_f64() -> bool;
     }
 
     impl TestFloat for f32 {
@@ -29,9 +20,6 @@ mod suite {
         }
         fn to_f64_val(self) -> f64 {
             self as f64
-        }
-        fn is_f64() -> bool {
-            false
         }
     }
 
@@ -42,64 +30,6 @@ mod suite {
         fn to_f64_val(self) -> f64 {
             self
         }
-        fn is_f64() -> bool {
-            true
-        }
-    }
-
-    fn lcg_next(state: &mut u64) -> f64 {
-        *state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bits = (*state >> 11) as f64 / ((1u64 << 53) as f64);
-        2.0 * bits - 1.0
-    }
-
-    fn mat_fro_diff(a: &[f64], b: &[f64]) -> f64 {
-        assert_eq!(a.len(), b.len());
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y) * (x - y))
-            .sum::<f64>()
-            .sqrt()
-    }
-
-    fn mat_fro_norm(a: &[f64]) -> f64 {
-        a.iter().map(|x| x * x).sum::<f64>().sqrt()
-    }
-
-    /// Build a 2D 5-point Dirichlet Laplacian of size `gx * gy` in i64 CSR.
-    fn laplacian_2d_i64<F: TestFloat>(gx: usize, gy: usize) -> (usize, Vec<i64>, Vec<i64>, Vec<F>) {
-        let n = gx * gy;
-        let mut row_ptr = Vec::with_capacity(n + 1);
-        let mut col_idx = Vec::with_capacity(5 * n);
-        let mut values = Vec::with_capacity(5 * n);
-        row_ptr.push(0i64);
-        for y in 0..gy {
-            for x in 0..gx {
-                let i = y * gx + x;
-                if y > 0 {
-                    col_idx.push((i - gx) as i64);
-                    values.push(F::from_f64(-1.0));
-                }
-                if x > 0 {
-                    col_idx.push((i - 1) as i64);
-                    values.push(F::from_f64(-1.0));
-                }
-                col_idx.push(i as i64);
-                values.push(F::from_f64(4.0));
-                if x + 1 < gx {
-                    col_idx.push((i + 1) as i64);
-                    values.push(F::from_f64(-1.0));
-                }
-                if y + 1 < gy {
-                    col_idx.push((i + gx) as i64);
-                    values.push(F::from_f64(-1.0));
-                }
-                row_ptr.push(col_idx.len() as i64);
-            }
-        }
-        (n, row_ptr, col_idx, values)
     }
 
     // ============================================================================
@@ -109,8 +39,8 @@ mod suite {
     #[cfg(feature = "cuda")]
     pub fn check_cuda_zero_copy_interop<F: TestFloat>(client: &Client) {
         use libresparse::{
-            GpuMemoryKind, complex_dense_as_cuda_views, complex_vec_as_cuda_views,
-            csr_update_values_from_cuda_ptr, csr_values_as_cuda_view,
+            ComplexDenseMatrix, ComplexDeviceVec, GpuMemoryKind, complex_dense_as_cuda_views,
+            complex_vec_as_cuda_views, csr_update_values_from_cuda_ptr, csr_values_as_cuda_view,
             csr64_update_values_from_cuda_ptr, csr64_values_as_cuda_view, cuda_ctx_synchronize,
             cuda_device_alloc, cuda_device_free, cuda_memcpy_dtoh, cuda_memcpy_htod,
             dense_as_cuda_view, dense_copy_to_cuda_ptr, dense_from_cuda_ptr, vec_as_cuda_view,
@@ -216,9 +146,10 @@ mod suite {
         setup: &cubecl::wgpu::WgpuSetup,
     ) {
         use libresparse::{
-            GpuMemoryKind, csr_values_as_wgpu_view, csr64_values_as_wgpu_view, dense_as_wgpu_view,
-            dense_copy_to_wgpu_buffer, dense_from_wgpu_buffer, vec_as_wgpu_view,
-            vec_copy_to_wgpu_buffer, vec_from_wgpu_buffer,
+            DenseMatrix, DeviceVec, GpuMemoryKind, csr_values_as_wgpu_view,
+            csr64_values_as_wgpu_view, dense_as_wgpu_view, dense_copy_to_wgpu_buffer,
+            dense_from_wgpu_buffer, vec_as_wgpu_view, vec_copy_to_wgpu_buffer,
+            vec_from_wgpu_buffer,
         };
 
         let n = 32usize;

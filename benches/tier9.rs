@@ -503,7 +503,7 @@ fn bench_lobpcg_suite<F: BenchFloat>(client: &Client, backend: &str) {
             "  LOBPCG+AMG    3D 48^3  (n={n:<6}, k={k}): setup={setup_ms:6.2} ms | solve={solve_ms:7.2} ms ({iters:3} iters, lam0={lam0:.6e})"
         );
     }
-    client.memory_cleanup();
+    let _ = client.memory_cleanup();
 }
 
 fn bench_lanczos_suite<F: BenchFloat>(client: &Client, backend: &str) {
@@ -635,7 +635,7 @@ fn bench_lanczos_suite<F: BenchFloat>(client: &Client, backend: &str) {
             );
         }
     }
-    client.memory_cleanup();
+    let _ = client.memory_cleanup();
 }
 
 fn bench_arnoldi_suite<F: BenchFloat>(client: &Client, backend: &str) {
@@ -693,7 +693,7 @@ fn bench_arnoldi_suite<F: BenchFloat>(client: &Client, backend: &str) {
             );
         }
     }
-    client.memory_cleanup();
+    let _ = client.memory_cleanup();
 }
 
 fn bench_shift_invert_suite<F: BenchFloat>(client: &Client, backend: &str) {
@@ -816,7 +816,7 @@ fn bench_shift_invert_suite<F: BenchFloat>(client: &Client, backend: &str) {
             "  ShiftInv-NonSym 2D 128^2 (n={n:<5}, k={k}):           factor={factor_ms:7.2} ms | eig={solve_ms:7.2} ms ({mv:3} solves, conv={nconv}/{kret}, max_res={max_res:.1e}, nearest={n_re:.5}+{n_im:.5}i)"
         );
     }
-    client.memory_cleanup();
+    let _ = client.memory_cleanup();
 }
 
 fn bench_rsvd_suite<F: BenchFloat>(client: &Client, backend: &str) {
@@ -899,7 +899,7 @@ fn bench_rsvd_suite<F: BenchFloat>(client: &Client, backend: &str) {
             );
         }
     }
-    client.memory_cleanup();
+    let _ = client.memory_cleanup();
 }
 
 fn run_all<F: BenchFloat>(client: &Client, backend: &str) {
@@ -931,7 +931,7 @@ fn main() {
     {
         let client = libresparse::GpuContext::cuda_default().into_client();
         run_all::<f64>(&client, "cuda");
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         run_all::<f32>(&client, "cuda");
     }
 
@@ -939,7 +939,7 @@ fn main() {
     {
         let client = libresparse::GpuContext::wgpu().into_client();
         run_all::<f64>(&client, "wgpu-spirv");
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         run_all::<f32>(&client, "wgpu-spirv");
     }
 

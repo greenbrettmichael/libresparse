@@ -225,7 +225,7 @@ fn schwarz_restrict_kernel<F: Float + CubeElement>(
     if g >= 0i32 {
         r_ext[tid] = weights[tid] * r[g as usize];
     } else {
-        r_ext[tid] = F::new(0.0);
+        r_ext[tid] = F::new(0.0_f32);
     }
 }
 
@@ -248,7 +248,7 @@ fn schwarz_prolong_gather_kernel<F: Float + CubeElement>(
     }
     let s = prolong_rp[v] as usize;
     let e = prolong_rp[v + 1] as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut k = s;
     while k < e {
         let src = prolong_src[k] as usize;
@@ -265,28 +265,16 @@ fn schwarz_prolong_gather_kernel<F: Float + CubeElement>(
 enum LocalSubdomainSolver<F: Float + CubeElement + num_traits::Float> {
     BatchedDenseCholesky {
         factors: BatchedDenseMatrix<F>,
-        #[allow(dead_code)]
-        pad_n: usize,
-        #[allow(dead_code)]
-        num_sub: usize,
     },
     BatchedDenseLu {
         factors: BatchedDenseMatrix<F>,
         pivots: BatchedLuPivots,
-        #[allow(dead_code)]
-        pad_n: usize,
-        #[allow(dead_code)]
-        num_sub: usize,
     },
     BlockSparseCholesky {
         solver: Box<Mutex<SparseCholesky<F>>>,
-        #[allow(dead_code)]
-        total_ext: usize,
     },
     BlockSparseLu {
         solver: Box<Mutex<SparseLu<F>>>,
-        #[allow(dead_code)]
-        total_ext: usize,
     },
 }
 
@@ -330,15 +318,16 @@ struct GalerkinCoarse<F: Float + CubeElement + num_traits::Float> {
     symmetric: bool,
 }
 
-#[allow(clippy::large_enum_variant)]
+struct ExactSchurCoarse<F: Float + CubeElement + num_traits::Float> {
+    schur: Mutex<SparseSchurSolver<F>>,
+    s_solver: CoarseSolverFactor<F>,
+    n_schur: usize,
+}
+
 enum CoarseCorrection<F: Float + CubeElement + num_traits::Float> {
     None,
     Galerkin(Box<GalerkinCoarse<F>>),
-    ExactSchurInterface {
-        schur: Box<Mutex<SparseSchurSolver<F>>>,
-        s_solver: CoarseSolverFactor<F>,
-        n_schur: usize,
-    },
+    ExactSchurInterface(Box<ExactSchurCoarse<F>>),
 }
 
 // ============================================================================
@@ -578,11 +567,7 @@ impl<F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<F
                 )?;
                 match potrf_strided_batched(client, &mut bmat) {
                     Ok(()) => (
-                        LocalSubdomainSolver::BatchedDenseCholesky {
-                            factors: bmat,
-                            pad_n,
-                            num_sub: actual_sub,
-                        },
+                        LocalSubdomainSolver::BatchedDenseCholesky { factors: bmat },
                         true,
                     ),
                     Err(e) if config.local_solver == LocalSolverKind::Auto => {
@@ -599,8 +584,6 @@ impl<F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<F
                             LocalSubdomainSolver::BatchedDenseLu {
                                 factors: bmat_lu,
                                 pivots,
-                                pad_n,
-                                num_sub: actual_sub,
                             },
                             false,
                         )
@@ -620,8 +603,6 @@ impl<F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<F
                     LocalSubdomainSolver::BatchedDenseLu {
                         factors: bmat_lu,
                         pivots,
-                        pad_n,
-                        num_sub: actual_sub,
                     },
                     false,
                 )
@@ -682,7 +663,6 @@ impl<F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<F
                     Ok(()) => (
                         LocalSubdomainSolver::BlockSparseCholesky {
                             solver: Box::new(Mutex::new(chol)),
-                            total_ext,
                         },
                         true,
                     ),
@@ -693,7 +673,6 @@ impl<F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<F
                         (
                             LocalSubdomainSolver::BlockSparseLu {
                                 solver: Box::new(Mutex::new(lu)),
-                                total_ext,
                             },
                             false,
                         )
@@ -706,7 +685,6 @@ impl<F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<F
                 (
                     LocalSubdomainSolver::BlockSparseLu {
                         solver: Box::new(Mutex::new(lu)),
-                        total_ext,
                     },
                     false,
                 )
@@ -1004,19 +982,18 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F>
                     Ok(())
                 }
             }
-            CoarseCorrection::ExactSchurInterface {
-                schur,
-                s_solver,
-                n_schur,
-            } => {
+            CoarseCorrection::ExactSchurInterface(exact) => {
                 // Exact 2-level interface Schur solve via SparseSchurSolver:
                 //   g_s = r2 - A21 A11^{-1} r1
                 //   z2 = S^{-1} g_s
                 //   z1 = A11^{-1} (r1 - A12 z2)
-                let mut guard = schur.lock().expect("SparseSchurSolver mutex poisoned");
+                let mut guard = exact
+                    .schur
+                    .lock()
+                    .expect("SparseSchurSolver mutex poisoned");
                 let g_s = guard.forward_eliminate(client, r)?;
-                let mut z2 = DeviceVec::<F>::uninit(client, *n_schur);
-                s_solver.solve(client, &g_s, &mut z2)?;
+                let mut z2 = DeviceVec::<F>::uninit(client, exact.n_schur);
+                exact.s_solver.solve(client, &g_s, &mut z2)?;
                 guard.back_substitute(client, r, &z2, z)?;
                 Ok(())
             }
@@ -1163,11 +1140,11 @@ fn build_coarse_correction<F: Float + CubeElement + num_traits::Float>(
                     }
                 };
                 return Ok((
-                    CoarseCorrection::ExactSchurInterface {
-                        schur: Box::new(Mutex::new(schur)),
+                    CoarseCorrection::ExactSchurInterface(Box::new(ExactSchurCoarse {
+                        schur: Mutex::new(schur),
                         s_solver,
                         n_schur,
-                    },
+                    })),
                     n_schur,
                 ));
             }

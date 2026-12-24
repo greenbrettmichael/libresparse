@@ -172,7 +172,7 @@ fn geam_apply_map_kernel<F: Float + CubeElement>(
     while k < nnz_c {
         let ia = ab_map[k * 2];
         let ib = ab_map[k * 2 + 1];
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         if ia >= 0i32 {
             sum += alpha * a_values[ia as usize];
         }
@@ -1042,7 +1042,7 @@ fn spgemm_numeric_values_smem_kernel<F: Float>(
     let mut slot = 0usize;
     while slot < tcap {
         s_keys[base + slot] = EMPTY_KEY;
-        s_vals[base + slot] = F::new(0.0);
+        s_vals[base + slot] = F::new(0.0_f32);
         slot += 1;
     }
 
@@ -1215,7 +1215,7 @@ fn spgemm_numeric_global_accum_kernel<F: Float>(
     let mut slot = 0usize;
     while slot < tcap {
         g_keys[base + slot] = EMPTY_KEY;
-        g_vals[base + slot] = F::new(0.0);
+        g_vals[base + slot] = F::new(0.0_f32);
         slot += 1;
     }
 

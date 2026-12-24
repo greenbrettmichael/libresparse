@@ -303,12 +303,12 @@ pub(crate) fn potrf_cta_impl<F: Float>(
                     let mut xa = if ra < nr && lane < jb {
                         sb[ra * POTRF_SMEM_STRIDE + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let mut xb = if rb < nr && lane < jb {
                         sb[rb * POTRF_SMEM_STRIDE + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
 
                     let mut kk = 0usize;
@@ -380,10 +380,10 @@ pub(crate) fn potrf_cta_impl<F: Float>(
                 while bj <= bi {
                     let col_base = j0 + jb + bj * POTRF_BLOCK_SIZE;
 
-                    let mut c00 = F::new(0.0);
-                    let mut c10 = F::new(0.0);
-                    let mut c01 = F::new(0.0);
-                    let mut c11 = F::new(0.0);
+                    let mut c00 = F::new(0.0_f32);
+                    let mut c10 = F::new(0.0_f32);
+                    let mut c01 = F::new(0.0_f32);
+                    let mut c11 = F::new(0.0_f32);
 
                     let mut b_smem_off = 0usize;
                     if bi != bj {
@@ -397,13 +397,13 @@ pub(crate) fn potrf_cta_impl<F: Float>(
                         s[load_k0 * POTRF_SMEM_STRIDE + load_r] = if g_r < n {
                             a[a_off + g_r + (j0 + g_k0) * lda]
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         };
                         let g_k1 = kk0 + load_k1;
                         s[load_k1 * POTRF_SMEM_STRIDE + load_r] = if g_r < n {
                             a[a_off + g_r + (j0 + g_k1) * lda]
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         };
 
                         if bi != bj {
@@ -411,12 +411,12 @@ pub(crate) fn potrf_cta_impl<F: Float>(
                             s[POTRF_SYRK_HALF + load_k0 * POTRF_SMEM_STRIDE + load_r] = if g_c < n {
                                 a[a_off + g_c + (j0 + g_k0) * lda]
                             } else {
-                                F::new(0.0)
+                                F::new(0.0_f32)
                             };
                             s[POTRF_SYRK_HALF + load_k1 * POTRF_SMEM_STRIDE + load_r] = if g_c < n {
                                 a[a_off + g_c + (j0 + g_k1) * lda]
                             } else {
-                                F::new(0.0)
+                                F::new(0.0_f32)
                             };
                         }
                         sync_cube();
@@ -502,7 +502,7 @@ fn potrf_32_cta_lower_in_smem<F: Float>(
     let mut broken = false;
     while k < nb && !broken {
         let diag = s_blk[base + k * POTRF_SMEM_STRIDE + k];
-        let is_pos = diag > F::new(0.0);
+        let is_pos = diag > F::new(0.0_f32);
         if !is_pos {
             if tid == 0 {
                 info[info_off] = (g_col_base + k + 1) as i32;
@@ -511,14 +511,14 @@ fn potrf_32_cta_lower_in_smem<F: Float>(
             sync_cube();
             broken = true;
         } else {
-            let mut r = F::new(0.0);
-            let mut l_rk = F::new(0.0);
+            let mut r = F::new(0.0_f32);
+            let mut l_rk = F::new(0.0_f32);
             if comptime!(num_warps == 32) {
                 if warp == 0 || warp > k {
-                    let mut inv0 = F::new(0.0);
+                    let mut inv0 = F::new(0.0_f32);
                     if lane == 0 {
                         r = F::sqrt(diag);
-                        inv0 = F::new(1.0) / r;
+                        inv0 = F::new(1.0_f32) / r;
                     }
                     let inv = plane_shuffle(inv0, 0u32);
                     if lane > k && lane < nb {
@@ -531,15 +531,15 @@ fn potrf_32_cta_lower_in_smem<F: Float>(
                 }
             } else {
                 let inv = if comptime!(use_plane) {
-                    let mut inv0 = F::new(0.0);
+                    let mut inv0 = F::new(0.0_f32);
                     if lane == 0 {
                         r = F::sqrt(diag);
-                        inv0 = F::new(1.0) / r;
+                        inv0 = F::new(1.0_f32) / r;
                     }
                     plane_shuffle(inv0, 0u32)
                 } else {
                     r = F::sqrt(diag);
-                    F::new(1.0) / r
+                    F::new(1.0_f32) / r
                 };
                 if lane > k && lane < nb {
                     l_rk = s_blk[base + k * POTRF_SMEM_STRIDE + lane] * inv;
@@ -570,7 +570,7 @@ fn potrf_32_cta_lower_in_smem<F: Float>(
                 let val = s_blk[base + warp * POTRF_SMEM_STRIDE + lane];
                 a[a_blk_off + lane + warp * lda] = val;
                 if comptime!(store_inv_diag) && lane == warp {
-                    s_blk[base + warp * POTRF_SMEM_STRIDE + warp] = F::new(1.0) / val;
+                    s_blk[base + warp * POTRF_SMEM_STRIDE + warp] = F::new(1.0_f32) / val;
                 }
             }
         } else if lane < nb {
@@ -580,7 +580,7 @@ fn potrf_32_cta_lower_in_smem<F: Float>(
                     let val = s_blk[base + c * POTRF_SMEM_STRIDE + lane];
                     a[a_blk_off + lane + c * lda] = val;
                     if comptime!(store_inv_diag) && lane == c {
-                        s_blk[base + c * POTRF_SMEM_STRIDE + c] = F::new(1.0) / val;
+                        s_blk[base + c * POTRF_SMEM_STRIDE + c] = F::new(1.0_f32) / val;
                     }
                 }
                 c += num_warps;
@@ -644,7 +644,7 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
                 s[blk_elems + lane * POTRF_SMEM_STRIDE + c] = if lane < n1 {
                     a[a_off + (POTRF_BLOCK_SIZE + lane) + c * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 c += 8;
             }
@@ -734,10 +734,10 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
                 let a_row1 = a_row0 + 16 * POTRF_SMEM_STRIDE;
                 let b_row0 = blk_elems + ty * POTRF_SMEM_STRIDE;
                 let b_row1 = b_row0 + 16 * POTRF_SMEM_STRIDE;
-                let mut c00 = F::new(0.0);
-                let mut c10 = F::new(0.0);
-                let mut c01 = F::new(0.0);
-                let mut c11 = F::new(0.0);
+                let mut c00 = F::new(0.0_f32);
+                let mut c10 = F::new(0.0_f32);
+                let mut c01 = F::new(0.0_f32);
+                let mut c11 = F::new(0.0_f32);
                 let mut kk = 0usize;
                 while kk < 32usize {
                     #[unroll]
@@ -813,7 +813,7 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
                 s10[lane * POTRF_SMEM_STRIDE + c] = if lane < n1 {
                     a[a_off + (POTRF_BLOCK_SIZE + lane) + c * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 c += 8;
             }
@@ -919,10 +919,10 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
             // 4. In-SMEM SYRK: A_11 <- A_11 - L_10 * L_10^T (lower triangle).
             let tx = tid & 15;
             let ty = tid >> 4;
-            let mut c00 = F::new(0.0);
-            let mut c10 = F::new(0.0);
-            let mut c01 = F::new(0.0);
-            let mut c11 = F::new(0.0);
+            let mut c00 = F::new(0.0_f32);
+            let mut c10 = F::new(0.0_f32);
+            let mut c01 = F::new(0.0_f32);
+            let mut c11 = F::new(0.0_f32);
             #[unroll]
             for kk in 0..32usize {
                 let a0 = s10[tx * POTRF_SMEM_STRIDE + kk];
@@ -1021,7 +1021,7 @@ fn potrf_32_warp0_lower_reg<F: Float>(
     #[unroll]
     for c in 0..32usize {
         let raw = s_blk[base + c * POTRF_SMEM_STRIDE + lane];
-        let pad = select(lane == c, F::new(1.0), F::new(0.0));
+        let pad = select(lane == c, F::new(1.0_f32), F::new(0.0_f32));
         let v1 = select(lane >= c, raw, pad);
         let v2 = select(c < nb, v1, pad);
         let val = select(lane < nb, v2, pad);
@@ -1029,26 +1029,26 @@ fn potrf_32_warp0_lower_reg<F: Float>(
     }
 
     let mut bad_k = 0i32;
-    let mut inv_self = F::new(0.0);
+    let mut inv_self = F::new(0.0_f32);
 
     #[unroll]
     for k in 0..32usize {
         let rk_val = r.index(k).read();
         let diag = plane_shuffle(rk_val, k as u32);
-        let is_pos = diag > F::new(0.0);
+        let is_pos = diag > F::new(0.0_f32);
         let next_bad = select(is_pos, 0i32, (g_col_base + k + 1) as i32);
         bad_k = select(bad_k == 0i32, next_bad, bad_k);
-        let diag_safe = select(is_pos, diag, F::new(1.0));
+        let diag_safe = select(is_pos, diag, F::new(1.0_f32));
         let inv = if comptime!(is_f32) {
             // Fast 1-Newton rsqrt: full 24-bit IEEE f32 accuracy (~0.5 ULP) in 1 SFU + 3 FMAs.
             let y0 = F::inverse_sqrt(diag_safe);
-            y0 * (F::new(1.5) - F::new(0.5) * diag_safe * y0 * y0)
+            y0 * (F::new(1.5_f32) - F::new(0.5_f32) * diag_safe * y0 * y0)
         } else {
             // Exact 53-bit IEEE f64 reciprocal square root.
-            F::new(1.0) / F::sqrt(diag_safe)
+            F::new(1.0_f32) / F::sqrt(diag_safe)
         };
         inv_self = select(lane == k, inv, inv_self);
-        let l_rk = select(lane > k, rk_val * inv, F::new(0.0));
+        let l_rk = select(lane > k, rk_val * inv, F::new(0.0_f32));
         r.index(k).store(select(lane == k, diag_safe * inv, l_rk));
         #[unroll]
         for c in (k + 1)..32usize {
@@ -1088,8 +1088,8 @@ fn trtri_128_tail_epilogue<F: Float + CubeElement>(
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
     let blk_elems = comptime!(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
     let zero4 = Vector::<F, Const<4>>::new(zero);
 
     // Phase A (parallel across all 8 warps):
@@ -1593,7 +1593,7 @@ fn trmm_right_128_vec4_kernel<F: Float + CubeElement>(
         terminate!();
     }
 
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut sb = Shared::<[Vector<F, Const<4>>]>::new_slice(1024usize); // 128 cols x 8 vec4 rows (16 KB)
     let mut s_inv = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize); // 16 k-cols x 32 vec4 rows (8 KB)
 
@@ -1680,7 +1680,7 @@ fn trmm_left_128_vec4_kernel<F: Float + CubeElement>(
         terminate!();
     }
 
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut sb = Shared::<[Vector<F, Const<4>>]>::new_slice(1024usize); // 32 cols x 32 vec4 rows (16 KB)
     let mut s_inv = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize); // 16 k-cols x 32 vec4 rows (8 KB)
 
@@ -1847,7 +1847,7 @@ fn potrf_128_smem_kernel<F: Float + CubeElement>(
                     s[base + lane * POTRF_SMEM_STRIDE + c] = if lane < nr {
                         a[a_off + (r_start + lane) + (c_start + c) * lda]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     c += 8;
                 }
@@ -1898,8 +1898,8 @@ fn potrf_128_smem_kernel<F: Float + CubeElement>(
                 let prev_db = (prev_b * (prev_b + 1) / 2 + prev_b) * blk_elems;
                 let pb_start = prev_b * POTRF_BLOCK_SIZE;
                 let lane_stride = lane * POTRF_SMEM_STRIDE;
-                let zero = F::new(0.0);
-                let one = F::new(1.0);
+                let zero = F::new(0.0_f32);
+                let one = F::new(1.0_f32);
                 let mut x0 = zero;
                 let mut x1 = zero;
                 let mut x2 = zero;
@@ -2427,18 +2427,18 @@ fn potrf_128_smem_trsm_syrk_step<F: Float>(
         let blk2 = 3usize * blk_elems;
         let blk3 = 6usize * blk_elems;
         // Pass 1: uc = 1, ur = 1, 2, 3 (shares B = blk1).
-        let mut d00 = F::new(0.0);
-        let mut d10 = F::new(0.0);
-        let mut d01 = F::new(0.0);
-        let mut d11 = F::new(0.0);
-        let mut e00 = F::new(0.0);
-        let mut e10 = F::new(0.0);
-        let mut e01 = F::new(0.0);
-        let mut e11 = F::new(0.0);
-        let mut f00 = F::new(0.0);
-        let mut f10 = F::new(0.0);
-        let mut f01 = F::new(0.0);
-        let mut f11 = F::new(0.0);
+        let mut d00 = F::new(0.0_f32);
+        let mut d10 = F::new(0.0_f32);
+        let mut d01 = F::new(0.0_f32);
+        let mut d11 = F::new(0.0_f32);
+        let mut e00 = F::new(0.0_f32);
+        let mut e10 = F::new(0.0_f32);
+        let mut e01 = F::new(0.0_f32);
+        let mut e11 = F::new(0.0_f32);
+        let mut f00 = F::new(0.0_f32);
+        let mut f10 = F::new(0.0_f32);
+        let mut f01 = F::new(0.0_f32);
+        let mut f11 = F::new(0.0_f32);
         let mut kk = 0usize;
         while kk < 32usize {
             #[unroll]
@@ -2484,14 +2484,14 @@ fn potrf_128_smem_trsm_syrk_step<F: Float>(
         s[dst31 + tx_row1 + (ty + 16)] -= f11;
 
         // Pass 2: uc = 2, ur = 2, 3 (shares B = blk2).
-        d00 = F::new(0.0);
-        d10 = F::new(0.0);
-        d01 = F::new(0.0);
-        d11 = F::new(0.0);
-        e00 = F::new(0.0);
-        e10 = F::new(0.0);
-        e01 = F::new(0.0);
-        e11 = F::new(0.0);
+        d00 = F::new(0.0_f32);
+        d10 = F::new(0.0_f32);
+        d01 = F::new(0.0_f32);
+        d11 = F::new(0.0_f32);
+        e00 = F::new(0.0_f32);
+        e10 = F::new(0.0_f32);
+        e01 = F::new(0.0_f32);
+        e11 = F::new(0.0_f32);
         kk = 0usize;
         while kk < 32usize {
             #[unroll]
@@ -2526,10 +2526,10 @@ fn potrf_128_smem_trsm_syrk_step<F: Float>(
         s[dst32 + tx_row1 + (ty + 16)] -= e11;
 
         // Pass 3: uc = 3, ur = 3.
-        d00 = F::new(0.0);
-        d10 = F::new(0.0);
-        d01 = F::new(0.0);
-        d11 = F::new(0.0);
+        d00 = F::new(0.0_f32);
+        d10 = F::new(0.0_f32);
+        d01 = F::new(0.0_f32);
+        d11 = F::new(0.0_f32);
         kk = 0usize;
         while kk < 32usize {
             #[unroll]
@@ -2560,14 +2560,14 @@ fn potrf_128_smem_trsm_syrk_step<F: Float>(
         let dst21 = (r_b * (r_b + 1) / 2 + r_a) * blk_elems;
         let dst22 = (r_b * (r_b + 1) / 2 + r_b) * blk_elems;
 
-        let mut d00 = F::new(0.0);
-        let mut d10 = F::new(0.0);
-        let mut d01 = F::new(0.0);
-        let mut d11 = F::new(0.0);
-        let mut e00 = F::new(0.0);
-        let mut e10 = F::new(0.0);
-        let mut e01 = F::new(0.0);
-        let mut e11 = F::new(0.0);
+        let mut d00 = F::new(0.0_f32);
+        let mut d10 = F::new(0.0_f32);
+        let mut d01 = F::new(0.0_f32);
+        let mut d11 = F::new(0.0_f32);
+        let mut e00 = F::new(0.0_f32);
+        let mut e10 = F::new(0.0_f32);
+        let mut e01 = F::new(0.0_f32);
+        let mut e11 = F::new(0.0_f32);
         let mut kk = 0usize;
         while kk < 32usize {
             #[unroll]
@@ -2599,10 +2599,10 @@ fn potrf_128_smem_trsm_syrk_step<F: Float>(
         s[dst21 + tx_row1 + ty] -= e10;
         s[dst21 + tx_row1 + (ty + 16)] -= e11;
 
-        d00 = F::new(0.0);
-        d10 = F::new(0.0);
-        d01 = F::new(0.0);
-        d11 = F::new(0.0);
+        d00 = F::new(0.0_f32);
+        d10 = F::new(0.0_f32);
+        d01 = F::new(0.0_f32);
+        d11 = F::new(0.0_f32);
         kk = 0usize;
         while kk < 32usize {
             #[unroll]
@@ -2627,10 +2627,10 @@ fn potrf_128_smem_trsm_syrk_step<F: Float>(
         let r_a = b + 1;
         let blk1 = (r_a * (r_a + 1) / 2 + b) * blk_elems;
         let dst11 = (r_a * (r_a + 1) / 2 + r_a) * blk_elems;
-        let mut d00 = F::new(0.0);
-        let mut d10 = F::new(0.0);
-        let mut d01 = F::new(0.0);
-        let mut d11 = F::new(0.0);
+        let mut d00 = F::new(0.0_f32);
+        let mut d10 = F::new(0.0_f32);
+        let mut d01 = F::new(0.0_f32);
+        let mut d11 = F::new(0.0_f32);
         let mut kk = 0usize;
         while kk < 32usize {
             #[unroll]
@@ -2718,7 +2718,7 @@ pub(crate) fn potrf_128_smem_noinv_impl<F: Float>(
                     s[base + lane * POTRF_SMEM_STRIDE + c] = if lane < nr {
                         a[a_off + (r_start + lane) + (c_start + c) * lda]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     c += 8;
                 }
@@ -3490,10 +3490,10 @@ pub(crate) fn potrf_upper_cta_impl<F: Float>(
         while k < jb {
             if tid == 0 {
                 let diag = s[k * POTRF_SMEM_STRIDE + k];
-                if diag > F::new(0.0) {
+                if diag > F::new(0.0_f32) {
                     let r = F::sqrt(diag);
                     s[k * POTRF_SMEM_STRIDE + k] = r;
-                    s_inv[0] = F::new(1.0) / r;
+                    s_inv[0] = F::new(1.0_f32) / r;
                 } else {
                     info[info_off] = (global_col_base + j0 + k + 1) as i32;
                     s_flag[0] = 1;
@@ -3540,7 +3540,7 @@ pub(crate) fn potrf_upper_cta_impl<F: Float>(
                     let val = s[c * POTRF_SMEM_STRIDE + lane];
                     a[a_off + (j0 + lane) + (j0 + c) * lda] = val;
                     if lane == c {
-                        s[c * POTRF_SMEM_STRIDE + c] = F::new(1.0) / val;
+                        s[c * POTRF_SMEM_STRIDE + c] = F::new(1.0_f32) / val;
                     }
                 }
                 c += 8;
@@ -3576,12 +3576,12 @@ pub(crate) fn potrf_upper_cta_impl<F: Float>(
                     let mut xa = if ca < nc && lane < jb {
                         sb[ca * POTRF_SMEM_STRIDE + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let mut xb = if cb < nc && lane < jb {
                         sb[cb * POTRF_SMEM_STRIDE + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
 
                     let mut kk = 0usize;
@@ -3675,7 +3675,7 @@ pub(crate) fn potrf_upper_cta_impl<F: Float>(
 
                     if c_tile == r_tile {
                         if tx < nr && ty < nc && tx <= ty {
-                            let mut acc = F::new(0.0);
+                            let mut acc = F::new(0.0_f32);
                             let mut kk = 0usize;
                             while kk < jb {
                                 acc +=
@@ -3697,7 +3697,7 @@ pub(crate) fn potrf_upper_cta_impl<F: Float>(
                         sync_cube();
 
                         if tx < nr && ty < nc {
-                            let mut acc = F::new(0.0);
+                            let mut acc = F::new(0.0_f32);
                             let mut kk = 0usize;
                             while kk < jb {
                                 acc += s[tx * POTRF_SMEM_STRIDE + kk]
@@ -3770,7 +3770,7 @@ fn potrf_32_cta_upper_in_smem<F: Float>(
     let mut broken = false;
     while k < nb && !broken {
         let diag = s_blk[base + k * POTRF_SMEM_STRIDE + k];
-        let is_pos = diag > F::new(0.0);
+        let is_pos = diag > F::new(0.0_f32);
         if !is_pos {
             if tid == 0 {
                 info[0] = (g_col_base + k + 1) as i32;
@@ -3779,14 +3779,14 @@ fn potrf_32_cta_upper_in_smem<F: Float>(
             sync_cube();
             broken = true;
         } else {
-            let mut r = F::new(0.0);
-            let mut u_kl = F::new(0.0);
+            let mut r = F::new(0.0_f32);
+            let mut u_kl = F::new(0.0_f32);
             if comptime!(num_warps == 32) {
                 if warp == 0 || warp > k {
-                    let mut inv0 = F::new(0.0);
+                    let mut inv0 = F::new(0.0_f32);
                     if lane == 0 {
                         r = F::sqrt(diag);
-                        inv0 = F::new(1.0) / r;
+                        inv0 = F::new(1.0_f32) / r;
                     }
                     let inv = plane_shuffle(inv0, 0u32);
                     if lane > k && lane < nb {
@@ -3799,15 +3799,15 @@ fn potrf_32_cta_upper_in_smem<F: Float>(
                 }
             } else {
                 let inv = if comptime!(use_plane) {
-                    let mut inv0 = F::new(0.0);
+                    let mut inv0 = F::new(0.0_f32);
                     if lane == 0 {
                         r = F::sqrt(diag);
-                        inv0 = F::new(1.0) / r;
+                        inv0 = F::new(1.0_f32) / r;
                     }
                     plane_shuffle(inv0, 0u32)
                 } else {
                     r = F::sqrt(diag);
-                    F::new(1.0) / r
+                    F::new(1.0_f32) / r
                 };
                 if lane > k && lane < nb {
                     u_kl = s_blk[base + lane * POTRF_SMEM_STRIDE + k] * inv;
@@ -3838,7 +3838,7 @@ fn potrf_32_cta_upper_in_smem<F: Float>(
                 let val = s_blk[base + warp * POTRF_SMEM_STRIDE + lane];
                 a[a_blk_off + lane + warp * lda] = val;
                 if comptime!(store_inv_diag) && lane == warp {
-                    s_blk[base + warp * POTRF_SMEM_STRIDE + warp] = F::new(1.0) / val;
+                    s_blk[base + warp * POTRF_SMEM_STRIDE + warp] = F::new(1.0_f32) / val;
                 }
             }
         } else if lane < nb {
@@ -3848,7 +3848,7 @@ fn potrf_32_cta_upper_in_smem<F: Float>(
                     let val = s_blk[base + c * POTRF_SMEM_STRIDE + lane];
                     a[a_blk_off + lane + c * lda] = val;
                     if comptime!(store_inv_diag) && lane == c {
-                        s_blk[base + c * POTRF_SMEM_STRIDE + c] = F::new(1.0) / val;
+                        s_blk[base + c * POTRF_SMEM_STRIDE + c] = F::new(1.0_f32) / val;
                     }
                 }
                 c += num_warps;
@@ -3919,7 +3919,7 @@ fn potrf_64_upper_smem_kernel<F: Float>(
                 s[blk_elems + c * POTRF_SMEM_STRIDE + lane] = if c < n1 {
                     a[a_off + lane + (POTRF_BLOCK_SIZE + c) * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 c += 8;
             }
@@ -4000,10 +4000,10 @@ fn potrf_64_upper_smem_kernel<F: Float>(
                 let a_row1 = a_row0 + 16 * POTRF_SMEM_STRIDE;
                 let b_row0 = blk_elems + ty * POTRF_SMEM_STRIDE;
                 let b_row1 = b_row0 + 16 * POTRF_SMEM_STRIDE;
-                let mut d00 = F::new(0.0);
-                let mut d10 = F::new(0.0);
-                let mut d01 = F::new(0.0);
-                let mut d11 = F::new(0.0);
+                let mut d00 = F::new(0.0_f32);
+                let mut d10 = F::new(0.0_f32);
+                let mut d01 = F::new(0.0_f32);
+                let mut d11 = F::new(0.0_f32);
                 let mut kk = 0usize;
                 while kk < 32usize {
                     #[unroll]
@@ -4081,7 +4081,7 @@ fn potrf_64_upper_smem_kernel<F: Float>(
                 s01[c * POTRF_SMEM_STRIDE + lane] = if c < n1 {
                     a[a_off + lane + (POTRF_BLOCK_SIZE + c) * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 c += 8;
             }
@@ -4142,10 +4142,10 @@ fn potrf_64_upper_smem_kernel<F: Float>(
             // 4. In-SMEM upper SYRK: A_11 <- A_11 - U_01^T * U_01 (upper triangle).
             let tx = tid & 15;
             let ty = tid >> 4;
-            let mut c00 = F::new(0.0);
-            let mut c10 = F::new(0.0);
-            let mut c01 = F::new(0.0);
-            let mut c11 = F::new(0.0);
+            let mut c00 = F::new(0.0_f32);
+            let mut c10 = F::new(0.0_f32);
+            let mut c01 = F::new(0.0_f32);
+            let mut c11 = F::new(0.0_f32);
             #[unroll]
             for kk in 0..32usize {
                 let a0 = s01[tx * POTRF_SMEM_STRIDE + kk];
@@ -4212,7 +4212,7 @@ fn potrf_32_warp0_upper_reg<F: Float>(
     #[unroll]
     for row in 0..32usize {
         let raw = s_blk[base + lane * POTRF_SMEM_STRIDE + row];
-        let pad = select(lane == row, F::new(1.0), F::new(0.0));
+        let pad = select(lane == row, F::new(1.0_f32), F::new(0.0_f32));
         let v1 = select(row <= lane, raw, pad);
         let v2 = select(row < nb, v1, pad);
         let val = select(lane < nb, v2, pad);
@@ -4220,20 +4220,20 @@ fn potrf_32_warp0_upper_reg<F: Float>(
     }
 
     let mut bad_k = 0i32;
-    let mut inv_self = F::new(0.0);
+    let mut inv_self = F::new(0.0_f32);
 
     #[unroll]
     for k in 0..32usize {
         let rk_val = r.index(k).read();
         let diag = plane_shuffle(rk_val, k as u32);
-        let is_pos = diag > F::new(0.0);
+        let is_pos = diag > F::new(0.0_f32);
         let next_bad = select(is_pos, 0i32, (g_col_base + k + 1) as i32);
         bad_k = select(bad_k == 0i32, next_bad, bad_k);
-        let diag_safe = select(is_pos, diag, F::new(1.0));
+        let diag_safe = select(is_pos, diag, F::new(1.0_f32));
         let y0 = F::inverse_sqrt(diag_safe);
-        let inv = y0 * (F::new(1.5) - F::new(0.5) * diag_safe * y0 * y0);
+        let inv = y0 * (F::new(1.5_f32) - F::new(0.5_f32) * diag_safe * y0 * y0);
         inv_self = select(lane == k, inv, inv_self);
-        let u_kc = select(lane > k, rk_val * inv, F::new(0.0));
+        let u_kc = select(lane > k, rk_val * inv, F::new(0.0_f32));
         r.index(k).store(select(lane == k, diag_safe * inv, u_kc));
         #[unroll]
         for row in (k + 1)..32usize {
@@ -4330,7 +4330,7 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
                     s[base + c * POTRF_SMEM_STRIDE + lane] = if c < nc {
                         a[a_off + (r_start + lane) + (c_start + c) * lda]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     c += 8;
                 }
@@ -4387,8 +4387,8 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
                 let prev_db = (prev_b * (prev_b + 1) / 2 + prev_b) * blk_elems;
                 let pb_start = prev_b * POTRF_BLOCK_SIZE;
                 let lane_stride = lane * POTRF_SMEM_STRIDE;
-                let zero = F::new(0.0);
-                let one = F::new(1.0);
+                let zero = F::new(0.0_f32);
+                let one = F::new(1.0_f32);
                 let mut x0 = zero;
                 let mut x1 = zero;
                 let mut x2 = zero;
@@ -4828,18 +4828,18 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
                 let blk2 = 3usize * blk_elems;
                 let blk3 = 6usize * blk_elems;
                 // Pass 1: ur = 1, uc = 1, 2, 3 (shares A = blk1).
-                let mut d00 = F::new(0.0);
-                let mut d10 = F::new(0.0);
-                let mut d01 = F::new(0.0);
-                let mut d11 = F::new(0.0);
-                let mut e00 = F::new(0.0);
-                let mut e10 = F::new(0.0);
-                let mut e01 = F::new(0.0);
-                let mut e11 = F::new(0.0);
-                let mut f00 = F::new(0.0);
-                let mut f10 = F::new(0.0);
-                let mut f01 = F::new(0.0);
-                let mut f11 = F::new(0.0);
+                let mut d00 = F::new(0.0_f32);
+                let mut d10 = F::new(0.0_f32);
+                let mut d01 = F::new(0.0_f32);
+                let mut d11 = F::new(0.0_f32);
+                let mut e00 = F::new(0.0_f32);
+                let mut e10 = F::new(0.0_f32);
+                let mut e01 = F::new(0.0_f32);
+                let mut e11 = F::new(0.0_f32);
+                let mut f00 = F::new(0.0_f32);
+                let mut f10 = F::new(0.0_f32);
+                let mut f01 = F::new(0.0_f32);
+                let mut f11 = F::new(0.0_f32);
                 let mut kk = 0usize;
                 while kk < 32usize {
                     #[unroll]
@@ -4885,14 +4885,14 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
                 s[dst13 + ty_row1 + (tx + 16)] -= f11;
 
                 // Pass 2: ur = 2, uc = 2, 3 (shares A = blk2).
-                d00 = F::new(0.0);
-                d10 = F::new(0.0);
-                d01 = F::new(0.0);
-                d11 = F::new(0.0);
-                e00 = F::new(0.0);
-                e10 = F::new(0.0);
-                e01 = F::new(0.0);
-                e11 = F::new(0.0);
+                d00 = F::new(0.0_f32);
+                d10 = F::new(0.0_f32);
+                d01 = F::new(0.0_f32);
+                d11 = F::new(0.0_f32);
+                e00 = F::new(0.0_f32);
+                e10 = F::new(0.0_f32);
+                e01 = F::new(0.0_f32);
+                e11 = F::new(0.0_f32);
                 kk = 0usize;
                 while kk < 32usize {
                     #[unroll]
@@ -4927,10 +4927,10 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
                 s[dst23 + ty_row1 + (tx + 16)] -= e11;
 
                 // Pass 3: ur = 3, uc = 3.
-                d00 = F::new(0.0);
-                d10 = F::new(0.0);
-                d01 = F::new(0.0);
-                d11 = F::new(0.0);
+                d00 = F::new(0.0_f32);
+                d10 = F::new(0.0_f32);
+                d01 = F::new(0.0_f32);
+                d11 = F::new(0.0_f32);
                 kk = 0usize;
                 while kk < 32usize {
                     #[unroll]
@@ -4961,14 +4961,14 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
                 let dst12 = (c_b * (c_b + 1) / 2 + c_a) * blk_elems;
                 let dst22 = (c_b * (c_b + 1) / 2 + c_b) * blk_elems;
 
-                let mut d00 = F::new(0.0);
-                let mut d10 = F::new(0.0);
-                let mut d01 = F::new(0.0);
-                let mut d11 = F::new(0.0);
-                let mut e00 = F::new(0.0);
-                let mut e10 = F::new(0.0);
-                let mut e01 = F::new(0.0);
-                let mut e11 = F::new(0.0);
+                let mut d00 = F::new(0.0_f32);
+                let mut d10 = F::new(0.0_f32);
+                let mut d01 = F::new(0.0_f32);
+                let mut d11 = F::new(0.0_f32);
+                let mut e00 = F::new(0.0_f32);
+                let mut e10 = F::new(0.0_f32);
+                let mut e01 = F::new(0.0_f32);
+                let mut e11 = F::new(0.0_f32);
                 let mut kk = 0usize;
                 while kk < 32usize {
                     #[unroll]
@@ -5000,10 +5000,10 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
                 s[dst12 + ty_row1 + tx] -= e01;
                 s[dst12 + ty_row1 + (tx + 16)] -= e11;
 
-                d00 = F::new(0.0);
-                d10 = F::new(0.0);
-                d01 = F::new(0.0);
-                d11 = F::new(0.0);
+                d00 = F::new(0.0_f32);
+                d10 = F::new(0.0_f32);
+                d01 = F::new(0.0_f32);
+                d11 = F::new(0.0_f32);
                 kk = 0usize;
                 while kk < 32usize {
                     #[unroll]
@@ -5028,10 +5028,10 @@ fn potrf_128_upper_smem_kernel<F: Float + CubeElement>(
                 let c_a = b + 1;
                 let blk1 = (c_a * (c_a + 1) / 2 + b) * blk_elems;
                 let dst11 = (c_a * (c_a + 1) / 2 + c_a) * blk_elems;
-                let mut d00 = F::new(0.0);
-                let mut d10 = F::new(0.0);
-                let mut d01 = F::new(0.0);
-                let mut d11 = F::new(0.0);
+                let mut d00 = F::new(0.0_f32);
+                let mut d10 = F::new(0.0_f32);
+                let mut d01 = F::new(0.0_f32);
+                let mut d11 = F::new(0.0_f32);
                 let mut kk = 0usize;
                 while kk < 32usize {
                     #[unroll]

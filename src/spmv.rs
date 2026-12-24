@@ -43,7 +43,7 @@ fn csr_spmv_scalar_kernel<F: Float + CubeElement>(
 
         // Strict sequential left-to-right accumulation per row guarantees bit-identical
         // determinism across repeated runs.
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut idx = start;
         while idx < end {
             let col = col_ind[idx] as usize;
@@ -91,7 +91,7 @@ fn csr_spmv_subwarp_kernel<F: Float + CubeElement>(
     let padded_limit = padded_nrows as usize;
 
     while row < padded_limit {
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         if row < limit {
             let start = row_ptr[row] as usize;
             let end = row_ptr[row + 1] as usize;
@@ -150,12 +150,12 @@ fn csr_spmv_and_dot_kernel<F: Float + CubeElement>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = nrows as usize;
 
-    let mut dot_acc = F::new(0.0);
+    let mut dot_acc = F::new(0.0_f32);
     while row < limit {
         let start = row_ptr[row] as usize;
         let end = row_ptr[row + 1] as usize;
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut idx = start;
         while idx < end {
             let col = col_ind[idx] as usize;
@@ -437,7 +437,7 @@ fn csr_spmv_i64_kernel<F: Float + CubeElement>(
             row_ptr_u32[(row + 1) * 2] as usize
         };
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut idx = start;
         while idx < end {
             let col = if comptime!(wide_index) {

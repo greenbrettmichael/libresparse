@@ -7,16 +7,12 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod suite {
     use cubecl::prelude::*;
     use libresparse::{
-        AdditiveSchwarzPreconditioner, BlockedEllMatrix, BsrMatrix, CoarseSpaceKind, CsrMatrix,
-        DenseMatrix, DeviceVec, GmresConfig, IterativeConfig, LocalSolverKind, SchwarzConfig,
-        SchwarzVariant, SellCsConfig, SellCsMatrix, Transpose, blocked_ell_spmm, blocked_ell_spmv,
-        blocked_ell_spmv_op, blocked_ell_to_csr, bsr_to_blocked_ell, csr_spmm, csr_spmv,
-        csr_spmv_op, csr_to_blocked_ell, csr_to_sellcs, csr_to_sellcs_with_config, gmres_solve,
-        k_way_partition_csr, pcg_solve, sellcs_spmm, sellcs_spmv, sellcs_spmv_op, sellcs_to_csr,
+        AdditiveSchwarzPreconditioner, CoarseSpaceKind, CsrMatrix, DeviceVec, GmresConfig,
+        IterativeConfig, LocalSolverKind, SchwarzConfig, SchwarzVariant, csr_spmv, gmres_solve,
+        k_way_partition_csr, pcg_solve,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -47,23 +43,6 @@ mod suite {
         fn is_f64() -> bool {
             true
         }
-    }
-
-    #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> Client {
-        use std::sync::OnceLock;
-        static CLIENT: OnceLock<Client> = OnceLock::new();
-        CLIENT
-            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
-            .clone()
-    }
-
-    fn lcg(state: &mut u64) -> f64 {
-        *state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bits = (*state >> 11) as f64 / ((1u64 << 53) as f64);
-        2.0 * bits - 1.0
     }
 
     fn rel_err_slice(got: &[f64], expected: &[f64]) -> f64 {
@@ -220,94 +199,6 @@ mod suite {
             }
         }
         (n, rp, ci, vals)
-    }
-
-    /// Skewed power-law rectangular CSR matrix (mix of short rows of degree 2 and long hub rows of degree 40).
-    fn skewed_powerlaw_csr<F: TestFloat>(
-        nrows: usize,
-        ncols: usize,
-        seed: u64,
-    ) -> (Vec<i32>, Vec<i32>, Vec<F>) {
-        let mut st = seed;
-        let mut rp = Vec::with_capacity(nrows + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for r in 0..nrows {
-            let deg = if r % 29 == 0 {
-                40.min(ncols)
-            } else if r % 7 == 0 {
-                12.min(ncols)
-            } else {
-                2.min(ncols)
-            };
-            let mut cols = Vec::with_capacity(deg);
-            for j in 0..deg {
-                let c = (r * 13 + j * 7 + (r % 5)) % ncols;
-                if !cols.contains(&c) {
-                    cols.push(c);
-                }
-            }
-            cols.sort_unstable();
-            for c in cols {
-                ci.push(c as i32);
-                let mut v = lcg(&mut st);
-                if v.abs() < 0.1 {
-                    v = 0.5;
-                }
-                vals.push(F::from_f64(v));
-            }
-            rp.push(ci.len() as i32);
-        }
-        (rp, ci, vals)
-    }
-
-    /// Build a random block-sparse CSR matrix with `num_block_rows × num_block_cols` blocks of size `b`,
-    /// trimmed to exact logical dimensions `(nrows, ncols)`.
-    fn block_sparse_csr<F: TestFloat>(
-        nrows: usize,
-        ncols: usize,
-        b: usize,
-        blocks_per_row: usize,
-        seed: u64,
-    ) -> (Vec<i32>, Vec<i32>, Vec<F>) {
-        let mut st = seed;
-        let mbr = nrows.div_ceil(b);
-        let mbc = ncols.div_ceil(b);
-        let mut row_bcols: Vec<Vec<usize>> = Vec::with_capacity(mbr);
-        for br in 0..mbr {
-            let mut bcs = Vec::new();
-            for k in 0..blocks_per_row.min(mbc) {
-                let bc = (br * 3 + k * 5 + 1) % mbc;
-                if !bcs.contains(&bc) {
-                    bcs.push(bc);
-                }
-            }
-            bcs.sort_unstable();
-            row_bcols.push(bcs);
-        }
-
-        let mut rp = Vec::with_capacity(nrows + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for r in 0..nrows {
-            let br = r / b;
-            for &bc in &row_bcols[br] {
-                let c_start = bc * b;
-                let c_end = (c_start + b).min(ncols);
-                for c in c_start..c_end {
-                    let mut v = lcg(&mut st);
-                    if v.abs() < 0.05 {
-                        v = 0.25;
-                    }
-                    ci.push(c as i32);
-                    vals.push(F::from_f64(v));
-                }
-            }
-            rp.push(ci.len() as i32);
-        }
-        (rp, ci, vals)
     }
 
     fn check_pillar2_schwarz<F: TestFloat>(client: &Client) {
@@ -612,8 +503,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn k_way_partition_and_additive_schwarz() {

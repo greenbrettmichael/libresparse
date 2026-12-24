@@ -233,7 +233,7 @@ fn contract_mode_r_outer_kernel<F: Float>(
         let ib = rem - imid * i_before;
         let src_base = ib + imid * in_mid_stride + r * in_slab;
         let fac_base = r * i_m;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         for im in 0..i_m {
             acc += src[src_base + im * i_before] * factor[fac_base + im];
         }
@@ -271,7 +271,7 @@ fn contract_mode_r_inner_kernel<F: Float>(
         let r = rem - im1 * rank;
         let src_base = r + im1 * rank + ia * in_after_stride;
         let fac_base = r * i_m;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         for im in 0..i_m {
             acc += src[src_base + im * out_plane] * factor[fac_base + im];
         }
@@ -330,7 +330,7 @@ fn extract_upper_rect_r_kernel<F: Float>(
         r_out[idx] = if r <= c {
             qr[r + c * ld_qr]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += stride;
     }
@@ -425,13 +425,6 @@ impl<F: Float> DenseTensor<F> {
             acc = acc.saturating_mul(d);
         }
         s
-    }
-
-    /// Underlying CubeCL buffer handle.
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn handle(&self) -> &Handle {
-        &self.handle
     }
 
     /// Construct a CubeCL [`BufferArg`] referencing this tensor's contiguous device buffer.

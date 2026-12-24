@@ -8,16 +8,12 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod expm_sqrtm_polar_suite {
     use cubecl::prelude::*;
     use libresparse::{
         Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, CsrMatrix, CsrMatrix64,
-        CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, ExpmvConfig, LdltConfig, Ordering,
-        PolarConfig, SparseCholesky64, SparseLdlt64, SparseLu64, SparseLuConfig, SparseQr64,
-        SqrtmConfig, Transpose, Uplo, csr_geam_i64, csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64,
-        csr_sptrsv_i64, csr_transpose_i64, expm, expmv, expmv_symmetric, gemm, polar, sqrtm, zexpm,
-        zexpmv, zgemm, zsqrtm,
+        DenseMatrix, DeviceVec, ExpmvConfig, PolarConfig, SqrtmConfig, Transpose, expm, expmv,
+        expmv_symmetric, gemm, polar, sqrtm, zexpm, zexpmv, zgemm, zsqrtm,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -497,15 +493,11 @@ mod expm_sqrtm_polar_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod logm_powm_frechet_suite {
     use cubecl::prelude::*;
     use libresparse::{
-        CareMethod, Complex, ComplexDenseMatrix, CsrMatrix, DenseMatrix, EksmConfig, GeevJob,
-        LogmConfig, LowRankAdiConfig, Ordering, PowmConfig, RiccatiConfig, Transpose, care, dare,
-        dlyap, dsylvester, expm, expm_frechet, geev, gemm, logm, lyap, lyap_chol,
-        lyap_low_rank_adi, lyap_low_rank_eksm, powm, sylvester, sylvester_low_rank_eksm, zexpm,
-        zgemm, zlogm, zpowm,
+        Complex, ComplexDenseMatrix, DenseMatrix, LogmConfig, PowmConfig, Transpose, expm,
+        expm_frechet, gemm, logm, powm, zexpm, zgemm, zlogm, zpowm,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -575,82 +567,6 @@ mod logm_powm_frechet_suite {
             .map(|(&x, &y)| (x - y) * (x - y))
             .sum::<f64>()
             .sqrt()
-    }
-
-    fn matmul_host(m: usize, k: usize, n: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
-        let mut c = vec![0.0_f64; m * n];
-        for j in 0..n {
-            for p in 0..k {
-                let bpj = b[p + j * k];
-                for i in 0..m {
-                    c[i + j * m] += a[i + p * m] * bpj;
-                }
-            }
-        }
-        c
-    }
-
-    fn transpose_host(m: usize, n: usize, a: &[f64]) -> Vec<f64> {
-        let mut at = vec![0.0_f64; m * n];
-        for j in 0..n {
-            for i in 0..m {
-                at[j + i * n] = a[i + j * m];
-            }
-        }
-        at
-    }
-
-    fn sym_err_host(n: usize, a: &[f64]) -> f64 {
-        let mut err2 = 0.0_f64;
-        for j in 0..n {
-            for i in 0..n {
-                let d = a[i + j * n] - a[j + i * n];
-                err2 += d * d;
-            }
-        }
-        err2.sqrt() / fro_norm(a).max(1.0)
-    }
-
-    /// Build a 2D negative Dirichlet Laplacian `-L + beta * convection` of size `gx * gy` in CSR.
-    /// When `convection == 0.0`, `-A` is strictly SPD (all eigenvalues of `A` in `(-8, 0)`).
-    fn neg_laplacian_2d_csr<F: TestFloat>(
-        client: &Client,
-        gx: usize,
-        gy: usize,
-        convection: f64,
-    ) -> (CsrMatrix<F>, Vec<f64>) {
-        let n = gx * gy;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::with_capacity(5 * n);
-        let mut vals = Vec::with_capacity(5 * n);
-        let mut dense = vec![0.0_f64; n * n];
-        rp.push(0i32);
-        for y in 0..gy {
-            for x in 0..gx {
-                let i = y * gx + x;
-                let mut push = |j: usize, v: f64| {
-                    ci.push(j as i32);
-                    vals.push(F::from_f64(v));
-                    dense[i + j * n] = v;
-                };
-                if y > 0 {
-                    push(i - gx, 1.0 - convection);
-                }
-                if x > 0 {
-                    push(i - 1, 1.0 + convection);
-                }
-                push(i, -4.0);
-                if x + 1 < gx {
-                    push(i + 1, 1.0 - convection);
-                }
-                if y + 1 < gy {
-                    push(i + gx, 1.0 + convection);
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        let csr = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-        (csr, dense)
     }
 
     // ============================================================================
@@ -908,8 +824,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn expm_and_zexpm() {

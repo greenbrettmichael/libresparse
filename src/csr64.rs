@@ -110,7 +110,7 @@ fn csr_spmv_i64_warp_kernel<F: Float + CubeElement>(
             row_ptr_u32[(row + 1) * 2] as usize
         };
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut idx = start + lane;
         while idx < end {
             let col = if comptime!(wide_index) {
@@ -312,10 +312,10 @@ fn csr_spmm_i64_kernel<F: Float + CubeElement>(
 
         let mut c = 0usize;
         while c + 4 <= nrhs {
-            let mut a0 = F::new(0.0);
-            let mut a1 = F::new(0.0);
-            let mut a2 = F::new(0.0);
-            let mut a3 = F::new(0.0);
+            let mut a0 = F::new(0.0_f32);
+            let mut a1 = F::new(0.0_f32);
+            let mut a2 = F::new(0.0_f32);
+            let mut a3 = F::new(0.0_f32);
             let base0 = c * ncols_a;
             let base1 = (c + 1) * ncols_a;
             let base2 = (c + 2) * ncols_a;
@@ -357,7 +357,7 @@ fn csr_spmm_i64_kernel<F: Float + CubeElement>(
         }
 
         while c < nrhs {
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             let x_base = c * ncols_a;
             let mut k = start;
             while k < end {
@@ -810,7 +810,7 @@ fn csr_sptrsv_i64_wide_kernel<F: Float + CubeElement>(
         };
 
         let mut sum = b[row];
-        let mut diag_val = F::new(1.0);
+        let mut diag_val = F::new(1.0_f32);
         let mut idx = start;
         while idx < end {
             let col = if comptime!(wide_index) {
@@ -891,7 +891,7 @@ fn csr_sptrsv_i64_fused_kernel<F: Float + CubeElement>(
             };
 
             let mut sum = b[row];
-            let mut diag_val = F::new(1.0);
+            let mut diag_val = F::new(1.0_f32);
             let mut idx = start;
             while idx < end {
                 let col = if comptime!(wide_index) {

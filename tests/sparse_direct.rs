@@ -8,17 +8,11 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod sparse_ldlt_suite {
     use cubecl::prelude::*;
-    use libresparse::low_level::nested_dissection_order;
+
     use libresparse::{
-        BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec,
-        EigJob, IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig,
-        Ordering, SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv,
-        bsr_spmv_op, bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm,
-        gesvd, getrf, getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve,
-        potrf_uplo, potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
+        CsrMatrix, DenseMatrix, DeviceVec, Inertia, LdltConfig, Ordering, SparseLdlt, csr_spmv,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -111,45 +105,6 @@ mod sparse_ldlt_suite {
             }
         }
         (n, rp, ci, vals)
-    }
-
-    fn build_grid_3d_pattern(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>) {
-        let n = nx * ny * nz;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        rp.push(0);
-        for iz in 0..nz {
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let r = (iz * ny + iy) * nx + ix;
-                    let mut cols = vec![r];
-                    if ix > 0 {
-                        cols.push(r - 1);
-                    }
-                    if ix + 1 < nx {
-                        cols.push(r + 1);
-                    }
-                    if iy > 0 {
-                        cols.push(r - nx);
-                    }
-                    if iy + 1 < ny {
-                        cols.push(r + nx);
-                    }
-                    if iz > 0 {
-                        cols.push(r - nx * ny);
-                    }
-                    if iz + 1 < nz {
-                        cols.push(r + nx * ny);
-                    }
-                    cols.sort_unstable();
-                    for c in cols {
-                        ci.push(c as i32);
-                    }
-                    rp.push(ci.len() as i32);
-                }
-            }
-        }
-        (n, rp, ci)
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -396,16 +351,12 @@ mod sparse_ldlt_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod sparse_lu_qr_suite {
     use cubecl::prelude::*;
     use libresparse::low_level::colamd_order;
     use libresparse::{
-        BatchedDenseMatrix, CsrMatrix, DenseMatrix, DeviceVec, DirectSolver, EigJob, GenEigType,
-        LibreSparseError, Ordering, Side, SparseLu, SparseLuConfig, SparseQr, Transpose, Uplo,
-        geqrf_strided_batched, getrf_strided_batched, getrf_strided_batched_device_status,
-        getrs_strided_batched, getrs_vec_strided_batched, ormqr_strided_batched,
-        qr_solve_strided_batched, sygvd,
+        CsrMatrix, DenseMatrix, DeviceVec, DirectSolver, LibreSparseError, Ordering, SparseLu,
+        SparseLuConfig, SparseQr, Transpose,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -643,39 +594,8 @@ mod sparse_lu_qr_suite {
         (m, n, rp, ci, vals)
     }
 
-    fn matmul_col_major(a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> Vec<f64> {
-        let mut c = vec![0.0; m * n];
-        for j in 0..n {
-            for p in 0..k {
-                let bpj = b[p + j * k];
-                for i in 0..m {
-                    c[i + j * m] += a[i + p * m] * bpj;
-                }
-            }
-        }
-        c
-    }
-
-    fn transpose_col_major(a: &[f64], m: usize, n: usize) -> Vec<f64> {
-        let mut at = vec![0.0; n * m];
-        for j in 0..n {
-            for i in 0..m {
-                at[j + i * n] = a[i + j * m];
-            }
-        }
-        at
-    }
-
     fn frob_norm(a: &[f64]) -> f64 {
         a.iter().map(|&v| v * v).sum::<f64>().sqrt()
-    }
-
-    fn frob_diff(a: &[f64], b: &[f64]) -> f64 {
-        a.iter()
-            .zip(b.iter())
-            .map(|(&x, &y)| (x - y) * (x - y))
-            .sum::<f64>()
-            .sqrt()
     }
 
     // ============================================================================
@@ -1265,27 +1185,13 @@ mod sparse_lu_qr_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod sparse_direct_ext_suite {
     use cubecl::prelude::*;
     use libresparse::{
-        BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu, BsrMatrix,
-        BsrTriangularAnalysis, Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix,
-        ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp,
-        ComplexSparseCholesky64, ComplexSparseLdlt64, ComplexSparseLu64, ComplexSparseQr64,
-        ComplexSymmetry, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64, CsrTriangularAnalysis,
-        CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, HybridMemoryConfig,
-        HybridSparseCholesky, IrConfig, LdltConfig, Ordering, SchurFactorKind, SparseCholesky,
-        SparseLdlt, SparseLu, SparseLuConfig, SparseSchurSolver, SparseVec, Transpose, Uplo,
-        bsr_spsm, coo_spmv, coo_to_csr_i64, csc_spmm, csc_spmv, csc_spmv_op, csc_to_csr, csr_prune,
-        csr_sddmm, csr_sort_indices, csr_spmm, csr_spmv, csr_spsm, csr_spsm_i64, csr_spsm_op,
-        csr_to_coo, csr_to_csc, csr_to_dense, dense_to_csr, gather_vec, gpsv_strided_batch, gtsv2,
-        gtsv2_nopivot, gtsv2_nopivot_strided_batch, gtsv2_strided_batch, lu_solve, scatter_vec,
-        spvec_axpby, spvec_rot, spvv, zbsr_spmm, zbsr_spmv, zcoo_to_csr, zcsc_spmm, zcsc_spmv,
-        zcsr_geam, zcsr_sddmm, zcsr_spgemm, zcsr_spmm_i64, zcsr_spmv, zcsr_spmv_i64, zcsr_spsm,
-        zcsr_spsm_i64, zcsr_sptrsv_i64, zcsr_to_dense, zcsr_transpose, zdense_to_csr,
-        zgpsv_strided_batch, zgtsv2, zgtsv2_nopivot, zgtsv2_nopivot_strided_batch,
-        zgtsv2_strided_batch,
+        BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu, CsrMatrix, DenseMatrix,
+        DeviceVec, HybridMemoryConfig, HybridSparseCholesky, IrConfig, LdltConfig, Ordering,
+        SchurFactorKind, SparseCholesky, SparseLdlt, SparseLu, SparseLuConfig, SparseSchurSolver,
+        Transpose, csr_spmm, csr_to_dense, lu_solve,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -2065,8 +1971,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn sparse_ldlt() {

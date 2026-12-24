@@ -524,7 +524,7 @@ fn gemm_wmma_128_kernel<
     let mut s_b = Shared::<[Mma]>::new_aligned_slice(s_b_len, 16usize);
     let mut s_c = Shared::<[f32]>::new_aligned_slice(8usize * 256usize, 16usize);
 
-    let zero_mma = Mma::new(0.0);
+    let zero_mma = Mma::new(0.0_f32);
 
     // 2x4 = 8 accumulator fragments (32 x 64 output tile per warp).
     let acc00 = cmma::Matrix::<f32>::from_value(
@@ -1024,7 +1024,7 @@ fn gemm_wmma_64_kernel<
     let mut s_b = Shared::<[Mma]>::new_aligned_slice(s_b_len, 16usize);
     let mut s_c = Shared::<[f32]>::new_aligned_slice(4usize * 256usize, 16usize);
 
-    let zero_mma = Mma::new(0.0);
+    let zero_mma = Mma::new(0.0_f32);
 
     let acc00 = cmma::Matrix::<f32>::from_value(
         cmma::MatrixIdent::Accumulator,
@@ -1722,8 +1722,8 @@ fn gemm_wmma_128_vec4_kernel<
     // 4-warp epilogue staging buffer (4 KB -> total SMEM <= 44 KB < 48 KB static CUDA limit).
     let mut s_c = Shared::<[f32]>::new_aligned_slice(4usize * 256usize, 16usize);
 
-    let zero_a4 = Vector::<InA, Const<4>>::new(InA::new(0.0));
-    let zero_b4 = Vector::<InB, Const<4>>::new(InB::new(0.0));
+    let zero_a4 = Vector::<InA, Const<4>>::new(InA::new(0.0_f32));
+    let zero_b4 = Vector::<InB, Const<4>>::new(InB::new(0.0_f32));
 
     let acc00 = cmma::Matrix::<f32>::from_value(
         cmma::MatrixIdent::Accumulator,
@@ -2560,8 +2560,8 @@ fn gemm_wmma_64_vec4_kernel<
     let mut s_b = Shared::<[Mma]>::new_aligned_slice(2usize * s_b_stage, 16usize);
     let mut s_c = Shared::<[f32]>::new_aligned_slice(4usize * 256usize, 16usize);
 
-    let zero_a4 = Vector::<InA, Const<4>>::new(InA::new(0.0));
-    let zero_b4 = Vector::<InB, Const<4>>::new(InB::new(0.0));
+    let zero_a4 = Vector::<InA, Const<4>>::new(InA::new(0.0_f32));
+    let zero_b4 = Vector::<InB, Const<4>>::new(InB::new(0.0_f32));
 
     let acc00 = cmma::Matrix::<f32>::from_value(
         cmma::MatrixIdent::Accumulator,
@@ -4057,7 +4057,7 @@ fn csr_spmm_wmma_kernel<
     let mut s_active = Shared::<[u32]>::new_slice(1usize);
 
     let inf_col = 0xffff_ffffu32;
-    let zero_mma = Mma::new(0.0);
+    let zero_mma = Mma::new(0.0_f32);
 
     // Warp 0 lanes 0..16 hold per-row CSR cursors for rows r0..r0+16.
     let mut cur_p = 0usize;
@@ -4764,7 +4764,7 @@ fn csr_sddmm_wmma_kernel<
     let mut s_active = Shared::<[u32]>::new_slice(1usize);
 
     let inf_col = 0xffff_ffffu32;
-    let zero_mma = Mma::new(0.0);
+    let zero_mma = Mma::new(0.0_f32);
 
     let mut cur_p = 0usize;
     let mut end_p = 0usize;
@@ -5549,10 +5549,10 @@ fn dense_spd_inv_sqrt_diag_kernel<F: Float + CubeElement>(
     let ld = ld_u32 as usize;
     while i < n {
         let diag = a[i + i * ld];
-        d[i] = if diag > F::new(0.0) {
-            F::new(1.0) / F::sqrt(diag)
+        d[i] = if diag > F::new(0.0_f32) {
+            F::new(1.0_f32) / F::sqrt(diag)
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         };
         i += stride;
     }
@@ -5572,7 +5572,7 @@ fn csr_spd_inv_sqrt_diag_kernel<F: Float + CubeElement>(
     while i < n {
         let start = row_ptr[i] as usize;
         let end = row_ptr[i + 1usize] as usize;
-        let mut diag = F::new(0.0);
+        let mut diag = F::new(0.0_f32);
         let mut p = start;
         let mut found = false;
         while p < end && !found {
@@ -5582,10 +5582,10 @@ fn csr_spd_inv_sqrt_diag_kernel<F: Float + CubeElement>(
             }
             p += 1usize;
         }
-        d[i] = if diag > F::new(0.0) {
-            F::new(1.0) / F::sqrt(diag)
+        d[i] = if diag > F::new(0.0_f32) {
+            F::new(1.0_f32) / F::sqrt(diag)
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         };
         i += stride;
     }
@@ -5603,7 +5603,7 @@ fn dense_row_inf_scale_kernel<F: Float + CubeElement>(
     let n = n_u32 as usize;
     let ld = ld_u32 as usize;
     while r < n {
-        let mut mx = F::new(0.0);
+        let mut mx = F::new(0.0_f32);
         let mut c = 0usize;
         while c < n {
             let v = F::abs(a[r + c * ld]);
@@ -5612,10 +5612,10 @@ fn dense_row_inf_scale_kernel<F: Float + CubeElement>(
             }
             c += 1usize;
         }
-        dr[r] = if mx > F::new(0.0) {
-            F::new(1.0) / mx
+        dr[r] = if mx > F::new(0.0_f32) {
+            F::new(1.0_f32) / mx
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         };
         r += stride;
     }
@@ -5634,7 +5634,7 @@ fn dense_col_inf_scale_after_row_kernel<F: Float + CubeElement>(
     let n = n_u32 as usize;
     let ld = ld_u32 as usize;
     while c < n {
-        let mut mx = F::new(0.0);
+        let mut mx = F::new(0.0_f32);
         let mut r = 0usize;
         while r < n {
             let v = F::abs(dr[r] * a[r + c * ld]);
@@ -5643,10 +5643,10 @@ fn dense_col_inf_scale_after_row_kernel<F: Float + CubeElement>(
             }
             r += 1usize;
         }
-        dc[c] = if mx > F::new(0.0) {
-            F::new(1.0) / mx
+        dc[c] = if mx > F::new(0.0_f32) {
+            F::new(1.0_f32) / mx
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         };
         c += stride;
     }
@@ -5703,7 +5703,7 @@ fn csr_scale_cast_f32_kernel<F: Float + CubeElement>(
         let s_r = if comptime!(do_scale) {
             dr[r]
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         };
         let mut p = start;
         while p < end {
@@ -5734,7 +5734,7 @@ fn csr_row_inf_scale_kernel<F: Float + CubeElement>(
     while r < n {
         let start = row_ptr[r] as usize;
         let end = row_ptr[r + 1usize] as usize;
-        let mut mx = F::new(0.0);
+        let mut mx = F::new(0.0_f32);
         let mut p = start;
         while p < end {
             let v = F::abs(values[p]);
@@ -5743,10 +5743,10 @@ fn csr_row_inf_scale_kernel<F: Float + CubeElement>(
             }
             p += 1usize;
         }
-        dr[r] = if mx > F::new(0.0) {
-            F::new(1.0) / mx
+        dr[r] = if mx > F::new(0.0_f32) {
+            F::new(1.0_f32) / mx
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         };
         r += stride;
     }

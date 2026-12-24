@@ -141,16 +141,16 @@ fn geqrf_panel_kernel<F: Float>(
 
         if r0 + 1 >= m {
             if tid == 0 {
-                tau[col] = F::new(0.0);
-                s_scalar[1] = F::new(0.0);
-                s_scalar[2] = F::new(0.0);
+                tau[col] = F::new(0.0_f32);
+                s_scalar[1] = F::new(0.0_f32);
+                s_scalar[2] = F::new(0.0_f32);
             }
             have_prefetch = false;
             sync_cube();
         } else {
             if comptime!(single_pass) {
-                let mut blk_max = F::new(0.0);
-                let mut blk_raw_sq = F::new(0.0);
+                let mut blk_max = F::new(0.0_f32);
+                let mut blk_raw_sq = F::new(0.0_f32);
 
                 if comptime!(use_plane) && have_prefetch {
                     // Reuse max_abs and sub-diagonal sum-of-squares prefetched during column c-1's
@@ -161,8 +161,8 @@ fn geqrf_panel_kernel<F: Float>(
                     }
                 } else {
                     // Single pass over A[r0..m, col] computing max_abs and unscaled sub-diagonal sum_sq.
-                    let mut max_v = F::new(0.0);
-                    let mut raw_sq = F::new(0.0);
+                    let mut max_v = F::new(0.0_f32);
+                    let mut raw_sq = F::new(0.0_f32);
                     let mut r = r0 + tid;
                     while r < m {
                         let val = a[col_base + r];
@@ -184,18 +184,18 @@ fn geqrf_panel_kernel<F: Float>(
                             s_wsum[warp_id] = wsum;
                         }
                         sync_cube();
-                        let mut rmax = F::new(0.0);
-                        let mut rsum = F::new(0.0);
+                        let mut rmax = F::new(0.0_f32);
+                        let mut rsum = F::new(0.0_f32);
                         if warp_id == 0 {
                             let vm = if lane < num_warps {
                                 s_wmax[lane]
                             } else {
-                                F::new(0.0)
+                                F::new(0.0_f32)
                             };
                             let vs = if lane < num_warps {
                                 s_wsum[lane]
                             } else {
-                                F::new(0.0)
+                                F::new(0.0_f32)
                             };
                             rmax = plane_max(vm);
                             rsum = plane_sum(vs);
@@ -211,41 +211,41 @@ fn geqrf_panel_kernel<F: Float>(
 
                 if tid == 0 {
                     s_scalar[0] = blk_max;
-                    if blk_max == F::new(0.0) {
-                        tau[col] = F::new(0.0);
-                        s_scalar[1] = F::new(0.0);
-                        s_scalar[2] = F::new(0.0);
-                        s_scalar[3] = F::new(0.0);
-                    } else if blk_max >= F::new(1e-12) && blk_max <= F::new(1e12) {
-                        s_scalar[3] = F::new(0.0);
+                    if blk_max == F::new(0.0_f32) {
+                        tau[col] = F::new(0.0_f32);
+                        s_scalar[1] = F::new(0.0_f32);
+                        s_scalar[2] = F::new(0.0_f32);
+                        s_scalar[3] = F::new(0.0_f32);
+                    } else if blk_max >= F::new(1e-12_f32) && blk_max <= F::new(1e12_f32) {
+                        s_scalar[3] = F::new(0.0_f32);
                         let alpha = a[col_base + r0];
-                        if blk_raw_sq == F::new(0.0) {
-                            tau[col] = F::new(0.0);
-                            s_scalar[1] = F::new(0.0);
-                            s_scalar[2] = F::new(0.0);
+                        if blk_raw_sq == F::new(0.0_f32) {
+                            tau[col] = F::new(0.0_f32);
+                            s_scalar[1] = F::new(0.0_f32);
+                            s_scalar[2] = F::new(0.0_f32);
                         } else {
                             let norm = F::sqrt(alpha * alpha + blk_raw_sq);
-                            let beta = if alpha >= F::new(0.0) {
-                                F::new(0.0) - norm
+                            let beta = if alpha >= F::new(0.0_f32) {
+                                F::new(0.0_f32) - norm
                             } else {
                                 norm
                             };
                             let tau_c = (beta - alpha) / beta;
-                            let v_scale = F::new(1.0) / (alpha - beta);
+                            let v_scale = F::new(1.0_f32) / (alpha - beta);
                             a[col_base + r0] = beta;
                             tau[col] = tau_c;
                             s_scalar[1] = tau_c;
                             s_scalar[2] = v_scale;
                         }
                     } else {
-                        s_scalar[3] = F::new(1.0);
+                        s_scalar[3] = F::new(1.0_f32);
                     }
                 }
                 sync_cube();
             } else {
                 // Classic 2-pass overflow-safe norm (leaner for f64 where FP64 pipes and registers
                 // are scarce).
-                let mut max_v = F::new(0.0);
+                let mut max_v = F::new(0.0_f32);
                 let mut r = r0 + tid;
                 while r < m {
                     let v = F::abs(a[col_base + r]);
@@ -255,23 +255,23 @@ fn geqrf_panel_kernel<F: Float>(
                 let blk_max = block_reduce_max::<F>(max_v, block_size, use_plane, num_warps);
                 if tid == 0 {
                     s_scalar[0] = blk_max;
-                    if blk_max == F::new(0.0) {
-                        tau[col] = F::new(0.0);
-                        s_scalar[1] = F::new(0.0);
-                        s_scalar[2] = F::new(0.0);
-                        s_scalar[3] = F::new(0.0);
+                    if blk_max == F::new(0.0_f32) {
+                        tau[col] = F::new(0.0_f32);
+                        s_scalar[1] = F::new(0.0_f32);
+                        s_scalar[2] = F::new(0.0_f32);
+                        s_scalar[3] = F::new(0.0_f32);
                     } else {
-                        s_scalar[3] = F::new(1.0);
+                        s_scalar[3] = F::new(1.0_f32);
                     }
                 }
                 sync_cube();
             }
 
-            let need_scaled = s_scalar[3] != F::new(0.0);
+            let need_scaled = s_scalar[3] != F::new(0.0_f32);
             if need_scaled {
                 let scale = s_scalar[0];
-                let inv_scale = F::new(1.0) / scale;
-                let mut sum_sq = F::new(0.0);
+                let inv_scale = F::new(1.0_f32) / scale;
+                let mut sum_sq = F::new(0.0_f32);
                 let mut r2 = r0 + 1 + tid;
                 while r2 < m {
                     let v = a[col_base + r2] * inv_scale;
@@ -281,20 +281,20 @@ fn geqrf_panel_kernel<F: Float>(
                 let blk_sq = block_reduce_sum::<F>(sum_sq, block_size, use_plane, num_warps);
                 if tid == 0 {
                     let alpha = a[col_base + r0];
-                    if blk_sq == F::new(0.0) {
-                        tau[col] = F::new(0.0);
-                        s_scalar[1] = F::new(0.0);
-                        s_scalar[2] = F::new(0.0);
+                    if blk_sq == F::new(0.0_f32) {
+                        tau[col] = F::new(0.0_f32);
+                        s_scalar[1] = F::new(0.0_f32);
+                        s_scalar[2] = F::new(0.0_f32);
                     } else {
                         let alpha_s = alpha * inv_scale;
                         let norm = scale * F::sqrt(alpha_s * alpha_s + blk_sq);
-                        let beta = if alpha >= F::new(0.0) {
-                            F::new(0.0) - norm
+                        let beta = if alpha >= F::new(0.0_f32) {
+                            F::new(0.0_f32) - norm
                         } else {
                             norm
                         };
                         let tau_c = (beta - alpha) / beta;
-                        let v_scale = F::new(1.0) / (alpha - beta);
+                        let v_scale = F::new(1.0_f32) / (alpha - beta);
                         a[col_base + r0] = beta;
                         tau[col] = tau_c;
                         s_scalar[1] = tau_c;
@@ -307,7 +307,7 @@ fn geqrf_panel_kernel<F: Float>(
             let tau_c = s_scalar[1];
             let v_scale = s_scalar[2];
 
-            if tau_c != F::new(0.0) {
+            if tau_c != F::new(0.0_f32) {
                 // Scale essential reflector v[r0+1..m] and cache into SMEM `sv` if enabled.
                 let mut r3 = r0 + 1 + tid;
                 while r3 < m {
@@ -330,7 +330,7 @@ fn geqrf_panel_kernel<F: Float>(
                     while c2 < jb {
                         let col2_base = (j0 + c2) * lda;
                         let top = a[col2_base + r0];
-                        let mut acc = F::new(0.0);
+                        let mut acc = F::new(0.0_f32);
                         let mut r4 = r0 + 1 + lane;
                         while r4 < m {
                             let vr = if comptime!(sv_cap > 1) {
@@ -348,8 +348,8 @@ fn geqrf_panel_kernel<F: Float>(
                         }
                         if comptime!(single_pass) && c2 == c + 1 {
                             // Fused update + norm prefetch for next column (c + 1).
-                            let mut nmax = F::new(0.0);
-                            let mut nsq = F::new(0.0);
+                            let mut nmax = F::new(0.0_f32);
+                            let mut nsq = F::new(0.0_f32);
                             let mut r5 = r0 + 1 + lane;
                             while r5 < m {
                                 let vr = if comptime!(sv_cap > 1) {
@@ -394,7 +394,7 @@ fn geqrf_panel_kernel<F: Float>(
                     let mut c2 = c + 1;
                     while c2 < jb {
                         let col2_base = (j0 + c2) * lda;
-                        let mut acc = F::new(0.0);
+                        let mut acc = F::new(0.0_f32);
                         let mut r4 = r0 + 1 + tid;
                         while r4 < m {
                             let vr = if comptime!(sv_cap > 1) {
@@ -499,8 +499,8 @@ fn tsqr_local_qr_kernel<F: Float>(
     let mut c = 0usize;
     while c < jb {
         let col_base = c * q_ld + r_begin;
-        let mut blk_max = F::new(0.0);
-        let mut blk_raw_sq = F::new(0.0);
+        let mut blk_max = F::new(0.0_f32);
+        let mut blk_raw_sq = F::new(0.0_f32);
 
         if comptime!(use_plane) && have_prefetch {
             if tid == 0 {
@@ -508,8 +508,8 @@ fn tsqr_local_qr_kernel<F: Float>(
                 blk_raw_sq = s_scalar[5];
             }
         } else {
-            let mut max_v = F::new(0.0);
-            let mut raw_sq = F::new(0.0);
+            let mut max_v = F::new(0.0_f32);
+            let mut raw_sq = F::new(0.0_f32);
             let mut lr = c + tid;
             while lr < h {
                 let val = q_work[col_base + lr];
@@ -530,18 +530,18 @@ fn tsqr_local_qr_kernel<F: Float>(
                     s_wsum[warp_id] = wsum;
                 }
                 sync_cube();
-                let mut rmax = F::new(0.0);
-                let mut rsum = F::new(0.0);
+                let mut rmax = F::new(0.0_f32);
+                let mut rsum = F::new(0.0_f32);
                 if warp_id == 0 {
                     let vm = if lane < num_warps {
                         s_wmax[lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let vs = if lane < num_warps {
                         s_wsum[lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     rmax = plane_max(vm);
                     rsum = plane_sum(vs);
@@ -556,42 +556,42 @@ fn tsqr_local_qr_kernel<F: Float>(
 
         if tid == 0 {
             s_scalar[0] = blk_max;
-            if blk_max == F::new(0.0) {
-                tau_local[b * jb + c] = F::new(0.0);
-                s_scalar[1] = F::new(0.0);
-                s_scalar[2] = F::new(0.0);
-                s_scalar[3] = F::new(0.0);
-            } else if blk_max >= F::new(1e-12) && blk_max <= F::new(1e12) {
-                s_scalar[3] = F::new(0.0);
+            if blk_max == F::new(0.0_f32) {
+                tau_local[b * jb + c] = F::new(0.0_f32);
+                s_scalar[1] = F::new(0.0_f32);
+                s_scalar[2] = F::new(0.0_f32);
+                s_scalar[3] = F::new(0.0_f32);
+            } else if blk_max >= F::new(1e-12_f32) && blk_max <= F::new(1e12_f32) {
+                s_scalar[3] = F::new(0.0_f32);
                 let alpha = q_work[col_base + c];
-                if blk_raw_sq == F::new(0.0) {
-                    tau_local[b * jb + c] = F::new(0.0);
-                    s_scalar[1] = F::new(0.0);
-                    s_scalar[2] = F::new(0.0);
+                if blk_raw_sq == F::new(0.0_f32) {
+                    tau_local[b * jb + c] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
+                    s_scalar[2] = F::new(0.0_f32);
                 } else {
                     let norm = F::sqrt(alpha * alpha + blk_raw_sq);
-                    let beta = if alpha >= F::new(0.0) {
-                        F::new(0.0) - norm
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        F::new(0.0_f32) - norm
                     } else {
                         norm
                     };
                     let tau_c = (beta - alpha) / beta;
-                    let v_scale = F::new(1.0) / (alpha - beta);
+                    let v_scale = F::new(1.0_f32) / (alpha - beta);
                     q_work[col_base + c] = beta;
                     tau_local[b * jb + c] = tau_c;
                     s_scalar[1] = tau_c;
                     s_scalar[2] = v_scale;
                 }
             } else {
-                s_scalar[3] = F::new(1.0);
+                s_scalar[3] = F::new(1.0_f32);
             }
         }
         sync_cube();
 
-        if s_scalar[3] != F::new(0.0) {
+        if s_scalar[3] != F::new(0.0_f32) {
             let scale = s_scalar[0];
-            let inv_scale = F::new(1.0) / scale;
-            let mut sum_sq = F::new(0.0);
+            let inv_scale = F::new(1.0_f32) / scale;
+            let mut sum_sq = F::new(0.0_f32);
             let mut r2 = c + 1 + tid;
             while r2 < h {
                 let v = q_work[col_base + r2] * inv_scale;
@@ -601,20 +601,20 @@ fn tsqr_local_qr_kernel<F: Float>(
             let blk_sq = block_reduce_sum::<F>(sum_sq, TSQR_THREADS, use_plane, num_warps);
             if tid == 0 {
                 let alpha = q_work[col_base + c];
-                if blk_sq == F::new(0.0) {
-                    tau_local[b * jb + c] = F::new(0.0);
-                    s_scalar[1] = F::new(0.0);
-                    s_scalar[2] = F::new(0.0);
+                if blk_sq == F::new(0.0_f32) {
+                    tau_local[b * jb + c] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
+                    s_scalar[2] = F::new(0.0_f32);
                 } else {
                     let alpha_s = alpha * inv_scale;
                     let norm = scale * F::sqrt(alpha_s * alpha_s + blk_sq);
-                    let beta = if alpha >= F::new(0.0) {
-                        F::new(0.0) - norm
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        F::new(0.0_f32) - norm
                     } else {
                         norm
                     };
                     let tau_c = (beta - alpha) / beta;
-                    let v_scale = F::new(1.0) / (alpha - beta);
+                    let v_scale = F::new(1.0_f32) / (alpha - beta);
                     q_work[col_base + c] = beta;
                     tau_local[b * jb + c] = tau_c;
                     s_scalar[1] = tau_c;
@@ -626,7 +626,7 @@ fn tsqr_local_qr_kernel<F: Float>(
 
         let tau_c = s_scalar[1];
         let v_scale = s_scalar[2];
-        if tau_c != F::new(0.0) {
+        if tau_c != F::new(0.0_f32) {
             let mut r3 = c + 1 + tid;
             while r3 < h {
                 let scaled = q_work[col_base + r3] * v_scale;
@@ -646,7 +646,7 @@ fn tsqr_local_qr_kernel<F: Float>(
                 while c2 < jb {
                     let col2_base = c2 * q_ld + r_begin;
                     let top = q_work[col2_base + c];
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut r4 = c + 1 + lane;
                     while r4 < h {
                         let vr = if use_sv {
@@ -662,8 +662,8 @@ fn tsqr_local_qr_kernel<F: Float>(
                         q_work[col2_base + c] = top - factor;
                     }
                     if c2 == c + 1 {
-                        let mut nmax = F::new(0.0);
-                        let mut nsq = F::new(0.0);
+                        let mut nmax = F::new(0.0_f32);
+                        let mut nsq = F::new(0.0_f32);
                         let mut r5 = c + 1 + lane;
                         while r5 < h {
                             let vr = if use_sv {
@@ -705,7 +705,7 @@ fn tsqr_local_qr_kernel<F: Float>(
                 let mut c2 = c + 1;
                 while c2 < jb {
                     let col2_base = c2 * q_ld + r_begin;
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut r4 = c + 1 + tid;
                     while r4 < h {
                         let vr = if use_sv {
@@ -754,7 +754,7 @@ fn tsqr_local_qr_kernel<F: Float>(
         r_stack[(b * jb + r) + col * r_ld] = if r <= col {
             q_work[(r_begin + r) + col * q_ld]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         ri += TSQR_THREADS;
     }
@@ -792,8 +792,8 @@ fn tsqr_reduce_qr_kernel<F: Float>(
     let mut c = 0usize;
     while c < jb {
         let col_base = c * r_ld;
-        let mut blk_max = F::new(0.0);
-        let mut blk_raw_sq = F::new(0.0);
+        let mut blk_max = F::new(0.0_f32);
+        let mut blk_raw_sq = F::new(0.0_f32);
 
         if comptime!(use_plane) && have_prefetch {
             if tid == 0 {
@@ -801,8 +801,8 @@ fn tsqr_reduce_qr_kernel<F: Float>(
                 blk_raw_sq = s_scalar[5];
             }
         } else {
-            let mut max_v = F::new(0.0);
-            let mut raw_sq = F::new(0.0);
+            let mut max_v = F::new(0.0_f32);
+            let mut raw_sq = F::new(0.0_f32);
             let mut r = c + tid;
             while r < n_r {
                 let val = r_stack[col_base + r];
@@ -823,18 +823,18 @@ fn tsqr_reduce_qr_kernel<F: Float>(
                     s_wsum[warp_id] = wsum;
                 }
                 sync_cube();
-                let mut rmax = F::new(0.0);
-                let mut rsum = F::new(0.0);
+                let mut rmax = F::new(0.0_f32);
+                let mut rsum = F::new(0.0_f32);
                 if warp_id == 0 {
                     let vm = if lane < num_warps {
                         s_wmax[lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let vs = if lane < num_warps {
                         s_wsum[lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     rmax = plane_max(vm);
                     rsum = plane_sum(vs);
@@ -849,42 +849,42 @@ fn tsqr_reduce_qr_kernel<F: Float>(
 
         if tid == 0 {
             s_scalar[0] = blk_max;
-            if blk_max == F::new(0.0) {
-                s_tau[c] = F::new(0.0);
-                s_scalar[1] = F::new(0.0);
-                s_scalar[2] = F::new(0.0);
-                s_scalar[3] = F::new(0.0);
-            } else if blk_max >= F::new(1e-12) && blk_max <= F::new(1e12) {
-                s_scalar[3] = F::new(0.0);
+            if blk_max == F::new(0.0_f32) {
+                s_tau[c] = F::new(0.0_f32);
+                s_scalar[1] = F::new(0.0_f32);
+                s_scalar[2] = F::new(0.0_f32);
+                s_scalar[3] = F::new(0.0_f32);
+            } else if blk_max >= F::new(1e-12_f32) && blk_max <= F::new(1e12_f32) {
+                s_scalar[3] = F::new(0.0_f32);
                 let alpha = r_stack[col_base + c];
-                if blk_raw_sq == F::new(0.0) {
-                    s_tau[c] = F::new(0.0);
-                    s_scalar[1] = F::new(0.0);
-                    s_scalar[2] = F::new(0.0);
+                if blk_raw_sq == F::new(0.0_f32) {
+                    s_tau[c] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
+                    s_scalar[2] = F::new(0.0_f32);
                 } else {
                     let norm = F::sqrt(alpha * alpha + blk_raw_sq);
-                    let beta = if alpha >= F::new(0.0) {
-                        F::new(0.0) - norm
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        F::new(0.0_f32) - norm
                     } else {
                         norm
                     };
                     let tau_c = (beta - alpha) / beta;
-                    let v_scale = F::new(1.0) / (alpha - beta);
+                    let v_scale = F::new(1.0_f32) / (alpha - beta);
                     r_stack[col_base + c] = beta;
                     s_tau[c] = tau_c;
                     s_scalar[1] = tau_c;
                     s_scalar[2] = v_scale;
                 }
             } else {
-                s_scalar[3] = F::new(1.0);
+                s_scalar[3] = F::new(1.0_f32);
             }
         }
         sync_cube();
 
-        if s_scalar[3] != F::new(0.0) {
+        if s_scalar[3] != F::new(0.0_f32) {
             let scale = s_scalar[0];
-            let inv_scale = F::new(1.0) / scale;
-            let mut sum_sq = F::new(0.0);
+            let inv_scale = F::new(1.0_f32) / scale;
+            let mut sum_sq = F::new(0.0_f32);
             let mut r2 = c + 1 + tid;
             while r2 < n_r {
                 let v = r_stack[col_base + r2] * inv_scale;
@@ -894,20 +894,20 @@ fn tsqr_reduce_qr_kernel<F: Float>(
             let blk_sq = block_reduce_sum::<F>(sum_sq, TSQR_THREADS, use_plane, num_warps);
             if tid == 0 {
                 let alpha = r_stack[col_base + c];
-                if blk_sq == F::new(0.0) {
-                    s_tau[c] = F::new(0.0);
-                    s_scalar[1] = F::new(0.0);
-                    s_scalar[2] = F::new(0.0);
+                if blk_sq == F::new(0.0_f32) {
+                    s_tau[c] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
+                    s_scalar[2] = F::new(0.0_f32);
                 } else {
                     let alpha_s = alpha * inv_scale;
                     let norm = scale * F::sqrt(alpha_s * alpha_s + blk_sq);
-                    let beta = if alpha >= F::new(0.0) {
-                        F::new(0.0) - norm
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        F::new(0.0_f32) - norm
                     } else {
                         norm
                     };
                     let tau_c = (beta - alpha) / beta;
-                    let v_scale = F::new(1.0) / (alpha - beta);
+                    let v_scale = F::new(1.0_f32) / (alpha - beta);
                     r_stack[col_base + c] = beta;
                     s_tau[c] = tau_c;
                     s_scalar[1] = tau_c;
@@ -919,7 +919,7 @@ fn tsqr_reduce_qr_kernel<F: Float>(
 
         let tau_c = s_scalar[1];
         let v_scale = s_scalar[2];
-        if tau_c != F::new(0.0) {
+        if tau_c != F::new(0.0_f32) {
             let mut r3 = c + 1 + tid;
             while r3 < n_r {
                 let scaled = r_stack[col_base + r3] * v_scale;
@@ -937,7 +937,7 @@ fn tsqr_reduce_qr_kernel<F: Float>(
                 while c2 < jb {
                     let col2_base = c2 * r_ld;
                     let top = r_stack[col2_base + c];
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut r4 = c + 1 + lane;
                     while r4 < n_r {
                         acc += sv[r4] * r_stack[col2_base + r4];
@@ -948,8 +948,8 @@ fn tsqr_reduce_qr_kernel<F: Float>(
                         r_stack[col2_base + c] = top - factor;
                     }
                     if c2 == c + 1 {
-                        let mut nmax = F::new(0.0);
-                        let mut nsq = F::new(0.0);
+                        let mut nmax = F::new(0.0_f32);
+                        let mut nsq = F::new(0.0_f32);
                         let mut r5 = c + 1 + lane;
                         while r5 < n_r {
                             let nv = r_stack[col2_base + r5] - factor * sv[r5];
@@ -981,7 +981,7 @@ fn tsqr_reduce_qr_kernel<F: Float>(
                 let mut c2 = c + 1;
                 while c2 < jb {
                     let col2_base = c2 * r_ld;
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut r4 = c + 1 + tid;
                     while r4 < n_r {
                         acc += sv[r4] * r_stack[col2_base + r4];
@@ -1020,7 +1020,7 @@ fn tsqr_reduce_qr_kernel<F: Float>(
         r_final[r + col * jb] = if r <= col {
             r_stack[r + col * r_ld]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         ri += TSQR_THREADS;
     }
@@ -1031,7 +1031,11 @@ fn tsqr_reduce_qr_kernel<F: Float>(
     while qi < total_q {
         let r = qi % n_r;
         let col = qi / n_r;
-        q_tree[r + col * r_ld] = if r == col { F::new(1.0) } else { F::new(0.0) };
+        q_tree[r + col * r_ld] = if r == col {
+            F::new(1.0_f32)
+        } else {
+            F::new(0.0_f32)
+        };
         qi += TSQR_THREADS;
     }
     sync_cube();
@@ -1040,7 +1044,7 @@ fn tsqr_reduce_qr_kernel<F: Float>(
     while back > 0 {
         back -= 1;
         let tau_c = s_tau[back];
-        if tau_c != F::new(0.0) {
+        if tau_c != F::new(0.0_f32) {
             let col_base = back * r_ld;
             let mut r3 = back + 1 + tid;
             while r3 < n_r {
@@ -1057,7 +1061,7 @@ fn tsqr_reduce_qr_kernel<F: Float>(
                 while c2 < jb {
                     let q_col = c2 * r_ld;
                     let top = q_tree[q_col + back];
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut r4 = back + 1 + lane;
                     while r4 < n_r {
                         acc += sv[r4] * q_tree[q_col + r4];
@@ -1079,7 +1083,7 @@ fn tsqr_reduce_qr_kernel<F: Float>(
                 let mut c2 = back;
                 while c2 < jb {
                     let q_col = c2 * r_ld;
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut r4 = back + 1 + tid;
                     while r4 < n_r {
                         acc += sv[r4] * q_tree[q_col + r4];
@@ -1155,7 +1159,7 @@ fn tsqr_apply_q_kernel<F: Float>(
         while zi < total_z {
             let r = zi % y_row_off;
             let col = zi / y_row_off;
-            y_out[r + (y_row_off + col) * y_ld] = F::new(0.0);
+            y_out[r + (y_row_off + col) * y_ld] = F::new(0.0_f32);
             zi += 256;
         }
     }
@@ -1169,7 +1173,7 @@ fn tsqr_apply_q_kernel<F: Float>(
         y_out[y_base + (r_begin + lr) + col * y_ld] = if lr < jb {
             q_tree[(b * jb + lr) + col * r_ld]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += 256;
     }
@@ -1187,7 +1191,7 @@ fn tsqr_apply_q_kernel<F: Float>(
             0usize
         };
         let tau_c = tau_local[tau_idx];
-        if tau_c != F::new(0.0) {
+        if tau_c != F::new(0.0_f32) {
             let v_col = back * q_ld + r_begin;
             if use_sv {
                 let mut r3 = back + 1 + tid;
@@ -1201,8 +1205,8 @@ fn tsqr_apply_q_kernel<F: Float>(
             let mut step = 0usize;
             while step < iters {
                 let c2 = warp + step * 8;
-                let mut acc = F::new(0.0);
-                let mut top = F::new(0.0);
+                let mut acc = F::new(0.0_f32);
+                let mut top = F::new(0.0_f32);
                 if c2 < jb {
                     let y_col = y_base + c2 * y_ld + r_begin;
                     top = y_out[y_col + back];
@@ -1281,19 +1285,19 @@ fn tsqr_reconstruct_top_kernel<F: Float>(
     while j < jb {
         if tid == 0 {
             let w = s_q[j * QR_SMEM_STRIDE + j];
-            let s_j = if w >= F::new(0.0) {
-                F::new(-1.0)
+            let s_j = if w >= F::new(0.0_f32) {
+                F::new(-1.0_f32)
             } else {
-                F::new(1.0)
+                F::new(1.0_f32)
             };
             let u_jj = w - s_j;
             s_sign[j] = s_j;
             s_q[j * QR_SMEM_STRIDE + j] = u_jj;
-            tau_out[j0 + j] = (F::new(0.0) - s_j) * u_jj;
+            tau_out[j0 + j] = (F::new(0.0_f32) - s_j) * u_jj;
         }
         sync_cube();
 
-        let inv_u = F::new(1.0) / s_q[j * QR_SMEM_STRIDE + j];
+        let inv_u = F::new(1.0_f32) / s_q[j * QR_SMEM_STRIDE + j];
         if tid > j && tid < jb {
             let pos = j * QR_SMEM_STRIDE + tid;
             s_q[pos] = s_q[pos] * inv_u;
@@ -1323,13 +1327,17 @@ fn tsqr_reconstruct_top_kernel<F: Float>(
                 let u_rc = s_q[c * QR_SMEM_STRIDE + tid];
                 u_out[tid + c * jb] = u_rc;
                 a[(j0 + tid) + (j0 + c) * lda] = sr * r_final[tid + c * jb];
-                y_out[y_base + tid + c * y_ld] = if tid == c { F::new(1.0) } else { F::new(0.0) };
+                y_out[y_base + tid + c * y_ld] = if tid == c {
+                    F::new(1.0_f32)
+                } else {
+                    F::new(0.0_f32)
+                };
             } else {
                 let y_rc = s_q[c * QR_SMEM_STRIDE + tid];
-                u_out[tid + c * jb] = F::new(0.0);
+                u_out[tid + c * jb] = F::new(0.0_f32);
                 a[(j0 + tid) + (j0 + c) * lda] = y_rc;
                 y_out[y_base + tid + c * y_ld] = y_rc;
-                t_out[tid + c * jb] = F::new(0.0);
+                t_out[tid + c * jb] = F::new(0.0_f32);
             }
             c += 1;
         }
@@ -1337,7 +1345,7 @@ fn tsqr_reconstruct_top_kernel<F: Float>(
         // Row `tid` of upper-triangular T solves T[tid, :] * Y_1^T = (-U * S)[tid, :] independently.
         let mut ct = tid;
         while ct < jb {
-            let mut acc = (F::new(0.0) - s_sign[ct]) * s_q[ct * QR_SMEM_STRIDE + tid];
+            let mut acc = (F::new(0.0_f32) - s_sign[ct]) * s_q[ct * QR_SMEM_STRIDE + tid];
             let mut q = tid;
             while q < ct {
                 acc -= t_out[tid + q * jb] * s_q[q * QR_SMEM_STRIDE + ct];
@@ -1380,7 +1388,7 @@ fn tsqr_trsm_y2_kernel<F: Float>(
     let mut s_row = Shared::<[F]>::new_slice(comptime!(QR_BLOCK_SIZE * (chunk_h + 1)));
 
     if tid < jb {
-        s_inv_u[tid] = F::new(1.0) / u_in[tid + tid * jb];
+        s_inv_u[tid] = F::new(1.0_f32) / u_in[tid + tid * jb];
     }
     sync_cube();
 
@@ -1433,7 +1441,7 @@ fn copy_t_sub_to_macro_kernel<F: Float>(
         while j < total_low {
             let r = j % cb;
             let c = j / cb;
-            t_macro[(c0 + r) + c * t_ld] = F::new(0.0);
+            t_macro[(c0 + r) + c * t_ld] = F::new(0.0_f32);
             j += 256;
         }
     }
@@ -1463,9 +1471,9 @@ fn extract_y_wide_kernel<F: Float>(
     let mut r = tid;
     while r < pm {
         let val = if r < c {
-            F::new(0.0)
+            F::new(0.0_f32)
         } else if r == c {
-            F::new(1.0)
+            F::new(1.0_f32)
         } else {
             qr[col_base + j0 + r]
         };
@@ -1501,11 +1509,11 @@ fn larft_diag_blocks_kernel<F: Float>(
     if tid < b_len {
         let mut col = 0usize;
         while col < b_len {
-            st[col * QR_SMEM_STRIDE + tid] = F::new(0.0);
+            st[col * QR_SMEM_STRIDE + tid] = F::new(0.0_f32);
             sg[col * QR_SMEM_STRIDE + tid] = if tid < col {
                 gram[(b0 + tid) + (b0 + col) * jb]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             col += 1;
         }
@@ -1515,15 +1523,15 @@ fn larft_diag_blocks_kernel<F: Float>(
     let mut c = 0usize;
     while c < b_len {
         let tc = tau[j0 + b0 + c];
-        if tc != F::new(0.0) {
+        if tc != F::new(0.0_f32) {
             if tid < c {
-                let mut acc = F::new(0.0);
+                let mut acc = F::new(0.0_f32);
                 let mut q = tid;
                 while q < c {
                     acc += st[q * QR_SMEM_STRIDE + tid] * sg[c * QR_SMEM_STRIDE + q];
                     q += 1;
                 }
-                st[c * QR_SMEM_STRIDE + tid] = (F::new(0.0) - tc) * acc;
+                st[c * QR_SMEM_STRIDE + tid] = (F::new(0.0_f32) - tc) * acc;
             } else if tid == c {
                 st[c * QR_SMEM_STRIDE + c] = tc;
             }
@@ -1536,7 +1544,7 @@ fn larft_diag_blocks_kernel<F: Float>(
         // Zero strictly-lower columns 0..b0 for rows b0..b0+b_len.
         let mut cz = 0usize;
         while cz < b0 {
-            t_out[(b0 + tid) + cz * jb] = F::new(0.0);
+            t_out[(b0 + tid) + cz * jb] = F::new(0.0_f32);
             cz += 1;
         }
         let mut col = 0usize;
@@ -1585,15 +1593,15 @@ fn extract_y_and_gram_kernel<F: Float>(
     // 1. Materialize column `y_row_off + c` of unit-lower-trapezoidal Y (zeros in 0..y_row_off+c).
     let mut r_z = tid;
     while r_z < y_row_off {
-        y_out[yc_out_base + r_z] = F::new(0.0);
+        y_out[yc_out_base + r_z] = F::new(0.0_f32);
         r_z += 256;
     }
     let mut r_y = tid;
     while r_y < pm {
         let val = if r_y < c {
-            F::new(0.0)
+            F::new(0.0_f32)
         } else if r_y == c {
-            F::new(1.0)
+            F::new(1.0_f32)
         } else {
             qr[col_c_base + j0 + r_y]
         };
@@ -1608,7 +1616,7 @@ fn extract_y_and_gram_kernel<F: Float>(
         let mut step = 0usize;
         while step < iters {
             let q = warp + step * 8;
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             if q < c {
                 let col_q_base = qr_off + (j0 + q) * lda;
                 let mut r = c + 1 + lane;
@@ -1647,11 +1655,11 @@ fn larft_from_gram_kernel<F: Float>(
     if tid < jb {
         let mut col = 0usize;
         while col < jb {
-            st[col * QR_SMEM_STRIDE + tid] = F::new(0.0);
+            st[col * QR_SMEM_STRIDE + tid] = F::new(0.0_f32);
             sg[col * QR_SMEM_STRIDE + tid] = if tid < col {
                 gram[tid + col * jb]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             col += 1;
         }
@@ -1661,15 +1669,15 @@ fn larft_from_gram_kernel<F: Float>(
     let mut c = 0usize;
     while c < jb {
         let tc = tau[j0 + c];
-        if tc != F::new(0.0) {
+        if tc != F::new(0.0_f32) {
             if tid < c {
-                let mut acc = F::new(0.0);
+                let mut acc = F::new(0.0_f32);
                 let mut q = tid;
                 while q < c {
                     acc += st[q * QR_SMEM_STRIDE + tid] * sg[c * QR_SMEM_STRIDE + q];
                     q += 1;
                 }
-                st[c * QR_SMEM_STRIDE + tid] = (F::new(0.0) - tc) * acc;
+                st[c * QR_SMEM_STRIDE + tid] = (F::new(0.0_f32) - tc) * acc;
             } else if tid == c {
                 st[c * QR_SMEM_STRIDE + c] = tc;
             }
@@ -1746,10 +1754,10 @@ fn larfb_zt_kernel<F: Float>(
     if comptime!(cols_per_cta == 1) {
         let valid0 = c0 < cn;
         let c0_base = c_off + c0 * ldc;
-        let mut a0 = F::new(0.0);
-        let mut a1 = F::new(0.0);
-        let mut a2 = F::new(0.0);
-        let mut a3 = F::new(0.0);
+        let mut a0 = F::new(0.0_f32);
+        let mut a1 = F::new(0.0_f32);
+        let mut a2 = F::new(0.0_f32);
+        let mut a3 = F::new(0.0_f32);
 
         if valid0 {
             let mut r = lane;
@@ -1801,19 +1809,27 @@ fn larfb_zt_kernel<F: Float>(
         let c0_base = c_off + c0 * ldc;
         let c1_base = c_off + (c0 + 1) * ldc;
 
-        let mut a00 = F::new(0.0);
-        let mut a01 = F::new(0.0);
-        let mut a10 = F::new(0.0);
-        let mut a11 = F::new(0.0);
-        let mut a20 = F::new(0.0);
-        let mut a21 = F::new(0.0);
-        let mut a30 = F::new(0.0);
-        let mut a31 = F::new(0.0);
+        let mut a00 = F::new(0.0_f32);
+        let mut a01 = F::new(0.0_f32);
+        let mut a10 = F::new(0.0_f32);
+        let mut a11 = F::new(0.0_f32);
+        let mut a20 = F::new(0.0_f32);
+        let mut a21 = F::new(0.0_f32);
+        let mut a30 = F::new(0.0_f32);
+        let mut a31 = F::new(0.0_f32);
 
         let mut r = lane;
         while r < pm {
-            let cv0 = if valid0 { c[c0_base + r] } else { F::new(0.0) };
-            let cv1 = if valid1 { c[c1_base + r] } else { F::new(0.0) };
+            let cv0 = if valid0 {
+                c[c0_base + r]
+            } else {
+                F::new(0.0_f32)
+            };
+            let cv1 = if valid1 {
+                c[c1_base + r]
+            } else {
+                F::new(0.0_f32)
+            };
             if has_i0 {
                 let yv = y[y0_base + r];
                 a00 += yv * cv0;
@@ -1889,7 +1905,7 @@ fn larfb_zt_kernel<F: Float>(
         let col = c0 + j;
         if col < cn {
             let sw_base = j * max_jb;
-            let mut sum = F::new(0.0);
+            let mut sum = F::new(0.0_f32);
             if comptime!(t_trans) {
                 let mut q = 0usize;
                 while q <= row {
@@ -1931,8 +1947,8 @@ fn larfb_zt_kernel<F: Float>(
         let c1_base = c_off + (c0 + 1) * ldc;
         let mut r = tid;
         while r < pm {
-            let mut acc0 = if v0 { c[c0_base + r] } else { F::new(0.0) };
-            let mut acc1 = if v1 { c[c1_base + r] } else { F::new(0.0) };
+            let mut acc0 = if v0 { c[c0_base + r] } else { F::new(0.0_f32) };
+            let mut acc1 = if v1 { c[c1_base + r] } else { F::new(0.0_f32) };
             let mut k = 0usize;
             while k < jb {
                 let yv = y[y_off + r + k * y_ld];
@@ -1993,7 +2009,7 @@ fn larfb_t_mul_inplace_kernel<F: Float>(
     // Compute Z[row, col] = (op(T) * W)[row, col] and overwrite `wz` in-place.
     if row < jb && col < cn {
         let sw_base = j * max_jb;
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         if comptime!(t_trans) {
             let mut q = 0usize;
             while q <= row {

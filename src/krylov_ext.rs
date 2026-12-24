@@ -77,7 +77,7 @@ fn fill_zero_kernel<F: Float + CubeElement>(dst: &mut [F], n_u32: u32) {
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     while i < n {
         dst[i] = zero;
         i += stride;
@@ -129,7 +129,7 @@ fn diag_mul_axpby_kernel<F: Float + CubeElement>(
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while i < n {
-        if beta == F::new(0.0) {
+        if beta == F::new(0.0_f32) {
             y[i] = alpha * d[i] * x[i];
         } else {
             y[i] = alpha * d[i] * x[i] + beta * y[i];
@@ -249,7 +249,7 @@ fn norm_sq_pass1_kernel<F: Float + CubeElement>(
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while i < n {
         let v = x[i];
         acc += v * v;
@@ -278,7 +278,7 @@ fn xpby_norm_sq_pass1_kernel<F: Float + CubeElement>(
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while i < n {
         let v = x[i] + beta * y[i];
         y[i] = v;
@@ -312,7 +312,7 @@ fn diag_axpby_norm_sq_pass1_kernel<F: Float + CubeElement>(
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while i < n {
         let v = if comptime!(beta_is_zero) {
             alpha * d[i] * x[i]
@@ -345,7 +345,7 @@ fn reduce_partials_sum2_kernel<F: Float + CubeElement>(
     let tid = UNIT_POS_X as usize;
     let na = na_u32 as usize;
     let nb = nb_u32 as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     if tid < na {
         acc += pa[tid];
     }
@@ -378,7 +378,7 @@ fn reduce_partials_tri_kernel<F: Float + CubeElement>(
         if tid < na_u32 as usize {
             pa[tid]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         },
         block_size,
         use_plane,
@@ -388,7 +388,7 @@ fn reduce_partials_tri_kernel<F: Float + CubeElement>(
         if tid < nb_u32 as usize {
             pb[tid]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         },
         block_size,
         use_plane,
@@ -398,7 +398,7 @@ fn reduce_partials_tri_kernel<F: Float + CubeElement>(
         if tid < nc_u32 as usize {
             pc[tid]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         },
         block_size,
         use_plane,
@@ -461,7 +461,7 @@ fn damped_u_update_norm_sq_pass1_kernel<F: Float + CubeElement>(
     let lim = if m > n { m } else { n };
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while i < lim {
         if i < m {
             let ui = au[i] + neg_alpha * u[i];
@@ -523,7 +523,7 @@ fn g_update_norm_sq_pass1_kernel<F: Float + CubeElement>(
     let n = n_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while i < n {
         let gi = if comptime!(has_damp) {
             g[i] + d[i] * u_d[i] + beta_neg * v[i]

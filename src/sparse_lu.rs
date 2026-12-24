@@ -648,7 +648,7 @@ fn zero_f_buf_kernel<F: Float>(buf: &mut [F], len: u32) {
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = len as usize;
     while i < limit {
-        buf[i] = F::new(0.0);
+        buf[i] = F::new(0.0_f32);
         i += stride;
     }
 }
@@ -683,7 +683,7 @@ fn batched_zero_chunks_kernel<F: Float>(cb: &mut [F], chunks: &[u32], num_chunks
     let mut i = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     while i < len {
-        cb[base + i] = F::new(0.0);
+        cb[base + i] = F::new(0.0_f32);
         i += stride;
     }
 }
@@ -806,7 +806,7 @@ fn batched_snode_lu_small_panel_kernel<F: Float + CubeElement>(
     while k < k_s {
         if tid == 0 {
             let mut piv = k;
-            let mut best = F::new(-1.0);
+            let mut best = F::new(-1.0_f32);
             if valid {
                 let mut r = k;
                 while r < k_s {
@@ -823,23 +823,23 @@ fn batched_snode_lu_small_panel_kernel<F: Float + CubeElement>(
             s_meta_p[0] = piv as u32;
             if valid {
                 let mut diag = s_f11[k * LU_SMALL_SMEM_STRIDE + piv];
-                if pivot_eps > F::new(0.0) && best < pivot_eps {
-                    diag = if diag >= F::new(0.0) {
+                if pivot_eps > F::new(0.0_f32) && best < pivot_eps {
+                    diag = if diag >= F::new(0.0_f32) {
                         pivot_eps
                     } else {
                         -pivot_eps
                     };
                     s_f11[k * LU_SMALL_SMEM_STRIDE + piv] = diag;
-                    s_meta_inv[0] = F::new(1.0) / diag;
-                } else if best == F::new(0.0) {
-                    s_meta_inv[0] = F::new(0.0);
+                    s_meta_inv[0] = F::new(1.0_f32) / diag;
+                } else if best == F::new(0.0_f32) {
+                    s_meta_inv[0] = F::new(0.0_f32);
                     s_failed[0] = 1u32;
                     status[0] = (c0 + k + 1) as i32;
                 } else {
-                    s_meta_inv[0] = F::new(1.0) / diag;
+                    s_meta_inv[0] = F::new(1.0_f32) / diag;
                 }
             } else {
-                s_meta_inv[0] = F::new(0.0);
+                s_meta_inv[0] = F::new(0.0_f32);
             }
         }
         sync_cube();
@@ -853,7 +853,7 @@ fn batched_snode_lu_small_panel_kernel<F: Float + CubeElement>(
         }
         sync_cube();
 
-        if valid && inv_d != F::new(0.0) && tid > k && tid < k_s {
+        if valid && inv_d != F::new(0.0_f32) && tid > k && tid < k_s {
             let l_ik = s_f11[k * LU_SMALL_SMEM_STRIDE + tid] * inv_d;
             s_f11[k * LU_SMALL_SMEM_STRIDE + tid] = l_ik;
             let mut c = k + 1;
@@ -878,7 +878,7 @@ fn batched_snode_lu_small_panel_kernel<F: Float + CubeElement>(
     // Pre-invert U_11 diagonal in SMEM for fast L_21 solve below.
     if valid && s_failed[0] == 0u32 && tid < k_s {
         s_f11[tid * LU_SMALL_SMEM_STRIDE + tid] =
-            F::new(1.0) / s_f11[tid * LU_SMALL_SMEM_STRIDE + tid];
+            F::new(1.0_f32) / s_f11[tid * LU_SMALL_SMEM_STRIDE + tid];
     }
     sync_cube();
 
@@ -975,19 +975,19 @@ fn batched_snode_lu_schur_kernel<F: Float>(
 
     let r = r0 + tx;
     let c = c0 + ty;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
 
     let mut kk = 0usize;
     while kk < k_s {
         let l_val = if valid && r < m_off && kk + ty < k_s {
             l_values[l_off + (k_s + r) + (kk + ty) * m_s]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let u_val = if valid && c < m_off && kk + tx < k_s {
             u_values[u_off + (kk + tx) + c * k_s]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         s_l[ty * 17 + tx] = l_val;
         s_u[ty * 17 + tx] = u_val;
@@ -1047,7 +1047,7 @@ fn large_lu_panel_kernel<F: Float + CubeElement>(
     while jj < jb {
         let k = j0 + jj;
         // Parallel argmax over rows k..k_s in column k.
-        let mut local_best = F::new(-1.0);
+        let mut local_best = F::new(-1.0_f32);
         let mut local_idx = k as u32;
         let mut r = k + tid;
         while r < k_s {
@@ -1084,19 +1084,19 @@ fn large_lu_panel_kernel<F: Float + CubeElement>(
             s_piv[0] = piv as u32;
             pivots[c0 + k] = piv as u32;
             let mut diag = l_values[l_off + piv + k * m_s];
-            if pivot_eps > F::new(0.0) && best < pivot_eps {
-                diag = if diag >= F::new(0.0) {
+            if pivot_eps > F::new(0.0_f32) && best < pivot_eps {
+                diag = if diag >= F::new(0.0_f32) {
                     pivot_eps
                 } else {
                     -pivot_eps
                 };
                 l_values[l_off + piv + k * m_s] = diag;
-                s_inv[0] = F::new(1.0) / diag;
-            } else if best == F::new(0.0) {
-                s_inv[0] = F::new(0.0);
+                s_inv[0] = F::new(1.0_f32) / diag;
+            } else if best == F::new(0.0_f32) {
+                s_inv[0] = F::new(0.0_f32);
                 status[0] = (c0 + k + 1) as i32;
             } else {
-                s_inv[0] = F::new(1.0) / diag;
+                s_inv[0] = F::new(1.0_f32) / diag;
             }
         }
         sync_cube();
@@ -1114,7 +1114,7 @@ fn large_lu_panel_kernel<F: Float + CubeElement>(
         sync_cube();
 
         // Scale sub-diagonal column k.
-        if inv_d != F::new(0.0) {
+        if inv_d != F::new(0.0_f32) {
             let mut r = k + 1 + tid;
             while r < k_s {
                 l_values[l_off + r + k * m_s] *= inv_d;
@@ -1126,7 +1126,7 @@ fn large_lu_panel_kernel<F: Float + CubeElement>(
         // Update remaining columns in this panel: cols (k+1)..(j0+jb), rows (k+1)..k_s.
         let rem_c = j0 + jb - (k + 1);
         let rem_r = k_s - (k + 1);
-        if inv_d != F::new(0.0) && rem_c > 0 && rem_r > 0 {
+        if inv_d != F::new(0.0_f32) && rem_c > 0 && rem_r > 0 {
             let total = rem_r * rem_c;
             let mut idx = tid;
             while idx < total {
@@ -1356,7 +1356,7 @@ fn batched_lu_fwd_off_kernel<F: Float>(
     let mut r = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     while r < m_off {
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut j = 0usize;
         while j < k_s {
             let a_rj = if comptime!(!is_trans) {
@@ -1401,7 +1401,7 @@ fn lu_fwd_gather_subtract_kernel<F: Float>(
         let start = row_ptr[t] as usize;
         let end = row_ptr[t + 1] as usize;
         let w_col = rhs * max_fwd_len;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut p = start;
         while p < end {
             acc += fwd_work[w_col + (src_indices[p] as usize)];
@@ -1450,7 +1450,7 @@ fn batched_lu_bwd_off_kernel<F: Float>(
     let mut i = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     while i < k_s {
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut r = 0usize;
         while r < m_off {
             let g_row = snode_rows[row_off + k_s + r] as usize;

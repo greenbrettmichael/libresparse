@@ -7,18 +7,10 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod syevd_gesvd_suite {
     use cubecl::prelude::*;
-    use libresparse::low_level::nested_dissection_order;
-    use libresparse::{
-        BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec,
-        EigJob, IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig,
-        Ordering, SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv,
-        bsr_spmv_op, bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm,
-        gesvd, getrf, getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve,
-        potrf_uplo, potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
-    };
+
+    use libresparse::{DenseMatrix, EigJob, SvdJob, Transpose, Uplo, gemm, gesvd, syevd};
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
         fn from_f64_lossy(v: f64) -> Self;
@@ -72,83 +64,6 @@ mod syevd_gesvd_suite {
             den += bv * bv;
         }
         num.sqrt() / den.sqrt().max(1e-30)
-    }
-
-    fn build_poisson_2d<F: TestFloat>(
-        nx: usize,
-        ny: usize,
-        diag_shift: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-        let n = nx * ny;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0);
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let r = iy * nx + ix;
-                let mut entries = Vec::with_capacity(5);
-                if iy > 0 {
-                    entries.push((r - nx, -1.0));
-                }
-                if ix > 0 {
-                    entries.push((r - 1, -1.0));
-                }
-                entries.push((r, 4.0 + diag_shift));
-                if ix + 1 < nx {
-                    entries.push((r + 1, -1.0));
-                }
-                if iy + 1 < ny {
-                    entries.push((r + nx, -1.0));
-                }
-                entries.sort_by_key(|&(c, _)| c);
-                for (c, v) in entries {
-                    ci.push(c as i32);
-                    vals.push(F::from_f64_lossy(v));
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    fn build_grid_3d_pattern(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>) {
-        let n = nx * ny * nz;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        rp.push(0);
-        for iz in 0..nz {
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let r = (iz * ny + iy) * nx + ix;
-                    let mut cols = vec![r];
-                    if ix > 0 {
-                        cols.push(r - 1);
-                    }
-                    if ix + 1 < nx {
-                        cols.push(r + 1);
-                    }
-                    if iy > 0 {
-                        cols.push(r - nx);
-                    }
-                    if iy + 1 < ny {
-                        cols.push(r + nx);
-                    }
-                    if iz > 0 {
-                        cols.push(r - nx * ny);
-                    }
-                    if iz + 1 < nz {
-                        cols.push(r + nx * ny);
-                    }
-                    cols.sort_unstable();
-                    for c in cols {
-                        ci.push(c as i32);
-                    }
-                    rp.push(ci.len() as i32);
-                }
-            }
-        }
-        (n, rp, ci)
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -475,17 +390,10 @@ mod syevd_gesvd_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod sygvd_suite {
     use cubecl::prelude::*;
-    use libresparse::low_level::colamd_order;
-    use libresparse::{
-        BatchedDenseMatrix, CsrMatrix, DenseMatrix, DeviceVec, DirectSolver, EigJob, GenEigType,
-        LibreSparseError, Ordering, Side, SparseLu, SparseLuConfig, SparseQr, Transpose, Uplo,
-        geqrf_strided_batched, getrf_strided_batched, getrf_strided_batched_device_status,
-        getrs_strided_batched, getrs_vec_strided_batched, ormqr_strided_batched,
-        qr_solve_strided_batched, sygvd,
-    };
+
+    use libresparse::{DenseMatrix, EigJob, GenEigType, LibreSparseError, Uplo, sygvd};
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
         fn from_f64_lossy(v: f64) -> Self;
@@ -527,199 +435,6 @@ mod sygvd_suite {
     fn det_val(seed: u64) -> f64 {
         let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
         2.0 * u - 1.0
-    }
-
-    fn rel_err<F: TestFloat>(got: &[F], expected: &[F]) -> f64 {
-        let mut num = 0.0f64;
-        let mut den = 0.0f64;
-        for (a, b) in got.iter().zip(expected.iter()) {
-            let d = a.to_f64_val() - b.to_f64_val();
-            num += d * d;
-            let bv = b.to_f64_val();
-            den += bv * bv;
-        }
-        num.sqrt() / den.sqrt().max(1e-30)
-    }
-
-    fn csr_matvec_host(
-        nrows: usize,
-        row_ptr: &[i32],
-        col_ind: &[i32],
-        vals: &[f64],
-        x: &[f64],
-    ) -> Vec<f64> {
-        let mut y = vec![0.0; nrows];
-        for r in 0..nrows {
-            let mut s = 0.0;
-            for k in (row_ptr[r] as usize)..(row_ptr[r + 1] as usize) {
-                s += vals[k] * x[col_ind[k] as usize];
-            }
-            y[r] = s;
-        }
-        y
-    }
-
-    fn csr_matvec_trans_host(
-        nrows: usize,
-        ncols: usize,
-        row_ptr: &[i32],
-        col_ind: &[i32],
-        vals: &[f64],
-        x: &[f64],
-    ) -> Vec<f64> {
-        let mut y = vec![0.0; ncols];
-        for r in 0..nrows {
-            let xr = x[r];
-            for k in (row_ptr[r] as usize)..(row_ptr[r + 1] as usize) {
-                y[col_ind[k] as usize] += vals[k] * xr;
-            }
-        }
-        y
-    }
-
-    /// Build a 2D nonsymmetric convection-diffusion CSR matrix on an `nx x ny` grid.
-    fn build_convdiff_2d(
-        nx: usize,
-        ny: usize,
-        bx: f64,
-        by: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {
-        let n = nx * ny;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0);
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let r = iy * nx + ix;
-                let mut entries = Vec::with_capacity(5);
-                if iy > 0 {
-                    entries.push((r - nx, -1.0 - by));
-                }
-                if ix > 0 {
-                    entries.push((r - 1, -1.0 - bx));
-                }
-                entries.push((r, 4.5 + bx.abs() + by.abs()));
-                if ix + 1 < nx {
-                    entries.push((r + 1, -1.0 + bx));
-                }
-                if iy + 1 < ny {
-                    entries.push((r + nx, -1.0 + by));
-                }
-                entries.sort_by_key(|&(c, _)| c);
-                for (c, v) in entries {
-                    ci.push(c as i32);
-                    vals.push(v);
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    /// Build a 3D nonsymmetric convection-diffusion CSR matrix on an `nx x ny x nz` grid.
-    fn build_convdiff_3d(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {
-        let n = nx * ny * nz;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0);
-        for iz in 0..nz {
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let r = (iz * ny + iy) * nx + ix;
-                    let mut entries = Vec::with_capacity(7);
-                    if iz > 0 {
-                        entries.push((r - nx * ny, -1.3));
-                    }
-                    if iy > 0 {
-                        entries.push((r - nx, -1.2));
-                    }
-                    if ix > 0 {
-                        entries.push((r - 1, -1.1));
-                    }
-                    entries.push((r, 7.2));
-                    if ix + 1 < nx {
-                        entries.push((r + 1, -0.7));
-                    }
-                    if iy + 1 < ny {
-                        entries.push((r + nx, -0.6));
-                    }
-                    if iz + 1 < nz {
-                        entries.push((r + nx * ny, -0.5));
-                    }
-                    entries.sort_by_key(|&(c, _)| c);
-                    for (c, v) in entries {
-                        ci.push(c as i32);
-                        vals.push(v);
-                    }
-                    rp.push(ci.len() as i32);
-                }
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    /// Build a sparse full-column-rank rectangular least-squares matrix (`m > n`) from a 2D grid's
-    /// directed edge-incidence matrix stacked on top of diagonal anchor rows.
-    fn build_rect_grid_ls(nx: usize, ny: usize) -> (usize, usize, Vec<i32>, Vec<i32>, Vec<f64>) {
-        let n = nx * ny;
-        let mut rp = Vec::new();
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0);
-
-        // Horizontal edges
-        for iy in 0..ny {
-            for ix in 0..(nx - 1) {
-                let u = iy * nx + ix;
-                let v = u + 1;
-                let w = 1.0 + 0.1 * det_val((u as u64) * 31 + 7);
-                ci.push(u as i32);
-                vals.push(-w);
-                ci.push(v as i32);
-                vals.push(w);
-                rp.push(ci.len() as i32);
-            }
-        }
-        // Vertical edges
-        for iy in 0..(ny - 1) {
-            for ix in 0..nx {
-                let u = iy * nx + ix;
-                let v = u + nx;
-                let w = 1.0 + 0.1 * det_val((u as u64) * 47 + 19);
-                ci.push(u as i32);
-                vals.push(-w);
-                ci.push(v as i32);
-                vals.push(w);
-                rp.push(ci.len() as i32);
-            }
-        }
-        // Diagonal anchor rows (every node anchored so A has full column rank n)
-        for u in 0..n {
-            let w = 0.8 + 0.3 * det_val((u as u64) * 13 + 3).abs();
-            ci.push(u as i32);
-            vals.push(w);
-            rp.push(ci.len() as i32);
-        }
-        // Extra 3-node coupling rows for extra rectangular overdetermination
-        for iy in 0..(ny - 1) {
-            for ix in 0..(nx - 1) {
-                let a = iy * nx + ix;
-                let b = a + 1;
-                let c = a + nx;
-                ci.push(a as i32);
-                vals.push(0.4);
-                ci.push(b as i32);
-                vals.push(-0.25);
-                ci.push(c as i32);
-                vals.push(0.35);
-                rp.push(ci.len() as i32);
-            }
-        }
-
-        let m = rp.len() - 1;
-        (m, n, rp, ci, vals)
     }
 
     fn matmul_col_major(a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> Vec<f64> {
@@ -1013,18 +728,10 @@ mod sygvd_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod geev_suite {
     use cubecl::prelude::*;
     use libresparse::{
-        BatchedDenseMatrix, DenseLdlt, DenseMatrix, DeviceVec, Diag, DirectSolver, EigJob, GeevJob,
-        Inertia, SchurJob, Side, SvdJob, Transpose, UpdateSign, Uplo, VariableBatchedMatrix,
-        cholupdate, cholupdate_rank_k, gees, geev, gehrd, gemm_vbatched, geqrf, geqrf_vbatched,
-        gesvd_strided_batched, getrf_vbatched, getrs_vbatched, orghr, ormqr, ormqr_vbatched,
-        potrf_uplo, potrf_vbatched, potrf_vbatched_device_status, potrs_vbatched, qr_append_row,
-        qr_delete_col, qr_delete_row, qr_insert_col, qr_solve_vbatched, qrupdate_rank1,
-        syevd_strided_batched, sytrf, sytrf_solve, sytrf_solve_mat, sytrs, sytrs_vec,
-        trsm_vbatched,
+        DenseMatrix, DeviceVec, GeevJob, SchurJob, Transpose, gees, geev, gehrd, orghr,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -1150,26 +857,6 @@ mod geev_suite {
         }
         let mat = DenseMatrix::from_col_major(client, m, n, &data_f).unwrap();
         (mat, data_f64)
-    }
-
-    fn make_spd<F: TestFloat>(
-        client: &Client,
-        n: usize,
-        seed_base: u64,
-        diag_shift: f64,
-    ) -> (DenseMatrix<F>, Vec<f64>) {
-        let mut b = vec![0.0f64; n * n];
-        for (idx, v) in b.iter_mut().enumerate() {
-            *v = det_val(seed_base + idx as u64 * 13 + 7) / (n as f64).sqrt();
-        }
-        let bt = transpose_col_major(n, n, &b);
-        let mut a = matmul_col_major(n, n, n, &bt, &b);
-        for i in 0..n {
-            a[i + i * n] += diag_shift;
-        }
-        let af: Vec<F> = a.iter().map(|&v| F::from_f64(v)).collect();
-        let mat = DenseMatrix::from_col_major(client, n, n, &af).unwrap();
-        (mat, a)
     }
 
     // ============================================================================
@@ -1565,8 +1252,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn syevd() {

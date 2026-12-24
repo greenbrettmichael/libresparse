@@ -73,9 +73,9 @@ fn extract_upper_nonneg_diag_kernel<F: Float + CubeElement>(a: &[F], out: &mut [
         if row <= col {
             let diag = a[row + row * n];
             let val = a[idx];
-            out[idx] = if diag < F::new(0.0) { -val } else { val };
+            out[idx] = if diag < F::new(0.0_f32) { -val } else { val };
         } else {
-            out[idx] = F::new(0.0);
+            out[idx] = F::new(0.0_f32);
         }
         idx += stride;
     }
@@ -91,7 +91,7 @@ fn symmetrize_dense_kernel<F: Float + CubeElement>(a: &[F], out: &mut [F], n_u32
     while idx < total {
         let row = idx % n;
         let col = idx / n;
-        out[idx] = F::new(0.5) * (a[row + col * n] + a[col + row * n]);
+        out[idx] = F::new(0.5_f32) * (a[row + col * n] + a[col + row * n]);
         idx += stride;
     }
 }

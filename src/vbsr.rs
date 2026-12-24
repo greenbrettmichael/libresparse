@@ -79,7 +79,7 @@ fn vbsr_spmv_notrans_kernel<F: Float + CubeElement>(
         let ptr_end = row_meta[rm + 1usize] as usize;
         let local_r = row_meta[rm + 2usize] as usize;
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut b = ptr_start;
         while b < ptr_end {
             let bm = b * 3usize;
@@ -95,7 +95,7 @@ fn vbsr_spmv_notrans_kernel<F: Float + CubeElement>(
             b += 1usize;
         }
 
-        if beta == F::new(0.0) {
+        if beta == F::new(0.0_f32) {
             y[r] = alpha * acc;
         } else {
             y[r] = alpha * acc + beta * y[r];
@@ -132,7 +132,7 @@ fn vbsr_spmv_trans_kernel<F: Float + CubeElement>(
         let ptr_end = col_meta[cm + 1usize] as usize;
         let local_c = col_meta[cm + 2usize] as usize;
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut tb = ptr_start;
         while tb < ptr_end {
             let tm = tb * 4usize;
@@ -149,7 +149,7 @@ fn vbsr_spmv_trans_kernel<F: Float + CubeElement>(
             tb += 1usize;
         }
 
-        if beta == F::new(0.0) {
+        if beta == F::new(0.0_f32) {
             y[c] = alpha * acc;
         } else {
             y[c] = alpha * acc + beta * y[c];
@@ -191,7 +191,7 @@ fn vbsr_spmv_notrans_warp_kernel<F: Float + CubeElement>(
 
     while block_row_base < nrows {
         let r = block_row_base + local_row;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         if r < nrows {
             let rm = r * 3usize;
             let ptr_start = row_meta[rm] as usize;
@@ -236,7 +236,7 @@ fn vbsr_spmv_notrans_warp_kernel<F: Float + CubeElement>(
 
         if lane == 0usize && r < nrows {
             let total = s_acc[tid];
-            if beta == F::new(0.0) {
+            if beta == F::new(0.0_f32) {
                 y[r] = alpha * total;
             } else {
                 y[r] = alpha * total + beta * y[r];
@@ -279,7 +279,7 @@ fn vbsr_spmv_trans_warp_kernel<F: Float + CubeElement>(
 
     while block_col_base < ncols {
         let c = block_col_base + local_col;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         if c < ncols {
             let cm = c * 3usize;
             let ptr_start = col_meta[cm] as usize;
@@ -319,7 +319,7 @@ fn vbsr_spmv_trans_warp_kernel<F: Float + CubeElement>(
 
         if lane == 0usize && c < ncols {
             let total = s_acc[tid];
-            if beta == F::new(0.0) {
+            if beta == F::new(0.0_f32) {
                 y[c] = alpha * total;
             } else {
                 y[c] = alpha * total + beta * y[c];
@@ -361,8 +361,8 @@ fn schur_potrf_c_kernel<F: Float + CubeElement>(
     let num_blocks = num_blocks_u32 as usize;
     let mut k = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
     while k < num_blocks {
         let cm = k * 3usize;
         let val_off = c_meta[cm] as usize;
@@ -673,15 +673,15 @@ fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
         let c1 = if c1_ok { c0 + 1usize } else { c0 };
         let c2 = if c2_ok { c0 + 2usize } else { c0 };
 
-        let mut a00 = F::new(0.0);
-        let mut a01 = F::new(0.0);
-        let mut a02 = F::new(0.0);
-        let mut a10 = F::new(0.0);
-        let mut a11 = F::new(0.0);
-        let mut a12 = F::new(0.0);
-        let mut a20 = F::new(0.0);
-        let mut a21 = F::new(0.0);
-        let mut a22 = F::new(0.0);
+        let mut a00 = F::new(0.0_f32);
+        let mut a01 = F::new(0.0_f32);
+        let mut a02 = F::new(0.0_f32);
+        let mut a10 = F::new(0.0_f32);
+        let mut a11 = F::new(0.0_f32);
+        let mut a12 = F::new(0.0_f32);
+        let mut a20 = F::new(0.0_f32);
+        let mut a21 = F::new(0.0_f32);
+        let mut a22 = F::new(0.0_f32);
 
         let stride_i = rb * c_dim;
         let stride_j = cb * c_dim;
@@ -858,7 +858,7 @@ fn schur_assemble_dense_tiled_kernel<F: Float + CubeElement>(
 
         let mut e = tid;
         while e < num_e {
-            let mut total = F::new(0.0);
+            let mut total = F::new(0.0_f32);
             let mut ks_i = 0usize;
             while ks_i < k_slices {
                 total += s_buf[ks_i * num_e + e];
@@ -915,7 +915,7 @@ fn schur_assemble_dense_kernel<F: Float + CubeElement>(
         let row = row_start + lr;
         let col = col_start + lc;
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut t = c_start;
         while t < c_end {
             let tm = t * 3usize;
@@ -962,7 +962,7 @@ fn schur_init_csr_from_b_kernel<F: Float + CubeElement>(
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let sentinel = 0xFFFF_FFFFu32;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     while i < nnz_s {
         let src = s_from_b_map[i];
         if src == sentinel {
@@ -1038,15 +1038,15 @@ fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
         let c1 = if c1_ok { c0 + 1usize } else { c0 };
         let c2 = if c2_ok { c0 + 2usize } else { c0 };
 
-        let mut a00 = F::new(0.0);
-        let mut a01 = F::new(0.0);
-        let mut a02 = F::new(0.0);
-        let mut a10 = F::new(0.0);
-        let mut a11 = F::new(0.0);
-        let mut a12 = F::new(0.0);
-        let mut a20 = F::new(0.0);
-        let mut a21 = F::new(0.0);
-        let mut a22 = F::new(0.0);
+        let mut a00 = F::new(0.0_f32);
+        let mut a01 = F::new(0.0_f32);
+        let mut a02 = F::new(0.0_f32);
+        let mut a10 = F::new(0.0_f32);
+        let mut a11 = F::new(0.0_f32);
+        let mut a12 = F::new(0.0_f32);
+        let mut a20 = F::new(0.0_f32);
+        let mut a21 = F::new(0.0_f32);
+        let mut a22 = F::new(0.0_f32);
 
         let stride_i = rb * c_dim;
         let stride_j = cb * c_dim;
@@ -1224,7 +1224,7 @@ fn schur_assemble_csr_tiled_kernel<F: Float + CubeElement>(
 
         let mut e = tid;
         while e < num_e {
-            let mut total = F::new(0.0);
+            let mut total = F::new(0.0_f32);
             let mut ks_i = 0usize;
             while ks_i < k_slices {
                 total += s_buf[ks_i * num_e + e];
@@ -1276,7 +1276,7 @@ fn schur_assemble_csr_kernel<F: Float + CubeElement>(
         let c_start = blk_meta[bm] as usize;
         let c_end = blk_meta[bm + 1usize] as usize;
 
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut t = c_start;
         while t < c_end {
             let tm = t * 3usize;
@@ -1321,7 +1321,7 @@ fn zero_dense_kernel<F: Float + CubeElement>(
     let total = nrows * ncols;
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     while idx < total {
         let r = idx % nrows;
         let c = idx / nrows;

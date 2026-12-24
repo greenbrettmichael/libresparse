@@ -7,22 +7,10 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod suite {
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
     use cubecl::prelude::*;
-    use libresparse::{
-        AdditiveSchwarzPreconditioner, AdmmQpConfig, AdmmQpSolver, AmgPreconditioner,
-        AndersonAccelerator, AndersonConfig, BlockSchurMethod, BlockSchurNormalEquations,
-        BlockSchurProblem, CoarseSpaceKind, CsrMatrix, DenseMatrix, DeviceVec, DoglegConfig,
-        DoglegSolver, FiniteDiffScheme, ForcingStrategy, JfnkConfig, JfnkKrylovMethod, JfnkSolver,
-        LevenbergMarquardtSolver, LmConfig, LocalSolverKind, NllsJacobian, NllsLinearSolver,
-        NllsProblem, NonlinearSystem, Ordering, ParIlu0Preconditioner, Preconditioner, QpStatus,
-        RectangularOperator, Result, RobustLoss, SchwarzConfig, SchwarzVariant, SparseCholesky,
-        SparseLu, VbsrMatrix, eval_robust_loss_and_weights,
-    };
+    use libresparse::{AdmmQpConfig, AdmmQpSolver, CsrMatrix, DeviceVec, QpStatus};
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
         fn from_f64(v: f64) -> Self;
@@ -54,15 +42,6 @@ mod suite {
         }
     }
 
-    #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> Client {
-        use std::sync::OnceLock;
-        static CLIENT: OnceLock<Client> = OnceLock::new();
-        CLIENT
-            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
-            .clone()
-    }
-
     fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
@@ -77,22 +56,6 @@ mod suite {
             .zip(b.iter())
             .map(|(&x, &y)| (x - y).abs())
             .fold(0.0_f64, f64::max)
-    }
-
-    fn rel_l2_err(got: &[f64], expected: &[f64]) -> f64 {
-        assert_eq!(got.len(), expected.len());
-        let mut num = 0.0;
-        let mut den = 0.0;
-        for (&g, &e) in got.iter().zip(expected.iter()) {
-            let d = g - e;
-            num += d * d;
-            den += e * e;
-        }
-        if den == 0.0 {
-            num.sqrt()
-        } else {
-            (num / den).sqrt()
-        }
     }
 
     // ============================================================================
@@ -410,8 +373,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn admm_qp() {

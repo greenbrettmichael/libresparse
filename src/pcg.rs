@@ -81,8 +81,8 @@ fn invert_diag_kernel<F: Float>(diag: &[F], inv_diag: &mut [F], zero_flag: &mut 
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
 
     while i < limit {
         let d = diag[i];

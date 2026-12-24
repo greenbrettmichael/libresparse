@@ -637,8 +637,8 @@ fn fill_rademacher_mat_kernel<F: Float>(
     let m = nrows_u32 as usize;
     let total = m * (ncols_u32 as usize);
     let ld = ld_u32 as usize;
-    let pos_one = F::new(1.0);
-    let neg_one = F::new(-1.0);
+    let pos_one = F::new(1.0_f32);
+    let neg_one = F::new(-1.0_f32);
 
     while idx < total {
         let col = idx / m;
@@ -671,7 +671,7 @@ fn normalize_cols_radius_kernel<F: Float + CubeElement>(
     let ld = ld_u32 as usize;
     let base = col * ld;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut row = tid;
     while row < n {
         let v = mat[base + row];
@@ -683,10 +683,10 @@ fn normalize_cols_radius_kernel<F: Float + CubeElement>(
     let mut shared_scale = Shared::<[F]>::new_slice(1usize);
     if tid == 0 {
         let nrm = F::sqrt(sum_sq);
-        shared_scale[0] = if nrm > F::new(0.0) {
+        shared_scale[0] = if nrm > F::new(0.0_f32) {
             radius / nrm
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
     }
     sync_cube();
@@ -707,8 +707,8 @@ fn fill_identity_mat_kernel<F: Float>(out: &mut [F], n_u32: u32, ld_u32: u32) {
     let n = n_u32 as usize;
     let ld = ld_u32 as usize;
     let total = n * n;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
 
     while idx < total {
         let col = idx / n;
@@ -752,7 +752,7 @@ fn col_dots_kernel<F: Float>(
     let base_a = col * (ld_a_u32 as usize);
     let base_b = col * (ld_b_u32 as usize);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut row = tid;
     while row < n {
         acc += a[base_a + row] * b[base_b + row];
@@ -781,7 +781,7 @@ fn col_norm_sq_kernel<F: Float>(
     let n = n_u32 as usize;
     let base_a = col * (ld_a_u32 as usize);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut row = tid;
     while row < n {
         let v = a[base_a + row];
@@ -814,7 +814,7 @@ fn rowwise_dot_kernel<F: Float>(
     let ld_z = ld_z_u32 as usize;
 
     while row < n {
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut j = 0usize;
         while j < r {
             acc += q[row + j * ld_q] * z[row + j * ld_z];
@@ -855,15 +855,15 @@ fn xdiag_stats_kernel<F: Float>(
     let ld_u = ld_u_u32 as usize;
     let ld_v = ld_v_u32 as usize;
     let ld_o = ld_o_u32 as usize;
-    let inv_s = F::new(1.0) / F::cast_from(s_u32);
+    let inv_s = F::new(1.0_f32) / F::cast_from(s_u32);
     let denom = if s > 1usize {
         F::cast_from(s_u32) * F::cast_from(s_u32 - 1u32)
     } else {
-        F::new(1.0)
+        F::new(1.0_f32)
     };
 
     while row < n {
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut i = 0usize;
         while i < s {
             let uki = u[row + i * ld_u];
@@ -877,7 +877,7 @@ fn xdiag_stats_kernel<F: Float>(
         diag_out[row] += mean;
 
         if s > 1usize {
-            let mut sum_sq = F::new(0.0);
+            let mut sum_sq = F::new(0.0_f32);
             let mut j = 0usize;
             while j < s {
                 let ukj = u[row + j * ld_u];
@@ -890,7 +890,7 @@ fn xdiag_stats_kernel<F: Float>(
             }
             se_out[row] = F::sqrt(sum_sq / denom);
         } else {
-            se_out[row] = F::new(0.0);
+            se_out[row] = F::new(0.0_f32);
         }
         row += stride;
     }
@@ -953,7 +953,7 @@ fn lanczos_init_normalize_kernel<F: Float>(
     let base_b = col * (ld_b_u32 as usize);
     let base_v = col * (ld_v_u32 as usize);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut row = tid;
     while row < n {
         let val = b_in[base_b + row];
@@ -965,10 +965,10 @@ fn lanczos_init_normalize_kernel<F: Float>(
     if tid == 0 {
         let nrm = F::sqrt(sum_sq);
         init_norms[col] = nrm;
-        shared_inv[0] = if nrm > F::new(0.0) {
-            F::new(1.0) / nrm
+        shared_inv[0] = if nrm > F::new(0.0_f32) {
+            F::new(1.0_f32) / nrm
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
     }
     sync_cube();
@@ -1004,7 +1004,7 @@ fn lanczos_alpha_store_kernel<F: Float>(
     let base_v = col * (ld_v_u32 as usize);
     let base_w = col * (ld_w_u32 as usize);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut row = tid;
     while row < n {
         acc += v_cur[base_v + row] * w[base_w + row];
@@ -1050,10 +1050,10 @@ fn lanczos_orth_norm_kernel<F: Float>(
     let beta_prev = if step > 0usize {
         betas[(step - 1usize) * b + col]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut row = tid;
     while row < n {
         let val = w[base_w + row] - alpha * v_cur[base_v + row] - beta_prev * v_prev[base_vp + row];
@@ -1098,7 +1098,7 @@ fn lanczos_normalize_next_kernel<F: Float + CubeElement>(
         let val = if beta > floor {
             w[row + col * ld_w] / beta
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         v_next[row + col * ld_vn] = val;
         idx += stride;

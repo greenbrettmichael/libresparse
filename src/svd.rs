@@ -117,7 +117,7 @@ fn extract_upper_r_kernel<F: Float>(qr: &[F], r_out: &mut [F], n_u32: u32, ld_qr
         r_out[r + c * n] = if r <= c {
             qr[r + c * ld_qr]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += stride;
     }
@@ -136,7 +136,11 @@ fn pad_top_rows_kernel<F: Float>(src: &[F], dst: &mut [F], m_u32: u32, n_u32: u3
     while idx < total {
         let r = idx % m;
         let c = idx / m;
-        dst[r + c * m] = if r < n { src[r + c * n] } else { F::new(0.0) };
+        dst[r + c * m] = if r < n {
+            src[r + c * n]
+        } else {
+            F::new(0.0_f32)
+        };
         idx += stride;
     }
 }
@@ -158,7 +162,7 @@ fn extract_right_reflectors_kernel<F: Float>(a: &[F], p_ref: &mut [F], m_u32: u3
         p_ref[r + c * nm1] = if r > c {
             a[c + (r + 1) * m]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += stride;
     }
@@ -225,7 +229,7 @@ fn labrd_col0_householder_kernel<F: Float>(
 
     let mut s_scalar = Shared::<[F]>::new_slice(4usize);
 
-    let mut local_max = F::new(0.0);
+    let mut local_max = F::new(0.0_f32);
     let mut r = tid;
     while r < pm {
         let v = F::abs(a[(j0 + r) + col_base]);
@@ -241,19 +245,23 @@ fn labrd_col0_householder_kernel<F: Float>(
     sync_cube();
     let max_val = s_scalar[0];
 
-    if max_val == F::new(0.0) {
+    if max_val == F::new(0.0_f32) {
         if tid == 0 {
-            d_out[j0] = F::new(0.0);
-            tauq_out[j0] = F::new(0.0);
+            d_out[j0] = F::new(0.0_f32);
+            tauq_out[j0] = F::new(0.0_f32);
         }
         let mut rr = tid;
         while rr < pm {
-            vx_panel[rr] = if rr == 0 { F::new(1.0) } else { F::new(0.0) };
+            vx_panel[rr] = if rr == 0 {
+                F::new(1.0_f32)
+            } else {
+                F::new(0.0_f32)
+            };
             rr += block_size;
         }
     } else {
-        let inv_max = F::new(1.0) / max_val;
-        let mut local_sq = F::new(0.0);
+        let inv_max = F::new(1.0_f32) / max_val;
+        let mut local_sq = F::new(0.0_f32);
         let mut r2 = 1 + tid;
         while r2 < pm {
             let s = a[(j0 + r2) + col_base] * inv_max;
@@ -264,16 +272,20 @@ fn labrd_col0_householder_kernel<F: Float>(
 
         if tid == 0 {
             let alpha = a[j0 + col_base];
-            if tail_sq == F::new(0.0) {
+            if tail_sq == F::new(0.0_f32) {
                 d_out[j0] = alpha;
-                tauq_out[j0] = F::new(0.0);
-                s_scalar[1] = F::new(0.0);
+                tauq_out[j0] = F::new(0.0_f32);
+                s_scalar[1] = F::new(0.0_f32);
             } else {
                 let alpha_s = alpha * inv_max;
                 let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
-                let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                let beta = if alpha >= F::new(0.0_f32) {
+                    -norm
+                } else {
+                    norm
+                };
                 let tau = (beta - alpha) / beta;
-                let inv_denom = F::new(1.0) / (alpha - beta);
+                let inv_denom = F::new(1.0_f32) / (alpha - beta);
                 d_out[j0] = beta;
                 tauq_out[j0] = tau;
                 s_scalar[1] = inv_denom;
@@ -285,9 +297,9 @@ fn labrd_col0_householder_kernel<F: Float>(
         let mut rr = tid;
         while rr < pm {
             if rr == 0 {
-                vx_panel[rr] = F::new(1.0);
-            } else if inv_denom == F::new(0.0) {
-                vx_panel[rr] = F::new(0.0);
+                vx_panel[rr] = F::new(1.0_f32);
+            } else if inv_denom == F::new(0.0_f32) {
+                vx_panel[rr] = F::new(0.0_f32);
             } else {
                 let vi = a[(j0 + rr) + col_base] * inv_denom;
                 a[(j0 + rr) + col_base] = vi;
@@ -350,13 +362,13 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
     let v_col_base = c * pm;
 
     if tid <= c {
-        yu_panel[y_col_base + tid] = F::new(0.0);
+        yu_panel[y_col_base + tid] = F::new(0.0_f32);
     }
 
-    if tau_c == F::new(0.0) {
+    if tau_c == F::new(0.0_f32) {
         let mut r = c + 1 + tid;
         while r < pn {
-            yu_panel[y_col_base + r] = F::new(0.0);
+            yu_panel[y_col_base + r] = F::new(0.0_f32);
             r += block_size;
         }
     } else {
@@ -365,8 +377,8 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
             let mut step = 0usize;
             while step < iters {
                 let k = warp + step * 8;
-                let mut acc1 = F::new(0.0);
-                let mut acc2 = F::new(0.0);
+                let mut acc1 = F::new(0.0_f32);
+                let mut acc2 = F::new(0.0_f32);
                 if k < c {
                     let vk_base = k * pm;
                     let xk_base = (nb + k) * pm;
@@ -433,7 +445,7 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
     sync_cube();
 
     // Generate Householder reflector for row A[j, j+1..n].
-    let mut local_max = F::new(0.0);
+    let mut local_max = F::new(0.0_f32);
     let mut co = c + 1 + tid;
     while co < pn {
         let v = F::abs(a[j + (j0 + co) * m]);
@@ -450,23 +462,23 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
     let max_val = s_scalar[0];
 
     let u_col_base = (nb + c) * pn;
-    if max_val == F::new(0.0) {
+    if max_val == F::new(0.0_f32) {
         if tid == 0 {
-            e_out[j] = F::new(0.0);
-            taup_out[j] = F::new(0.0);
+            e_out[j] = F::new(0.0_f32);
+            taup_out[j] = F::new(0.0_f32);
         }
         let mut rr = tid;
         while rr < pn {
             yu_panel[u_col_base + rr] = if rr == c + 1 {
-                F::new(1.0)
+                F::new(1.0_f32)
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             rr += block_size;
         }
     } else {
-        let inv_max = F::new(1.0) / max_val;
-        let mut local_sq = F::new(0.0);
+        let inv_max = F::new(1.0_f32) / max_val;
+        let mut local_sq = F::new(0.0_f32);
         let mut co2 = c + 2 + tid;
         while co2 < pn {
             let s = a[j + (j0 + co2) * m] * inv_max;
@@ -477,16 +489,20 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
 
         if tid == 0 {
             let alpha = a[j + (j + 1) * m];
-            if tail_sq == F::new(0.0) {
+            if tail_sq == F::new(0.0_f32) {
                 e_out[j] = alpha;
-                taup_out[j] = F::new(0.0);
-                s_scalar[1] = F::new(0.0);
+                taup_out[j] = F::new(0.0_f32);
+                s_scalar[1] = F::new(0.0_f32);
             } else {
                 let alpha_s = alpha * inv_max;
                 let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
-                let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                let beta = if alpha >= F::new(0.0_f32) {
+                    -norm
+                } else {
+                    norm
+                };
                 let tau = (beta - alpha) / beta;
-                let inv_denom = F::new(1.0) / (alpha - beta);
+                let inv_denom = F::new(1.0_f32) / (alpha - beta);
                 e_out[j] = beta;
                 taup_out[j] = tau;
                 s_scalar[1] = inv_denom;
@@ -498,11 +514,11 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
         let mut rr = tid;
         while rr < pn {
             if rr <= c {
-                yu_panel[u_col_base + rr] = F::new(0.0);
+                yu_panel[u_col_base + rr] = F::new(0.0_f32);
             } else if rr == c + 1 {
-                yu_panel[u_col_base + rr] = F::new(1.0);
-            } else if inv_denom == F::new(0.0) {
-                yu_panel[u_col_base + rr] = F::new(0.0);
+                yu_panel[u_col_base + rr] = F::new(1.0_f32);
+            } else if inv_denom == F::new(0.0_f32) {
+                yu_panel[u_col_base + rr] = F::new(0.0_f32);
             } else {
                 let ui = a[j + (j0 + rr) * m] * inv_denom;
                 a[j + (j0 + rr) * m] = ui;
@@ -566,13 +582,13 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
     let u_col_base = (nb + c) * pn;
 
     if tid <= c {
-        vx_panel[x_col_base + tid] = F::new(0.0);
+        vx_panel[x_col_base + tid] = F::new(0.0_f32);
     }
 
-    if tau_c == F::new(0.0) {
+    if tau_c == F::new(0.0_f32) {
         let mut r = c + 1 + tid;
         while r < pm {
-            vx_panel[x_col_base + r] = F::new(0.0);
+            vx_panel[x_col_base + r] = F::new(0.0_f32);
             r += block_size;
         }
     } else {
@@ -581,8 +597,8 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
         let mut step = 0usize;
         while step < iters {
             let k = warp + step * 8;
-            let mut acc1 = F::new(0.0);
-            let mut acc2 = F::new(0.0);
+            let mut acc1 = F::new(0.0_f32);
+            let mut acc2 = F::new(0.0_f32);
             if k <= c {
                 let yk_base = k * pn;
                 let uk_base = (nb + k) * pn;
@@ -652,7 +668,7 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
         }
         sync_cube();
 
-        let mut local_max = F::new(0.0);
+        let mut local_max = F::new(0.0_f32);
         let mut rm = cn + tid;
         while rm < pm {
             let v = F::abs(a[(j0 + rm) + col_base]);
@@ -669,19 +685,23 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
         let max_val = s_scalar[0];
 
         let vn_col_base = cn * pm;
-        if max_val == F::new(0.0) {
+        if max_val == F::new(0.0_f32) {
             if tid == 0 {
-                d_out[jn] = F::new(0.0);
-                tauq_out[jn] = F::new(0.0);
+                d_out[jn] = F::new(0.0_f32);
+                tauq_out[jn] = F::new(0.0_f32);
             }
             let mut rr = tid;
             while rr < pm {
-                vx_panel[vn_col_base + rr] = if rr == cn { F::new(1.0) } else { F::new(0.0) };
+                vx_panel[vn_col_base + rr] = if rr == cn {
+                    F::new(1.0_f32)
+                } else {
+                    F::new(0.0_f32)
+                };
                 rr += block_size;
             }
         } else {
-            let inv_max = F::new(1.0) / max_val;
-            let mut local_sq = F::new(0.0);
+            let inv_max = F::new(1.0_f32) / max_val;
+            let mut local_sq = F::new(0.0_f32);
             let mut r2 = cn + 1 + tid;
             while r2 < pm {
                 let s = a[(j0 + r2) + col_base] * inv_max;
@@ -692,16 +712,20 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
 
             if tid == 0 {
                 let alpha = a[jn + col_base];
-                if tail_sq == F::new(0.0) {
+                if tail_sq == F::new(0.0_f32) {
                     d_out[jn] = alpha;
-                    tauq_out[jn] = F::new(0.0);
-                    s_scalar[1] = F::new(0.0);
+                    tauq_out[jn] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
                 } else {
                     let alpha_s = alpha * inv_max;
                     let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
-                    let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        -norm
+                    } else {
+                        norm
+                    };
                     let tau = (beta - alpha) / beta;
-                    let inv_denom = F::new(1.0) / (alpha - beta);
+                    let inv_denom = F::new(1.0_f32) / (alpha - beta);
                     d_out[jn] = beta;
                     tauq_out[jn] = tau;
                     s_scalar[1] = inv_denom;
@@ -713,11 +737,11 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
             let mut rr = tid;
             while rr < pm {
                 if rr < cn {
-                    vx_panel[vn_col_base + rr] = F::new(0.0);
+                    vx_panel[vn_col_base + rr] = F::new(0.0_f32);
                 } else if rr == cn {
-                    vx_panel[vn_col_base + rr] = F::new(1.0);
-                } else if inv_denom == F::new(0.0) {
-                    vx_panel[vn_col_base + rr] = F::new(0.0);
+                    vx_panel[vn_col_base + rr] = F::new(1.0_f32);
+                } else if inv_denom == F::new(0.0_f32) {
+                    vx_panel[vn_col_base + rr] = F::new(0.0_f32);
                 } else {
                     let vi = a[(j0 + rr) + col_base] * inv_denom;
                     a[(j0 + rr) + col_base] = vi;
@@ -734,7 +758,6 @@ fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
 /// Overwrites `work` (`m x n`, tightly packed) with left Householder reflectors below the diagonal
 /// and right Householder reflectors strictly above the first superdiagonal, returning
 /// `(d_dev, e_dev, tauq_dev, taup_dev)`.
-#[allow(clippy::type_complexity)]
 fn gebrd_gpu<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     work: &mut DenseMatrix<F>,

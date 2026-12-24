@@ -690,7 +690,7 @@ fn zero_f_buf_kernel<F: Float>(buf: &mut [F], len: u32) {
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = len as usize;
     while i < limit {
-        buf[i] = F::new(0.0);
+        buf[i] = F::new(0.0_f32);
         i += stride;
     }
 }
@@ -829,30 +829,34 @@ fn batched_qr_small_fronts_kernel<F: Float>(
         if tid == 0 {
             if valid {
                 let alpha = s_a[j * QR_SMALL_SMEM_STRIDE + j];
-                let mut sigma = F::new(0.0);
+                let mut sigma = F::new(0.0_f32);
                 let mut i = j + 1;
                 while i < h_s {
                     let v = s_a[j * QR_SMALL_SMEM_STRIDE + i];
                     sigma += v * v;
                     i += 1;
                 }
-                if sigma == F::new(0.0) {
-                    s_tau[0] = F::new(0.0);
-                    s_scale[0] = F::new(0.0);
-                    tau_values[t_off + j] = F::new(0.0);
+                if sigma == F::new(0.0_f32) {
+                    s_tau[0] = F::new(0.0_f32);
+                    s_scale[0] = F::new(0.0_f32);
+                    tau_values[t_off + j] = F::new(0.0_f32);
                 } else {
                     let norm = F::sqrt(alpha * alpha + sigma);
-                    let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        -norm
+                    } else {
+                        norm
+                    };
                     let tau_j = (beta - alpha) / beta;
-                    let scale = F::new(1.0) / (alpha - beta);
+                    let scale = F::new(1.0_f32) / (alpha - beta);
                     s_a[j * QR_SMALL_SMEM_STRIDE + j] = beta;
                     s_tau[0] = tau_j;
                     s_scale[0] = scale;
                     tau_values[t_off + j] = tau_j;
                 }
             } else {
-                s_tau[0] = F::new(0.0);
-                s_scale[0] = F::new(0.0);
+                s_tau[0] = F::new(0.0_f32);
+                s_scale[0] = F::new(0.0_f32);
             }
         }
         sync_cube();
@@ -860,13 +864,13 @@ fn batched_qr_small_fronts_kernel<F: Float>(
         let tau_j = s_tau[0];
         let scale = s_scale[0];
 
-        if valid && tau_j != F::new(0.0) && tid > j && tid < h_s {
+        if valid && tau_j != F::new(0.0_f32) && tid > j && tid < h_s {
             s_a[j * QR_SMALL_SMEM_STRIDE + tid] *= scale;
         }
         sync_cube();
 
         // Update trailing columns c = tid (j < c < w_s) in parallel.
-        if valid && tau_j != F::new(0.0) && tid > j && tid < w_s {
+        if valid && tau_j != F::new(0.0_f32) && tid > j && tid < w_s {
             let mut dot = s_a[tid * QR_SMALL_SMEM_STRIDE + j];
             let mut i = j + 1;
             while i < h_s {
@@ -1050,7 +1054,7 @@ fn batched_qr_apply_q_kernel<F: Float>(
             0usize
         };
         let tau_j = tau_values[t_idx];
-        if tau_j != F::new(0.0) && j < h_s {
+        if tau_j != F::new(0.0_f32) && j < h_s {
             let mut dot = rhs_front[c_col + j];
             let mut i = j + 1;
             while i < h_s {
@@ -1106,7 +1110,7 @@ fn qr_copy_top_rows_kernel<F: Float>(
             let val = if r < h_s {
                 rhs_front[rhs_off * nrhs + r + col * h_s]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             c_global[c0 + r + col * ldc] = val;
         } else if r < h_s {
@@ -1150,7 +1154,7 @@ fn qr_bwd_off_kernel<F: Float>(
     let mut i = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     while i < r_rows {
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut q = 0usize;
         while q < m_off {
             let g_col = snode_cols[row_off + k_s + q] as usize;
@@ -1204,7 +1208,7 @@ fn qr_bwd_diag_kernel<F: Float>(
         if i >= h_s {
             if i < k_s {
                 status[0] = (c0 + i + 1) as i32;
-                y[yi] = F::new(0.0);
+                y[yi] = F::new(0.0_f32);
             }
         } else {
             let mut sum = y[yi];
@@ -1220,9 +1224,9 @@ fn qr_bwd_diag_kernel<F: Float>(
                 0usize
             };
             let diag = front_values[d_idx];
-            if diag == F::new(0.0) {
+            if diag == F::new(0.0_f32) {
                 status[0] = (c0 + i + 1) as i32;
-                y[yi] = F::new(0.0);
+                y[yi] = F::new(0.0_f32);
             } else {
                 y[yi] = sum / diag;
             }

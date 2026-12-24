@@ -79,7 +79,11 @@ fn dense_set_eye_kernel<F: Float + CubeElement>(a: &mut [F], n_u32: u32) {
     while idx < total {
         let row = idx % n;
         let col = idx / n;
-        a[idx] = if row == col { F::new(1.0) } else { F::new(0.0) };
+        a[idx] = if row == col {
+            F::new(1.0_f32)
+        } else {
+            F::new(0.0_f32)
+        };
         idx += stride;
     }
 }
@@ -190,7 +194,7 @@ fn dense_col_abs_sum_kernel<F: Float + CubeElement>(
     let ncols = ncols_u32 as usize;
     while col < ncols {
         let base = col * nrows;
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut r = 0usize;
         while r < nrows {
             sum += F::abs(a[base + r]);
@@ -214,7 +218,7 @@ fn dense_row_abs_sum_kernel<F: Float + CubeElement>(
     let nrows = nrows_u32 as usize;
     let ncols = ncols_u32 as usize;
     while row < nrows {
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut c = 0usize;
         while c < ncols {
             sum += F::abs(a[c * nrows + row]);
@@ -265,7 +269,7 @@ fn dense_symmetrize_kernel<F: Float + CubeElement>(src: &[F], dst: &mut [F], n_u
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
     let total = n * n;
-    let half = F::new(0.5);
+    let half = F::new(0.5_f32);
     while idx < total {
         let r = idx % n;
         let c = idx / n;
@@ -297,7 +301,11 @@ fn qdwh_stack_kernel<F: Float + CubeElement>(
             b[idx] = sqrt_c * x[c * m + r];
         } else {
             let rr = r - m;
-            b[idx] = if rr == c { F::new(1.0) } else { F::new(0.0) };
+            b[idx] = if rr == c {
+                F::new(1.0_f32)
+            } else {
+                F::new(0.0_f32)
+            };
         }
         idx += stride;
     }
@@ -314,7 +322,11 @@ fn qdwh_init_q_kernel<F: Float + CubeElement>(q: &mut [F], mn_u32: u32, n_u32: u
     while idx < total {
         let r = idx % mn;
         let c = idx / mn;
-        q[idx] = if r == c { F::new(1.0) } else { F::new(0.0) };
+        q[idx] = if r == c {
+            F::new(1.0_f32)
+        } else {
+            F::new(0.0_f32)
+        };
         idx += stride;
     }
 }
@@ -393,7 +405,7 @@ fn dense_diff_nrm2_sq_kernel<F: Float + CubeElement>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while idx < total {
         let mut d = a[idx];
         if comptime!(is_diff) {
@@ -424,7 +436,7 @@ fn z_dense_col_abs_sum_kernel<F: Float + CubeElement>(
     let ncols = ncols_u32 as usize;
     while col < ncols {
         let base = col * nrows;
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut r = 0usize;
         while r < nrows {
             let re = a_re[base + r];

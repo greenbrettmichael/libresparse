@@ -5,6 +5,11 @@
 //! - `cargo bench --bench tier2 --features wgpu-spirv`
 //! - `cargo bench --bench tier2 --features wgpu`
 
+#![cfg_attr(
+    not(any(feature = "cuda", feature = "wgpu")),
+    allow(dead_code, unused_imports)
+)]
+
 use core::mem::size_of;
 use std::time::Instant;
 
@@ -446,7 +451,6 @@ fn bench_gpu_suite<F: BenchFloat>(label: &str, client: &Client) {
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        use cubecl::cuda::{CudaDevice, CudaRuntime};
         let client = libresparse::GpuContext::cuda_default().into_client();
         bench_gpu_suite::<f64>("CUDA", &client);
         bench_gpu_suite::<f32>("CUDA", &client);
@@ -454,7 +458,6 @@ fn main() {
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
         let client = libresparse::GpuContext::wgpu().into_client();
         bench_gpu_suite::<f64>("WGPU-SPIRV", &client);
         bench_gpu_suite::<f32>("WGPU-SPIRV", &client);
@@ -462,7 +465,6 @@ fn main() {
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
         let client = libresparse::GpuContext::wgpu().into_client();
         bench_gpu_suite::<f32>("WGPU (WGSL)", &client);
     }

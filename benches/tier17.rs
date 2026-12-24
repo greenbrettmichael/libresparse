@@ -29,8 +29,6 @@
     allow(dead_code, unused_imports)
 )]
 
-#[allow(unused_imports)]
-use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -125,8 +123,8 @@ fn sparse_grid_res_kernel<F: Float + CubeElement>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n_u = n as usize;
     let m_u = m as usize;
-    let c_unary = F::new(0.25);
-    let c_edge = F::new(0.15);
+    let c_unary = F::new(0.25_f32);
+    let c_edge = F::new(0.15_f32);
     while row < m_u {
         if row < n_u {
             let d = x[row] - target[row];
@@ -160,9 +158,9 @@ fn sparse_grid_jac_kernel<F: Float + CubeElement>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n_u = n as usize;
     let m_u = m as usize;
-    let one = F::new(1.0);
-    let c_unary_d = F::new(0.75);
-    let c_edge_d = F::new(0.45);
+    let one = F::new(1.0_f32);
+    let c_unary_d = F::new(0.75_f32);
+    let c_edge_d = F::new(0.45_f32);
     while row < m_u {
         if row < n_u {
             let d = x[row] - target[row];
@@ -186,7 +184,7 @@ fn dense_reg_res_kernel<F: Float + CubeElement>(u: &[F], y: &[F], r_out: &mut [F
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m_u = m as usize;
-    let c = F::new(0.2);
+    let c = F::new(0.2_f32);
     while i < m_u {
         let ui = u[i];
         r_out[i] = ui + c * ui * ui * ui - y[i];
@@ -201,8 +199,8 @@ fn dense_reg_jac_kernel<F: Float + CubeElement>(a: &[F], u: &[F], j_out: &mut [F
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let m_u = m as usize;
     let total = m_u * (n as usize);
-    let one = F::new(1.0);
-    let c = F::new(0.6);
+    let one = F::new(1.0_f32);
+    let c = F::new(0.6_f32);
     while idx < total {
         let r = idx % m_u;
         let ur = u[r];
@@ -215,15 +213,15 @@ fn dense_reg_jac_kernel<F: Float + CubeElement>(a: &[F], u: &[F], j_out: &mut [F
 /// with degree-8 Taylor Horner polynomial (full 53-bit `f64` accuracy, zero transcendentals).
 #[cube]
 fn exp_safe<F: Float + CubeElement>(z: F) -> F {
-    let one = F::new(1.0);
-    let t = z * F::new(0.125);
-    let mut p = one / F::new(40320.0);
-    p = p * t + one / F::new(5040.0);
-    p = p * t + one / F::new(720.0);
-    p = p * t + one / F::new(120.0);
-    p = p * t + one / F::new(24.0);
-    p = p * t + one / F::new(6.0);
-    p = p * t + one / F::new(2.0);
+    let one = F::new(1.0_f32);
+    let t = z * F::new(0.125_f32);
+    let mut p = one / F::new(40320.0_f32);
+    p = p * t + one / F::new(5040.0_f32);
+    p = p * t + one / F::new(720.0_f32);
+    p = p * t + one / F::new(120.0_f32);
+    p = p * t + one / F::new(24.0_f32);
+    p = p * t + one / F::new(6.0_f32);
+    p = p * t + one / F::new(2.0_f32);
     p = p * t + one;
     p = p * t + one;
     let p2 = p * p;
@@ -243,8 +241,8 @@ fn bratu_res_kernel<F: Float + CubeElement>(
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n_u = n as usize;
-    let hi = F::new(4.0);
-    let lo = F::new(-4.0);
+    let hi = F::new(4.0_f32);
+    let lo = F::new(-4.0_f32);
     let scale = scale.get::<F>();
     while i < n_u {
         let mut ui = u[i];
@@ -272,8 +270,8 @@ fn bratu_picard_kernel<F: Float + CubeElement>(
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n_u = n as usize;
-    let hi = F::new(4.0);
-    let lo = F::new(-4.0);
+    let hi = F::new(4.0_f32);
+    let lo = F::new(-4.0_f32);
     let scale = scale.get::<F>();
     let omega_inv_diag = omega_inv_diag.get::<F>();
     while i < n_u {
@@ -1008,21 +1006,21 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let client = libresparse::CudaRuntime::client(&libresparse::CudaDevice::new(0));
+        let client = libresparse::GpuContext::cuda_default().into_client();
         run_suite::<f32>(&client, "CUDA");
         run_suite::<f64>(&client, "CUDA");
     }
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let client = libresparse::WgpuRuntime::client(&libresparse::WgpuDevice::default());
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f32>(&client, "WGPU-SPIRV");
         run_suite::<f64>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let client = libresparse::WgpuRuntime::client(&libresparse::WgpuDevice::default());
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f32>(&client, "WGPU (WGSL)");
     }
 

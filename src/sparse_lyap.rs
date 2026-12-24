@@ -316,7 +316,7 @@ fn lyap_fro_sq_kernel<F: Float + CubeElement>(
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;

@@ -733,18 +733,10 @@ fn run_sparse_cholesky_suite<F: TestFloat>(client: &Client) {
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod nested_dissection_suite {
     use cubecl::prelude::*;
     use libresparse::low_level::nested_dissection_order;
-    use libresparse::{
-        BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec,
-        EigJob, IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig,
-        Ordering, SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv,
-        bsr_spmv_op, bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm,
-        gesvd, getrf, getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve,
-        potrf_uplo, potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
-    };
+    use libresparse::{CsrMatrix, DeviceVec, Ordering, SparseCholesky, SymbolicCholesky, csr_spmv};
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
         fn from_f64_lossy(v: f64) -> Self;
@@ -946,8 +938,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn sparse_cholesky_and_assembly() {

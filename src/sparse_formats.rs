@@ -287,7 +287,7 @@ fn csr_to_sellcs_kernel<F: Float + CubeElement>(
         while j < width {
             let dst = base + j * c + lane;
             sell_ci[dst] = -1i32;
-            sell_vals[dst] = F::new(0.0);
+            sell_vals[dst] = F::new(0.0_f32);
             j += 1;
         }
     } else {
@@ -295,7 +295,7 @@ fn csr_to_sellcs_kernel<F: Float + CubeElement>(
         while j < width {
             let dst = base + j * c + lane;
             sell_ci[dst] = -1i32;
-            sell_vals[dst] = F::new(0.0);
+            sell_vals[dst] = F::new(0.0_f32);
             j += 1;
         }
     }
@@ -330,7 +330,7 @@ fn sellcs_spmv_kernel<F: Float + CubeElement>(
     let next_base = slice_offsets[s + 1] as usize;
     let width = (next_base - base) / c;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut j = 0usize;
     while j < width {
         let idx = base + j * c + lane;
@@ -346,7 +346,7 @@ fn sellcs_spmv_kernel<F: Float + CubeElement>(
     } else {
         tid
     };
-    if beta == F::new(0.0) {
+    if beta == F::new(0.0_f32) {
         y[out_row] = alpha * acc;
     } else {
         y[out_row] = alpha * acc + beta * y[out_row];
@@ -388,10 +388,10 @@ fn sellcs_spmm_kernel<F: Float + CubeElement>(
     let width = (next_base - base) / c;
     let ldb = ncols_a as usize;
 
-    let mut a0 = F::new(0.0);
-    let mut a1 = F::new(0.0);
-    let mut a2 = F::new(0.0);
-    let mut a3 = F::new(0.0);
+    let mut a0 = F::new(0.0_f32);
+    let mut a1 = F::new(0.0_f32);
+    let mut a2 = F::new(0.0_f32);
+    let mut a3 = F::new(0.0_f32);
     let has1 = k0 + 1 < kc;
     let has2 = k0 + 2 < kc;
     let has3 = k0 + 3 < kc;
@@ -423,7 +423,7 @@ fn sellcs_spmm_kernel<F: Float + CubeElement>(
         r
     };
     let i0 = out_row + k0 * n;
-    if beta == F::new(0.0) {
+    if beta == F::new(0.0_f32) {
         c_out[i0] = alpha * a0;
         if has1 {
             c_out[out_row + (k0 + 1) * n] = alpha * a1;
@@ -1278,14 +1278,14 @@ fn blocked_ell_spmv_smem_kernel<F: Float + CubeElement>(
     let r = br * bsu + lr;
 
     let mut s_x = Shared::<[F]>::new_slice(bs as usize);
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let ci_base = br * mb;
     let row_base = r * ec;
 
     let mut s = 0usize;
     while s < mb {
         let bc = ell_col_ind[ci_base + s];
-        let mut xval = F::new(0.0);
+        let mut xval = F::new(0.0_f32);
         if bc >= 0i32 {
             let gx = (bc as usize) * bsu + lr;
             if gx < nc {
@@ -1308,7 +1308,7 @@ fn blocked_ell_spmv_smem_kernel<F: Float + CubeElement>(
     }
 
     if r < n {
-        if beta == F::new(0.0) {
+        if beta == F::new(0.0_f32) {
             y[r] = alpha * acc;
         } else {
             y[r] = alpha * acc + beta * y[r];
@@ -1346,7 +1346,7 @@ fn blocked_ell_spmv_general_kernel<F: Float + CubeElement>(
     let ci_base = br * mb;
     let row_base = r * ec;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut s = 0usize;
     while s < mb {
         let bc = ell_col_ind[ci_base + s];
@@ -1361,7 +1361,7 @@ fn blocked_ell_spmv_general_kernel<F: Float + CubeElement>(
         }
         s += 1;
     }
-    if beta == F::new(0.0) {
+    if beta == F::new(0.0_f32) {
         y[r] = alpha * acc;
     } else {
         y[r] = alpha * acc + beta * y[r];
@@ -1416,8 +1416,8 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
     let mut s_a = Shared::<[F]>::new_slice(16usize * 17usize);
     let mut s_b = Shared::<[F]>::new_slice(32usize * 17usize);
 
-    let mut acc0 = F::new(0.0);
-    let mut acc1 = F::new(0.0);
+    let mut acc0 = F::new(0.0_f32);
+    let mut acc1 = F::new(0.0_f32);
     let ci_base = br * mb;
 
     let mut s = 0usize;
@@ -1432,7 +1432,7 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
                 s_a[ty * 17usize + tx] = if ra < n {
                     ell_values[ra * ec + s * bs + kk + tx]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 // Coalesced load of B[col0 + kk + tx, j0 + ty] and B[col0 + kk + tx, j0 + ty + 16]
                 let kb = col0 + kk + tx;
@@ -1441,12 +1441,12 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
                 s_b[ty * 17usize + tx] = if kb < nc && jb0 < kc {
                     b[kb + jb0 * nc]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 s_b[(ty + 16usize) * 17usize + tx] = if kb < nc && jb1 < kc {
                     b[kb + jb1 * nc]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 sync_cube();
 
@@ -1473,7 +1473,7 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
     if r_out < n {
         if c0 < kc {
             let idx0 = r_out + c0 * n;
-            if beta == F::new(0.0) {
+            if beta == F::new(0.0_f32) {
                 c_out[idx0] = alpha * acc0;
             } else {
                 c_out[idx0] = alpha * acc0 + beta * c_out[idx0];
@@ -1481,7 +1481,7 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
         }
         if c1 < kc {
             let idx1 = r_out + c1 * n;
-            if beta == F::new(0.0) {
+            if beta == F::new(0.0_f32) {
                 c_out[idx1] = alpha * acc1;
             } else {
                 c_out[idx1] = alpha * acc1 + beta * c_out[idx1];
@@ -1524,10 +1524,10 @@ fn blocked_ell_spmm_general_kernel<F: Float + CubeElement>(
     let ci_base = br * mb;
     let row_base = r * ec;
 
-    let mut a0 = F::new(0.0);
-    let mut a1 = F::new(0.0);
-    let mut a2 = F::new(0.0);
-    let mut a3 = F::new(0.0);
+    let mut a0 = F::new(0.0_f32);
+    let mut a1 = F::new(0.0_f32);
+    let mut a2 = F::new(0.0_f32);
+    let mut a3 = F::new(0.0_f32);
     let has1 = k0 + 1 < kc;
     let has2 = k0 + 2 < kc;
     let has3 = k0 + 3 < kc;
@@ -1559,7 +1559,7 @@ fn blocked_ell_spmm_general_kernel<F: Float + CubeElement>(
     }
 
     let i0 = r + k0 * n;
-    if beta == F::new(0.0) {
+    if beta == F::new(0.0_f32) {
         c_out[i0] = alpha * a0;
         if has1 {
             c_out[r + (k0 + 1) * n] = alpha * a1;

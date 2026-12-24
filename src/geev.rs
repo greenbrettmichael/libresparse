@@ -167,7 +167,11 @@ fn set_identity_kernel<F: Float>(out: &mut [F], n_u32: u32, ld_u32: u32) {
     while idx < total {
         let r = idx % n;
         let c = idx / n;
-        out[r + c * ld] = if r == c { F::new(1.0) } else { F::new(0.0) };
+        out[r + c * ld] = if r == c {
+            F::new(1.0_f32)
+        } else {
+            F::new(0.0_f32)
+        };
         idx += stride;
     }
 }
@@ -179,7 +183,7 @@ fn zero_array_kernel<F: Float>(out: &mut [F], len_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while idx < len {
-        out[idx] = F::new(0.0);
+        out[idx] = F::new(0.0_f32);
         idx += stride;
     }
 }
@@ -233,7 +237,7 @@ fn copy_submatrix_pad_kernel<F: Float>(
         let ncols = ncols_u32 as usize;
         let dst_off = dst_off_u32 as usize;
         let ld_dst = ld_dst_u32 as usize;
-        let mut v = F::new(0.0);
+        let mut v = F::new(0.0_f32);
         if r < nrows && c < ncols {
             let src_off = src_off_u32 as usize;
             let ld_src = ld_src_u32 as usize;
@@ -250,7 +254,7 @@ fn zero_below_subdiag_kernel<F: Float>(h: &mut [F], n_u32: u32, ldh_u32: u32) {
     let c = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
     let n = n_u32 as usize;
     if r < n && c < n && r >= c + 2usize {
-        h[r + c * (ldh_u32 as usize)] = F::new(0.0);
+        h[r + c * (ldh_u32 as usize)] = F::new(0.0_f32);
     }
 }
 
@@ -268,8 +272,8 @@ fn extract_tridiag_kernel<F: Float>(h: &[F], out: &mut [F], n_u32: u32, ldh_u32:
             out[n + i] = h[i + (i - 1usize) * ldh];
             out[2usize * n + i] = h[(i - 1usize) + i * ldh];
         } else {
-            out[n] = F::new(0.0);
-            out[2usize * n] = F::new(0.0);
+            out[n] = F::new(0.0_f32);
+            out[2usize * n] = F::new(0.0_f32);
         }
         i += stride;
     }
@@ -279,7 +283,7 @@ fn extract_tridiag_kernel<F: Float>(h: &[F], out: &mut [F], n_u32: u32, ldh_u32:
 #[cube(launch_unchecked)]
 fn zero_elem_kernel<F: Float>(h: &mut [F], idx_u32: u32) {
     if ABSOLUTE_POS == 0usize {
-        h[idx_u32 as usize] = F::new(0.0);
+        h[idx_u32 as usize] = F::new(0.0_f32);
     }
 }
 
@@ -427,7 +431,7 @@ fn lahr2_panel_step_kernel<F: Float>(
 
     // Step 1: Compute right-update weights s_vec[0..j] = T[0..j, 0..j] * V[j-1, 0..j]^T.
     if j > 0 && tid < j {
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut c = tid;
         while c < j {
             acc += t_panel[tid + c * ldt] * v_panel[(j - 1) + c * ldv];
@@ -455,7 +459,7 @@ fn lahr2_panel_step_kernel<F: Float>(
     // Reduce p_vec[c] = dot(V[:, c], col_work[row_start..n]) for each c in 0..j.
     let mut c_idx = 0usize;
     while c_idx < j {
-        let mut partial = F::new(0.0);
+        let mut partial = F::new(0.0_f32);
         let mut rv = tid + c_idx;
         while rv < m_v {
             partial += v_panel[rv + c_idx * ldv] * col_work[row_start + rv];
@@ -471,7 +475,7 @@ fn lahr2_panel_step_kernel<F: Float>(
 
     // Compute q_vec[0..j] = T[0..j, 0..j]^T * p_vec[0..j].
     if j > 0 && tid < j {
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut rr = 0usize;
         while rr <= tid {
             acc += t_panel[rr + tid * ldt] * s_small[32 + rr];
@@ -503,7 +507,7 @@ fn lahr2_panel_step_kernel<F: Float>(
     }
 
     // Step 3: Generate Householder reflector on col_work[head_row..n].
-    let mut local_max = F::new(0.0);
+    let mut local_max = F::new(0.0_f32);
     let mut r_tail = head_row + 1 + tid;
     while r_tail < n {
         let av = F::abs(col_work[r_tail]);
@@ -524,13 +528,13 @@ fn lahr2_panel_step_kernel<F: Float>(
     sync_cube();
 
     let scale = s_small[96];
-    let inv_scale = if scale > F::new(0.0) {
-        F::new(1.0) / scale
+    let inv_scale = if scale > F::new(0.0_f32) {
+        F::new(1.0_f32) / scale
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
 
-    let mut local_sq = F::new(0.0);
+    let mut local_sq = F::new(0.0_f32);
     let mut r_sq = head_row + 1 + tid;
     while r_sq < n {
         let x = col_work[r_sq] * inv_scale;
@@ -542,18 +546,18 @@ fn lahr2_panel_step_kernel<F: Float>(
     if tid == 0 {
         let head = s_small[97];
         let t_max = s_small[102];
-        if t_max == F::new(0.0) {
+        if t_max == F::new(0.0_f32) {
             s_small[98] = head; // beta
-            s_small[99] = F::new(0.0); // tau
-            s_small[100] = F::new(0.0); // inv_alpha
+            s_small[99] = F::new(0.0_f32); // tau
+            s_small[100] = F::new(0.0_f32); // inv_alpha
         } else {
             let hs = head * inv_scale;
             let norm_s = F::sqrt(hs * hs + tail_sq);
             let norm = norm_s * scale;
-            let beta = if head >= F::new(0.0) { -norm } else { norm };
+            let beta = if head >= F::new(0.0_f32) { -norm } else { norm };
             let alpha = head - beta;
             let tau = (beta - head) / beta;
-            let inv_alpha = F::new(1.0) / alpha;
+            let inv_alpha = F::new(1.0_f32) / alpha;
             s_small[98] = beta;
             s_small[99] = tau;
             s_small[100] = inv_alpha;
@@ -570,9 +574,9 @@ fn lahr2_panel_step_kernel<F: Float>(
     let mut rv_w = tid;
     while rv_w < m_v {
         if rv_w < j {
-            v_panel[rv_w + j * ldv] = F::new(0.0);
+            v_panel[rv_w + j * ldv] = F::new(0.0_f32);
         } else if rv_w == j {
-            v_panel[rv_w + j * ldv] = F::new(1.0);
+            v_panel[rv_w + j * ldv] = F::new(1.0_f32);
         } else {
             let val = col_work[row_start + rv_w] * inv_alpha;
             v_panel[rv_w + j * ldv] = val;
@@ -586,7 +590,7 @@ fn lahr2_panel_step_kernel<F: Float>(
     // tv[c] = dot(V[j..m_v, c], V[j..m_v, j]) for c in 0..j.
     let mut c_t = 0usize;
     while c_t < j {
-        let mut partial = F::new(0.0);
+        let mut partial = F::new(0.0_f32);
         let mut rv_d = j + tid;
         while rv_d < m_v {
             partial += v_panel[rv_d + c_t * ldv] * v_panel[rv_d + j * ldv];
@@ -604,7 +608,7 @@ fn lahr2_panel_step_kernel<F: Float>(
     let mut rt = tid;
     while rt < ldt {
         if rt < j {
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             let mut cc = rt;
             while cc < j {
                 acc += t_panel[rt + cc * ldt] * s_small[cc];
@@ -614,7 +618,7 @@ fn lahr2_panel_step_kernel<F: Float>(
         } else if rt == j {
             t_panel[rt + j * ldt] = tau_j;
         } else {
-            t_panel[rt + j * ldt] = F::new(0.0);
+            t_panel[rt + j * ldt] = F::new(0.0_f32);
         }
         rt += block_size;
     }

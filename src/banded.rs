@@ -148,31 +148,31 @@ fn gtsv2_pcr_smem_kernel<F: Float + CubeElement>(
 
     if tid < n {
         sa[tid] = if tid == 0 {
-            F::new(0.0)
+            F::new(0.0_f32)
         } else {
             dl[base + tid]
         };
         sb[tid] = d[base + tid];
         sc[tid] = if tid + 1 == n {
-            F::new(0.0)
+            F::new(0.0_f32)
         } else {
             du[base + tid]
         };
         sx[tid] = x[base + tid];
     } else {
-        sa[tid] = F::new(0.0);
-        sb[tid] = F::new(1.0);
-        sc[tid] = F::new(0.0);
-        sx[tid] = F::new(0.0);
+        sa[tid] = F::new(0.0_f32);
+        sb[tid] = F::new(1.0_f32);
+        sc[tid] = F::new(0.0_f32);
+        sx[tid] = F::new(0.0_f32);
     }
     sync_cube();
 
     let mut delta = 1usize;
     while delta < n {
-        let mut na = F::new(0.0);
-        let mut nb = F::new(1.0);
-        let mut nc = F::new(0.0);
-        let mut nx = F::new(0.0);
+        let mut na = F::new(0.0_f32);
+        let mut nb = F::new(1.0_f32);
+        let mut nc = F::new(0.0_f32);
+        let mut nx = F::new(0.0_f32);
 
         if tid < n {
             let a_i = sa[tid];
@@ -180,10 +180,10 @@ fn gtsv2_pcr_smem_kernel<F: Float + CubeElement>(
             let c_i = sc[tid];
             let x_i = sx[tid];
 
-            let mut k1 = F::new(0.0);
-            let mut a_l = F::new(0.0);
-            let mut c_l = F::new(0.0);
-            let mut x_l = F::new(0.0);
+            let mut k1 = F::new(0.0_f32);
+            let mut a_l = F::new(0.0_f32);
+            let mut c_l = F::new(0.0_f32);
+            let mut x_l = F::new(0.0_f32);
             if tid >= delta {
                 let left = tid - delta;
                 k1 = a_i / sb[left];
@@ -192,10 +192,10 @@ fn gtsv2_pcr_smem_kernel<F: Float + CubeElement>(
                 x_l = sx[left];
             }
 
-            let mut k2 = F::new(0.0);
-            let mut a_r = F::new(0.0);
-            let mut c_r = F::new(0.0);
-            let mut x_r = F::new(0.0);
+            let mut k2 = F::new(0.0_f32);
+            let mut a_r = F::new(0.0_f32);
+            let mut c_r = F::new(0.0_f32);
+            let mut x_r = F::new(0.0_f32);
             if tid + delta < n {
                 let right = tid + delta;
                 k2 = c_i / sb[right];
@@ -279,31 +279,31 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
     let mut s_work = Shared::<[F]>::new_slice(work_cap as usize);
 
     // 1a. Forward register Thomas sweep on [l_idx, r_idx) -> exact right-edge (y_r, u_r, v_r).
-    let inv0 = F::new(1.0) / d[base + l_idx];
+    let inv0 = F::new(1.0_f32) / d[base + l_idx];
     let mut cp_prev = if l_idx + 1 < r_idx {
         du[base + l_idx] * inv0
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut y_r = x[base + l_idx] * inv0;
     let mut u_r = if t > 0 {
         dl[base + l_idx] * inv0
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut v_r = if l_idx + 1 == r_idx && t + 1 < p_u {
         du[base + l_idx] * inv0
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut i = l_idx + 1;
     while i < r_idx {
         let a_i = dl[base + i];
-        let inv = F::new(1.0) / (d[base + i] - a_i * cp_prev);
+        let inv = F::new(1.0_f32) / (d[base + i] - a_i * cp_prev);
         cp_prev = if i + 1 < r_idx {
             du[base + i] * inv
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         y_r = (x[base + i] - a_i * y_r) * inv;
         u_r = (-a_i * u_r) * inv;
@@ -316,32 +316,32 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
     // 1b. Reverse register Thomas sweep on [l_idx, r_idx) -> exact left-edge (y_l, u_l, v_l).
     if t > 0 {
         let last = r_idx - 1;
-        let inv_last = F::new(1.0) / d[base + last];
+        let inv_last = F::new(1.0_f32) / d[base + last];
         let mut ap_prev = if last > l_idx {
             dl[base + last] * inv_last
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut y_l = x[base + last] * inv_last;
         let mut v_l = if t + 1 < p_u {
             du[base + last] * inv_last
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut u_l = if last == l_idx {
             dl[base + last] * inv_last
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut back = last;
         while back > l_idx {
             let idx = back - 1;
             let c_i = du[base + idx];
-            let inv = F::new(1.0) / (d[base + idx] - c_i * ap_prev);
+            let inv = F::new(1.0_f32) / (d[base + idx] - c_i * ap_prev);
             ap_prev = if idx > l_idx {
                 dl[base + idx] * inv
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             y_l = (x[base + idx] - c_i * y_l) * inv;
             v_l = (-c_i * v_l) * inv;
@@ -367,24 +367,28 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
         let yl_n = s_work[t + 1];
         let ul_n = s_work[p_u + t + 1];
         let vl_n = s_work[2 * p_u + t + 1];
-        s_dl[t] = if t > 0 { -a_s * u_r } else { F::new(0.0) };
+        s_dl[t] = if t > 0 { -a_s * u_r } else { F::new(0.0_f32) };
         s_d[t] = b_s - a_s * v_r - c_s * ul_n;
-        s_du[t] = if t + 1 < ns { -c_s * vl_n } else { F::new(0.0) };
+        s_du[t] = if t + 1 < ns {
+            -c_s * vl_n
+        } else {
+            F::new(0.0_f32)
+        };
         s_x[t] = rhs_s - a_s * y_r - c_s * yl_n;
     } else {
-        s_dl[t] = F::new(0.0);
-        s_d[t] = F::new(1.0);
-        s_du[t] = F::new(0.0);
-        s_x[t] = F::new(0.0);
+        s_dl[t] = F::new(0.0_f32);
+        s_d[t] = F::new(1.0_f32);
+        s_du[t] = F::new(0.0_f32);
+        s_x[t] = F::new(0.0_f32);
     }
     sync_cube();
 
     // 3. SMEM Parallel Cyclic Reduction on `ns` separator equations (`7–8` barriers total).
     let mut delta = 1usize;
     while delta < ns {
-        let mut na = F::new(0.0);
+        let mut na = F::new(0.0_f32);
         let mut nb = s_d[t];
-        let mut nc = F::new(0.0);
+        let mut nc = F::new(0.0_f32);
         let mut nx = s_x[t];
         if t < ns {
             let a_i = s_dl[t];
@@ -420,8 +424,8 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
     sync_cube();
 
     // 4. Write separator values and finish each <= 4-row interior block using s_work for c_prime.
-    let x_left = if t > 0 { s_x[t - 1] } else { F::new(0.0) };
-    let x_right = if t < ns { s_x[t] } else { F::new(0.0) };
+    let x_left = if t > 0 { s_x[t - 1] } else { F::new(0.0_f32) };
+    let x_right = if t < ns { s_x[t] } else { F::new(0.0_f32) };
     if t < ns {
         x[base + r_idx] = x_right;
     }
@@ -433,11 +437,11 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
     if l_idx + 1 == r_idx && t < ns {
         rhs0 -= du[base + l_idx] * x_right;
     }
-    let inv_f0 = F::new(1.0) / d[base + l_idx];
+    let inv_f0 = F::new(1.0_f32) / d[base + l_idx];
     let mut cp = if l_idx + 1 < r_idx {
         du[base + l_idx] * inv_f0
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut yv = rhs0 * inv_f0;
     s_work[l_idx - t] = cp;
@@ -450,11 +454,11 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
         if i + 1 == r_idx && t < ns {
             rhs_i -= du[base + i] * x_right;
         }
-        let inv = F::new(1.0) / (d[base + i] - a_i * cp);
+        let inv = F::new(1.0_f32) / (d[base + i] - a_i * cp);
         cp = if i + 1 < r_idx {
             du[base + i] * inv
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         yv = (rhs_i - a_i * yv) * inv;
         s_work[i - t] = cp;
@@ -509,31 +513,31 @@ fn gtsv2_sep_elim_nopivot_bounds_kernel<F: Float + CubeElement>(
     }
 
     // Forward register sweep -> right edge (y_r, u_r, v_r).
-    let inv0 = F::new(1.0) / d[base + l_idx];
+    let inv0 = F::new(1.0_f32) / d[base + l_idx];
     let mut cp_prev = if l_idx + 1 < r_idx {
         du[base + l_idx] * inv0
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut y_r = x[base + l_idx] * inv0;
     let mut u_r = if k > 0 {
         dl[base + l_idx] * inv0
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut v_r = if l_idx + 1 == r_idx && k + 1 < np {
         du[base + l_idx] * inv0
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut i = l_idx + 1;
     while i < r_idx {
         let a_i = dl[base + i];
-        let inv = F::new(1.0) / (d[base + i] - a_i * cp_prev);
+        let inv = F::new(1.0_f32) / (d[base + i] - a_i * cp_prev);
         cp_prev = if i + 1 < r_idx {
             du[base + i] * inv
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         y_r = (x[base + i] - a_i * y_r) * inv;
         u_r = (-a_i * u_r) * inv;
@@ -544,22 +548,22 @@ fn gtsv2_sep_elim_nopivot_bounds_kernel<F: Float + CubeElement>(
     }
 
     // Reverse register sweep -> left edge (y_l, u_l, v_l).
-    let mut y_l = F::new(0.0);
-    let mut u_l = F::new(0.0);
-    let mut v_l = F::new(0.0);
+    let mut y_l = F::new(0.0_f32);
+    let mut u_l = F::new(0.0_f32);
+    let mut v_l = F::new(0.0_f32);
     if k > 0 {
         let last = r_idx - 1;
-        let inv_last = F::new(1.0) / d[base + last];
+        let inv_last = F::new(1.0_f32) / d[base + last];
         let mut ap_prev = if last > l_idx {
             dl[base + last] * inv_last
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         y_l = x[base + last] * inv_last;
         v_l = if k + 1 < np {
             du[base + last] * inv_last
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         if last == l_idx {
             u_l = dl[base + last] * inv_last;
@@ -568,11 +572,11 @@ fn gtsv2_sep_elim_nopivot_bounds_kernel<F: Float + CubeElement>(
         while back > l_idx {
             let idx = back - 1;
             let c_i = du[base + idx];
-            let inv = F::new(1.0) / (d[base + idx] - c_i * ap_prev);
+            let inv = F::new(1.0_f32) / (d[base + idx] - c_i * ap_prev);
             ap_prev = if idx > l_idx {
                 dl[base + idx] * inv
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             y_l = (x[base + idx] - c_i * y_l) * inv;
             v_l = (-c_i * v_l) * inv;
@@ -641,12 +645,12 @@ fn gtsv2_sep_backsub_nopivot_smem_kernel<F: Float + CubeElement>(
     let x_left = if k > 0 {
         x_red[rbase + k - 1]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let x_right = if k < ns {
         x_red[rbase + k]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     if k < ns {
         x[base + r_idx] = x_right;
@@ -662,11 +666,11 @@ fn gtsv2_sep_backsub_nopivot_smem_kernel<F: Float + CubeElement>(
     if l_idx + 1 == r_idx && k < ns {
         rhs0 -= du[base + l_idx] * x_right;
     }
-    let inv0 = F::new(1.0) / d[base + l_idx];
+    let inv0 = F::new(1.0_f32) / d[base + l_idx];
     let mut cp = if l_idx + 1 < r_idx {
         du[base + l_idx] * inv0
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut yv = rhs0 * inv0;
     s_cp[cbase] = cp;
@@ -679,11 +683,11 @@ fn gtsv2_sep_backsub_nopivot_smem_kernel<F: Float + CubeElement>(
         if i + 1 == r_idx && k < ns {
             rhs_i -= du[base + i] * x_right;
         }
-        let inv = F::new(1.0) / (d[base + i] - a_i * cp);
+        let inv = F::new(1.0_f32) / (d[base + i] - a_i * cp);
         cp = if i + 1 < r_idx {
             du[base + i] * inv
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         yv = (rhs_i - a_i * yv) * inv;
         s_cp[cbase + (i - l_idx)] = cp;
@@ -740,7 +744,7 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
         r_idx = (k + 1) * PIV_SEP_STEP - 1;
     }
     let len = r_idx - l_idx;
-    let piv_tol = F::new(1e-12);
+    let piv_tol = F::new(1e-12_f32);
     let p_out = gblk * 10;
 
     if len == 1 {
@@ -748,17 +752,17 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
         if F::abs(b0) <= piv_tol {
             fail_flag[0] = 1u32;
         } else {
-            let inv = F::new(1.0) / b0;
+            let inv = F::new(1.0_f32) / b0;
             let y0 = x[base + l_idx] * inv;
             let u0 = if k > 0 {
                 dl[base + l_idx] * inv
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let v0 = if k + 1 < np {
                 du[base + l_idx] * inv
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             bounds[p_out] = y0;
             bounds[p_out + 1] = u0;
@@ -782,20 +786,28 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
     let mut b_cur = d[base + l_idx];
     let mut c_cur = du[base + l_idx];
     let mut y_cur = x[base + l_idx];
-    let mut u_cur = if k > 0 { dl[base + l_idx] } else { F::new(0.0) };
-    let mut v_cur = F::new(0.0);
+    let mut u_cur = if k > 0 {
+        dl[base + l_idx]
+    } else {
+        F::new(0.0_f32)
+    };
+    let mut v_cur = F::new(0.0_f32);
 
     let mut j = 0usize;
     while j + 1 < len {
         let row_n = base + l_idx + j + 1;
         let a_next = dl[row_n];
         let b_next = d[row_n];
-        let c_next = if j + 2 < len { du[row_n] } else { F::new(0.0) };
+        let c_next = if j + 2 < len {
+            du[row_n]
+        } else {
+            F::new(0.0_f32)
+        };
         let y_next = x[row_n];
         let v_next = if j + 2 == len && k + 1 < np {
             du[row_n]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
 
         if F::abs(b_cur) >= F::abs(a_next) {
@@ -834,25 +846,25 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
         fail_flag[0] = 1u32;
         terminate!();
     }
-    let inv_r = F::new(1.0) / b_cur;
+    let inv_r = F::new(1.0_f32) / b_cur;
     let y_r = y_cur * inv_r;
     let u_r = u_cur * inv_r;
     let v_r = v_cur * inv_r;
 
     // 2. Reverse partial-pivoted sweep in registers (on J T_k J) -> exact left-edge (y_l, u_l, v_l).
-    let mut y_l = F::new(0.0);
-    let mut u_l = F::new(0.0);
-    let mut v_l = F::new(0.0);
+    let mut y_l = F::new(0.0_f32);
+    let mut u_l = F::new(0.0_f32);
+    let mut v_l = F::new(0.0_f32);
     if k > 0 {
         let last = r_idx - 1;
         b_cur = d[base + last];
         c_cur = dl[base + last];
         y_cur = x[base + last];
-        u_cur = F::new(0.0);
+        u_cur = F::new(0.0_f32);
         v_cur = if k + 1 < np {
             du[base + last]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
 
         let mut p = 0usize;
@@ -860,9 +872,17 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
             let row_n = base + last - (p + 1);
             let a_next = du[row_n];
             let b_next = d[row_n];
-            let c_next = if p + 2 < len { dl[row_n] } else { F::new(0.0) };
+            let c_next = if p + 2 < len {
+                dl[row_n]
+            } else {
+                F::new(0.0_f32)
+            };
             let y_next = x[row_n];
-            let u_next = if p + 2 == len { dl[row_n] } else { F::new(0.0) };
+            let u_next = if p + 2 == len {
+                dl[row_n]
+            } else {
+                F::new(0.0_f32)
+            };
 
             if F::abs(b_cur) >= F::abs(a_next) {
                 if F::abs(b_cur) <= piv_tol {
@@ -897,7 +917,7 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
             }
         }
         if !failed && F::abs(b_cur) > piv_tol {
-            let inv_l = F::new(1.0) / b_cur;
+            let inv_l = F::new(1.0_f32) / b_cur;
             y_l = y_cur * inv_l;
             u_l = u_cur * inv_l;
             v_l = v_cur * inv_l;
@@ -970,12 +990,12 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
     let x_left = if k > 0 {
         x_red[rbase + k - 1]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let x_right = if k < ns {
         x_red[rbase + k]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     if k < ns {
         x[base + r_idx] = x_right;
@@ -1007,7 +1027,11 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
         let row_n = base + l_idx + j + 1;
         let a_next = dl[row_n];
         let b_next = d[row_n];
-        let c_next = if j + 2 < len { du[row_n] } else { F::new(0.0) };
+        let c_next = if j + 2 < len {
+            du[row_n]
+        } else {
+            F::new(0.0_f32)
+        };
         let mut y_next = x[row_n];
         if j + 2 == len && k < ns {
             y_next -= du[row_n] * x_right;
@@ -1018,7 +1042,7 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
             let mult = a_next / b_cur;
             s_u0[si] = b_cur;
             s_u1[si] = c_cur;
-            s_u2[si] = F::new(0.0);
+            s_u2[si] = F::new(0.0_f32);
             x[base + l_idx + j] = y_cur;
 
             b_cur = b_next - mult * c_cur;
@@ -1042,7 +1066,7 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
     }
 
     let mut xp1 = y_cur / b_cur;
-    let mut xp2 = F::new(0.0);
+    let mut xp2 = F::new(0.0_f32);
     x[base + r_idx - 1] = xp1;
 
     let mut back = len - 1;
@@ -1092,7 +1116,7 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
 
     let mut b_cur = d[base];
     let mut c_cur = du[base];
-    let mut e_cur = F::new(0.0);
+    let mut e_cur = F::new(0.0_f32);
     let mut rhs_cur = x[base];
 
     let mut i = 0usize;
@@ -1102,7 +1126,7 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
         let c_next = if i + 2 < n {
             du[base + i + 1]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let rhs_next = x[base + i + 1];
 
@@ -1115,7 +1139,7 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
 
             b_cur = b_next - mult * c_cur;
             c_cur = c_next - mult * e_cur;
-            e_cur = F::new(0.0);
+            e_cur = F::new(0.0_f32);
             rhs_cur = rhs_next - mult * rhs_cur;
         } else {
             let mult = b_cur / a_next;
@@ -1129,14 +1153,14 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
             let ny = rhs_cur - mult * rhs_next;
             b_cur = nb;
             c_cur = nc;
-            e_cur = F::new(0.0);
+            e_cur = F::new(0.0_f32);
             rhs_cur = ny;
         }
         i += 1;
     }
 
     let mut xp1 = rhs_cur / b_cur;
-    let mut xp2 = F::new(0.0);
+    let mut xp2 = F::new(0.0_f32);
     x[base + n - 1] = xp1;
 
     let mut back = n - 1;
@@ -1187,9 +1211,13 @@ fn gtsv2_sep_assemble_bounds_kernel<F: Float + CubeElement>(
     let u_l = bounds[pr + 1];
     let v_l = bounds[pr + 2];
 
-    dl_red[tid] = if k > 0 { -dl_s * u_r } else { F::new(0.0) };
+    dl_red[tid] = if k > 0 { -dl_s * u_r } else { F::new(0.0_f32) };
     d_red[tid] = d_s - dl_s * v_r - du_s * u_l;
-    du_red[tid] = if k + 1 < ns { -du_s * v_l } else { F::new(0.0) };
+    du_red[tid] = if k + 1 < ns {
+        -du_s * v_l
+    } else {
+        F::new(0.0_f32)
+    };
     x_red[tid] = rhs_s - dl_s * y_r - du_s * y_l;
 }
 
@@ -1232,8 +1260,8 @@ fn gtsv2_thomas_tiled_kernel<F: Float + CubeElement>(
     let mut s_du = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
     let mut s_x = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
 
-    let mut cp_prev = F::new(0.0);
-    let mut x_prev = F::new(0.0);
+    let mut cp_prev = F::new(0.0_f32);
+    let mut x_prev = F::new(0.0_f32);
 
     // Forward sweep in tiles of 16 rows.
     let mut i0 = 0usize;
@@ -1264,14 +1292,14 @@ fn gtsv2_thomas_tiled_kernel<F: Float + CubeElement>(
                 let row = i0 + t;
                 let si = row_base + t;
                 let inv = if row == 0 {
-                    F::new(1.0) / s_d[si]
+                    F::new(1.0_f32) / s_d[si]
                 } else {
-                    F::new(1.0) / (s_d[si] - s_dl[si] * cp_prev)
+                    F::new(1.0_f32) / (s_d[si] - s_dl[si] * cp_prev)
                 };
                 let cp = if row + 1 < n {
                     s_du[si] * inv
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 let xv = if row == 0 {
                     s_x[si] * inv
@@ -1384,7 +1412,7 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
     // Active current row `i` coefficients `(b_cur, c_cur, e_cur, rhs_cur)`.
     let mut b_cur = d[base];
     let mut c_cur = du[base];
-    let mut e_cur = F::new(0.0);
+    let mut e_cur = F::new(0.0_f32);
     let mut rhs_cur = x[base];
 
     let mut i = 0usize;
@@ -1394,7 +1422,7 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
         let c_next = if i + 2 < n {
             du[base + i + 1]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let rhs_next = x[base + i + 1];
 
@@ -1408,7 +1436,7 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
 
             b_cur = b_next - mult * c_cur;
             c_cur = c_next - mult * e_cur;
-            e_cur = F::new(0.0);
+            e_cur = F::new(0.0_f32);
             rhs_cur = rhs_next - mult * rhs_cur;
         } else {
             // Pivot: swap row `i` and row `i + 1`.
@@ -1423,7 +1451,7 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
             let new_rhs = rhs_cur - mult * rhs_next;
             b_cur = new_b;
             c_cur = new_c;
-            e_cur = F::new(0.0);
+            e_cur = F::new(0.0_f32);
             rhs_cur = new_rhs;
         }
         i += 1;
@@ -1431,7 +1459,7 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
 
     // Last row `n - 1`
     let mut x_p1 = rhs_cur / b_cur;
-    let mut x_p2 = F::new(0.0);
+    let mut x_p2 = F::new(0.0_f32);
     x[base + n - 1] = x_p1;
 
     let mut back = n - 1;
@@ -2028,8 +2056,8 @@ fn ztridiag_pack_diags_kernel<F: Float + CubeElement>(
         let src = bidx * (stride as usize) + i;
         let dst = tid * 6 + (slot as usize) * 2;
         if (zero_first && i == 0) || (zero_last && i + 1 == n) {
-            packed[dst] = F::new(0.0);
-            packed[dst + 1] = F::new(0.0);
+            packed[dst] = F::new(0.0_f32);
+            packed[dst + 1] = F::new(0.0_f32);
         } else {
             packed[dst] = src_re[src];
             packed[dst + 1] = src_im[src];
@@ -2060,7 +2088,7 @@ fn zgtsv2_thomas_batched_kernel<F: Float + CubeElement>(
     let d0r = packed_diag[pbase + 2];
     let d0i = packed_diag[pbase + 3];
     let denom0 = d0r * d0r + d0i * d0i;
-    let inv0 = F::new(1.0) / denom0;
+    let inv0 = F::new(1.0_f32) / denom0;
     let u0r = packed_diag[pbase + 4];
     let u0i = packed_diag[pbase + 5];
     let mut cpr = (u0r * d0r + u0i * d0i) * inv0;
@@ -2081,7 +2109,7 @@ fn zgtsv2_thomas_batched_kernel<F: Float + CubeElement>(
         let ai = packed_diag[pi + 1];
         let dr = packed_diag[pi + 2] - (ar * cpr - ai * cpi);
         let di = packed_diag[pi + 3] - (ar * cpi + ai * cpr);
-        let inv = F::new(1.0) / (dr * dr + di * di);
+        let inv = F::new(1.0_f32) / (dr * dr + di * di);
 
         let ur = packed_diag[pi + 4];
         let ui = packed_diag[pi + 5];
@@ -2144,7 +2172,7 @@ fn zgtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
     if n == 1 {
         let dr = packed_diag[pbase + 2];
         let di = packed_diag[pbase + 3];
-        let inv = F::new(1.0) / (dr * dr + di * di);
+        let inv = F::new(1.0_f32) / (dr * dr + di * di);
         let br = x_re[base];
         let bi = x_im[base];
         x_re[base] = (br * dr + bi * di) * inv;
@@ -2156,8 +2184,8 @@ fn zgtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
     let mut bci = packed_diag[pbase + 3];
     let mut ccr = packed_diag[pbase + 4];
     let mut cci = packed_diag[pbase + 5];
-    let mut ecr = F::new(0.0);
-    let mut eci = F::new(0.0);
+    let mut ecr = F::new(0.0_f32);
+    let mut eci = F::new(0.0_f32);
     let mut rcr = x_re[base];
     let mut rci = x_im[base];
 
@@ -2177,7 +2205,7 @@ fn zgtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
         let norm_b = bcr * bcr + bci * bci;
         let norm_a = anr * anr + ani * ani;
         if norm_b >= norm_a {
-            let inv = F::new(1.0) / norm_b;
+            let inv = F::new(1.0_f32) / norm_b;
             let mr = (anr * bcr + ani * bci) * inv;
             let mi = (ani * bcr - anr * bci) * inv;
             work[wi] = bcr;
@@ -2199,12 +2227,12 @@ fn zgtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
             bci = nb_i;
             ccr = nc_r;
             cci = nc_i;
-            ecr = F::new(0.0);
-            eci = F::new(0.0);
+            ecr = F::new(0.0_f32);
+            eci = F::new(0.0_f32);
             rcr = nr_r;
             rci = nr_i;
         } else {
-            let inv = F::new(1.0) / norm_a;
+            let inv = F::new(1.0_f32) / norm_a;
             let mr = (bcr * anr + bci * ani) * inv;
             let mi = (bci * anr - bcr * ani) * inv;
             work[wi] = anr;
@@ -2226,19 +2254,19 @@ fn zgtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
             bci = nb_i;
             ccr = nc_r;
             cci = nc_i;
-            ecr = F::new(0.0);
-            eci = F::new(0.0);
+            ecr = F::new(0.0_f32);
+            eci = F::new(0.0_f32);
             rcr = nr_r;
             rci = nr_i;
         }
         i += 1;
     }
 
-    let inv_last = F::new(1.0) / (bcr * bcr + bci * bci);
+    let inv_last = F::new(1.0_f32) / (bcr * bcr + bci * bci);
     let mut x1r = (rcr * bcr + rci * bci) * inv_last;
     let mut x1i = (rci * bcr - rcr * bci) * inv_last;
-    let mut x2r = F::new(0.0);
-    let mut x2i = F::new(0.0);
+    let mut x2r = F::new(0.0_f32);
+    let mut x2i = F::new(0.0_f32);
     x_re[base + n - 1] = x1r;
     x_im[base + n - 1] = x1i;
 
@@ -2254,7 +2282,7 @@ fn zgtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
         let u2i = work[wi + 5];
         let rr = x_re[base + idx] - (u1r * x1r - u1i * x1i) - (u2r * x2r - u2i * x2i);
         let ri = x_im[base + idx] - (u1r * x1i + u1i * x1r) - (u2r * x2i + u2i * x2r);
-        let inv = F::new(1.0) / (u0r * u0r + u0i * u0i);
+        let inv = F::new(1.0_f32) / (u0r * u0r + u0i * u0i);
         let vr = (rr * u0r + ri * u0i) * inv;
         let vi = (ri * u0r - rr * u0i) * inv;
         x_re[base + idx] = vr;
@@ -2648,12 +2676,12 @@ fn gpsv_tiled_batched_kernel<F: Float + CubeElement>(
     let mut s_dw = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
     let mut s_x = Shared::<[F]>::new_slice(BAND_B_TILE * BAND_T_STRIDE);
 
-    let mut a_m2 = F::new(0.0);
-    let mut b_m2 = F::new(0.0);
-    let mut y_m2 = F::new(0.0);
-    let mut a_m1 = F::new(0.0);
-    let mut b_m1 = F::new(0.0);
-    let mut y_m1 = F::new(0.0);
+    let mut a_m2 = F::new(0.0_f32);
+    let mut b_m2 = F::new(0.0_f32);
+    let mut y_m2 = F::new(0.0_f32);
+    let mut a_m1 = F::new(0.0_f32);
+    let mut b_m1 = F::new(0.0_f32);
+    let mut y_m1 = F::new(0.0_f32);
 
     // Forward sweep in tiles of 16 rows.
     let mut i0 = 0usize;
@@ -2668,18 +2696,26 @@ fn gpsv_tiled_batched_kernel<F: Float + CubeElement>(
             if tx < t_len {
                 let gi = (b0 + lb) * st + row_load;
                 let si = lb * BAND_T_STRIDE + tx;
-                s_ds[si] = if row_load >= 2 { ds[gi] } else { F::new(0.0) };
-                s_dl[si] = if row_load >= 1 { dl[gi] } else { F::new(0.0) };
+                s_ds[si] = if row_load >= 2 {
+                    ds[gi]
+                } else {
+                    F::new(0.0_f32)
+                };
+                s_dl[si] = if row_load >= 1 {
+                    dl[gi]
+                } else {
+                    F::new(0.0_f32)
+                };
                 s_d[si] = d[gi];
                 s_du[si] = if row_load + 1 < n {
                     du[gi]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 s_dw[si] = if row_load + 2 < n {
                     dw[gi]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 s_x[si] = x[gi];
             }
@@ -2703,7 +2739,7 @@ fn gpsv_tiled_batched_kernel<F: Float + CubeElement>(
 
                 let l1 = dl_i - ds_i * a_m2;
                 let mu = d_i - ds_i * b_m2 - l1 * a_m1;
-                let inv_mu = F::new(1.0) / mu;
+                let inv_mu = F::new(1.0_f32) / mu;
 
                 let alpha_i = (du_i - l1 * b_m1) * inv_mu;
                 let beta_i = dw_i * inv_mu;
@@ -2737,8 +2773,8 @@ fn gpsv_tiled_batched_kernel<F: Float + CubeElement>(
     }
 
     // Back-substitution in tiles of 16 rows from last tile down to 0.
-    let mut x_p1 = F::new(0.0);
-    let mut x_p2 = F::new(0.0);
+    let mut x_p1 = F::new(0.0_f32);
+    let mut x_p2 = F::new(0.0_f32);
     let num_tiles = (n + BAND_T_TILE - 1) / BAND_T_TILE;
     let mut ti = num_tiles;
     while ti > 0 {
@@ -2923,8 +2959,8 @@ fn pentadiag_pack_complex_kernel<F: Float + CubeElement>(
         let i = tid % n;
         let dst = tid * 10 + (slot as usize) * 2;
         if i < (zero_first_k as usize) || i + (zero_last_k as usize) >= n {
-            packed[dst] = F::new(0.0);
-            packed[dst + 1] = F::new(0.0);
+            packed[dst] = F::new(0.0_f32);
+            packed[dst + 1] = F::new(0.0_f32);
         } else {
             let src = bidx * (stride as usize) + i;
             packed[dst] = src_re[src];
@@ -2953,19 +2989,19 @@ fn zgpsv_batched_kernel<F: Float + CubeElement>(
     let pbase = bidx * n * 10;
     let wbase = bidx * n * 4;
 
-    let mut am2_r = F::new(0.0);
-    let mut am2_i = F::new(0.0);
-    let mut bm2_r = F::new(0.0);
-    let mut bm2_i = F::new(0.0);
-    let mut ym2_r = F::new(0.0);
-    let mut ym2_i = F::new(0.0);
+    let mut am2_r = F::new(0.0_f32);
+    let mut am2_i = F::new(0.0_f32);
+    let mut bm2_r = F::new(0.0_f32);
+    let mut bm2_i = F::new(0.0_f32);
+    let mut ym2_r = F::new(0.0_f32);
+    let mut ym2_i = F::new(0.0_f32);
 
-    let mut am1_r = F::new(0.0);
-    let mut am1_i = F::new(0.0);
-    let mut bm1_r = F::new(0.0);
-    let mut bm1_i = F::new(0.0);
-    let mut ym1_r = F::new(0.0);
-    let mut ym1_i = F::new(0.0);
+    let mut am1_r = F::new(0.0_f32);
+    let mut am1_i = F::new(0.0_f32);
+    let mut bm1_r = F::new(0.0_f32);
+    let mut bm1_i = F::new(0.0_f32);
+    let mut ym1_r = F::new(0.0_f32);
+    let mut ym1_i = F::new(0.0_f32);
 
     let mut i = 0usize;
     while i < n {
@@ -2988,7 +3024,7 @@ fn zgpsv_batched_kernel<F: Float + CubeElement>(
 
         let mur = dr - (dsr * bm2_r - dsi * bm2_i) - (l1r * am1_r - l1i * am1_i);
         let mui = di - (dsr * bm2_i + dsi * bm2_r) - (l1r * am1_i + l1i * am1_r);
-        let inv = F::new(1.0) / (mur * mur + mui * mui);
+        let inv = F::new(1.0_f32) / (mur * mur + mui * mui);
 
         let ar_num = dur - (l1r * bm1_r - l1i * bm1_i);
         let ai_num = dui - (l1r * bm1_i + l1i * bm1_r);
@@ -3026,10 +3062,10 @@ fn zgpsv_batched_kernel<F: Float + CubeElement>(
         i += 1;
     }
 
-    let mut x1r = F::new(0.0);
-    let mut x1i = F::new(0.0);
-    let mut x2r = F::new(0.0);
-    let mut x2i = F::new(0.0);
+    let mut x1r = F::new(0.0_f32);
+    let mut x1i = F::new(0.0_f32);
+    let mut x2r = F::new(0.0_f32);
+    let mut x2i = F::new(0.0_f32);
     let mut back = n;
     while back > 0 {
         let idx = back - 1;

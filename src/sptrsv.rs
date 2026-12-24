@@ -392,7 +392,7 @@ fn solve_sptrsv_row<F: Float>(
     let end = row_ptr[row + 1] as usize;
 
     let mut sum = b[row];
-    let mut diag = F::new(1.0);
+    let mut diag = F::new(1.0_f32);
     if comptime!(is_sorted && !is_lower) {
         let mut idx = end;
         while idx > start {

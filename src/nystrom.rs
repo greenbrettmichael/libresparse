@@ -407,7 +407,6 @@ impl<F: Float + CubeElement + num_traits::Float> NystromApprox<F> {
 
 /// Pure-`u32` MurmurHash3 fmix32 finalizer (100% WebGPU/WGSL portable, no `u64`).
 #[cube]
-#[allow(clippy::assign_op_pattern)]
 fn hash_u32_nystrom(x_in: u32) -> u32 {
     let mut x = x_in;
     x = x ^ (x >> 16u32);
@@ -421,7 +420,7 @@ fn hash_u32_nystrom(x_in: u32) -> u32 {
 /// Materialize an `nrows x ncols` SRHT sketch matrix $\Omega = D H_N R^T$ directly on GPU:
 /// $\Omega_{i, j} = \text{scale} \cdot d_i \cdot (-1)^{\operatorname{popcount}(i \mathbin{\&} c_j)}$.
 #[cube(launch_unchecked)]
-#[allow(clippy::assign_op_pattern, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn fill_srht_mat_kernel<F: Float + CubeElement>(
     out: &mut [F],
     sampled_cols: &[u32],
@@ -438,7 +437,7 @@ fn fill_srht_mat_kernel<F: Float + CubeElement>(
     let m = nrows_u32 as usize;
     let total = m * (ncols_u32 as usize);
     let ld = ld_u32 as usize;
-    let neg_scale = F::new(0.0) - scale;
+    let neg_scale = F::new(0.0_f32) - scale;
 
     while idx < total {
         let col = idx / m;
@@ -572,7 +571,7 @@ fn symmetrize_square_kernel<F: Float>(a: &mut [F], n_u32: u32, ld_u32: u32) {
     let n = n_u32 as usize;
     let total = n * n;
     let ld = ld_u32 as usize;
-    let half = F::new(0.5);
+    let half = F::new(0.5_f32);
     while idx < total {
         let col = idx / n;
         let row = idx - col * n;
@@ -619,7 +618,7 @@ fn nystrom_apply_update_kernel<F: Float>(
     while base_row < n {
         let row = base_row + tid;
         let in_bounds = row < n;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
 
         let mut j0 = 0usize;
         while j0 < k {

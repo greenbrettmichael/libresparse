@@ -46,7 +46,7 @@ use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::stream::StreamPool;
 use crate::tensor_core::{LowPrecision, gemm_submatrix_lowp};
-use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
+use crate::types::{DeviceVec, launch_config_1d};
 
 /// Outer macro-panel width for two-level blocked right-looking LU (saturates blocked BLAS-3
 /// `trsm_submatrix` and `gemm_submatrix`).
@@ -253,7 +253,7 @@ fn getf2_panel_kernel<F: Float>(
         let row_start = j0 + k;
 
         // 1. Parallel max-abs pivot search over rows `row_start..m` with deterministic tie-break.
-        let mut best_v = F::new(-1.0);
+        let mut best_v = F::new(-1.0_f32);
         let mut best_r = row_start as u32;
         let mut r = row_start + tid;
         while r < m {
@@ -306,7 +306,7 @@ fn getf2_panel_kernel<F: Float>(
             }
             sync_cube();
             if warp == 0 {
-                let mut wv = F::new(-1.0);
+                let mut wv = F::new(-1.0_f32);
                 let mut wi = m as u32;
                 if lane < num_warps {
                     wv = s_max_val[lane];
@@ -340,7 +340,7 @@ fn getf2_panel_kernel<F: Float>(
                     let piv_r = wi as usize;
                     s_piv_row[0] = wi;
                     ipiv[col] = piv_r as i32;
-                    if wv == F::new(0.0) {
+                    if wv == F::new(0.0_f32) {
                         s_is_zero[0] = 1u32;
                         if info[0] == 0i32 {
                             info[0] = (col + 1) as i32;
@@ -377,7 +377,7 @@ fn getf2_panel_kernel<F: Float>(
                 let piv_abs = s_max_val[0];
                 s_piv_row[0] = piv_r as u32;
                 ipiv[col] = piv_r as i32;
-                if piv_abs == F::new(0.0) {
+                if piv_abs == F::new(0.0_f32) {
                     s_is_zero[0] = 1u32;
                     if info[0] == 0i32 {
                         info[0] = (col + 1) as i32;
@@ -404,7 +404,7 @@ fn getf2_panel_kernel<F: Float>(
 
         if s_is_zero[0] == 0u32 {
             if tid == 0 {
-                s_inv_piv[0] = F::new(1.0) / a[row_start + col * lda];
+                s_inv_piv[0] = F::new(1.0_f32) / a[row_start + col * lda];
             }
             if tid > k && tid < jb {
                 s_urow[tid] = a[row_start + (j0 + tid) * lda];
@@ -561,7 +561,7 @@ fn calu_local_lu_kernel<F: Float>(
         #[unroll]
         for k in 0..ib {
             if k < cb && k < h {
-                let mut best_v = F::new(-1.0);
+                let mut best_v = F::new(-1.0_f32);
                 let mut best_i = (tid + CALU_LOCAL_THREADS) as u32;
                 if alive {
                     best_v = F::abs(v[k]);
@@ -622,10 +622,10 @@ fn calu_local_lu_kernel<F: Float>(
                     alive = false;
                     s_win[k] = my_gr;
                     let pv = v[k];
-                    s_inv_piv[0] = if pv != F::new(0.0) {
-                        F::new(1.0) / pv
+                    s_inv_piv[0] = if pv != F::new(0.0_f32) {
+                        F::new(1.0_f32) / pv
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     #[unroll]
                     for c in (k + 1)..ib {
@@ -635,7 +635,7 @@ fn calu_local_lu_kernel<F: Float>(
                 sync_cube();
 
                 let inv_piv = s_inv_piv[0];
-                if alive && inv_piv != F::new(0.0) {
+                if alive && inv_piv != F::new(0.0_f32) {
                     let l_rk = v[k] * inv_piv;
                     #[unroll]
                     for c in (k + 1)..ib {
@@ -741,7 +741,7 @@ fn calu_reduce_lu_kernel<F: Float>(
     #[unroll]
     for k in 0..ib {
         if k < cb {
-            let mut best_v = F::new(-1.0);
+            let mut best_v = F::new(-1.0_f32);
             let mut best_r = n_cand as u32;
             if alive0 {
                 best_v = F::abs(va[k]);
@@ -807,7 +807,7 @@ fn calu_reduce_lu_kernel<F: Float>(
                 (s_max_val[0], s_max_idx[0] as usize)
             };
 
-            if tid == 0 && max_v == F::new(0.0) {
+            if tid == 0 && max_v == F::new(0.0_f32) {
                 if info[0] == 0i32 {
                     info[0] = (col_q + k + 1) as i32;
                 }
@@ -817,10 +817,10 @@ fn calu_reduce_lu_kernel<F: Float>(
                 alive0 = false;
                 s_win_rows[k] = gr0;
                 let pv = va[k];
-                s_inv_piv[0] = if pv != F::new(0.0) {
-                    F::new(1.0) / pv
+                s_inv_piv[0] = if pv != F::new(0.0_f32) {
+                    F::new(1.0_f32) / pv
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 #[unroll]
                 for c in 0..ib {
@@ -835,10 +835,10 @@ fn calu_reduce_lu_kernel<F: Float>(
                     alive1 = false;
                     s_win_rows[k] = gr1;
                     let pv = vb[k];
-                    s_inv_piv[0] = if pv != F::new(0.0) {
-                        F::new(1.0) / pv
+                    s_inv_piv[0] = if pv != F::new(0.0_f32) {
+                        F::new(1.0_f32) / pv
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     #[unroll]
                     for c in 0..ib {
@@ -853,7 +853,7 @@ fn calu_reduce_lu_kernel<F: Float>(
             sync_cube();
 
             let inv_piv = s_inv_piv[0];
-            if inv_piv != F::new(0.0) {
+            if inv_piv != F::new(0.0_f32) {
                 if alive0 {
                     let l0 = va[k] * inv_piv;
                     va[k] = l0;
@@ -1008,14 +1008,14 @@ fn calu_trsm_and_laswp_kernel<F: Float>(
             let val = if p <= c {
                 a[(col_q + p) + (col_q + c) * lda]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             s_lu[c * ib_stride + p] = val;
             if p == c {
-                s_inv_u[c] = if val != F::new(0.0) {
-                    F::new(1.0) / val
+                s_inv_u[c] = if val != F::new(0.0_f32) {
+                    F::new(1.0_f32) / val
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
             ui += CALU_CHUNK_H;
@@ -1051,7 +1051,7 @@ fn calu_trsm_and_laswp_kernel<F: Float>(
             s_lu[c * ib_stride + r] = if r > c {
                 a[(col_q + r) + (col_q + c) * lda]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             li += CALU_CHUNK_H;
         }
@@ -2518,6 +2518,3 @@ impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F> 
         DenseLu::solve_mat(self, client, b, x)
     }
 }
-
-#[allow(dead_code)]
-const _ASSERT_WG: u32 = WORKGROUP_SIZE;

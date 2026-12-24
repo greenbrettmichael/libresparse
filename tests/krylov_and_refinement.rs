@@ -8,18 +8,14 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod krylov_core_suite {
     use cubecl::prelude::*;
+    #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
+    use libresparse::DenseMatrix;
     use libresparse::{
-        BatchedDenseMatrix, BlockJacobiPreconditioner, CsrMatrix, CsrTransposePair,
-        CsrTransposePlan, DenseMatrix, DeviceScalar, DeviceVec, Diag, GmresConfig,
+        BlockJacobiPreconditioner, CsrMatrix, CsrTransposePair, DeviceVec, GmresConfig,
         Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner, IterativeConfig,
-        JacobiPreconditioner, LibreSparseError, Side, Transpose, Uplo, axpby, bicgstab_solve,
-        cgnr_solve, csr_add_diagonal, csr_row_norms_sq, csr_scale_cols, csr_spmm, csr_spmv_op,
-        csr_transpose, dense_add_diagonal, gemm_strided_batched, gmres_solve, minres_solve, nrm2,
-        nrm2_into, pcg_solve, potrf_strided_batched, potrs_strided_batched,
-        potrs_vec_strided_batched, syrk_strided_batched, trsm_strided_batched,
+        bicgstab_solve, cgnr_solve, csr_add_diagonal, gmres_solve, minres_solve, pcg_solve,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -544,24 +540,21 @@ mod krylov_core_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod krylov_ext_suite {
     use std::cell::Cell;
 
     use cubecl::prelude::*;
     use libresparse::{
-        BlockSchurEliminator, CsrMatrix, CsrTransposePair, DenseMatrix, DeviceVec, FcgConfig,
-        FcgSolver, FgmresSolver, GmresConfig, IdentityPreconditioner, IdrsConfig, IdrsSolver,
-        Ilu0Preconditioner, IterativeConfig, JacobiPreconditioner, LibreSparseError,
-        LinearOperator, LsmrSolver, LsqrSolver, Ordering, Preconditioner, SparseCholesky,
-        Transpose, VbsrMatrix, fcg_solve, fgmres_solve, gelsd, gelsd_mat, gemv, geqp3, idrs_solve,
-        lsmr_solve, lsqr_solve, ormqr, pcg_solve, potrf, potrs_vec, qr_pivoted_solve,
-        qr_pivoted_solve_mat, vbsr_spmv, vbsr_spmv_op,
+        CsrMatrix, CsrTransposePair, DenseMatrix, DeviceVec, FcgConfig, FcgSolver, FgmresSolver,
+        GmresConfig, IdentityPreconditioner, IdrsConfig, IdrsSolver, Ilu0Preconditioner,
+        IterativeConfig, JacobiPreconditioner, LinearOperator, LsmrSolver, LsqrSolver,
+        Preconditioner, fcg_solve, fgmres_solve, idrs_solve, lsmr_solve, lsqr_solve, potrf,
+        potrs_vec,
     };
     #[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
     use libresparse::{
-        DenseLu, LdltConfig, RefinementConfig, SparseLdlt, SparseLu, SparseLuConfig,
-        mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
+        DenseLu, LdltConfig, Ordering, RefinementConfig, SparseLdlt, SparseLu, SparseLuConfig,
+        Transpose, gemv, mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
         mixed_precision_sparse_ldlt_solve, mixed_precision_sparse_lu_solve,
     };
 
@@ -1212,8 +1205,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn precond_and_krylov_core() {

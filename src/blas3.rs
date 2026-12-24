@@ -339,7 +339,7 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
     let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
 
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c00 = zero4;
     let mut c01 = zero4;
     let mut c02 = zero4;
@@ -814,7 +814,7 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
         );
     } else {
         let p_base = slice * (m4 * n);
-        let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
+        let one4 = Vector::<F, Const<4>>::new(F::new(1.0_f32));
         write_c_vec4(c, p_base, m4, r4_0, g0, m4, n, one4, zero4, c00, true);
         write_c_vec4(c, p_base, m4, r4_0, g1, m4, n, one4, zero4, c01, true);
         write_c_vec4(c, p_base, m4, r4_0, g2, m4, n, one4, zero4, c02, true);
@@ -902,7 +902,7 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
     let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
 
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c0 = zero4;
     let mut c1 = zero4;
     let mut c2 = zero4;
@@ -1103,7 +1103,7 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
         );
     } else {
         let p_base = slice * (m4 * n);
-        let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
+        let one4 = Vector::<F, Const<4>>::new(F::new(1.0_f32));
         write_c_vec4(c, p_base, m4, r4, g0, m4, n, one4, zero4, c0, true);
         write_c_vec4(c, p_base, m4, r4, g0 + 1, m4, n, one4, zero4, c1, true);
         write_c_vec4(c, p_base, m4, r4, g0 + 2, m4, n, one4, zero4, c2, true);
@@ -1181,7 +1181,7 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
     let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
 
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c0 = zero4;
     let mut c1 = zero4;
     let mut c2 = zero4;
@@ -1422,7 +1422,7 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
         );
     } else {
         let p_base = slice * (m4 * n);
-        let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
+        let one4 = Vector::<F, Const<4>>::new(F::new(1.0_f32));
         write_c_vec4(c, p_base, m4, r4, g0, m4, n, one4, zero4, c0, true);
         write_c_vec4(c, p_base, m4, r4, g0 + 1, m4, n, one4, zero4, c1, true);
         write_c_vec4(c, p_base, m4, r4, g0 + 2, m4, n, one4, zero4, c2, true);
@@ -1494,7 +1494,7 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
     let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
 
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c00 = zero4;
     let mut c01 = zero4;
     let mut c02 = zero4;
@@ -1999,7 +1999,7 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
         );
     } else {
         let p_base = slice * (n4 * n);
-        let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
+        let one4 = Vector::<F, Const<4>>::new(F::new(1.0_f32));
         write_c_vec4(c, p_base, n4, r4_0, g0, n4, n, one4, zero4, c00, true);
         write_c_vec4(c, p_base, n4, r4_0, g1, n4, n, one4, zero4, c01, true);
         write_c_vec4(c, p_base, n4, r4_0, g2, n4, n, one4, zero4, c02, true);
@@ -2083,7 +2083,7 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
     let mut bs_tile = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
 
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c0 = zero4;
     let mut c1 = zero4;
     let mut c2 = zero4;
@@ -2285,7 +2285,7 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
         );
     } else {
         let p_base = slice * (n4 * n);
-        let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
+        let one4 = Vector::<F, Const<4>>::new(F::new(1.0_f32));
         write_c_vec4(c, p_base, n4, r4, g0, n4, n, one4, zero4, c0, true);
         write_c_vec4(c, p_base, n4, r4, g0 + 1, n4, n, one4, zero4, c1, true);
         write_c_vec4(c, p_base, n4, r4, g0 + 2, n4, n, one4, zero4, c2, true);
@@ -2316,7 +2316,7 @@ fn splitk_reduce_vec4_kernel<F: Float + CubeElement>(
     let total = m4 * n;
     if idx < total {
         let slices = slices_u32 as usize;
-        let mut sum = Vector::<F, Const<4>>::new(F::new(0.0));
+        let mut sum = Vector::<F, Const<4>>::new(F::new(0.0_f32));
         let mut s = 0usize;
         while s < slices {
             sum += partials[s * total + idx];
@@ -2368,7 +2368,7 @@ fn syrk_splitk_reduce_vec4_kernel<F: Float + CubeElement>(
         };
         if active {
             let slices = slices_u32 as usize;
-            let mut sum = Vector::<F, Const<4>>::new(F::new(0.0));
+            let mut sum = Vector::<F, Const<4>>::new(F::new(0.0_f32));
             let mut s = 0usize;
             while s < slices {
                 sum += partials[s * total + idx];
@@ -2439,22 +2439,22 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE_PAD_M);
     let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE_PAD_N);
 
-    let mut c00 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c02 = F::new(0.0);
-    let mut c03 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c11 = F::new(0.0);
-    let mut c12 = F::new(0.0);
-    let mut c13 = F::new(0.0);
-    let mut c20 = F::new(0.0);
-    let mut c21 = F::new(0.0);
-    let mut c22 = F::new(0.0);
-    let mut c23 = F::new(0.0);
-    let mut c30 = F::new(0.0);
-    let mut c31 = F::new(0.0);
-    let mut c32 = F::new(0.0);
-    let mut c33 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c02 = F::new(0.0_f32);
+    let mut c03 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
+    let mut c12 = F::new(0.0_f32);
+    let mut c13 = F::new(0.0_f32);
+    let mut c20 = F::new(0.0_f32);
+    let mut c21 = F::new(0.0_f32);
+    let mut c22 = F::new(0.0_f32);
+    let mut c23 = F::new(0.0_f32);
+    let mut c30 = F::new(0.0_f32);
+    let mut c31 = F::new(0.0_f32);
+    let mut c32 = F::new(0.0_f32);
+    let mut c33 = F::new(0.0_f32);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -2470,7 +2470,7 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE_PAD_M + mm] = if g_row < m && g_k < k {
                     a[a_off + g_row + g_k * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -2484,7 +2484,7 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE_PAD_M + mm] = if g_row < m && g_k < k {
                     a[a_off + g_k + g_row * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -2501,7 +2501,7 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
                 bs_tile[kk * TILE_PAD_N + nn] = if g_k < k && g_col < n {
                     b[b_off + g_k + g_col * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -2515,7 +2515,7 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
                 bs_tile[kk * TILE_PAD_N + nn] = if g_k < k && g_col < n {
                     b[b_off + g_col + g_k * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -2627,10 +2627,10 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE32_PAD);
     let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE32_PAD);
 
-    let mut c00 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c11 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -2645,7 +2645,7 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE32_PAD + mm] = if g_row < m && g_k < k {
                     a[a_off + g_row + g_k * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -2659,7 +2659,7 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE32_PAD + mm] = if g_row < m && g_k < k {
                     a[a_off + g_k + g_row * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -2675,7 +2675,7 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
                 bs_tile[kk * TILE32_PAD + nn] = if g_k < k && g_col < n {
                     b[b_off + g_k + g_col * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -2689,7 +2689,7 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
                 bs_tile[kk * TILE32_PAD + nn] = if g_k < k && g_col < n {
                     b[b_off + g_col + g_k * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -2767,7 +2767,7 @@ fn gemm_splitk_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE16_PAD);
     let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE16_PAD);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut k0 = k_start;
     while k0 < k_end {
         if comptime!(!trans_a) {
@@ -2776,7 +2776,7 @@ fn gemm_splitk_kernel<F: Float + CubeElement>(
             as_tile[ty * TILE16_PAD + tx] = if g_row < m && g_k < k_end {
                 a[a_off + g_row + g_k * lda]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
         } else {
             let g_k = k0 + tx;
@@ -2784,7 +2784,7 @@ fn gemm_splitk_kernel<F: Float + CubeElement>(
             as_tile[tx * TILE16_PAD + ty] = if g_row < m && g_k < k_end {
                 a[a_off + g_k + g_row * lda]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
         }
 
@@ -2794,7 +2794,7 @@ fn gemm_splitk_kernel<F: Float + CubeElement>(
             bs_tile[tx * TILE16_PAD + ty] = if g_k < k_end && g_col < n {
                 b[b_off + g_k + g_col * ldb]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
         } else {
             let g_col = col_start + tx;
@@ -2802,7 +2802,7 @@ fn gemm_splitk_kernel<F: Float + CubeElement>(
             bs_tile[ty * TILE16_PAD + tx] = if g_k < k_end && g_col < n {
                 b[b_off + g_col + g_k * ldb]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
         }
 
@@ -2847,7 +2847,7 @@ fn splitk_reduce_kernel<F: Float + CubeElement>(
     let mn = m * n;
     if idx < mn {
         let slices = slices_u32 as usize;
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut s = 0usize;
         while s < slices {
             sum += partials[s * mn + idx];
@@ -2907,10 +2907,10 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE32_PAD);
     let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE32_PAD);
 
-    let mut c00 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c11 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -2926,12 +2926,12 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE32_PAD + idx32] = if g_row < n && g_k < k {
                     a[a_off + g_row + g_k * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 bs_tile[kk * TILE32_PAD + idx32] = if g_col < n && g_k < k {
                     b[b_off + g_col + g_k * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -2946,12 +2946,12 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE32_PAD + idx32] = if g_row < n && g_k < k {
                     a[a_off + g_k + g_row * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 bs_tile[kk * TILE32_PAD + idx32] = if g_col < n && g_k < k {
                     b[b_off + g_k + g_col * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -3078,70 +3078,70 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[F]>::new_slice(TILE128_K * TILE128_PAD);
     let mut bs_tile = Shared::<[F]>::new_slice(TILE128_K * TILE128_PAD);
 
-    let mut c00 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c02 = F::new(0.0);
-    let mut c03 = F::new(0.0);
-    let mut c04 = F::new(0.0);
-    let mut c05 = F::new(0.0);
-    let mut c06 = F::new(0.0);
-    let mut c07 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c11 = F::new(0.0);
-    let mut c12 = F::new(0.0);
-    let mut c13 = F::new(0.0);
-    let mut c14 = F::new(0.0);
-    let mut c15 = F::new(0.0);
-    let mut c16 = F::new(0.0);
-    let mut c17 = F::new(0.0);
-    let mut c20 = F::new(0.0);
-    let mut c21 = F::new(0.0);
-    let mut c22 = F::new(0.0);
-    let mut c23 = F::new(0.0);
-    let mut c24 = F::new(0.0);
-    let mut c25 = F::new(0.0);
-    let mut c26 = F::new(0.0);
-    let mut c27 = F::new(0.0);
-    let mut c30 = F::new(0.0);
-    let mut c31 = F::new(0.0);
-    let mut c32 = F::new(0.0);
-    let mut c33 = F::new(0.0);
-    let mut c34 = F::new(0.0);
-    let mut c35 = F::new(0.0);
-    let mut c36 = F::new(0.0);
-    let mut c37 = F::new(0.0);
-    let mut c40 = F::new(0.0);
-    let mut c41 = F::new(0.0);
-    let mut c42 = F::new(0.0);
-    let mut c43 = F::new(0.0);
-    let mut c44 = F::new(0.0);
-    let mut c45 = F::new(0.0);
-    let mut c46 = F::new(0.0);
-    let mut c47 = F::new(0.0);
-    let mut c50 = F::new(0.0);
-    let mut c51 = F::new(0.0);
-    let mut c52 = F::new(0.0);
-    let mut c53 = F::new(0.0);
-    let mut c54 = F::new(0.0);
-    let mut c55 = F::new(0.0);
-    let mut c56 = F::new(0.0);
-    let mut c57 = F::new(0.0);
-    let mut c60 = F::new(0.0);
-    let mut c61 = F::new(0.0);
-    let mut c62 = F::new(0.0);
-    let mut c63 = F::new(0.0);
-    let mut c64 = F::new(0.0);
-    let mut c65 = F::new(0.0);
-    let mut c66 = F::new(0.0);
-    let mut c67 = F::new(0.0);
-    let mut c70 = F::new(0.0);
-    let mut c71 = F::new(0.0);
-    let mut c72 = F::new(0.0);
-    let mut c73 = F::new(0.0);
-    let mut c74 = F::new(0.0);
-    let mut c75 = F::new(0.0);
-    let mut c76 = F::new(0.0);
-    let mut c77 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c02 = F::new(0.0_f32);
+    let mut c03 = F::new(0.0_f32);
+    let mut c04 = F::new(0.0_f32);
+    let mut c05 = F::new(0.0_f32);
+    let mut c06 = F::new(0.0_f32);
+    let mut c07 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
+    let mut c12 = F::new(0.0_f32);
+    let mut c13 = F::new(0.0_f32);
+    let mut c14 = F::new(0.0_f32);
+    let mut c15 = F::new(0.0_f32);
+    let mut c16 = F::new(0.0_f32);
+    let mut c17 = F::new(0.0_f32);
+    let mut c20 = F::new(0.0_f32);
+    let mut c21 = F::new(0.0_f32);
+    let mut c22 = F::new(0.0_f32);
+    let mut c23 = F::new(0.0_f32);
+    let mut c24 = F::new(0.0_f32);
+    let mut c25 = F::new(0.0_f32);
+    let mut c26 = F::new(0.0_f32);
+    let mut c27 = F::new(0.0_f32);
+    let mut c30 = F::new(0.0_f32);
+    let mut c31 = F::new(0.0_f32);
+    let mut c32 = F::new(0.0_f32);
+    let mut c33 = F::new(0.0_f32);
+    let mut c34 = F::new(0.0_f32);
+    let mut c35 = F::new(0.0_f32);
+    let mut c36 = F::new(0.0_f32);
+    let mut c37 = F::new(0.0_f32);
+    let mut c40 = F::new(0.0_f32);
+    let mut c41 = F::new(0.0_f32);
+    let mut c42 = F::new(0.0_f32);
+    let mut c43 = F::new(0.0_f32);
+    let mut c44 = F::new(0.0_f32);
+    let mut c45 = F::new(0.0_f32);
+    let mut c46 = F::new(0.0_f32);
+    let mut c47 = F::new(0.0_f32);
+    let mut c50 = F::new(0.0_f32);
+    let mut c51 = F::new(0.0_f32);
+    let mut c52 = F::new(0.0_f32);
+    let mut c53 = F::new(0.0_f32);
+    let mut c54 = F::new(0.0_f32);
+    let mut c55 = F::new(0.0_f32);
+    let mut c56 = F::new(0.0_f32);
+    let mut c57 = F::new(0.0_f32);
+    let mut c60 = F::new(0.0_f32);
+    let mut c61 = F::new(0.0_f32);
+    let mut c62 = F::new(0.0_f32);
+    let mut c63 = F::new(0.0_f32);
+    let mut c64 = F::new(0.0_f32);
+    let mut c65 = F::new(0.0_f32);
+    let mut c66 = F::new(0.0_f32);
+    let mut c67 = F::new(0.0_f32);
+    let mut c70 = F::new(0.0_f32);
+    let mut c71 = F::new(0.0_f32);
+    let mut c72 = F::new(0.0_f32);
+    let mut c73 = F::new(0.0_f32);
+    let mut c74 = F::new(0.0_f32);
+    let mut c75 = F::new(0.0_f32);
+    let mut c76 = F::new(0.0_f32);
+    let mut c77 = F::new(0.0_f32);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -3156,7 +3156,7 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE128_PAD + mm] = if g_row < m && g_k < k {
                     a[a_off + g_row + g_k * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -3170,7 +3170,7 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE128_PAD + mm] = if g_row < m && g_k < k {
                     a[a_off + g_k + g_row * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -3186,7 +3186,7 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
                 bs_tile[kk * TILE128_PAD + nn] = if g_k < k && g_col < n {
                     b[b_off + g_k + g_col * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -3200,7 +3200,7 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
                 bs_tile[kk * TILE128_PAD + nn] = if g_k < k && g_col < n {
                     b[b_off + g_col + g_k * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -3424,70 +3424,70 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[F]>::new_slice(TILE128_K * TILE128_PAD);
     let mut bs_tile = Shared::<[F]>::new_slice(TILE128_K * TILE128_PAD);
 
-    let mut c00 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c02 = F::new(0.0);
-    let mut c03 = F::new(0.0);
-    let mut c04 = F::new(0.0);
-    let mut c05 = F::new(0.0);
-    let mut c06 = F::new(0.0);
-    let mut c07 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c11 = F::new(0.0);
-    let mut c12 = F::new(0.0);
-    let mut c13 = F::new(0.0);
-    let mut c14 = F::new(0.0);
-    let mut c15 = F::new(0.0);
-    let mut c16 = F::new(0.0);
-    let mut c17 = F::new(0.0);
-    let mut c20 = F::new(0.0);
-    let mut c21 = F::new(0.0);
-    let mut c22 = F::new(0.0);
-    let mut c23 = F::new(0.0);
-    let mut c24 = F::new(0.0);
-    let mut c25 = F::new(0.0);
-    let mut c26 = F::new(0.0);
-    let mut c27 = F::new(0.0);
-    let mut c30 = F::new(0.0);
-    let mut c31 = F::new(0.0);
-    let mut c32 = F::new(0.0);
-    let mut c33 = F::new(0.0);
-    let mut c34 = F::new(0.0);
-    let mut c35 = F::new(0.0);
-    let mut c36 = F::new(0.0);
-    let mut c37 = F::new(0.0);
-    let mut c40 = F::new(0.0);
-    let mut c41 = F::new(0.0);
-    let mut c42 = F::new(0.0);
-    let mut c43 = F::new(0.0);
-    let mut c44 = F::new(0.0);
-    let mut c45 = F::new(0.0);
-    let mut c46 = F::new(0.0);
-    let mut c47 = F::new(0.0);
-    let mut c50 = F::new(0.0);
-    let mut c51 = F::new(0.0);
-    let mut c52 = F::new(0.0);
-    let mut c53 = F::new(0.0);
-    let mut c54 = F::new(0.0);
-    let mut c55 = F::new(0.0);
-    let mut c56 = F::new(0.0);
-    let mut c57 = F::new(0.0);
-    let mut c60 = F::new(0.0);
-    let mut c61 = F::new(0.0);
-    let mut c62 = F::new(0.0);
-    let mut c63 = F::new(0.0);
-    let mut c64 = F::new(0.0);
-    let mut c65 = F::new(0.0);
-    let mut c66 = F::new(0.0);
-    let mut c67 = F::new(0.0);
-    let mut c70 = F::new(0.0);
-    let mut c71 = F::new(0.0);
-    let mut c72 = F::new(0.0);
-    let mut c73 = F::new(0.0);
-    let mut c74 = F::new(0.0);
-    let mut c75 = F::new(0.0);
-    let mut c76 = F::new(0.0);
-    let mut c77 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c02 = F::new(0.0_f32);
+    let mut c03 = F::new(0.0_f32);
+    let mut c04 = F::new(0.0_f32);
+    let mut c05 = F::new(0.0_f32);
+    let mut c06 = F::new(0.0_f32);
+    let mut c07 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
+    let mut c12 = F::new(0.0_f32);
+    let mut c13 = F::new(0.0_f32);
+    let mut c14 = F::new(0.0_f32);
+    let mut c15 = F::new(0.0_f32);
+    let mut c16 = F::new(0.0_f32);
+    let mut c17 = F::new(0.0_f32);
+    let mut c20 = F::new(0.0_f32);
+    let mut c21 = F::new(0.0_f32);
+    let mut c22 = F::new(0.0_f32);
+    let mut c23 = F::new(0.0_f32);
+    let mut c24 = F::new(0.0_f32);
+    let mut c25 = F::new(0.0_f32);
+    let mut c26 = F::new(0.0_f32);
+    let mut c27 = F::new(0.0_f32);
+    let mut c30 = F::new(0.0_f32);
+    let mut c31 = F::new(0.0_f32);
+    let mut c32 = F::new(0.0_f32);
+    let mut c33 = F::new(0.0_f32);
+    let mut c34 = F::new(0.0_f32);
+    let mut c35 = F::new(0.0_f32);
+    let mut c36 = F::new(0.0_f32);
+    let mut c37 = F::new(0.0_f32);
+    let mut c40 = F::new(0.0_f32);
+    let mut c41 = F::new(0.0_f32);
+    let mut c42 = F::new(0.0_f32);
+    let mut c43 = F::new(0.0_f32);
+    let mut c44 = F::new(0.0_f32);
+    let mut c45 = F::new(0.0_f32);
+    let mut c46 = F::new(0.0_f32);
+    let mut c47 = F::new(0.0_f32);
+    let mut c50 = F::new(0.0_f32);
+    let mut c51 = F::new(0.0_f32);
+    let mut c52 = F::new(0.0_f32);
+    let mut c53 = F::new(0.0_f32);
+    let mut c54 = F::new(0.0_f32);
+    let mut c55 = F::new(0.0_f32);
+    let mut c56 = F::new(0.0_f32);
+    let mut c57 = F::new(0.0_f32);
+    let mut c60 = F::new(0.0_f32);
+    let mut c61 = F::new(0.0_f32);
+    let mut c62 = F::new(0.0_f32);
+    let mut c63 = F::new(0.0_f32);
+    let mut c64 = F::new(0.0_f32);
+    let mut c65 = F::new(0.0_f32);
+    let mut c66 = F::new(0.0_f32);
+    let mut c67 = F::new(0.0_f32);
+    let mut c70 = F::new(0.0_f32);
+    let mut c71 = F::new(0.0_f32);
+    let mut c72 = F::new(0.0_f32);
+    let mut c73 = F::new(0.0_f32);
+    let mut c74 = F::new(0.0_f32);
+    let mut c75 = F::new(0.0_f32);
+    let mut c76 = F::new(0.0_f32);
+    let mut c77 = F::new(0.0_f32);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -3503,12 +3503,12 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE128_PAD + idx128] = if g_row < n && g_k < k {
                     a[a_off + g_row + g_k * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 bs_tile[kk * TILE128_PAD + idx128] = if g_col < n && g_k < k {
                     b[b_off + g_col + g_k * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -3523,12 +3523,12 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE128_PAD + idx128] = if g_row < n && g_k < k {
                     a[a_off + g_k + g_row * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 bs_tile[kk * TILE128_PAD + idx128] = if g_col < n && g_k < k {
                     b[b_off + g_k + g_col * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -4520,22 +4520,22 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
     let mut as_tile = Shared::<[F]>::new_slice(TILE_K * TILE_PAD_M);
     let mut bs_tile = Shared::<[F]>::new_slice(TILE_K * TILE_PAD_N);
 
-    let mut c00 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c02 = F::new(0.0);
-    let mut c03 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c11 = F::new(0.0);
-    let mut c12 = F::new(0.0);
-    let mut c13 = F::new(0.0);
-    let mut c20 = F::new(0.0);
-    let mut c21 = F::new(0.0);
-    let mut c22 = F::new(0.0);
-    let mut c23 = F::new(0.0);
-    let mut c30 = F::new(0.0);
-    let mut c31 = F::new(0.0);
-    let mut c32 = F::new(0.0);
-    let mut c33 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c02 = F::new(0.0_f32);
+    let mut c03 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
+    let mut c12 = F::new(0.0_f32);
+    let mut c13 = F::new(0.0_f32);
+    let mut c20 = F::new(0.0_f32);
+    let mut c21 = F::new(0.0_f32);
+    let mut c22 = F::new(0.0_f32);
+    let mut c23 = F::new(0.0_f32);
+    let mut c30 = F::new(0.0_f32);
+    let mut c31 = F::new(0.0_f32);
+    let mut c32 = F::new(0.0_f32);
+    let mut c33 = F::new(0.0_f32);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -4554,12 +4554,12 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE_PAD_M + idx64] = if g_row < n && g_k < k {
                     a[a_off + g_row + g_k * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 bs_tile[kk * TILE_PAD_N + idx64] = if g_col < n && g_k < k {
                     b[b_off + g_col + g_k * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         } else {
@@ -4574,12 +4574,12 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
                 as_tile[kk * TILE_PAD_M + idx64] = if g_row < n && g_k < k {
                     a[a_off + g_k + g_row * lda]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 bs_tile[kk * TILE_PAD_N + idx64] = if g_col < n && g_k < k {
                     b[b_off + g_k + g_col * ldb]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             }
         }
@@ -4888,10 +4888,10 @@ fn trsm_left_block_kernel<F: Float>(
             };
             if comptime!(!is_unit) {
                 if c == tid {
-                    sa[c * TRSM_SMEM_STRIDE + tid] = if val != F::new(0.0) {
-                        F::new(1.0) / val
+                    sa[c * TRSM_SMEM_STRIDE + tid] = if val != F::new(0.0_f32) {
+                        F::new(1.0_f32) / val
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                 } else {
                     sa[c * TRSM_SMEM_STRIDE + tid] = val;
@@ -4994,10 +4994,10 @@ fn trsm_left_warp_kernel<F: Float>(
                 let val = a[a_off + lane + c * lda];
                 if comptime!(!is_unit) {
                     if lane == c {
-                        sa[c * TRSM_SMEM_STRIDE + lane] = if val != F::new(0.0) {
-                            F::new(1.0) / val
+                        sa[c * TRSM_SMEM_STRIDE + lane] = if val != F::new(0.0_f32) {
+                            F::new(1.0_f32) / val
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         };
                     } else {
                         sa[c * TRSM_SMEM_STRIDE + lane] = val;
@@ -5014,10 +5014,10 @@ fn trsm_left_warp_kernel<F: Float>(
             let val = a[a_off + lane + r * lda];
             if comptime!(!is_unit) {
                 if lane == r {
-                    sa[lane * TRSM_SMEM_STRIDE + r] = if val != F::new(0.0) {
-                        F::new(1.0) / val
+                    sa[lane * TRSM_SMEM_STRIDE + r] = if val != F::new(0.0_f32) {
+                        F::new(1.0_f32) / val
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                 } else {
                     sa[lane * TRSM_SMEM_STRIDE + r] = val;
@@ -5035,7 +5035,7 @@ fn trsm_left_warp_kernel<F: Float>(
         let mut xr = if lane < jb {
             b[b_off + lane + col * ldb]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
 
         if comptime!(op_is_lower) {
@@ -5100,22 +5100,22 @@ fn trsm_left_solve4_warp<F: Float>(
     let mut x0 = if col0 < n && lane < pb {
         sb[c0 + p0 + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x1 = if col0 + 1 < n && lane < pb {
         sb[c1 + p0 + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x2 = if col0 + 2 < n && lane < pb {
         sb[c2 + p0 + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x3 = if col0 + 3 < n && lane < pb {
         sb[c3 + p0 + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
 
     if comptime!(op_is_lower) {
@@ -5417,23 +5417,23 @@ fn trsm_left_fused_panel_kernel<F: Float>(
                 let inv_d = if comptime!(!is_unit) {
                     if lane < pb {
                         let d = sa[lane * TRSM_SMEM_STRIDE + lane];
-                        if d != F::new(0.0) {
-                            F::new(1.0) / d
+                        if d != F::new(0.0_f32) {
+                            F::new(1.0_f32) / d
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         }
                     } else {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     }
                 } else {
-                    F::new(1.0)
+                    F::new(1.0_f32)
                 };
 
                 if comptime!(cols_per_warp == 1) {
                     let mut xr = if lane < pb {
                         sb[sb_warp + p0 + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let mut k = 0usize;
                     while k < pb {
@@ -5560,23 +5560,23 @@ fn trsm_left_fused_panel_kernel<F: Float>(
                 let inv_d = if comptime!(!is_unit) {
                     if lane < pb {
                         let d = sa[lane * TRSM_SMEM_STRIDE + lane];
-                        if d != F::new(0.0) {
-                            F::new(1.0) / d
+                        if d != F::new(0.0_f32) {
+                            F::new(1.0_f32) / d
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         }
                     } else {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     }
                 } else {
-                    F::new(1.0)
+                    F::new(1.0_f32)
                 };
 
                 if comptime!(cols_per_warp == 1) {
                     let mut xr = if lane < pb {
                         sb[sb_warp + p0 + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let mut step = 0usize;
                     while step < pb {
@@ -5728,10 +5728,10 @@ fn trsm_right_warp_kernel<F: Float>(
                 let val = a[a_off + lane + c * lda];
                 if comptime!(!is_unit) {
                     if lane == c {
-                        sa[lane * TRSM_SMEM_STRIDE + c] = if val != F::new(0.0) {
-                            F::new(1.0) / val
+                        sa[lane * TRSM_SMEM_STRIDE + c] = if val != F::new(0.0_f32) {
+                            F::new(1.0_f32) / val
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         };
                     } else {
                         sa[lane * TRSM_SMEM_STRIDE + c] = val;
@@ -5748,10 +5748,10 @@ fn trsm_right_warp_kernel<F: Float>(
             let val = a[a_off + lane + p * lda];
             if comptime!(!is_unit) {
                 if lane == p {
-                    sa[p * TRSM_SMEM_STRIDE + lane] = if val != F::new(0.0) {
-                        F::new(1.0) / val
+                    sa[p * TRSM_SMEM_STRIDE + lane] = if val != F::new(0.0_f32) {
+                        F::new(1.0_f32) / val
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                 } else {
                     sa[p * TRSM_SMEM_STRIDE + lane] = val;
@@ -5783,22 +5783,22 @@ fn trsm_right_warp_kernel<F: Float>(
     let mut x0 = if r0 < nr && lane < jb {
         sb[r0 * TRSM_SMEM_STRIDE + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x1 = if r1 < nr && lane < jb {
         sb[r1 * TRSM_SMEM_STRIDE + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x2 = if r2 < nr && lane < jb {
         sb[r2 * TRSM_SMEM_STRIDE + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x3 = if r3 < nr && lane < jb {
         sb[r3 * TRSM_SMEM_STRIDE + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
 
     if comptime!(!op_is_lower) {
@@ -5904,32 +5904,32 @@ fn trsm_right_solve4_warp<F: Float>(
     let mut x0 = if r0 < nr && lane < pb {
         sb[r0 * sb_stride + p0 + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x1 = if r1 < nr && lane < pb {
         sb[r1 * sb_stride + p0 + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x2 = if r2 < nr && lane < pb {
         sb[r2 * sb_stride + p0 + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut x3 = if r3 < nr && lane < pb {
         sb[r3 * sb_stride + p0 + lane]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
 
     let inv_self = if comptime!(!is_unit) {
         if lane < pb {
             sa[lane * TRSM_SMEM_STRIDE + lane]
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         }
     } else {
-        F::new(1.0)
+        F::new(1.0_f32)
     };
 
     if comptime!(!op_is_lower) {
@@ -6292,10 +6292,10 @@ fn trsm_right_fused_panel_kernel<F: Float>(
                     let val = a[a_off + (p0 + lane) + (p0 + c) * lda];
                     if comptime!(!is_unit) {
                         if lane == c {
-                            sa[lane * TRSM_SMEM_STRIDE + c] = if val != F::new(0.0) {
-                                F::new(1.0) / val
+                            sa[lane * TRSM_SMEM_STRIDE + c] = if val != F::new(0.0_f32) {
+                                F::new(1.0_f32) / val
                             } else {
-                                F::new(0.0)
+                                F::new(0.0_f32)
                             };
                         } else {
                             sa[lane * TRSM_SMEM_STRIDE + c] = val;
@@ -6312,10 +6312,10 @@ fn trsm_right_fused_panel_kernel<F: Float>(
                 let val = a[a_off + (p0 + lane) + (p0 + p) * lda];
                 if comptime!(!is_unit) {
                     if lane == p {
-                        sa[p * TRSM_SMEM_STRIDE + lane] = if val != F::new(0.0) {
-                            F::new(1.0) / val
+                        sa[p * TRSM_SMEM_STRIDE + lane] = if val != F::new(0.0_f32) {
+                            F::new(1.0_f32) / val
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         };
                     } else {
                         sa[p * TRSM_SMEM_STRIDE + lane] = val;
@@ -6358,26 +6358,26 @@ fn trsm_right_fused_panel_kernel<F: Float>(
             let mut x0 = if r0 < nr && lane < pb {
                 sb[r0 * sb_stride + p0 + lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let mut x1 = if comptime!(rows_per_cta > TRSM_WARPS) {
                 if r1 < nr && lane < pb {
                     sb[r1 * sb_stride + p0 + lane]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 }
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
 
             let inv_self = if comptime!(!is_unit) {
                 if lane < pb {
                     sa[lane * TRSM_SMEM_STRIDE + lane]
                 } else {
-                    F::new(1.0)
+                    F::new(1.0_f32)
                 }
             } else {
-                F::new(1.0)
+                F::new(1.0_f32)
             };
 
             if comptime!(!op_is_lower) {
@@ -6395,7 +6395,7 @@ fn trsm_right_fused_panel_kernel<F: Float>(
                     let xk1 = if comptime!(rows_per_cta > TRSM_WARPS) {
                         plane_shuffle(x1, k as u32)
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     if lane > k && lane < pb {
                         let a_kl = sa[k * TRSM_SMEM_STRIDE + lane];
@@ -6422,7 +6422,7 @@ fn trsm_right_fused_panel_kernel<F: Float>(
                     let xk1 = if comptime!(rows_per_cta > TRSM_WARPS) {
                         plane_shuffle(x1, k as u32)
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     if lane < k {
                         let a_kl = sa[k * TRSM_SMEM_STRIDE + lane];
@@ -6574,10 +6574,10 @@ fn trsm_right_block_kernel<F: Float>(
             };
             if comptime!(!is_unit) {
                 if c == tid {
-                    sa[c * TRSM_SMEM_STRIDE + tid] = if val != F::new(0.0) {
-                        F::new(1.0) / val
+                    sa[c * TRSM_SMEM_STRIDE + tid] = if val != F::new(0.0_f32) {
+                        F::new(1.0_f32) / val
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                 } else {
                     sa[c * TRSM_SMEM_STRIDE + tid] = val;

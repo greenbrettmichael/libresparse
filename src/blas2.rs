@@ -80,7 +80,7 @@ fn gemv_notrans_kernel<F: Float + CubeElement>(
 
     while block_row < m {
         let row = block_row + tx;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
 
         if row < m {
             let mut col = ty;
@@ -157,8 +157,8 @@ fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
 
     while block_rv < mv {
         let rv = block_rv + tx;
-        let mut acc0 = Vector::<F, N>::new(F::new(0.0));
-        let mut acc1 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc0 = Vector::<F, N>::new(F::new(0.0_f32));
+        let mut acc1 = Vector::<F, N>::new(F::new(0.0_f32));
 
         if rv < mv {
             let mut col = ty;
@@ -188,7 +188,7 @@ fn gemv_notrans_vec_kernel<F: Float + CubeElement, N: Size>(
         sync_cube();
 
         if ty == 0 && rv < mv {
-            let mut sum_v = Vector::<F, N>::new(F::new(0.0));
+            let mut sum_v = Vector::<F, N>::new(F::new(0.0_f32));
             let row_base = tx * N::value();
             #[unroll]
             for k in 0..N::value() {
@@ -249,10 +249,10 @@ fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
         let c1 = c0 + ldv;
         let c2 = c1 + ldv;
         let c3 = c2 + ldv;
-        let mut acc0 = Vector::<F, N>::new(F::new(0.0));
-        let mut acc1 = Vector::<F, N>::new(F::new(0.0));
-        let mut acc2 = Vector::<F, N>::new(F::new(0.0));
-        let mut acc3 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc0 = Vector::<F, N>::new(F::new(0.0_f32));
+        let mut acc1 = Vector::<F, N>::new(F::new(0.0_f32));
+        let mut acc2 = Vector::<F, N>::new(F::new(0.0_f32));
+        let mut acc3 = Vector::<F, N>::new(F::new(0.0_f32));
         let mut rv = lane;
         while rv < mv {
             let xv = x[x_off + rv];
@@ -262,10 +262,10 @@ fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
             acc3 += a[c3 + rv] * xv;
             rv += 32;
         }
-        let mut s0 = F::new(0.0);
-        let mut s1 = F::new(0.0);
-        let mut s2 = F::new(0.0);
-        let mut s3 = F::new(0.0);
+        let mut s0 = F::new(0.0_f32);
+        let mut s1 = F::new(0.0_f32);
+        let mut s2 = F::new(0.0_f32);
+        let mut s3 = F::new(0.0_f32);
         #[unroll]
         for k in 0..N::value() {
             s0 += acc0.extract(k);
@@ -295,13 +295,13 @@ fn gemv_trans_warp4_vec_kernel<F: Float + CubeElement, N: Size>(
         let mut c = col0;
         while c < n {
             let col_base = a_off + c * ldv;
-            let mut acc = Vector::<F, N>::new(F::new(0.0));
+            let mut acc = Vector::<F, N>::new(F::new(0.0_f32));
             let mut rv = lane;
             while rv < mv {
                 acc += a[col_base + rv] * x[x_off + rv];
                 rv += 32;
             }
-            let mut s = F::new(0.0);
+            let mut s = F::new(0.0_f32);
             #[unroll]
             for k in 0..N::value() {
                 s += acc.extract(k);
@@ -352,8 +352,8 @@ fn gemv_trans_warp_vec_kernel<F: Float + CubeElement, N: Size>(
     let col = (CUBE_POS_X as usize) * GEMV_T_WARPS + warp;
     if col < n {
         let col_base = a_off + col * ldv;
-        let mut acc0 = Vector::<F, N>::new(F::new(0.0));
-        let mut acc1 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc0 = Vector::<F, N>::new(F::new(0.0_f32));
+        let mut acc1 = Vector::<F, N>::new(F::new(0.0_f32));
         let mut rv = lane;
         while rv + 32 < mv {
             acc0 += a[col_base + rv] * x[x_off + rv];
@@ -365,7 +365,7 @@ fn gemv_trans_warp_vec_kernel<F: Float + CubeElement, N: Size>(
             rv += 32;
         }
         let acc_v = acc0 + acc1;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         #[unroll]
         for k in 0..N::value() {
             acc += acc_v.extract(k);
@@ -418,8 +418,8 @@ fn gemv_trans_vec_kernel<F: Float + CubeElement, N: Size>(
 
     while col < n {
         let col_base = a_off + col * ldv;
-        let mut acc0 = Vector::<F, N>::new(F::new(0.0));
-        let mut acc1 = Vector::<F, N>::new(F::new(0.0));
+        let mut acc0 = Vector::<F, N>::new(F::new(0.0_f32));
+        let mut acc1 = Vector::<F, N>::new(F::new(0.0_f32));
         let mut rv = tid;
         while rv + block_size < mv {
             acc0 += a[col_base + rv] * x[x_off + rv];
@@ -431,7 +431,7 @@ fn gemv_trans_vec_kernel<F: Float + CubeElement, N: Size>(
             rv += block_size;
         }
         let acc_v = acc0 + acc1;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         #[unroll]
         for k in 0..N::value() {
             acc += acc_v.extract(k);
@@ -482,7 +482,7 @@ fn gemv_notrans_small_kernel<F: Float + CubeElement>(
     let mut partials = Shared::<[F]>::new_slice(GEMV_NT_SM_KSLICES * GEMV_NT_SM_STRIDE);
 
     let row = (CUBE_POS_X as usize) * GEMV_NT_SM_ROWS + tx;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
 
     if row < m {
         let mut col = ty;
@@ -550,7 +550,7 @@ fn gemv_trans_warp_kernel<F: Float + CubeElement>(
     let col = (CUBE_POS_X as usize) * GEMV_T_WARPS + warp;
     if col < n {
         let col_base = a_off + col * ldu;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut row = lane;
         while row + 32 < m {
             acc += a[col_base + row] * x[x_off + row];
@@ -606,7 +606,7 @@ fn gemv_trans_kernel<F: Float + CubeElement>(
 
     while col < n {
         let col_base = a_off + col * ldu;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut row = tid;
         while row < m {
             acc += a[col_base + row] * x[x_off + row];
@@ -687,7 +687,7 @@ fn trsv_fused_panel_kernel<F: Float>(
                     while k < jb {
                         let col = c0 + k;
                         let col_base = a_off + col * ldu;
-                        let mut acc = F::new(0.0);
+                        let mut acc = F::new(0.0_f32);
                         let mut r = lane;
                         while r + 32 < c0 {
                             acc += a[col_base + r] * sx[r];
@@ -731,21 +731,21 @@ fn trsv_fused_panel_kernel<F: Float>(
                 let mut xi = if lane < jb {
                     sx[c0 + lane]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 let inv_d = if comptime!(!is_unit) {
                     if lane < jb {
                         let d = sa[lane * TRSV_SMEM_STRIDE + lane];
-                        if d != F::new(0.0) {
-                            F::new(1.0) / d
+                        if d != F::new(0.0_f32) {
+                            F::new(1.0_f32) / d
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         }
                     } else {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     }
                 } else {
-                    F::new(1.0)
+                    F::new(1.0_f32)
                 };
                 let mut k = 0usize;
                 while k < jb {
@@ -812,7 +812,7 @@ fn trsv_fused_panel_kernel<F: Float>(
                     while k < jb {
                         let col = c0 + k;
                         let col_base = a_off + col * ldu;
-                        let mut acc = F::new(0.0);
+                        let mut acc = F::new(0.0_f32);
                         let mut r = c0 + jb + lane;
                         while r + 32 < n {
                             acc += a[col_base + r] * sx[r];
@@ -856,21 +856,21 @@ fn trsv_fused_panel_kernel<F: Float>(
                 let mut xi = if lane < jb {
                     sx[c0 + lane]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 let inv_d = if comptime!(!is_unit) {
                     if lane < jb {
                         let d = sa[lane * TRSV_SMEM_STRIDE + lane];
-                        if d != F::new(0.0) {
-                            F::new(1.0) / d
+                        if d != F::new(0.0_f32) {
+                            F::new(1.0_f32) / d
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         }
                     } else {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     }
                 } else {
-                    F::new(1.0)
+                    F::new(1.0_f32)
                 };
                 let mut step = 0usize;
                 while step < jb {
@@ -964,7 +964,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
     let ldv = lda_v as usize;
     let a_off_v = a_offset_v as usize;
     let x_off = x_offset as usize;
-    let zero_v = Vector::<F, N>::new(F::new(0.0));
+    let zero_v = Vector::<F, N>::new(F::new(0.0_f32));
 
     let mut sx = Shared::<[F]>::new_slice(max_block);
     let mut sa = Shared::<[F]>::new_slice(TRSV_PANEL * TRSV_SMEM_STRIDE);
@@ -1011,8 +1011,8 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                                 acc1 += a[b1 + rv] * xv;
                                 rv += 32;
                             }
-                            let mut s0 = F::new(0.0);
-                            let mut s1 = F::new(0.0);
+                            let mut s0 = F::new(0.0_f32);
+                            let mut s1 = F::new(0.0_f32);
                             #[unroll]
                             for i in 0..N::value() {
                                 s0 += acc0.extract(i);
@@ -1054,10 +1054,10 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                                 acc3 += a[b3 + rv] * xv;
                                 rv += 32;
                             }
-                            let mut s0 = F::new(0.0);
-                            let mut s1 = F::new(0.0);
-                            let mut s2 = F::new(0.0);
-                            let mut s3 = F::new(0.0);
+                            let mut s0 = F::new(0.0_f32);
+                            let mut s1 = F::new(0.0_f32);
+                            let mut s2 = F::new(0.0_f32);
+                            let mut s3 = F::new(0.0_f32);
                             #[unroll]
                             for i in 0..N::value() {
                                 s0 += acc0.extract(i);
@@ -1095,7 +1095,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                             acc += a[col_base + rv] * xv;
                             rv += 32;
                         }
-                        let mut s = F::new(0.0);
+                        let mut s = F::new(0.0_f32);
                         #[unroll]
                         for i in 0..N::value() {
                             s += acc.extract(i);
@@ -1143,21 +1143,21 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                 let mut xi = if lane < jb {
                     sx[c0 + lane]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 let inv_d = if comptime!(!is_unit) {
                     if lane < jb {
                         let d = sa[lane * TRSV_SMEM_STRIDE + lane];
-                        if d != F::new(0.0) {
-                            F::new(1.0) / d
+                        if d != F::new(0.0_f32) {
+                            F::new(1.0_f32) / d
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         }
                     } else {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     }
                 } else {
-                    F::new(1.0)
+                    F::new(1.0_f32)
                 };
                 let mut k = 0usize;
                 while k < jb {
@@ -1251,8 +1251,8 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                                 acc1 += a[b1 + rv] * xv;
                                 rv += 32;
                             }
-                            let mut s0 = F::new(0.0);
-                            let mut s1 = F::new(0.0);
+                            let mut s0 = F::new(0.0_f32);
+                            let mut s1 = F::new(0.0_f32);
                             #[unroll]
                             for i in 0..N::value() {
                                 s0 += acc0.extract(i);
@@ -1294,10 +1294,10 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                                 acc3 += a[b3 + rv] * xv;
                                 rv += 32;
                             }
-                            let mut s0 = F::new(0.0);
-                            let mut s1 = F::new(0.0);
-                            let mut s2 = F::new(0.0);
-                            let mut s3 = F::new(0.0);
+                            let mut s0 = F::new(0.0_f32);
+                            let mut s1 = F::new(0.0_f32);
+                            let mut s2 = F::new(0.0_f32);
+                            let mut s3 = F::new(0.0_f32);
                             #[unroll]
                             for i in 0..N::value() {
                                 s0 += acc0.extract(i);
@@ -1335,7 +1335,7 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                             acc += a[col_base + rv] * xv;
                             rv += 32;
                         }
-                        let mut s = F::new(0.0);
+                        let mut s = F::new(0.0_f32);
                         #[unroll]
                         for i in 0..N::value() {
                             s += acc.extract(i);
@@ -1383,21 +1383,21 @@ fn trsv_fused_panel_vec_kernel<F: Float + CubeElement, N: Size>(
                 let mut xi = if lane < jb {
                     sx[c0 + lane]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 let inv_d = if comptime!(!is_unit) {
                     if lane < jb {
                         let d = sa[lane * TRSV_SMEM_STRIDE + lane];
-                        if d != F::new(0.0) {
-                            F::new(1.0) / d
+                        if d != F::new(0.0_f32) {
+                            F::new(1.0_f32) / d
                         } else {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         }
                     } else {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     }
                 } else {
-                    F::new(1.0)
+                    F::new(1.0_f32)
                 };
                 let mut step = 0usize;
                 while step < jb {

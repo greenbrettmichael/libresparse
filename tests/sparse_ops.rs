@@ -8,18 +8,11 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod spmm_transpose_suite {
     use cubecl::prelude::*;
     use libresparse::{
-        BatchedDenseMatrix, BlockJacobiPreconditioner, CsrMatrix, CsrTransposePair,
-        CsrTransposePlan, DenseMatrix, DeviceScalar, DeviceVec, Diag, GmresConfig,
-        Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner, IterativeConfig,
-        JacobiPreconditioner, LibreSparseError, Side, Transpose, Uplo, axpby, bicgstab_solve,
-        cgnr_solve, csr_add_diagonal, csr_row_norms_sq, csr_scale_cols, csr_spmm, csr_spmv_op,
-        csr_transpose, dense_add_diagonal, gemm_strided_batched, gmres_solve, minres_solve, nrm2,
-        nrm2_into, pcg_solve, potrf_strided_batched, potrs_strided_batched,
-        potrs_vec_strided_batched, syrk_strided_batched, trsm_strided_batched,
+        CsrMatrix, CsrTransposePlan, DenseMatrix, DeviceVec, Transpose, csr_row_norms_sq,
+        csr_scale_cols, csr_spmm, csr_spmv_op, csr_transpose,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -62,115 +55,6 @@ mod spmm_transpose_suite {
     fn det_val(seed: u64) -> f64 {
         let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
         2.0 * u - 1.0
-    }
-
-    fn build_poisson_2d<F: TestFloat>(
-        nx: usize,
-        ny: usize,
-        diag_shift: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-        let n = nx * ny;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for y in 0..ny {
-            for x in 0..nx {
-                let r = y * nx + x;
-                if y > 0 {
-                    ci.push((r - nx) as i32);
-                    vals.push(F::from_f64_lossy(-1.0));
-                }
-                if x > 0 {
-                    ci.push((r - 1) as i32);
-                    vals.push(F::from_f64_lossy(-1.0));
-                }
-                ci.push(r as i32);
-                vals.push(F::from_f64_lossy(4.0 + diag_shift));
-                if x + 1 < nx {
-                    ci.push((r + 1) as i32);
-                    vals.push(F::from_f64_lossy(-1.0));
-                }
-                if y + 1 < ny {
-                    ci.push((r + nx) as i32);
-                    vals.push(F::from_f64_lossy(-1.0));
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    /// Non-symmetric 2D convection-diffusion CSR matrix (`diag = 4 + shift`, asymmetric off-diagonals).
-    fn build_conv_diff_2d<F: TestFloat>(
-        nx: usize,
-        ny: usize,
-        conv_x: f64,
-        conv_y: f64,
-        diag_shift: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-        let n = nx * ny;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for y in 0..ny {
-            for x in 0..nx {
-                let r = y * nx + x;
-                if y > 0 {
-                    ci.push((r - nx) as i32);
-                    vals.push(F::from_f64_lossy(-1.0 - conv_y));
-                }
-                if x > 0 {
-                    ci.push((r - 1) as i32);
-                    vals.push(F::from_f64_lossy(-1.0 - conv_x));
-                }
-                ci.push(r as i32);
-                vals.push(F::from_f64_lossy(4.0 + diag_shift));
-                if x + 1 < nx {
-                    ci.push((r + 1) as i32);
-                    vals.push(F::from_f64_lossy(-1.0 + conv_x));
-                }
-                if y + 1 < ny {
-                    ci.push((r + nx) as i32);
-                    vals.push(F::from_f64_lossy(-1.0 + conv_y));
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    /// Symmetric indefinite saddle-point / shifted 2D matrix: alternating positive & negative signs
-    /// with strong off-diagonal coupling so eigenvalues span both signs.
-    fn build_symmetric_indefinite<F: TestFloat>(n: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for i in 0..n {
-            if i >= 2 {
-                ci.push((i - 2) as i32);
-                vals.push(F::from_f64_lossy(0.35));
-            }
-            if i >= 1 {
-                ci.push((i - 1) as i32);
-                vals.push(F::from_f64_lossy(-0.8));
-            }
-            let d = if i % 2 == 0 { 3.5 } else { -3.2 };
-            ci.push(i as i32);
-            vals.push(F::from_f64_lossy(d));
-            if i + 1 < n {
-                ci.push((i + 1) as i32);
-                vals.push(F::from_f64_lossy(-0.8));
-            }
-            if i + 2 < n {
-                ci.push((i + 2) as i32);
-                vals.push(F::from_f64_lossy(0.35));
-            }
-            rp.push(ci.len() as i32);
-        }
-        (rp, ci, vals)
     }
 
     /// Build a rectangular overdetermined sparse Jacobian `J` (`m × n`, `m > n`) with full column rank.
@@ -414,17 +298,11 @@ mod spmm_transpose_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod spgemm_geam_suite {
     use cubecl::prelude::*;
-    use libresparse::low_level::nested_dissection_order;
+
     use libresparse::{
-        BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec,
-        EigJob, IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig,
-        Ordering, SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv,
-        bsr_spmv_op, bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm,
-        gesvd, getrf, getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve,
-        potrf_uplo, potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
+        CsrGeamPlan, CsrMatrix, CsrSpgemmPlan, DeviceVec, csr_geam, csr_gram, csr_spgemm, csr_spmv,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -479,83 +357,6 @@ mod spgemm_geam_suite {
             den += bv * bv;
         }
         num.sqrt() / den.sqrt().max(1e-30)
-    }
-
-    fn build_poisson_2d<F: TestFloat>(
-        nx: usize,
-        ny: usize,
-        diag_shift: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-        let n = nx * ny;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0);
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let r = iy * nx + ix;
-                let mut entries = Vec::with_capacity(5);
-                if iy > 0 {
-                    entries.push((r - nx, -1.0));
-                }
-                if ix > 0 {
-                    entries.push((r - 1, -1.0));
-                }
-                entries.push((r, 4.0 + diag_shift));
-                if ix + 1 < nx {
-                    entries.push((r + 1, -1.0));
-                }
-                if iy + 1 < ny {
-                    entries.push((r + nx, -1.0));
-                }
-                entries.sort_by_key(|&(c, _)| c);
-                for (c, v) in entries {
-                    ci.push(c as i32);
-                    vals.push(F::from_f64_lossy(v));
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    fn build_grid_3d_pattern(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>) {
-        let n = nx * ny * nz;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        rp.push(0);
-        for iz in 0..nz {
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let r = (iz * ny + iy) * nx + ix;
-                    let mut cols = vec![r];
-                    if ix > 0 {
-                        cols.push(r - 1);
-                    }
-                    if ix + 1 < nx {
-                        cols.push(r + 1);
-                    }
-                    if iy > 0 {
-                        cols.push(r - nx);
-                    }
-                    if iy + 1 < ny {
-                        cols.push(r + nx);
-                    }
-                    if iz > 0 {
-                        cols.push(r - nx * ny);
-                    }
-                    if iz + 1 < nz {
-                        cols.push(r + nx * ny);
-                    }
-                    cols.sort_unstable();
-                    for c in cols {
-                        ci.push(c as i32);
-                    }
-                    rp.push(ci.len() as i32);
-                }
-            }
-        }
-        (n, rp, ci)
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -757,27 +558,20 @@ mod spgemm_geam_suite {
     }
 }
 
-#[allow(dead_code, unused_imports)]
 mod sparse_ops_ext_suite {
     use cubecl::prelude::*;
     use libresparse::{
-        BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu, BsrMatrix,
-        BsrTriangularAnalysis, Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix,
-        ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp,
+        BsrMatrix, BsrTriangularAnalysis, Complex, ComplexBsrMatrix, ComplexCscMatrix,
+        ComplexCsrMatrix, ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp,
         ComplexSparseCholesky64, ComplexSparseLdlt64, ComplexSparseLu64, ComplexSparseQr64,
         ComplexSymmetry, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64, CsrTriangularAnalysis,
-        CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, HybridMemoryConfig,
-        HybridSparseCholesky, IrConfig, LdltConfig, Ordering, SchurFactorKind, SparseCholesky,
-        SparseLdlt, SparseLu, SparseLuConfig, SparseSchurSolver, SparseVec, Transpose, Uplo,
-        bsr_spsm, coo_spmv, coo_to_csr_i64, csc_spmm, csc_spmv, csc_spmv_op, csc_to_csr, csr_prune,
-        csr_sddmm, csr_sort_indices, csr_spmm, csr_spmv, csr_spsm, csr_spsm_i64, csr_spsm_op,
-        csr_to_coo, csr_to_csc, csr_to_dense, dense_to_csr, gather_vec, gpsv_strided_batch, gtsv2,
-        gtsv2_nopivot, gtsv2_nopivot_strided_batch, gtsv2_strided_batch, lu_solve, scatter_vec,
+        CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, Ordering, SparseVec, Transpose,
+        Uplo, bsr_spsm, coo_spmv, coo_to_csr_i64, csc_spmm, csc_spmv, csc_spmv_op, csc_to_csr,
+        csr_prune, csr_sddmm, csr_sort_indices, csr_spmm, csr_spmv, csr_spsm, csr_spsm_i64,
+        csr_spsm_op, csr_to_coo, csr_to_csc, csr_to_dense, dense_to_csr, gather_vec, scatter_vec,
         spvec_axpby, spvec_rot, spvv, zbsr_spmm, zbsr_spmv, zcoo_to_csr, zcsc_spmm, zcsc_spmv,
         zcsr_geam, zcsr_sddmm, zcsr_spgemm, zcsr_spmm_i64, zcsr_spmv, zcsr_spmv_i64, zcsr_spsm,
         zcsr_spsm_i64, zcsr_sptrsv_i64, zcsr_to_dense, zcsr_transpose, zdense_to_csr,
-        zgpsv_strided_batch, zgtsv2, zgtsv2_nopivot, zgtsv2_nopivot_strided_batch,
-        zgtsv2_strided_batch,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -890,78 +684,6 @@ mod sparse_ops_ext_suite {
             }
         }
         (n, rp, ci, vals)
-    }
-
-    /// Build a host dense matrix from CSR (col-major, n x n) and compute exact dense `(sign, log_abs_det, inv_diag)`.
-    fn dense_lu_reference(n: usize, rp: &[i32], ci: &[i32], vals: &[f64]) -> (f64, f64, Vec<f64>) {
-        let mut a = vec![0.0f64; n * n]; // row-major for simplicity
-        for i in 0..n {
-            for k in (rp[i] as usize)..(rp[i + 1] as usize) {
-                a[i * n + ci[k] as usize] += vals[k];
-            }
-        }
-        // Full Gaussian elimination with partial pivoting on augmented [A | I]
-        let mut aug = vec![0.0f64; n * 2 * n];
-        for i in 0..n {
-            for j in 0..n {
-                aug[i * 2 * n + j] = a[i * n + j];
-            }
-            aug[i * 2 * n + n + i] = 1.0;
-        }
-        let mut sign = 1.0f64;
-        let mut log_abs = 0.0f64;
-        for k in 0..n {
-            let mut piv_row = k;
-            let mut piv_abs = aug[k * 2 * n + k].abs();
-            for i in (k + 1)..n {
-                let v = aug[i * 2 * n + k].abs();
-                if v > piv_abs {
-                    piv_abs = v;
-                    piv_row = i;
-                }
-            }
-            assert!(piv_abs > 1e-14, "singular reference matrix at col {k}");
-            if piv_row != k {
-                sign = -sign;
-                for j in k..(2 * n) {
-                    aug.swap(k * 2 * n + j, piv_row * 2 * n + j);
-                }
-            }
-            let piv = aug[k * 2 * n + k];
-            if piv < 0.0 {
-                sign = -sign;
-            }
-            log_abs += piv.abs().ln();
-            let inv_p = 1.0 / piv;
-            for j in k..(2 * n) {
-                aug[k * 2 * n + j] *= inv_p;
-            }
-            for i in 0..n {
-                if i == k {
-                    continue;
-                }
-                let f = aug[i * 2 * n + k];
-                if f != 0.0 {
-                    for j in k..(2 * n) {
-                        aug[i * 2 * n + j] -= f * aug[k * 2 * n + j];
-                    }
-                }
-            }
-        }
-        let inv_diag: Vec<f64> = (0..n).map(|i| aug[i * 2 * n + n + i]).collect();
-        (sign, log_abs, inv_diag)
-    }
-
-    fn csr_matvec_host(n: usize, rp: &[i32], ci: &[i32], vals: &[f64], x: &[f64]) -> Vec<f64> {
-        let mut y = vec![0.0f64; n];
-        for i in 0..n {
-            let mut s = 0.0;
-            for k in (rp[i] as usize)..(rp[i + 1] as usize) {
-                s += vals[k] * x[ci[k] as usize];
-            }
-            y[i] = s;
-        }
-        y
     }
 
     // ============================================================================
@@ -2208,8 +1930,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn csr_transpose_and_spmm() {

@@ -197,7 +197,7 @@ fn admm_update_zy_kernel<F: Float + CubeElement>(
     let m = m_u32 as usize;
     let mut j = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let one = F::new(1.0);
+    let one = F::new(1.0_f32);
     while j < m {
         let r = rho[j];
         let r_inv = one / r;
@@ -960,6 +960,8 @@ pub struct AdmmQpSolver<F: Float + CubeElement> {
     r_prim_buf: DeviceVec<F>,
     r_dual_buf: DeviceVec<F>,
 }
+
+type PolishedSolution<F> = (DeviceVec<F>, DeviceVec<F>, DeviceVec<F>, f64, f64);
 
 impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
     /// Set up a GPU ADMM QP solver for `min ½ xᵀ P x + qᵀ x` subject to `l ≤ A x ≤ u`.
@@ -1936,7 +1938,6 @@ impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
     }
 
     /// Active-set KKT solution polishing via [`SparseLdlt`] + iterative refinement.
-    #[allow(clippy::type_complexity)]
     fn try_polish(
         &mut self,
         client: &Client,
@@ -1944,7 +1945,7 @@ impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
         y_admm: &DeviceVec<F>,
         admm_prim_res: f64,
         admm_dual_res: f64,
-    ) -> Result<Option<(DeviceVec<F>, DeviceVec<F>, DeviceVec<F>, f64, f64)>> {
+    ) -> Result<Option<PolishedSolution<F>>> {
         let y_host: Vec<f64> = y_admm.to_vec(client)?.into_iter().map(f_to_f64).collect();
         let q_host: Vec<f64> = self
             .q_orig

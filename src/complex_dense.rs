@@ -36,7 +36,7 @@ use crate::complex::{
     Complex, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp, cdiv_im, cdiv_re, zgemm_submatrix,
     zherk_submatrix, ztrsm_submatrix,
 };
-use crate::dense::{DenseMatrix, RawBuf};
+use crate::dense::RawBuf;
 use crate::descriptors::{Diag, Side, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
@@ -100,16 +100,16 @@ fn zpotf2_panel_kernel<F: Float>(
         while k < kb {
             if tid == 0 && s_fail[0] == 0u32 {
                 let diag = sr[k + k * smem_stride];
-                if diag > F::new(0.0) {
+                if diag > F::new(0.0_f32) {
                     sr[k + k * smem_stride] = F::sqrt(diag);
-                    si[k + k * smem_stride] = F::new(0.0);
+                    si[k + k * smem_stride] = F::new(0.0_f32);
                 } else {
                     s_fail[0] = j0_u32 + (k as u32) + 1u32;
                 }
             }
             sync_cube();
             if s_fail[0] == 0u32 {
-                let d_inv = F::new(1.0) / sr[k + k * smem_stride];
+                let d_inv = F::new(1.0_f32) / sr[k + k * smem_stride];
                 let r_scale = k + 1usize + tid;
                 if r_scale < kb {
                     sr[r_scale + k * smem_stride] = sr[r_scale + k * smem_stride] * d_inv;
@@ -128,7 +128,7 @@ fn zpotf2_panel_kernel<F: Float>(
                         sr[rr + cc * smem_stride] =
                             sr[rr + cc * smem_stride] - (lrr * lcr + lri * lci);
                         if rr == cc {
-                            si[rr + cc * smem_stride] = F::new(0.0);
+                            si[rr + cc * smem_stride] = F::new(0.0_f32);
                         } else {
                             si[rr + cc * smem_stride] =
                                 si[rr + cc * smem_stride] - (lri * lcr - lrr * lci);
@@ -147,16 +147,16 @@ fn zpotf2_panel_kernel<F: Float>(
         while k < kb {
             if tid == 0 && s_fail[0] == 0u32 {
                 let diag = sr[k + k * smem_stride];
-                if diag > F::new(0.0) {
+                if diag > F::new(0.0_f32) {
                     sr[k + k * smem_stride] = F::sqrt(diag);
-                    si[k + k * smem_stride] = F::new(0.0);
+                    si[k + k * smem_stride] = F::new(0.0_f32);
                 } else {
                     s_fail[0] = j0_u32 + (k as u32) + 1u32;
                 }
             }
             sync_cube();
             if s_fail[0] == 0u32 {
-                let d_inv = F::new(1.0) / sr[k + k * smem_stride];
+                let d_inv = F::new(1.0_f32) / sr[k + k * smem_stride];
                 let c_scale = k + 1usize + tid;
                 if c_scale < kb {
                     sr[k + c_scale * smem_stride] = sr[k + c_scale * smem_stride] * d_inv;
@@ -175,7 +175,7 @@ fn zpotf2_panel_kernel<F: Float>(
                         sr[rr + cc * smem_stride] =
                             sr[rr + cc * smem_stride] - (urr * ucr + uri * uci);
                         if rr == cc {
-                            si[rr + cc * smem_stride] = F::new(0.0);
+                            si[rr + cc * smem_stride] = F::new(0.0_f32);
                         } else {
                             si[rr + cc * smem_stride] =
                                 si[rr + cc * smem_stride] - (urr * uci - uri * ucr);
@@ -989,7 +989,7 @@ fn zgetf2_panel_kernel<F: Float>(
     let mut k = 0usize;
     while k < jb {
         // 1. Find row in k..m_rem maximizing |Re| + |Im|.
-        let mut best_mag = F::new(-1.0);
+        let mut best_mag = F::new(-1.0_f32);
         let mut best_r = m_rem_u32;
         let col_off = a_off + k * lda;
         let mut r = k + tid;
@@ -1054,7 +1054,7 @@ fn zgetf2_panel_kernel<F: Float>(
             };
             s_piv_row[0] = piv;
             ipiv[ipiv_off + (j0_u32 as usize) + k] = (j0_u32 + piv) as i32;
-            if max_mag <= F::new(0.0) {
+            if max_mag <= F::new(0.0_f32) {
                 s_zero[0] = 1u32;
                 if info[0] == 0u32 {
                     info[0] = global_col_base_u32 + j0_u32 + (k as u32) + 1u32;
@@ -1083,8 +1083,8 @@ fn zgetf2_panel_kernel<F: Float>(
             if tid == 0 {
                 let pr = a_re[a_off + k + k * lda];
                 let pi = a_im[a_off + k + k * lda];
-                s_inv_pr[0] = cdiv_re::<F>(F::new(1.0), F::new(0.0), pr, pi);
-                s_inv_pi[0] = cdiv_im::<F>(F::new(1.0), F::new(0.0), pr, pi);
+                s_inv_pr[0] = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), pr, pi);
+                s_inv_pi[0] = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), pr, pi);
             }
             if tid > k && tid < jb {
                 s_ur[tid] = a_re[a_off + k + tid * lda];
@@ -1247,7 +1247,7 @@ fn zcalu_local_lu_kernel<F: Float>(
         let k_lim = if cb < h { cb } else { h };
         let mut k = 0usize;
         while k < k_lim {
-            let mut best_v = F::new(-1.0);
+            let mut best_v = F::new(-1.0_f32);
             let mut best_i = (tid + ZCALU_LOCAL_THREADS) as u32;
             if alive {
                 best_v = F::abs(vr[k]) + F::abs(vi[k]);
@@ -1309,12 +1309,12 @@ fn zcalu_local_lu_kernel<F: Float>(
                 s_win[k] = my_gr;
                 let pr = vr[k];
                 let pi = vi[k];
-                if pr != F::new(0.0) || pi != F::new(0.0) {
-                    s_inv_pr[0] = cdiv_re::<F>(F::new(1.0), F::new(0.0), pr, pi);
-                    s_inv_pi[0] = cdiv_im::<F>(F::new(1.0), F::new(0.0), pr, pi);
+                if pr != F::new(0.0_f32) || pi != F::new(0.0_f32) {
+                    s_inv_pr[0] = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), pr, pi);
+                    s_inv_pi[0] = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), pr, pi);
                 } else {
-                    s_inv_pr[0] = F::new(0.0);
-                    s_inv_pi[0] = F::new(0.0);
+                    s_inv_pr[0] = F::new(0.0_f32);
+                    s_inv_pi[0] = F::new(0.0_f32);
                 }
                 let mut c = k + 1usize;
                 while c < cb {
@@ -1327,7 +1327,7 @@ fn zcalu_local_lu_kernel<F: Float>(
 
             let inv_pr = s_inv_pr[0];
             let inv_pi = s_inv_pi[0];
-            if alive && (inv_pr != F::new(0.0) || inv_pi != F::new(0.0)) {
+            if alive && (inv_pr != F::new(0.0_f32) || inv_pi != F::new(0.0_f32)) {
                 let lr = vr[k] * inv_pr - vi[k] * inv_pi;
                 let li = vr[k] * inv_pi + vi[k] * inv_pr;
                 let mut c = k + 1usize;
@@ -1432,7 +1432,7 @@ fn zcalu_reduce_lu_kernel<F: Float>(
     // 1. Register-resident partial-pivoting complex LU on cand[0..n_cand, 0..cb].
     let mut k = 0usize;
     while k < cb {
-        let mut best_v = F::new(-1.0);
+        let mut best_v = F::new(-1.0_f32);
         let mut best_r = n_cand_u32;
         if alive {
             best_v = F::abs(vr[k]) + F::abs(vi[k]);
@@ -1485,7 +1485,7 @@ fn zcalu_reduce_lu_kernel<F: Float>(
             (s_max_val[0], s_max_idx[0] as usize)
         };
 
-        if tid == 0 && max_v <= F::new(0.0) {
+        if tid == 0 && max_v <= F::new(0.0_f32) {
             if info[0] == 0u32 {
                 info[0] = global_col_base_u32 + col_q_u32 + (k as u32) + 1u32;
             }
@@ -1496,12 +1496,12 @@ fn zcalu_reduce_lu_kernel<F: Float>(
             s_win_rows[k] = gr;
             let pr = vr[k];
             let pi = vi[k];
-            if pr != F::new(0.0) || pi != F::new(0.0) {
-                s_inv_pr[0] = cdiv_re::<F>(F::new(1.0), F::new(0.0), pr, pi);
-                s_inv_pi[0] = cdiv_im::<F>(F::new(1.0), F::new(0.0), pr, pi);
+            if pr != F::new(0.0_f32) || pi != F::new(0.0_f32) {
+                s_inv_pr[0] = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), pr, pi);
+                s_inv_pi[0] = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), pr, pi);
             } else {
-                s_inv_pr[0] = F::new(0.0);
-                s_inv_pi[0] = F::new(0.0);
+                s_inv_pr[0] = F::new(0.0_f32);
+                s_inv_pi[0] = F::new(0.0_f32);
             }
             let mut c = 0usize;
             while c < cb {
@@ -1520,7 +1520,7 @@ fn zcalu_reduce_lu_kernel<F: Float>(
 
         let inv_pr = s_inv_pr[0];
         let inv_pi = s_inv_pi[0];
-        if alive && (inv_pr != F::new(0.0) || inv_pi != F::new(0.0)) {
+        if alive && (inv_pr != F::new(0.0_f32) || inv_pi != F::new(0.0_f32)) {
             let lr = vr[k] * inv_pr - vi[k] * inv_pi;
             let li = vr[k] * inv_pi + vi[k] * inv_pr;
             vr[k] = lr;
@@ -1677,22 +1677,22 @@ fn zcalu_trsm_and_laswp_kernel<F: Float>(
             let vr = if p <= c {
                 a_re[a_off + (col_q + p) + (col_q + c) * lda]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let vi = if p <= c {
                 a_im[a_off + (col_q + p) + (col_q + c) * lda]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             s_lu_re[c * ib_stride + p] = vr;
             s_lu_im[c * ib_stride + p] = vi;
             if p == c {
-                if vr != F::new(0.0) || vi != F::new(0.0) {
-                    s_inv_ur[c] = cdiv_re::<F>(F::new(1.0), F::new(0.0), vr, vi);
-                    s_inv_ui[c] = cdiv_im::<F>(F::new(1.0), F::new(0.0), vr, vi);
+                if vr != F::new(0.0_f32) || vi != F::new(0.0_f32) {
+                    s_inv_ur[c] = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), vr, vi);
+                    s_inv_ui[c] = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), vr, vi);
                 } else {
-                    s_inv_ur[c] = F::new(0.0);
-                    s_inv_ui[c] = F::new(0.0);
+                    s_inv_ur[c] = F::new(0.0_f32);
+                    s_inv_ui[c] = F::new(0.0_f32);
                 }
             }
             ui += chunk_h;
@@ -1738,8 +1738,8 @@ fn zcalu_trsm_and_laswp_kernel<F: Float>(
             let r = li % cb;
             let c = li / cb;
             let gidx = a_off + (col_q + r) + (col_q + c) * lda;
-            s_lu_re[c * ib_stride + r] = if r > c { a_re[gidx] } else { F::new(0.0) };
-            s_lu_im[c * ib_stride + r] = if r > c { a_im[gidx] } else { F::new(0.0) };
+            s_lu_re[c * ib_stride + r] = if r > c { a_re[gidx] } else { F::new(0.0_f32) };
+            s_lu_im[c * ib_stride + r] = if r > c { a_im[gidx] } else { F::new(0.0_f32) };
             li += chunk_h;
         }
         sync_cube();
@@ -3066,7 +3066,7 @@ fn zgeqf2_panel_kernel<F: Float>(
     while k < jb {
         let col_k = a_off + k * lda;
         // 1. Compute sigma = sum_{r = k+1..m_rem} |a[r, k]|^2.
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut r = k + 1usize + tid;
         while r < m_rem {
             let ar = a_re[col_k + r];
@@ -3082,7 +3082,7 @@ fn zgeqf2_panel_kernel<F: Float>(
                 s_re[warp] = wsum;
             }
             sync_cube();
-            let mut tot = F::new(0.0);
+            let mut tot = F::new(0.0_f32);
             if tid == 0 {
                 let mut w = 0usize;
                 while w < num_warps {
@@ -3108,24 +3108,24 @@ fn zgeqf2_panel_kernel<F: Float>(
         if tid == 0 {
             let x0r = a_re[col_k + k];
             let x0i = a_im[col_k + k];
-            if sigma == F::new(0.0) && x0i == F::new(0.0) {
-                tau_re[tau_off + k] = F::new(0.0);
-                tau_im[tau_off + k] = F::new(0.0);
-                s_scalars[0] = F::new(0.0);
-                s_scalars[1] = F::new(0.0);
-                s_scalars[2] = F::new(0.0);
-                s_scalars[3] = F::new(0.0);
+            if sigma == F::new(0.0_f32) && x0i == F::new(0.0_f32) {
+                tau_re[tau_off + k] = F::new(0.0_f32);
+                tau_im[tau_off + k] = F::new(0.0_f32);
+                s_scalars[0] = F::new(0.0_f32);
+                s_scalars[1] = F::new(0.0_f32);
+                s_scalars[2] = F::new(0.0_f32);
+                s_scalars[3] = F::new(0.0_f32);
             } else {
                 let norm = F::sqrt(x0r * x0r + x0i * x0i + sigma);
-                let beta = if x0r >= F::new(0.0) { -norm } else { norm };
+                let beta = if x0r >= F::new(0.0_f32) { -norm } else { norm };
                 let tr = (beta - x0r) / beta;
                 let ti = -x0i / beta;
                 let dr = x0r - beta;
                 let di = x0i;
-                let sr = cdiv_re::<F>(F::new(1.0), F::new(0.0), dr, di);
-                let si = cdiv_im::<F>(F::new(1.0), F::new(0.0), dr, di);
+                let sr = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
+                let si = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
                 a_re[col_k + k] = beta;
-                a_im[col_k + k] = F::new(0.0);
+                a_im[col_k + k] = F::new(0.0_f32);
                 tau_re[tau_off + k] = tr;
                 tau_im[tau_off + k] = ti;
                 s_scalars[0] = tr;
@@ -3141,7 +3141,7 @@ fn zgeqf2_panel_kernel<F: Float>(
         let sr = s_scalars[2];
         let si = s_scalars[3];
 
-        if tr != F::new(0.0) || ti != F::new(0.0) {
+        if tr != F::new(0.0_f32) || ti != F::new(0.0_f32) {
             // 2. Scale v[k+1..m_rem] by 1 / (x0 - beta).
             let mut rr = k + 1usize + tid;
             while rr < m_rem {
@@ -3165,8 +3165,8 @@ fn zgeqf2_panel_kernel<F: Float>(
                 let mut c = k + 1usize + warp;
                 while c < jb {
                     let col_c = a_off + c * lda;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if lane == 0 {
                         dot_r = a_re[col_c + k];
                         dot_i = a_im[col_c + k];
@@ -3207,8 +3207,8 @@ fn zgeqf2_panel_kernel<F: Float>(
                 let mut c_base = k + 1usize;
                 while c_base < jb {
                     let c = c_base + warp;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if c < jb {
                         let col_c = a_off + c * lda;
                         if lane == 0 {
@@ -3332,7 +3332,7 @@ fn ztsqr_local_qr_kernel<F: Float>(
     let mut c = 0usize;
     while c < jb {
         let col_base = c * q_ld + r_begin;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut lr = c + 1usize + tid;
         while lr < h {
             let ar = q_work_re[col_base + lr];
@@ -3348,7 +3348,7 @@ fn ztsqr_local_qr_kernel<F: Float>(
                 s_re[warp] = wsum;
             }
             sync_cube();
-            let mut tot = F::new(0.0);
+            let mut tot = F::new(0.0_f32);
             if tid == 0 {
                 let mut w = 0usize;
                 while w < num_warps {
@@ -3374,24 +3374,24 @@ fn ztsqr_local_qr_kernel<F: Float>(
         if tid == 0 {
             let x0r = q_work_re[col_base + c];
             let x0i = q_work_im[col_base + c];
-            if sigma == F::new(0.0) && x0i == F::new(0.0) {
-                tau_loc_re[b * jb + c] = F::new(0.0);
-                tau_loc_im[b * jb + c] = F::new(0.0);
-                s_scalars[0] = F::new(0.0);
-                s_scalars[1] = F::new(0.0);
-                s_scalars[2] = F::new(0.0);
-                s_scalars[3] = F::new(0.0);
+            if sigma == F::new(0.0_f32) && x0i == F::new(0.0_f32) {
+                tau_loc_re[b * jb + c] = F::new(0.0_f32);
+                tau_loc_im[b * jb + c] = F::new(0.0_f32);
+                s_scalars[0] = F::new(0.0_f32);
+                s_scalars[1] = F::new(0.0_f32);
+                s_scalars[2] = F::new(0.0_f32);
+                s_scalars[3] = F::new(0.0_f32);
             } else {
                 let norm = F::sqrt(x0r * x0r + x0i * x0i + sigma);
-                let beta = if x0r >= F::new(0.0) { -norm } else { norm };
+                let beta = if x0r >= F::new(0.0_f32) { -norm } else { norm };
                 let tr = (beta - x0r) / beta;
                 let ti = -x0i / beta;
                 let dr = x0r - beta;
                 let di = x0i;
-                let sr = cdiv_re::<F>(F::new(1.0), F::new(0.0), dr, di);
-                let si = cdiv_im::<F>(F::new(1.0), F::new(0.0), dr, di);
+                let sr = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
+                let si = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
                 q_work_re[col_base + c] = beta;
-                q_work_im[col_base + c] = F::new(0.0);
+                q_work_im[col_base + c] = F::new(0.0_f32);
                 tau_loc_re[b * jb + c] = tr;
                 tau_loc_im[b * jb + c] = ti;
                 s_scalars[0] = tr;
@@ -3406,7 +3406,7 @@ fn ztsqr_local_qr_kernel<F: Float>(
         let ti = s_scalars[1];
         let sr = s_scalars[2];
         let si = s_scalars[3];
-        if tr != F::new(0.0) || ti != F::new(0.0) {
+        if tr != F::new(0.0_f32) || ti != F::new(0.0_f32) {
             let mut r3 = c + 1usize + tid;
             while r3 < h {
                 let ar = q_work_re[col_base + r3];
@@ -3432,8 +3432,8 @@ fn ztsqr_local_qr_kernel<F: Float>(
                 let mut c2 = c + 1usize + warp;
                 while c2 < jb {
                     let col2_base = c2 * q_ld + r_begin;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if lane == 0 {
                         dot_r = q_work_re[col2_base + c];
                         dot_i = q_work_im[col2_base + c];
@@ -3490,8 +3490,8 @@ fn ztsqr_local_qr_kernel<F: Float>(
                 let mut c_base = c + 1usize;
                 while c_base < jb {
                     let c2 = c_base + warp;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if c2 < jb {
                         let col2_base = c2 * q_ld + r_begin;
                         if lane == 0 {
@@ -3578,8 +3578,8 @@ fn ztsqr_local_qr_kernel<F: Float>(
             r_stack_re[out_idx] = q_work_re[src_idx];
             r_stack_im[out_idx] = q_work_im[src_idx];
         } else {
-            r_stack_re[out_idx] = F::new(0.0);
-            r_stack_im[out_idx] = F::new(0.0);
+            r_stack_re[out_idx] = F::new(0.0_f32);
+            r_stack_im[out_idx] = F::new(0.0_f32);
         }
         ri += ZTSQR_THREADS;
     }
@@ -3622,7 +3622,7 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
     let mut c = 0usize;
     while c < jb {
         let col_base = c * r_ld;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut r = c + 1usize + tid;
         while r < n_r {
             let ar = r_stack_re[col_base + r];
@@ -3638,7 +3638,7 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
                 s_re[warp] = wsum;
             }
             sync_cube();
-            let mut tot = F::new(0.0);
+            let mut tot = F::new(0.0_f32);
             if tid == 0 {
                 let mut w = 0usize;
                 while w < num_warps {
@@ -3664,24 +3664,24 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
         if tid == 0 {
             let x0r = r_stack_re[col_base + c];
             let x0i = r_stack_im[col_base + c];
-            if sigma == F::new(0.0) && x0i == F::new(0.0) {
-                s_tau_re[c] = F::new(0.0);
-                s_tau_im[c] = F::new(0.0);
-                s_scalars[0] = F::new(0.0);
-                s_scalars[1] = F::new(0.0);
-                s_scalars[2] = F::new(0.0);
-                s_scalars[3] = F::new(0.0);
+            if sigma == F::new(0.0_f32) && x0i == F::new(0.0_f32) {
+                s_tau_re[c] = F::new(0.0_f32);
+                s_tau_im[c] = F::new(0.0_f32);
+                s_scalars[0] = F::new(0.0_f32);
+                s_scalars[1] = F::new(0.0_f32);
+                s_scalars[2] = F::new(0.0_f32);
+                s_scalars[3] = F::new(0.0_f32);
             } else {
                 let norm = F::sqrt(x0r * x0r + x0i * x0i + sigma);
-                let beta = if x0r >= F::new(0.0) { -norm } else { norm };
+                let beta = if x0r >= F::new(0.0_f32) { -norm } else { norm };
                 let tr = (beta - x0r) / beta;
                 let ti = -x0i / beta;
                 let dr = x0r - beta;
                 let di = x0i;
-                let sr = cdiv_re::<F>(F::new(1.0), F::new(0.0), dr, di);
-                let si = cdiv_im::<F>(F::new(1.0), F::new(0.0), dr, di);
+                let sr = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
+                let si = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
                 r_stack_re[col_base + c] = beta;
-                r_stack_im[col_base + c] = F::new(0.0);
+                r_stack_im[col_base + c] = F::new(0.0_f32);
                 s_tau_re[c] = tr;
                 s_tau_im[c] = ti;
                 s_scalars[0] = tr;
@@ -3696,7 +3696,7 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
         let ti = s_scalars[1];
         let sr = s_scalars[2];
         let si = s_scalars[3];
-        if tr != F::new(0.0) || ti != F::new(0.0) {
+        if tr != F::new(0.0_f32) || ti != F::new(0.0_f32) {
             let mut r3 = c + 1usize + tid;
             while r3 < n_r {
                 let ar = r_stack_re[col_base + r3];
@@ -3720,8 +3720,8 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
                 let mut c2 = c + 1usize + warp;
                 while c2 < jb {
                     let col2_base = c2 * r_ld;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if lane == 0 {
                         dot_r = r_stack_re[col2_base + c];
                         dot_i = r_stack_im[col2_base + c];
@@ -3764,8 +3764,8 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
                 let mut c_base = c + 1usize;
                 while c_base < jb {
                     let c2 = c_base + warp;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if c2 < jb {
                         let col2_base = c2 * r_ld;
                         if lane == 0 {
@@ -3834,8 +3834,8 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
             r_final_re[r + col * jb] = r_stack_re[r + col * r_ld];
             r_final_im[r + col * jb] = r_stack_im[r + col * r_ld];
         } else {
-            r_final_re[r + col * jb] = F::new(0.0);
-            r_final_im[r + col * jb] = F::new(0.0);
+            r_final_re[r + col * jb] = F::new(0.0_f32);
+            r_final_im[r + col * jb] = F::new(0.0_f32);
         }
         ri += ZTSQR_THREADS;
     }
@@ -3846,8 +3846,12 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
     while qi < total_q {
         let r = qi % n_r;
         let col = qi / n_r;
-        q_tree_re[r + col * r_ld] = if r == col { F::new(1.0) } else { F::new(0.0) };
-        q_tree_im[r + col * r_ld] = F::new(0.0);
+        q_tree_re[r + col * r_ld] = if r == col {
+            F::new(1.0_f32)
+        } else {
+            F::new(0.0_f32)
+        };
+        q_tree_im[r + col * r_ld] = F::new(0.0_f32);
         qi += ZTSQR_THREADS;
     }
     sync_cube();
@@ -3857,7 +3861,7 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
         back -= 1usize;
         let tr = s_tau_re[back];
         let ti = s_tau_im[back];
-        if tr != F::new(0.0) || ti != F::new(0.0) {
+        if tr != F::new(0.0_f32) || ti != F::new(0.0_f32) {
             let col_base = back * r_ld;
             let mut r3 = back + 1usize + tid;
             while r3 < n_r {
@@ -3874,8 +3878,8 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
                 let mut c2 = back + warp;
                 while c2 < jb {
                     let q_col = c2 * r_ld;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if lane == 0 {
                         dot_r = q_tree_re[q_col + back];
                         dot_i = q_tree_im[q_col + back];
@@ -3916,8 +3920,8 @@ fn ztsqr_reduce_qr_kernel<F: Float>(
                 let mut c_base = back;
                 while c_base < jb {
                     let c2 = c_base + warp;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if c2 < jb {
                         let q_col = c2 * r_ld;
                         if lane == 0 {
@@ -4028,8 +4032,8 @@ fn ztsqr_apply_q_kernel<F: Float>(
         while zi < total_z {
             let r = zi % y_row_off;
             let col = zi / y_row_off;
-            y_out_re[r + (y_row_off + col) * y_ld] = F::new(0.0);
-            y_out_im[r + (y_row_off + col) * y_ld] = F::new(0.0);
+            y_out_re[r + (y_row_off + col) * y_ld] = F::new(0.0_f32);
+            y_out_im[r + (y_row_off + col) * y_ld] = F::new(0.0_f32);
             zi += ZTSQR_THREADS;
         }
     }
@@ -4046,8 +4050,8 @@ fn ztsqr_apply_q_kernel<F: Float>(
             y_out_re[dst] = q_tree_re[src];
             y_out_im[dst] = q_tree_im[src];
         } else {
-            y_out_re[dst] = F::new(0.0);
-            y_out_im[dst] = F::new(0.0);
+            y_out_re[dst] = F::new(0.0_f32);
+            y_out_im[dst] = F::new(0.0_f32);
         }
         idx += ZTSQR_THREADS;
     }
@@ -4065,7 +4069,7 @@ fn ztsqr_apply_q_kernel<F: Float>(
         };
         let tr = tau_loc_re[tau_idx];
         let ti = tau_loc_im[tau_idx];
-        if tr != F::new(0.0) || ti != F::new(0.0) {
+        if tr != F::new(0.0_f32) || ti != F::new(0.0_f32) {
             let v_col = back * q_ld + r_begin;
             if use_sv {
                 let mut r3 = back + 1usize + tid;
@@ -4084,8 +4088,8 @@ fn ztsqr_apply_q_kernel<F: Float>(
                 let mut c2 = warp;
                 while c2 < jb {
                     let y_col = y_base + c2 * y_ld + r_begin;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if lane == 0 {
                         dot_r = y_out_re[y_col + back];
                         dot_i = y_out_im[y_col + back];
@@ -4142,8 +4146,8 @@ fn ztsqr_apply_q_kernel<F: Float>(
                 let mut c_base = 0usize;
                 while c_base < jb {
                     let c2 = c_base + warp;
-                    let mut dot_r = F::new(0.0);
-                    let mut dot_i = F::new(0.0);
+                    let mut dot_r = F::new(0.0_f32);
+                    let mut dot_i = F::new(0.0_f32);
                     if c2 < jb {
                         let y_col = y_base + c2 * y_ld + r_begin;
                         if lane == 0 {
@@ -4273,15 +4277,15 @@ fn ztsqr_reconstruct_lu_kernel<F: Float>(
             let wr = s_qr[j * smem_stride + j];
             let wi = s_qi[j * smem_stride + j];
             let mag = F::sqrt(wr * wr + wi * wi);
-            let sr = if mag > F::new(0.0) {
+            let sr = if mag > F::new(0.0_f32) {
                 -wr / mag
             } else {
-                F::new(-1.0)
+                F::new(-1.0_f32)
             };
-            let si = if mag > F::new(0.0) {
+            let si = if mag > F::new(0.0_f32) {
                 -wi / mag
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let ur = wr - sr;
             let ui = wi - si;
@@ -4292,8 +4296,8 @@ fn ztsqr_reconstruct_lu_kernel<F: Float>(
             // tau_j = -U_jj * conj(S_j) = -(ur*sr + ui*si) - i*(ui*sr - ur*si)
             tau_out_re[tau_off + j] = -(ur * sr + ui * si);
             tau_out_im[tau_off + j] = -(ui * sr - ur * si);
-            s_inv_ur[0] = cdiv_re::<F>(F::new(1.0), F::new(0.0), ur, ui);
-            s_inv_ui[0] = cdiv_im::<F>(F::new(1.0), F::new(0.0), ur, ui);
+            s_inv_ur[0] = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), ur, ui);
+            s_inv_ui[0] = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), ur, ui);
         }
         sync_cube();
 
@@ -4332,16 +4336,19 @@ fn ztsqr_reconstruct_lu_kernel<F: Float>(
             if tid <= c {
                 u_out_re[tid + c * jb] = s_qr[c * smem_stride + tid];
                 u_out_im[tid + c * jb] = s_qi[c * smem_stride + tid];
-                y_out_re[y_base + tid + c * y_ld] =
-                    if tid == c { F::new(1.0) } else { F::new(0.0) };
-                y_out_im[y_base + tid + c * y_ld] = F::new(0.0);
+                y_out_re[y_base + tid + c * y_ld] = if tid == c {
+                    F::new(1.0_f32)
+                } else {
+                    F::new(0.0_f32)
+                };
+                y_out_im[y_base + tid + c * y_ld] = F::new(0.0_f32);
             } else {
-                u_out_re[tid + c * jb] = F::new(0.0);
-                u_out_im[tid + c * jb] = F::new(0.0);
+                u_out_re[tid + c * jb] = F::new(0.0_f32);
+                u_out_im[tid + c * jb] = F::new(0.0_f32);
                 y_out_re[y_base + tid + c * y_ld] = s_qr[c * smem_stride + tid];
                 y_out_im[y_base + tid + c * y_ld] = s_qi[c * smem_stride + tid];
-                t_out_re[tid + c * jb] = F::new(0.0);
-                t_out_im[tid + c * jb] = F::new(0.0);
+                t_out_re[tid + c * jb] = F::new(0.0_f32);
+                t_out_im[tid + c * jb] = F::new(0.0_f32);
             }
             c += 1usize;
         }
@@ -4474,8 +4481,8 @@ fn ztsqr_trsm_y2_kernel<F: Float>(
     while ui < jb {
         let ur = u_in_re[ui + ui * jb];
         let uim = u_in_im[ui + ui * jb];
-        s_inv_ur[ui] = cdiv_re::<F>(F::new(1.0), F::new(0.0), ur, uim);
-        s_inv_ui[ui] = cdiv_im::<F>(F::new(1.0), F::new(0.0), ur, uim);
+        s_inv_ur[ui] = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), ur, uim);
+        s_inv_ui[ui] = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), ur, uim);
         ui += chunk_h;
     }
     sync_cube();
@@ -4545,11 +4552,11 @@ fn extract_unit_lower_y_panel_kernel<F: Float>(
             y_re[dst] = a_re[src];
             y_im[dst] = a_im[src];
         } else if r == diag {
-            y_re[dst] = F::new(1.0);
-            y_im[dst] = F::new(0.0);
+            y_re[dst] = F::new(1.0_f32);
+            y_im[dst] = F::new(0.0_f32);
         } else {
-            y_re[dst] = F::new(0.0);
-            y_im[dst] = F::new(0.0);
+            y_re[dst] = F::new(0.0_f32);
+            y_im[dst] = F::new(0.0_f32);
         }
     }
 }
@@ -4578,11 +4585,11 @@ fn extract_unit_lower_y_kernel<F: Float>(
             y_re[tid] = a_re[idx];
             y_im[tid] = a_im[idx];
         } else if r == c {
-            y_re[tid] = F::new(1.0);
-            y_im[tid] = F::new(0.0);
+            y_re[tid] = F::new(1.0_f32);
+            y_im[tid] = F::new(0.0_f32);
         } else {
-            y_re[tid] = F::new(0.0);
-            y_im[tid] = F::new(0.0);
+            y_re[tid] = F::new(0.0_f32);
+            y_im[tid] = F::new(0.0_f32);
         }
     }
 }
@@ -4624,8 +4631,8 @@ fn zlarft_from_gram_kernel<F: Float>(
             sr[r + c * 32usize] = t_re[t_off + r + c * ldt];
             si[r + c * 32usize] = t_im[t_off + r + c * ldt];
         } else {
-            sr[r + c * 32usize] = F::new(0.0);
-            si[r + c * 32usize] = F::new(0.0);
+            sr[r + c * 32usize] = F::new(0.0_f32);
+            si[r + c * 32usize] = F::new(0.0_f32);
         }
         idx += stride;
     }
@@ -4644,8 +4651,8 @@ fn zlarft_from_gram_kernel<F: Float>(
         sync_cube();
 
         if tid < k {
-            let mut sum_r = F::new(0.0);
-            let mut sum_i = F::new(0.0);
+            let mut sum_r = F::new(0.0_f32);
+            let mut sum_i = F::new(0.0_f32);
             let mut j = tid;
             while j < k {
                 let a_r = sr[tid + j * 32usize];
@@ -4733,10 +4740,10 @@ fn zlarfb_apply_t_left_kernel<F: Float>(
     sync_cube();
 
     if tx < jb {
-        let mut s0r = F::new(0.0);
-        let mut s0i = F::new(0.0);
-        let mut s1r = F::new(0.0);
-        let mut s1i = F::new(0.0);
+        let mut s0r = F::new(0.0_f32);
+        let mut s0i = F::new(0.0_f32);
+        let mut s1r = F::new(0.0_f32);
+        let mut s1i = F::new(0.0_f32);
         if comptime!(!conj_trans_t) {
             // T is upper triangular: sum k = tx..jb of T[tx, k] * W1[k, col]
             let mut k = tx;
@@ -4815,8 +4822,8 @@ fn zcopy_t_sub_to_macro_kernel<F: Float>(
         while j < total_low {
             let r = j % cb;
             let c = j / cb;
-            t_macro_re[(c0 + r) + c * t_ld] = F::new(0.0);
-            t_macro_im[(c0 + r) + c * t_ld] = F::new(0.0);
+            t_macro_re[(c0 + r) + c * t_ld] = F::new(0.0_f32);
+            t_macro_im[(c0 + r) + c * t_ld] = F::new(0.0_f32);
             j += 256usize;
         }
     }
@@ -6350,7 +6357,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseQr<F> {
 fn set_diag_one_kernel<F: Float>(a: &mut [F], k_u32: u32, ld_u32: u32) {
     let i = ABSOLUTE_POS;
     if i < k_u32 as usize {
-        a[i + i * (ld_u32 as usize)] = F::new(1.0);
+        a[i + i * (ld_u32 as usize)] = F::new(1.0_f32);
     }
 }
 
@@ -6393,7 +6400,3 @@ fn copy_top_rows_mat_kernel<F: Float>(
         dst_im[didx] = src_im[sidx];
     }
 }
-
-// Keep unused import guard clean in case DenseMatrix isn't directly referenced above.
-#[allow(dead_code)]
-fn _assert_dense_used<F: Float>(_: &DenseMatrix<F>) {}

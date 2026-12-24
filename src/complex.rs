@@ -1201,6 +1201,12 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<F> {
     }
 }
 
+/// Host-downloaded compressed sparse complex matrix `(major_ptr, minor_ind, values)`.
+pub type ComplexSparseHost<F, I = i32> = (Vec<I>, Vec<I>, Vec<Complex<F>>);
+
+/// Host-downloaded split real/imaginary CSR complex matrix `(row_ptr, col_ind, val_re, val_im)`.
+pub type ComplexSparseRealImagHost<F> = (Vec<i32>, Vec<i32>, Vec<F>, Vec<F>);
+
 /// 0-based Compressed Sparse Row (CSR) complex matrix residing in GPU memory in split-buffer SoA
 /// layout.
 ///
@@ -1587,11 +1593,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading any device buffer fails.
-    #[allow(clippy::type_complexity)]
-    pub fn to_host_real_imag(
-        &self,
-        client: &Client,
-    ) -> Result<(Vec<i32>, Vec<i32>, Vec<F>, Vec<F>)> {
+    pub fn to_host_real_imag(&self, client: &Client) -> Result<ComplexSparseRealImagHost<F>> {
         let (row_ptr, col_ind) = self.pattern_to_host(client)?;
         if self.nnz == 0 {
             return Ok((row_ptr, col_ind, Vec::new(), Vec::new()));
@@ -1619,8 +1621,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<F> {
     ///
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading any device buffer fails.
-    #[allow(clippy::type_complexity)]
-    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
+    pub fn to_host(&self, client: &Client) -> Result<ComplexSparseHost<F>> {
         let (rp, ci, re, im) = self.to_host_real_imag(client)?;
         let vals = re
             .into_iter()
@@ -2050,8 +2051,8 @@ fn zscal_kernel<F: Float + CubeElement>(
     let idx = ABSOLUTE_POS;
     if idx < n_u32 as usize {
         if comptime!(zero_overwrite) {
-            x_re[idx] = F::new(0.0);
-            x_im[idx] = F::new(0.0);
+            x_re[idx] = F::new(0.0_f32);
+            x_im[idx] = F::new(0.0_f32);
         } else {
             let xr = x_re[idx];
             let xi = x_im[idx];
@@ -2146,8 +2147,8 @@ fn zdot_stage1_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
 
-    let mut acc_re = F::new(0.0);
-    let mut acc_im = F::new(0.0);
+    let mut acc_re = F::new(0.0_f32);
+    let mut acc_im = F::new(0.0_f32);
     while i < n {
         let xr = x_re[i];
         let xi = x_im[i];
@@ -2189,7 +2190,7 @@ fn znrm2_stage1_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while i < n {
         let xr = x_re[i];
         let xi = x_im[i];
@@ -2226,8 +2227,8 @@ fn zscale_submatrix_kernel<F: Float + CubeElement>(
         let c = tid / nrows;
         let idx = offset_u32 as usize + r + c * ld_u32 as usize;
         if comptime!(zero_overwrite) {
-            a_re[idx] = F::new(0.0);
-            a_im[idx] = F::new(0.0);
+            a_re[idx] = F::new(0.0_f32);
+            a_im[idx] = F::new(0.0_f32);
         } else {
             let ar = a_re[idx];
             let ai = a_im[idx];
@@ -2273,7 +2274,7 @@ fn zero_diag_submatrix_kernel<F: Float>(a: &mut [F], offset_u32: u32, n_u32: u32
     let i = ABSOLUTE_POS;
     if i < n_u32 as usize {
         let idx = offset_u32 as usize + i + i * ld_u32 as usize;
-        a[idx] = F::new(0.0);
+        a[idx] = F::new(0.0_f32);
     }
 }
 
@@ -2302,8 +2303,8 @@ fn zscale_tri_submatrix_kernel<F: Float + CubeElement>(
         if active {
             let idx = offset_u32 as usize + r + c * ld_u32 as usize;
             if comptime!(zero_overwrite) {
-                a_re[idx] = F::new(0.0);
-                a_im[idx] = F::new(0.0);
+                a_re[idx] = F::new(0.0_f32);
+                a_im[idx] = F::new(0.0_f32);
             } else {
                 let ar = a_re[idx];
                 let ai = a_im[idx];
@@ -2985,8 +2986,8 @@ fn zgemv_notrans_kernel<F: Float + CubeElement>(
     let ty = UNIT_POS_Y as usize; // 0..8 k-strip
     let row = (CUBE_POS_X as usize) * 32usize + tx;
 
-    let mut sum_r = F::new(0.0);
-    let mut sum_i = F::new(0.0);
+    let mut sum_r = F::new(0.0_f32);
+    let mut sum_i = F::new(0.0_f32);
     if row < m {
         let mut k = ty;
         while k < n {
@@ -3069,8 +3070,8 @@ fn zgemv_trans_kernel<F: Float + CubeElement>(
     let ty = UNIT_POS_Y as usize; // 0..8 output col within CTA
     let col = (CUBE_POS_X as usize) * 8usize + ty;
 
-    let mut sum_r = F::new(0.0);
-    let mut sum_i = F::new(0.0);
+    let mut sum_r = F::new(0.0_f32);
+    let mut sum_i = F::new(0.0_f32);
     if col < n {
         let col_base = a_off + col * lda;
         let mut i = tx;
@@ -4513,8 +4514,10 @@ fn ztrsm_left_diag_tile32_kernel<F: Float>(
         }
         if comptime!(!is_unit) {
             if r == c {
-                sa_re[r + c * ZTRSM_SMEM_STRIDE] = cdiv_re::<F>(F::new(1.0), F::new(0.0), ar, ai);
-                sa_im[r + c * ZTRSM_SMEM_STRIDE] = cdiv_im::<F>(F::new(1.0), F::new(0.0), ar, ai);
+                sa_re[r + c * ZTRSM_SMEM_STRIDE] =
+                    cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                sa_im[r + c * ZTRSM_SMEM_STRIDE] =
+                    cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
             } else {
                 sa_re[r + c * ZTRSM_SMEM_STRIDE] = ar;
                 sa_im[r + c * ZTRSM_SMEM_STRIDE] = ai;
@@ -4530,10 +4533,10 @@ fn ztrsm_left_diag_tile32_kernel<F: Float>(
     let col_base = (CUBE_POS_X as usize) * 16usize;
     let c0 = col_base + ty;
     let c1 = c0 + 8usize;
-    let mut b0r = F::new(0.0);
-    let mut b0i = F::new(0.0);
-    let mut b1r = F::new(0.0);
-    let mut b1i = F::new(0.0);
+    let mut b0r = F::new(0.0_f32);
+    let mut b0i = F::new(0.0_f32);
+    let mut b1r = F::new(0.0_f32);
+    let mut b1i = F::new(0.0_f32);
     if tx < mb {
         if c0 < n {
             b0r = b_re[b_off + tx + c0 * ldb];
@@ -4693,8 +4696,10 @@ fn ztrsm_right_diag_tile32_kernel<F: Float>(
         }
         if comptime!(!is_unit) {
             if r == c {
-                sa_re[r + c * ZTRSM_SMEM_STRIDE] = cdiv_re::<F>(F::new(1.0), F::new(0.0), ar, ai);
-                sa_im[r + c * ZTRSM_SMEM_STRIDE] = cdiv_im::<F>(F::new(1.0), F::new(0.0), ar, ai);
+                sa_re[r + c * ZTRSM_SMEM_STRIDE] =
+                    cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                sa_im[r + c * ZTRSM_SMEM_STRIDE] =
+                    cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
             } else {
                 sa_re[r + c * ZTRSM_SMEM_STRIDE] = ar;
                 sa_im[r + c * ZTRSM_SMEM_STRIDE] = ai;
@@ -4711,14 +4716,14 @@ fn ztrsm_right_diag_tile32_kernel<F: Float>(
     let c1 = ty + 8usize;
     let c2 = ty + 16usize;
     let c3 = ty + 24usize;
-    let mut b0r = F::new(0.0);
-    let mut b0i = F::new(0.0);
-    let mut b1r = F::new(0.0);
-    let mut b1i = F::new(0.0);
-    let mut b2r = F::new(0.0);
-    let mut b2i = F::new(0.0);
-    let mut b3r = F::new(0.0);
-    let mut b3i = F::new(0.0);
+    let mut b0r = F::new(0.0_f32);
+    let mut b0i = F::new(0.0_f32);
+    let mut b1r = F::new(0.0_f32);
+    let mut b1i = F::new(0.0_f32);
+    let mut b2r = F::new(0.0_f32);
+    let mut b2i = F::new(0.0_f32);
+    let mut b3r = F::new(0.0_f32);
+    let mut b3i = F::new(0.0_f32);
     if row < m {
         if c0 < nb {
             b0r = b_re[b_off + row + c0 * ldb];
@@ -5491,8 +5496,8 @@ fn zcsr_spmv_kernel<F: Float + CubeElement>(
     if row < nrows_u32 as usize {
         let start = row_ptr[row] as usize;
         let end = row_ptr[row + 1] as usize;
-        let mut sum_re = F::new(0.0);
-        let mut sum_im = F::new(0.0);
+        let mut sum_re = F::new(0.0_f32);
+        let mut sum_im = F::new(0.0_f32);
         let mut k = start;
         while k < end {
             let col = col_ind[k] as usize;
@@ -5679,8 +5684,8 @@ fn zcsr_spmm_kernel<F: Float + CubeElement>(
 
         let start = row_ptr[row] as usize;
         let end = row_ptr[row + 1] as usize;
-        let mut sum_re = F::new(0.0);
-        let mut sum_im = F::new(0.0);
+        let mut sum_re = F::new(0.0_f32);
+        let mut sum_im = F::new(0.0_f32);
         let b_col_off = col_rhs * ldb;
         let mut k = start;
         while k < end {
@@ -5809,10 +5814,10 @@ fn solve_complex_sptrsv_row<F: Float>(
 ) {
     let start = row_ptr[row] as usize;
     let end = row_ptr[row + 1] as usize;
-    let mut sum_re = F::new(0.0);
-    let mut sum_im = F::new(0.0);
-    let mut diag_re = F::new(1.0);
-    let mut diag_im = F::new(0.0);
+    let mut sum_re = F::new(0.0_f32);
+    let mut sum_im = F::new(0.0_f32);
+    let mut diag_re = F::new(1.0_f32);
+    let mut diag_im = F::new(0.0_f32);
 
     let mut k = start;
     while k < end {
@@ -6704,38 +6709,6 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexLevelPackedTriangular<F>
                 }
             }
         }
-    }
-
-    /// Solve `T * x = b` with zero device allocations (reuses internal permuted scratch buffers).
-    #[allow(dead_code)]
-    pub(crate) fn solve(
-        &self,
-        client: &Client,
-        b: &ComplexDeviceVec<F>,
-        x: &mut ComplexDeviceVec<F>,
-    ) {
-        if self.n == 0 {
-            return;
-        }
-        gather_complex_perm::<F>(
-            client,
-            b.re.handle(),
-            b.im.handle(),
-            &self.perm,
-            &self.b_perm_re,
-            &self.b_perm_im,
-            self.n,
-        );
-        self.run_wavefronts(client);
-        gather_complex_perm::<F>(
-            client,
-            &self.x_perm_re,
-            &self.x_perm_im,
-            &self.inv_perm,
-            x.re.handle(),
-            x.im.handle(),
-            self.n,
-        );
     }
 
     /// Solve `L U z = r` with zero device allocations and composed intermediate permutation

@@ -119,7 +119,7 @@ fn hermitize_copy_kernel<F: Float>(
         let didx = r + c * dld;
         if r == c {
             dst_re[didx] = src_re[r + c * sld];
-            dst_im[didx] = F::new(0.0);
+            dst_im[didx] = F::new(0.0_f32);
         } else if comptime!(from_lower) {
             if r > c {
                 dst_re[didx] = src_re[r + c * sld];
@@ -155,8 +155,8 @@ fn zero_strict_tri_kernel<F: Float>(
         let clear = if comptime!(zero_upper) { r < c } else { r > c };
         if clear {
             let idx = r + c * (ld_u32 as usize);
-            a_re[idx] = F::new(0.0);
-            a_im[idx] = F::new(0.0);
+            a_re[idx] = F::new(0.0_f32);
+            a_im[idx] = F::new(0.0_f32);
         }
     }
 }
@@ -220,7 +220,7 @@ fn zlarfg_vec_kernel<F: Float>(
     let mut s_sum = Shared::<[F]>::new_slice(256usize);
     let mut s_scale = Shared::<[F]>::new_slice(2usize);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut i = 1usize + tid;
     while i < len {
         let xr = x_re[x_off + i];
@@ -243,33 +243,33 @@ fn zlarfg_vec_kernel<F: Float>(
         let sigma = s_sum[0];
         let x0r = x_re[x_off];
         let x0i = x_im[x_off];
-        if sigma == F::new(0.0) && x0i == F::new(0.0) {
+        if sigma == F::new(0.0_f32) && x0i == F::new(0.0_f32) {
             beta_out[out_idx] = x0r;
-            tau_re_out[out_idx] = F::new(0.0);
-            tau_im_out[out_idx] = F::new(0.0);
-            s_scale[0] = F::new(0.0);
-            s_scale[1] = F::new(0.0);
-            v_re[v_off] = F::new(1.0);
-            v_im[v_off] = F::new(0.0);
+            tau_re_out[out_idx] = F::new(0.0_f32);
+            tau_im_out[out_idx] = F::new(0.0_f32);
+            s_scale[0] = F::new(0.0_f32);
+            s_scale[1] = F::new(0.0_f32);
+            v_re[v_off] = F::new(1.0_f32);
+            v_im[v_off] = F::new(0.0_f32);
         } else {
             let norm = F::sqrt(x0r * x0r + x0i * x0i + sigma);
-            let beta = if x0r >= F::new(0.0) { -norm } else { norm };
+            let beta = if x0r >= F::new(0.0_f32) { -norm } else { norm };
             let tr = (beta - x0r) / beta;
             let ti = -x0i / beta;
             let dr = x0r - beta;
             let di = x0i;
-            let sr = cdiv_re::<F>(F::new(1.0), F::new(0.0), dr, di);
-            let si = cdiv_im::<F>(F::new(1.0), F::new(0.0), dr, di);
+            let sr = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
+            let si = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
             beta_out[out_idx] = beta;
             tau_re_out[out_idx] = tr;
             tau_im_out[out_idx] = ti;
             s_scale[0] = sr;
             s_scale[1] = si;
-            v_re[v_off] = F::new(1.0);
-            v_im[v_off] = F::new(0.0);
+            v_re[v_off] = F::new(1.0_f32);
+            v_im[v_off] = F::new(0.0_f32);
             if comptime!(write_back_x) {
                 x_re[x_off] = beta;
-                x_im[x_off] = F::new(0.0);
+                x_im[x_off] = F::new(0.0_f32);
             }
         }
     }
@@ -341,7 +341,7 @@ fn zlatrd_update_col_kernel<F: Float>(
         }
         a_re[a_idx] = ar;
         if tid == 0 {
-            a_im[a_idx] = F::new(0.0);
+            a_im[a_idx] = F::new(0.0_f32);
             d_out[j_u32 as usize] = ar;
         } else {
             a_im[a_idx] = ai;
@@ -398,10 +398,10 @@ fn zlatrd_panel_orth_and_finish_w_kernel<F: Float>(
     if k > 0usize {
         let p = tid >> 3usize;
         let lane = tid & 7usize;
-        let mut d1r = F::new(0.0);
-        let mut d1i = F::new(0.0);
-        let mut d2r = F::new(0.0);
-        let mut d2i = F::new(0.0);
+        let mut d1r = F::new(0.0_f32);
+        let mut d1i = F::new(0.0_f32);
+        let mut d2r = F::new(0.0_f32);
+        let mut d2i = F::new(0.0_f32);
         if p < k {
             let p_base = row_off + p * ld_vw;
             let mut i = lane;
@@ -427,10 +427,10 @@ fn zlatrd_panel_orth_and_finish_w_kernel<F: Float>(
 
         if tid < k {
             let b = tid * 8usize;
-            let mut a1r = F::new(0.0);
-            let mut a1i = F::new(0.0);
-            let mut a2r = F::new(0.0);
-            let mut a2i = F::new(0.0);
+            let mut a1r = F::new(0.0_f32);
+            let mut a1i = F::new(0.0_f32);
+            let mut a2r = F::new(0.0_f32);
+            let mut a2i = F::new(0.0_f32);
             #[unroll]
             for l in 0..8usize {
                 a1r += s1_re[b + l];
@@ -447,8 +447,8 @@ fn zlatrd_panel_orth_and_finish_w_kernel<F: Float>(
     }
 
     // Phase 2: Subtract V_{0:k} u1 + W_{0:k} u2, scale by tau[j], and accumulate v^H p.
-    let mut dot_r = F::new(0.0);
-    let mut dot_i = F::new(0.0);
+    let mut dot_r = F::new(0.0_f32);
+    let mut dot_i = F::new(0.0_f32);
     let mut i = tid;
     while i < len {
         let mut wr0 = w_re[col_off + i];
@@ -499,8 +499,8 @@ fn zlatrd_panel_orth_and_finish_w_kernel<F: Float>(
     // Phase 3: alpha = -0.5 * conj(tau) * (v^H p); w += alpha * v.
     let dr = s1_re[0];
     let di = s1_im[0];
-    let ar = F::new(-0.5) * (tr * dr + ti * di);
-    let ai = F::new(-0.5) * (tr * di - ti * dr);
+    let ar = F::new(-0.5_f32) * (tr * dr + ti * di);
+    let ai = F::new(-0.5_f32) * (tr * di - ti * dr);
 
     let mut idx = tid;
     while idx < len {
@@ -521,7 +521,6 @@ const ZHETRD_NB: usize = 32;
 /// GPU blocked Hermitian tridiagonalization (`zhetrd`):
 /// Reduces full Hermitian matrix `a` (`n x n`) to real symmetric tridiagonal `(d, e)` and stores
 /// Householder reflectors in the strict lower subdiagonal `a[j+2..n, j]` with scalars `tau[0..n-1]`.
-#[allow(clippy::type_complexity)]
 fn zhetrd_gpu<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut ComplexDenseMatrix<F>,
@@ -1318,10 +1317,10 @@ fn zlabrd_orth_and_scale_kernel<F: Float>(
     if k1 > 0usize || k2 > 0usize {
         let p = tid >> 3usize;
         let lane = tid & 7usize;
-        let mut d1r = F::new(0.0);
-        let mut d1i = F::new(0.0);
-        let mut d2r = F::new(0.0);
-        let mut d2i = F::new(0.0);
+        let mut d1r = F::new(0.0_f32);
+        let mut d1i = F::new(0.0_f32);
+        let mut d2r = F::new(0.0_f32);
+        let mut d2i = F::new(0.0_f32);
         if p < k1 || p < k2 {
             let p_base = a_row_off + p * ld_a;
             let mut i = lane;
@@ -1360,8 +1359,8 @@ fn zlabrd_orth_and_scale_kernel<F: Float>(
         if tid < 32usize {
             let b = tid * 8usize;
             if tid < k1 {
-                let mut a1r = F::new(0.0);
-                let mut a1i = F::new(0.0);
+                let mut a1r = F::new(0.0_f32);
+                let mut a1i = F::new(0.0_f32);
                 #[unroll]
                 for l in 0..8usize {
                     a1r += s1_re[b + l];
@@ -1371,8 +1370,8 @@ fn zlabrd_orth_and_scale_kernel<F: Float>(
                 u1_im[tid] = a1i;
             }
             if tid < k2 {
-                let mut a2r = F::new(0.0);
-                let mut a2i = F::new(0.0);
+                let mut a2r = F::new(0.0_f32);
+                let mut a2i = F::new(0.0_f32);
                 #[unroll]
                 for l in 0..8usize {
                     a2r += s2_re[b + l];
@@ -1453,21 +1452,22 @@ fn copy_right_reflector_kernel<F: Float>(
     }
 }
 
-/// GPU blocked complex upper bidiagonalization (`zgebrd`, `m >= n`):
-/// Reduces `a` (`m x n`) to real upper bidiagonal `(d, e)`.
-/// - Left reflectors `u_j` are stored in strict lower triangle of `a` with `tau_q` (length `n`).
-/// - Right reflectors `v_j` are stored in `v_ref` (`(n-1) x (n-1)` lower triangle) with `tau_p` (length `n - 1`).
-#[allow(clippy::type_complexity)]
-fn zgebrd_gpu<F: Float + CubeElement + num_traits::Float>(
-    client: &Client,
-    a: &mut ComplexDenseMatrix<F>,
-) -> Result<(
+type ZgebrdOutput<F> = (
     Vec<f64>,
     Vec<f64>,
     ComplexDeviceVec<F>,
     ComplexDenseMatrix<F>,
     ComplexDeviceVec<F>,
-)> {
+);
+
+/// GPU blocked complex upper bidiagonalization (`zgebrd`, `m >= n`):
+/// Reduces `a` (`m x n`) to real upper bidiagonal `(d, e)`.
+/// - Left reflectors `u_j` are stored in strict lower triangle of `a` with `tau_q` (length `n`).
+/// - Right reflectors `v_j` are stored in `v_ref` (`(n-1) x (n-1)` lower triangle) with `tau_p` (length `n - 1`).
+fn zgebrd_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &mut ComplexDenseMatrix<F>,
+) -> Result<ZgebrdOutput<F>> {
     let m = a.nrows();
     let n = a.ncols();
     let d_dev = DeviceVec::<F>::zeros(client, n);
@@ -1821,8 +1821,8 @@ fn extract_upper_r_complex_kernel<F: Float>(
             dst_re[didx] = src_re[sidx];
             dst_im[didx] = src_im[sidx];
         } else {
-            dst_re[didx] = F::new(0.0);
-            dst_im[didx] = F::new(0.0);
+            dst_re[didx] = F::new(0.0_f32);
+            dst_im[didx] = F::new(0.0_f32);
         }
     }
 }
@@ -1851,8 +1851,8 @@ fn pad_top_rows_complex_kernel<F: Float>(
             dst_re[didx] = src_re[sidx];
             dst_im[didx] = src_im[sidx];
         } else {
-            dst_re[didx] = F::new(0.0);
-            dst_im[didx] = F::new(0.0);
+            dst_re[didx] = F::new(0.0_f32);
+            dst_im[didx] = F::new(0.0_f32);
         }
     }
 }

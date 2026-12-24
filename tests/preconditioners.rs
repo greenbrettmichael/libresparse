@@ -1202,39 +1202,37 @@ fn check_spai_and_ainv<F: TestFloat>(client: &Client) {
 // ============================================================================
 
 macro_rules! preconditioners_suite {
-    ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
+    ($mod_name:ident, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn rcm_and_multicolor_orderings() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_rcm_and_multicolor::<$float>(&client);
             }
 
             #[test]
             fn equilibration_and_mc64() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_equilibration_and_mc64::<$float>(&client);
             }
 
             #[test]
             fn par_ic_and_par_ilu() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_par_ic_and_par_ilu::<$float>(&client);
             }
 
             #[test]
             fn iluk_ick_and_ilut() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_iluk_ick_and_ilut::<$float>(&client);
             }
 
             #[test]
             fn spai_and_ainv() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_spai_and_ainv::<$float>(&client);
             }
         }
@@ -1244,31 +1242,23 @@ macro_rules! preconditioners_suite {
 #[cfg(feature = "cuda")]
 preconditioners_suite!(
     cuda_f64,
-    cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaDevice::new(0),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
 #[cfg(feature = "cuda")]
 preconditioners_suite!(
     cuda_f32,
-    cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaDevice::new(0),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 
 #[cfg(feature = "wgpu-spirv")]
 preconditioners_suite!(
     wgpu_spirv_f64,
-    cubecl::wgpu::WgpuRuntime,
-    cubecl::wgpu::WgpuDevice::default(),
+    libresparse::GpuContext::wgpu().into_client(),
     f64
 );
 
 #[cfg(feature = "wgpu")]
-preconditioners_suite!(
-    wgpu_f32,
-    cubecl::wgpu::WgpuRuntime,
-    cubecl::wgpu::WgpuDevice::default(),
-    f32
-);
+preconditioners_suite!(wgpu_f32, libresparse::GpuContext::wgpu().into_client(), f32);

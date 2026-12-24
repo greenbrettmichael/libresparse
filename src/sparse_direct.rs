@@ -3042,7 +3042,7 @@ fn batched_zero_level_cb_kernel<F: Float + CubeElement>(
     let mut k = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     while k < total {
-        cb[cb_off + k] = F::new(0.0);
+        cb[cb_off + k] = F::new(0.0_f32);
         k += stride;
     }
 }
@@ -3088,7 +3088,7 @@ fn batched_level_cholesky_kernel<F: Float + CubeElement>(
         s_l11[j * BATCH_SMEM_STRIDE + i] = if i >= j {
             l_vals[val_off + j * nrows + i]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += stride;
     }
@@ -3102,7 +3102,7 @@ fn batched_level_cholesky_kernel<F: Float + CubeElement>(
             s_l11[k * BATCH_SMEM_STRIDE + k] = F::sqrt(d);
         }
         sync_cube();
-        let inv_d = F::new(1.0) / s_l11[k * BATCH_SMEM_STRIDE + k];
+        let inv_d = F::new(1.0_f32) / s_l11[k * BATCH_SMEM_STRIDE + k];
         if tid > k && tid < ncols {
             s_l11[k * BATCH_SMEM_STRIDE + tid] *= inv_d;
         }
@@ -3166,7 +3166,7 @@ fn batched_level_cholesky_kernel<F: Float + CubeElement>(
             let i = cidx % m_off;
             let j = cidx / m_off;
             if i >= j {
-                let mut acc = F::new(0.0);
+                let mut acc = F::new(0.0_f32);
                 let mut p = 0usize;
                 while p < ncols {
                     acc += l_vals[val_off + p * nrows + ncols + i]
@@ -3219,7 +3219,7 @@ fn batched_level_cholesky_large_kernel<F: Float + CubeElement>(
             l_vals[val_off + k * nrows + k] = F::sqrt(d);
         }
         sync_cube();
-        let inv_d = F::new(1.0) / l_vals[val_off + k * nrows + k];
+        let inv_d = F::new(1.0_f32) / l_vals[val_off + k * nrows + k];
         let mut i = k + 1 + tid;
         while i < nrows {
             l_vals[val_off + k * nrows + i] *= inv_d;
@@ -3256,7 +3256,7 @@ fn batched_level_cholesky_large_kernel<F: Float + CubeElement>(
             let i = cidx % m_off;
             let j = cidx / m_off;
             if i >= j {
-                let mut acc = F::new(0.0);
+                let mut acc = F::new(0.0_f32);
                 let mut p = 0usize;
                 while p < ncols {
                     acc += l_vals[val_off + p * nrows + ncols + i]
@@ -3427,7 +3427,7 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
                 let mut r = ncols + tid;
                 while r < nrows {
                     let target = snode_rows[row_off + r] as usize;
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut p = 0usize;
                     while p < ncols {
                         acc += l_vals[val_off + p * nrows + r] * s_y[p];
@@ -3474,7 +3474,7 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
                 let mut r = ncols + tid;
                 while r < nrows {
                     let target = snode_rows[row_off + r] as usize;
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut p = 0usize;
                     while p < ncols {
                         acc += l_vals[val_off + p * nrows + r] * y_work[ybase + col_start + p];
@@ -3508,7 +3508,7 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
         if ncols <= 16usize {
             if nrows > ncols {
                 if tid < ncols {
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut r = ncols;
                     while r < nrows {
                         let target = snode_rows[row_off + r] as usize;
@@ -3571,7 +3571,7 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
             if nrows > ncols {
                 let mut p = tid;
                 while p < ncols {
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     let mut r = ncols;
                     while r < nrows {
                         let target = snode_rows[row_off + r] as usize;
@@ -3629,7 +3629,7 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
 fn zero_f_buf_kernel<F: Float + CubeElement>(buf: &mut [F], len: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
-        buf[tid] = F::new(0.0);
+        buf[tid] = F::new(0.0_f32);
     }
 }
 
@@ -3654,9 +3654,8 @@ struct GpuUniformBatchedCholesky<F: Float + CubeElement> {
     _marker: PhantomData<F>,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum BatchedCholeskyInner<F: Float + CubeElement + num_traits::Float> {
-    GpuUniform(GpuUniformBatchedCholesky<F>),
+    GpuUniform(Box<GpuUniformBatchedCholesky<F>>),
     MultiSolver(Vec<SparseCholesky<F>>),
 }
 
@@ -3803,7 +3802,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
             let y_total = (symbolic.n * batch_size).max(1);
 
             Ok(Self {
-                inner: BatchedCholeskyInner::GpuUniform(GpuUniformBatchedCholesky {
+                inner: BatchedCholeskyInner::GpuUniform(Box::new(GpuUniformBatchedCholesky {
                     a_to_l_count: symbolic.a_to_l_src.len(),
                     snode_meta: upload_u32_slice(client, &meta_flat),
                     snode_rows: upload_u32_slice(client, &symbolic.snode_rows_flat),
@@ -3821,7 +3820,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
                     symbolic,
                     factorized: false,
                     _marker: PhantomData,
-                }),
+                })),
             })
         } else {
             // Large fronts: share one symbolic analysis across per-system GPU solvers.
@@ -4829,11 +4828,10 @@ struct HostSlab {
     elem_len: usize,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum HybridCholeskyMode<F: Float + CubeElement + num_traits::Float> {
-    InVram(SparseCholesky<F>),
+    InVram(Box<SparseCholesky<F>>),
     OutOfCore {
-        symbolic: SymbolicCholesky,
+        symbolic: Box<SymbolicCholesky>,
         slabs: Vec<HostSlab>,
         /// Host-staged supernodal factor panels (only active supernodes / frontal blocks are
         /// uploaded to GPU VRAM on demand).
@@ -4928,7 +4926,7 @@ impl<F: Float + CubeElement + num_traits::Float> HybridSparseCholesky<F> {
                 host_staged_bytes: 0,
             };
             return Ok(Self {
-                mode: HybridCholeskyMode::InVram(solver),
+                mode: HybridCholeskyMode::InVram(Box::new(solver)),
                 stats,
             });
         }
@@ -4981,7 +4979,7 @@ impl<F: Float + CubeElement + num_traits::Float> HybridSparseCholesky<F> {
         let host_l_values = vec![F::new(0.0); symbolic.l_total_elems];
         Ok(Self {
             mode: HybridCholeskyMode::OutOfCore {
-                symbolic,
+                symbolic: Box::new(symbolic),
                 slabs,
                 host_l_values,
                 snode_parent,

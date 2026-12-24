@@ -160,7 +160,6 @@ pub struct NonSymEigenResult<F: Float> {
 
 /// Pure-`u32` finalizer hash (MurmurHash3 fmix32) — 100% WebGPU/WGSL portable (no `u64`).
 #[cube]
-#[allow(clippy::assign_op_pattern)]
 fn hash_u32(x_in: u32) -> u32 {
     let mut x = x_in;
     x = x ^ (x >> 16u32);
@@ -180,11 +179,11 @@ fn fill_gaussian_1d_kernel<F: Float>(out: &mut [F], len_u32: u32, seed_lo: u32, 
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
-    let inv_u32 = f32::new(2.3283064e-10); // 2^-32
-    let eps = f32::new(1.0e-7);
-    let one_minus_eps = f32::new(1.0) - eps;
-    let two_pi = f32::new(6.2831855);
-    let neg_two = f32::new(-2.0);
+    let inv_u32 = f32::new(2.3283064e-10_f32); // 2^-32
+    let eps = f32::new(1.0e-7_f32);
+    let one_minus_eps = f32::new(1.0_f32) - eps;
+    let two_pi = f32::new(6.2831855_f32);
+    let neg_two = f32::new(-2.0_f32);
 
     while idx < len {
         let i = idx as u32;
@@ -214,11 +213,11 @@ fn fill_gaussian_mat_kernel<F: Float>(
     let m = nrows_u32 as usize;
     let total = m * (ncols_u32 as usize);
     let ld = ld_u32 as usize;
-    let inv_u32 = f32::new(2.3283064e-10);
-    let eps = f32::new(1.0e-7);
-    let one_minus_eps = f32::new(1.0) - eps;
-    let two_pi = f32::new(6.2831855);
-    let neg_two = f32::new(-2.0);
+    let inv_u32 = f32::new(2.3283064e-10_f32);
+    let eps = f32::new(1.0e-7_f32);
+    let one_minus_eps = f32::new(1.0_f32) - eps;
+    let two_pi = f32::new(6.2831855_f32);
+    let neg_two = f32::new(-2.0_f32);
 
     while idx < total {
         let col = idx / m;
@@ -349,7 +348,11 @@ fn thin_identity_kernel<F: Float>(out: &mut [F], m_u32: u32, k_u32: u32, ld_u32:
     while idx < total {
         let c = idx / m;
         let r = idx - c * m;
-        out[r + c * ld] = if r == c { F::new(1.0) } else { F::new(0.0) };
+        out[r + c * ld] = if r == c {
+            F::new(1.0_f32)
+        } else {
+            F::new(0.0_f32)
+        };
         idx += stride;
     }
 }
@@ -368,7 +371,7 @@ fn extract_upper_r_small_kernel<F: Float>(qr: &[F], r_out: &mut [F], k_u32: u32,
         r_out[r + c * k] = if r <= c {
             qr[r + c * ld_qr]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += stride;
     }
@@ -463,7 +466,6 @@ fn cpu_upper_tri_mul(k: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
 /// When `strict_ortho` is `false` (intermediate subspace power iterations), a single Cholesky-QR
 /// pass is accepted if `cond(Y) < 20` (`f64`) / `< 4` (`f32`); otherwise Pass 2 always runs for
 /// full machine-precision orthogonality $\|Q^T Q - I\|_F = O(\epsilon)$.
-#[allow(clippy::type_complexity)]
 pub(crate) fn thin_qr_orthonormalize_host_r<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     y: &mut DenseMatrix<F>,
@@ -712,7 +714,6 @@ pub(crate) fn thin_qr_orthonormalize_host_r<F: Float + CubeElement + num_traits:
 
 /// Compute thin QR orthonormalization of tall-skinny `y` (`m x k`, `m >= k`) on GPU, returning
 /// GPU `(Q, Option<R>)`.
-#[allow(dead_code, clippy::type_complexity)]
 pub(crate) fn thin_qr_orthonormalize<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     y: &mut DenseMatrix<F>,
@@ -795,7 +796,7 @@ fn tall_skinny_gram_splitk_kernel<F: Float>(
     let c_off1 = c_off0 + 8;
 
     let diag_block = comptime!(same_ab) && bx == by;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
 
     let mut r0 = r_start;
     while r0 < r_end {
@@ -807,12 +808,12 @@ fn tall_skinny_gram_splitk_kernel<F: Float>(
         sa[r_off + c_off0 * 33] = if in_r && ca0 < k {
             a[gr + ca0 * lda]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         sa[r_off + c_off1 * 33] = if in_r && ca1 < k {
             a[gr + ca1 * lda]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
 
         if !diag_block {
@@ -821,12 +822,12 @@ fn tall_skinny_gram_splitk_kernel<F: Float>(
             sb[r_off + c_off0 * 33] = if in_r && cb0 < k {
                 b[gr + cb0 * ldb]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             sb[r_off + c_off1 * 33] = if in_r && cb1 < k {
                 b[gr + cb1 * ldb]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
         }
 
@@ -878,7 +879,7 @@ fn tall_skinny_gram_reduce_final_r_kernel<F: Float>(
         let row = idx - col * k;
         if row <= col {
             let slices = slices_u32 as usize;
-            let mut sum = F::new(0.0);
+            let mut sum = F::new(0.0_f32);
             let mut s = 0usize;
             while s < slices {
                 sum += partials[s * kk + idx];
@@ -886,13 +887,13 @@ fn tall_skinny_gram_reduce_final_r_kernel<F: Float>(
             }
             out[idx] = sum;
         } else {
-            out[idx] = F::new(0.0);
+            out[idx] = F::new(0.0_f32);
         }
     } else if idx == kk {
         out[kk] = if status[0] == 0u32 {
-            F::new(0.0)
+            F::new(0.0_f32)
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         };
     }
 }
@@ -934,7 +935,7 @@ fn tall_skinny_trmm_upper_kernel<F: Float>(
         s_rinv[l_idx] = if col < k && r <= col {
             r_inv[r + col * k]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         l_idx += 128;
     }
@@ -942,22 +943,22 @@ fn tall_skinny_trmm_upper_kernel<F: Float>(
     sync_cube();
 
     if row < m {
-        let mut a0 = F::new(0.0);
-        let mut a1 = F::new(0.0);
-        let mut a2 = F::new(0.0);
-        let mut a3 = F::new(0.0);
-        let mut a4 = F::new(0.0);
-        let mut a5 = F::new(0.0);
-        let mut a6 = F::new(0.0);
-        let mut a7 = F::new(0.0);
-        let mut a8 = F::new(0.0);
-        let mut a9 = F::new(0.0);
-        let mut a10 = F::new(0.0);
-        let mut a11 = F::new(0.0);
-        let mut a12 = F::new(0.0);
-        let mut a13 = F::new(0.0);
-        let mut a14 = F::new(0.0);
-        let mut a15 = F::new(0.0);
+        let mut a0 = F::new(0.0_f32);
+        let mut a1 = F::new(0.0_f32);
+        let mut a2 = F::new(0.0_f32);
+        let mut a3 = F::new(0.0_f32);
+        let mut a4 = F::new(0.0_f32);
+        let mut a5 = F::new(0.0_f32);
+        let mut a6 = F::new(0.0_f32);
+        let mut a7 = F::new(0.0_f32);
+        let mut a8 = F::new(0.0_f32);
+        let mut a9 = F::new(0.0_f32);
+        let mut a10 = F::new(0.0_f32);
+        let mut a11 = F::new(0.0_f32);
+        let mut a12 = F::new(0.0_f32);
+        let mut a13 = F::new(0.0_f32);
+        let mut a14 = F::new(0.0_f32);
+        let mut a15 = F::new(0.0_f32);
 
         let mut t = 0usize;
         while t < k_max {
@@ -1079,7 +1080,7 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
         let col = idx / k;
         let row = idx - col * k;
         if row <= col {
-            let mut sum = F::new(0.0);
+            let mut sum = F::new(0.0_f32);
             let mut s = 0usize;
             while s < slices {
                 sum += partials[s * kk + idx];
@@ -1094,11 +1095,11 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
     // 2. Apply optional Fukaya diagonal shift and factor pivot p = 0.
     if tid == 0 {
         if comptime!(allow_shift) {
-            let mut trace = F::new(0.0);
+            let mut trace = F::new(0.0_f32);
             let mut i = 0usize;
             while i < k {
                 let d = s_r[i + i * k];
-                if d > F::new(0.0) {
+                if d > F::new(0.0_f32) {
                     trace += d;
                 }
                 i += 1;
@@ -1111,14 +1112,14 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
             }
         }
         let d2 = s_r[0];
-        if d2 > F::new(0.0) {
+        if d2 > F::new(0.0_f32) {
             let d = F::sqrt(d2);
             s_r[0] = d;
-            s_diag[0] = F::new(1.0) / d;
-            s_meta[0] = F::new(1.0);
+            s_diag[0] = F::new(1.0_f32) / d;
+            s_meta[0] = F::new(1.0_f32);
         } else {
-            s_diag[0] = F::new(1.0);
-            s_meta[0] = F::new(0.0);
+            s_diag[0] = F::new(1.0_f32);
+            s_meta[0] = F::new(0.0_f32);
         }
     }
     sync_cube();
@@ -1126,7 +1127,7 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
     // 3. 2D-parallel Cholesky factorization with fused next-pivot update (only 2 barriers/column).
     let mut p = 0usize;
     while p + 1 < k {
-        let ok = s_meta[0] != F::new(0.0);
+        let ok = s_meta[0] != F::new(0.0_f32);
         if ok {
             let j = p + 1 + tid;
             if j < k {
@@ -1150,13 +1151,13 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
                 // Thread (0, 0) owns (p+1, p+1), so it immediately computes the next pivot.
                 let np = p + 1;
                 let d2 = s_r[np + np * k];
-                if d2 > F::new(0.0) {
+                if d2 > F::new(0.0_f32) {
                     let d = F::sqrt(d2);
                     s_r[np + np * k] = d;
-                    s_diag[np] = F::new(1.0) / d;
+                    s_diag[np] = F::new(1.0_f32) / d;
                 } else {
-                    s_meta[0] = F::new(0.0);
-                    s_diag[np] = F::new(1.0);
+                    s_meta[0] = F::new(0.0_f32);
+                    s_diag[np] = F::new(1.0_f32);
                 }
             }
         }
@@ -1165,7 +1166,7 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
     }
 
     // 4. Verify diagonal conditioning ratio.
-    if tid == 0 && s_meta[0] != F::new(0.0) {
+    if tid == 0 && s_meta[0] != F::new(0.0_f32) {
         let mut d_min = s_r[0];
         let mut d_max = s_r[0];
         let mut i = 1usize;
@@ -1179,21 +1180,21 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
             }
             i += 1;
         }
-        if !(d_max > F::new(0.0) && d_min > cond_floor * d_max) {
-            s_meta[0] = F::new(0.0);
+        if !(d_max > F::new(0.0_f32) && d_min > cond_floor * d_max) {
+            s_meta[0] = F::new(0.0_f32);
         }
     }
     sync_cube();
 
     // 5. Barrier-free parallel column back-substitution for R^{-1}.
-    if s_meta[0] != F::new(0.0) {
+    if s_meta[0] != F::new(0.0_f32) {
         let j = tid;
         if j < k {
             let dj = s_diag[j];
             r_inv_out[j + j * k] = dj;
             let mut lo = j + 1;
             while lo < k {
-                r_inv_out[lo + j * k] = F::new(0.0);
+                r_inv_out[lo + j * k] = F::new(0.0_f32);
                 lo += 1;
             }
             let mut ii = j;
@@ -1205,7 +1206,7 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
                     sum += s_r[ii + t * k] * s_r[j + t * k];
                     t += 1;
                 }
-                let val = (F::new(0.0) - sum) * s_diag[ii];
+                let val = (F::new(0.0_f32) - sum) * s_diag[ii];
                 s_r[j + ii * k] = val;
                 r_inv_out[ii + j * k] = val;
             }
@@ -1218,7 +1219,11 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
         while widx < kk {
             let col = widx / k;
             let row = widx - col * k;
-            r_inv_out[widx] = if row == col { F::new(1.0) } else { F::new(0.0) };
+            r_inv_out[widx] = if row == col {
+                F::new(1.0_f32)
+            } else {
+                F::new(0.0_f32)
+            };
             widx += 256;
         }
     }
@@ -1629,7 +1634,7 @@ fn dense_col_norms_sq_kernel<F: Float>(
     let ld = ld_u32 as usize;
     let base = col * ld;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut row = tid;
     while row < n {
         let v = mat[base + row];
@@ -1937,7 +1942,6 @@ pub(crate) fn cpu_sym_eigen(n: usize, a_col_major: &[f64]) -> (Vec<f64>, Vec<f64
 /// `[cs, sn; -sn, cs]^T * [a, b; c, d] * [cs, sn; -sn, cs] = [a', b'; c', d']`
 /// is in standard real Schur form (either `c' == 0` with real eigenvalues, or
 /// `a' == d'` and `b' * c' < 0` with complex conjugate eigenvalues `a' +- i * sqrt(-b'*c')`).
-#[allow(clippy::type_complexity)]
 pub(crate) fn cpu_dlanv2(
     mut a: f64,
     mut b: f64,
@@ -2457,7 +2461,6 @@ fn solve_tiny_linear(d: usize, mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> ([f64; 
         for r in (k + 1)..d {
             let factor = a[r][k] / piv;
             a[r][k] = 0.0;
-            #[allow(clippy::needless_range_loop)]
             for c in (k + 1)..d {
                 a[r][c] -= factor * a[k][c];
             }
@@ -2563,7 +2566,6 @@ fn swap_schur_blocks(n: usize, s: &mut [f64], q: &mut [f64], j1: usize, n1: usiz
         let tau = 2.0 / hh_norm_sq;
 
         // Apply H = I - tau * hh * hh^T to remaining columns of V from left.
-        #[allow(clippy::needless_range_loop)]
         for c in col..n2 {
             let mut dot = 0.0f64;
             for r in col..m {

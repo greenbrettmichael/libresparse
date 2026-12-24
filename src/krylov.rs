@@ -281,7 +281,7 @@ fn fill_zero_kernel<F: Float + CubeElement>(dst: &mut [F], n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
-    let z = F::new(0.0);
+    let z = F::new(0.0_f32);
     while i < limit {
         dst[i] = z;
         i += stride;

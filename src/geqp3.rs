@@ -119,7 +119,7 @@ fn col_norms_init_kernel<F: Float + CubeElement>(
     let mut col = CUBE_POS_X as usize;
     while col < n {
         let col_base = col * ld;
-        let mut max_v = F::new(0.0);
+        let mut max_v = F::new(0.0_f32);
         let mut r = tid;
         while r < m {
             max_v = F::max(max_v, F::abs(a[col_base + r]));
@@ -137,7 +137,7 @@ fn col_norms_init_kernel<F: Float + CubeElement>(
                 let v = if lane < 8usize {
                     s_buf[lane]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 let bmax = plane_max(v);
                 if lane == 0usize {
@@ -164,14 +164,14 @@ fn col_norms_init_kernel<F: Float + CubeElement>(
             s_buf[0usize]
         };
 
-        if scale == F::new(0.0) {
+        if scale == F::new(0.0_f32) {
             if tid == 0usize {
-                vn1[col] = F::new(0.0);
-                vn2[col] = F::new(0.0);
+                vn1[col] = F::new(0.0_f32);
+                vn2[col] = F::new(0.0_f32);
             }
         } else {
-            let inv_scale = F::new(1.0) / scale;
-            let mut sum_sq = F::new(0.0);
+            let inv_scale = F::new(1.0_f32) / scale;
+            let mut sum_sq = F::new(0.0_f32);
             let mut r2 = tid;
             while r2 < m {
                 let v = a[col_base + r2] * inv_scale;
@@ -231,7 +231,7 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
     let mut s_sc = Shared::<[F]>::new_slice(4usize);
 
     // 1. Argmax_{j in col..n} vn1[j] (tie-break: smallest index j).
-    let mut best_v = F::new(-1.0);
+    let mut best_v = F::new(-1.0_f32);
     let mut best_i = col as u32;
     let mut j = col + tid;
     while j < n {
@@ -265,7 +265,7 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
             let mut wv = if lane < 8usize {
                 s_buf[lane]
             } else {
-                F::new(-1.0)
+                F::new(-1.0_f32)
             };
             let mut wi = if lane < 8usize {
                 s_idx[lane]
@@ -360,7 +360,7 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
         let mut idx_u = tid;
         while idx_u < len {
             let r = col + idx_u;
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             let mut p = 0usize;
             let mut a_off = r + j0 * lda;
             while p + 4usize <= c {
@@ -387,21 +387,21 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
     let aligned_start = col - (col & 3usize);
     let pad = col - aligned_start;
     if tid < pad {
-        aux_v[aligned_start + tid] = F::new(0.0);
+        aux_v[aligned_start + tid] = F::new(0.0_f32);
     }
 
     // 4. Householder reflector for A[col..m, col], stored at row-indexed aux_v[col..m].
     if len <= 1usize {
         if tid == 0usize {
-            tau[col] = F::new(0.0);
+            tau[col] = F::new(0.0_f32);
             if len == 1usize {
-                aux_v[col] = F::new(1.0);
+                aux_v[col] = F::new(1.0_f32);
             }
         }
         terminate!();
     }
 
-    let mut max_v = F::new(0.0);
+    let mut max_v = F::new(0.0_f32);
     let mut idx = tid;
     while idx < len {
         max_v = F::max(max_v, F::abs(a[col_base + col + idx]));
@@ -419,7 +419,7 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
             let v = if lane < 8usize {
                 s_buf[lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let bmax = plane_max(v);
             if lane == 0usize {
@@ -446,21 +446,21 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
         s_buf[0usize]
     };
 
-    if scale == F::new(0.0) {
+    if scale == F::new(0.0_f32) {
         if tid == 0usize {
-            tau[col] = F::new(0.0);
-            aux_v[col] = F::new(1.0);
+            tau[col] = F::new(0.0_f32);
+            aux_v[col] = F::new(1.0_f32);
         }
         let mut i2 = tid + 1usize;
         while i2 < len {
-            aux_v[col + i2] = F::new(0.0);
+            aux_v[col + i2] = F::new(0.0_f32);
             i2 += block_size;
         }
         terminate!();
     }
 
-    let inv_scale = F::new(1.0) / scale;
-    let mut sub_sq = F::new(0.0);
+    let inv_scale = F::new(1.0_f32) / scale;
+    let mut sub_sq = F::new(0.0_f32);
     let mut idx2 = tid + 1usize;
     while idx2 < len {
         let v = a[col_base + col + idx2] * inv_scale;
@@ -471,32 +471,32 @@ fn pivot_swap_update_householder_kernel<F: Float + CubeElement>(
 
     if tid == 0usize {
         let alpha = a[col_base + col];
-        if total_sub_sq == F::new(0.0) {
-            tau[col] = F::new(0.0);
-            s_sc[0usize] = F::new(0.0);
+        if total_sub_sq == F::new(0.0_f32) {
+            tau[col] = F::new(0.0_f32);
+            s_sc[0usize] = F::new(0.0_f32);
         } else {
             let alpha_s = alpha * inv_scale;
             let norm_s = F::sqrt(alpha_s * alpha_s + total_sub_sq);
-            let beta = if alpha >= F::new(0.0) {
+            let beta = if alpha >= F::new(0.0_f32) {
                 -(scale * norm_s)
             } else {
                 scale * norm_s
             };
             let tau_val = (beta - alpha) / beta;
-            let v_scale = F::new(1.0) / (alpha - beta);
+            let v_scale = F::new(1.0_f32) / (alpha - beta);
             a[col_base + col] = beta;
             tau[col] = tau_val;
             s_sc[0usize] = v_scale;
         }
-        aux_v[col] = F::new(1.0);
+        aux_v[col] = F::new(1.0_f32);
     }
     sync_cube();
 
     let v_scale = s_sc[0usize];
     let mut idx3 = tid + 1usize;
     while idx3 < len {
-        let v_i = if v_scale == F::new(0.0) {
-            F::new(0.0)
+        let v_i = if v_scale == F::new(0.0_f32) {
+            F::new(0.0_f32)
         } else {
             a[col_base + col + idx3] * v_scale
         };
@@ -558,8 +558,8 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
         let j = col + 1usize + idx;
         let f_row = j - j0;
 
-        let mut f_sub = F::new(0.0);
-        let mut a_sub = F::new(0.0);
+        let mut f_sub = F::new(0.0_f32);
+        let mut a_sub = F::new(0.0_f32);
         let mut p = 0usize;
         let mut f_off = f_row;
         while p + 4usize <= c {
@@ -594,11 +594,11 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
 
         // Drmac–Bujanovic safe norm downdate (exact LAPACK dlaqps formula).
         let old_vn1 = vn1[j];
-        if old_vn1 != F::new(0.0) {
+        if old_vn1 != F::new(0.0_f32) {
             let ratio = F::abs(r_val) / old_vn1;
-            let mut temp = F::new(1.0) - ratio * ratio;
-            if temp < F::new(0.0) {
-                temp = F::new(0.0);
+            let mut temp = F::new(1.0_f32) - ratio * ratio;
+            if temp < F::new(0.0_f32) {
+                temp = F::new(0.0_f32);
             }
             let ratio2 = old_vn1 / vn2[j];
             let temp2 = temp * (ratio2 * ratio2);
@@ -606,11 +606,11 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
                 // Rare norm cancellation: recompute exact 2-norm of updated A[col+1..m, j] inline.
                 let r_start = col + 1usize;
                 if r_start >= m {
-                    vn1[j] = F::new(0.0);
-                    vn2[j] = F::new(0.0);
+                    vn1[j] = F::new(0.0_f32);
+                    vn2[j] = F::new(0.0_f32);
                 } else {
                     let num_p = c + 1usize;
-                    let mut scale = F::new(0.0);
+                    let mut scale = F::new(0.0_f32);
                     let mut r = r_start;
                     while r < m {
                         let mut val = a[col_base + r];
@@ -622,12 +622,12 @@ fn fused_f_row_norm_update_kernel<F: Float + CubeElement>(
                         scale = F::max(scale, F::abs(val));
                         r += 1usize;
                     }
-                    if scale == F::new(0.0) {
-                        vn1[j] = F::new(0.0);
-                        vn2[j] = F::new(0.0);
+                    if scale == F::new(0.0_f32) {
+                        vn1[j] = F::new(0.0_f32);
+                        vn2[j] = F::new(0.0_f32);
                     } else {
-                        let inv_scale = F::new(1.0) / scale;
-                        let mut sum_sq = F::new(0.0);
+                        let inv_scale = F::new(1.0_f32) / scale;
+                        let mut sum_sq = F::new(0.0_f32);
                         let mut r2 = r_start;
                         while r2 < m {
                             let mut val = a[col_base + r2];
@@ -681,7 +681,7 @@ fn unpermute_vec_kernel<F: Float + CubeElement>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while j < n {
         let dst = jpvt[j] as usize;
-        x[dst] = if j < rank { y[j] } else { F::new(0.0) };
+        x[dst] = if j < rank { y[j] } else { F::new(0.0_f32) };
         j += stride;
     }
 }
@@ -715,7 +715,7 @@ fn unpermute_mat_rows_kernel<F: Float + CubeElement>(
         x[dst + c * ld_x] = if j < rank {
             y[j + c * ld_y]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += stride;
     }

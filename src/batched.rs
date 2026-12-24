@@ -248,27 +248,6 @@ impl<F: Float + CubeElement> BatchedDenseMatrix<F> {
         })
     }
 
-    /// Wrap an existing device handle with explicit `ld` and `stride`.
-    #[allow(dead_code)]
-    pub(crate) fn from_raw_parts(
-        handle: Handle,
-        batch_count: usize,
-        nrows: usize,
-        ncols: usize,
-        ld: usize,
-        stride: usize,
-    ) -> Self {
-        Self {
-            handle,
-            batch_count,
-            nrows,
-            ncols,
-            ld,
-            stride,
-            _marker: PhantomData,
-        }
-    }
-
     /// Return the number of matrices (`batch_count`) in this batch.
     #[inline]
     pub fn batch_count(&self) -> usize {
@@ -578,7 +557,7 @@ fn gemm_batched_tiny_kernel<F: Float + CubeElement>(
 
         let a_base = batch * sa;
         let b_base = batch * sb;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut p = 0usize;
         while p < k {
             let av = if comptime!(trans_a) {
@@ -664,11 +643,11 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
     let mut sa = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
     let mut sb = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut k0 = 0usize;
     while k0 < k {
         let a_col = k0 + ty;
-        let mut av = F::new(0.0);
+        let mut av = F::new(0.0_f32);
         if row < m && a_col < k {
             av = if comptime!(trans_a) {
                 a[a_base + a_col + row * lda]
@@ -679,7 +658,7 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
         sa[ty * BATCH_SMEM_STRIDE + tx] = av;
 
         let b_row = k0 + tx;
-        let mut bv = F::new(0.0);
+        let mut bv = F::new(0.0_f32);
         if b_row < k && col < n {
             bv = if comptime!(trans_b) {
                 b[b_base + col + b_row * ldb]
@@ -925,7 +904,7 @@ fn syrk_batched_tiny_kernel<F: Float + CubeElement>(
         };
         if active {
             let a_base = batch * sa;
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             let mut p = 0usize;
             while p < k {
                 let ar = if comptime!(trans) {
@@ -1008,11 +987,11 @@ fn syrk_batched_tiled_kernel<F: Float + CubeElement>(
     let mut sa = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
     let mut sb = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut k0 = 0usize;
     while k0 < k {
         let pk_a = k0 + ty;
-        let mut av = F::new(0.0);
+        let mut av = F::new(0.0_f32);
         if row < n && pk_a < k {
             av = if comptime!(trans) {
                 a[a_base + pk_a + row * lda]
@@ -1023,7 +1002,7 @@ fn syrk_batched_tiled_kernel<F: Float + CubeElement>(
         sa[ty * BATCH_SMEM_STRIDE + tx] = av;
 
         let pk_b = k0 + tx;
-        let mut bv = F::new(0.0);
+        let mut bv = F::new(0.0_f32);
         if col < n && pk_b < k {
             bv = if comptime!(trans) {
                 a[a_base + pk_b + col * lda]
@@ -1234,12 +1213,12 @@ fn potrf_batched_small_kernel<F: Float>(
                 sum_d -= ljk * ljk;
                 k += 1;
             }
-            let is_pos = sum_d > F::new(0.0);
+            let is_pos = sum_d > F::new(0.0_f32);
             if !is_pos {
                 fail = (j + 1) as i32;
             } else {
                 let diag = F::sqrt(sum_d);
-                let inv = F::new(1.0) / diag;
+                let inv = F::new(1.0_f32) / diag;
                 a[base + j + j * ld] = diag;
 
                 // Update column j below diagonal: L[i, j] = (A[i, j] - sum_{k < j} L[i, k] * L[j, k]) / diag.
@@ -1309,7 +1288,7 @@ fn potrf_batched_smem_kernel<F: Float>(
     }
     if tx == 0 {
         s_fail[ty] = 0i32;
-        s_inv[ty] = F::new(0.0);
+        s_inv[ty] = F::new(0.0_f32);
     }
     sync_cube();
 
@@ -1318,10 +1297,10 @@ fn potrf_batched_smem_kernel<F: Float>(
     while k < n {
         if valid_b && tx == k && s_fail[ty] == 0i32 {
             let diag_val = s_mat[mat_off + k * sm_stride + k];
-            if diag_val > F::new(0.0) {
+            if diag_val > F::new(0.0_f32) {
                 let d = F::sqrt(diag_val);
                 s_mat[mat_off + k * sm_stride + k] = d;
-                s_inv[ty] = F::new(1.0) / d;
+                s_inv[ty] = F::new(1.0_f32) / d;
             } else {
                 s_fail[ty] = (k + 1) as i32;
             }
@@ -1329,7 +1308,7 @@ fn potrf_batched_smem_kernel<F: Float>(
         sync_cube();
 
         let failed = s_fail[ty] != 0i32;
-        let mut l_ik = F::new(0.0);
+        let mut l_ik = F::new(0.0_f32);
         if valid_b && !failed && tx > k && tx < n {
             l_ik = s_mat[mat_off + k * sm_stride + tx] * s_inv[ty];
             s_mat[mat_off + k * sm_stride + tx] = l_ik;
@@ -1962,7 +1941,7 @@ fn trsm_left_batched_smem_kernel<F: Float + CubeElement>(
             }
         }
         if comptime!(!unit) {
-            s_a[a_off + tx * sm_stride + tx] = F::new(1.0) / a[a_base + tx + tx * lda];
+            s_a[a_off + tx * sm_stride + tx] = F::new(1.0_f32) / a[a_base + tx + tx * lda];
         }
     }
 
@@ -2108,7 +2087,7 @@ fn trsm_right_batched_smem_kernel<F: Float + CubeElement>(
             }
         }
         if comptime!(!unit) {
-            s_a[a_off + tx * sm_stride + tx] = F::new(1.0) / a[a_base + tx + tx * lda];
+            s_a[a_off + tx * sm_stride + tx] = F::new(1.0_f32) / a[a_base + tx + tx * lda];
         }
     }
 
@@ -2464,7 +2443,7 @@ fn potrs_batched_smem_kernel<F: Float>(
             s_l[l_off + c * sm_stride + tx] = l[l_base + tx + c * ldl];
             c += 1;
         }
-        s_l[l_off + tx * sm_stride + tx] = F::new(1.0) / l[l_base + tx + tx * ldl];
+        s_l[l_off + tx * sm_stride + tx] = F::new(1.0_f32) / l[l_base + tx + tx * ldl];
     }
 
     let mut c0 = 0usize;
@@ -2911,7 +2890,7 @@ fn getrf_batched_smem_kernel<F: Float>(
         // Thread 0 selects partial pivot in column k over rows k..n (in-SMEM, <= 32 elems).
         if tx == 0 {
             let mut piv = k;
-            let mut best = F::new(-1.0);
+            let mut best = F::new(-1.0_f32);
             if valid_b {
                 let mut i = k;
                 while i < n {
@@ -2925,16 +2904,16 @@ fn getrf_batched_smem_kernel<F: Float>(
                 pivots[b * n + k] = piv as u32;
             }
             s_piv_row[ty] = piv as u32;
-            if valid_b && best == F::new(0.0) {
+            if valid_b && best == F::new(0.0_f32) {
                 if s_fail[ty] == 0u32 {
                     s_fail[ty] = (k + 1) as u32;
                 }
-                s_inv_diag[ty] = F::new(0.0);
+                s_inv_diag[ty] = F::new(0.0_f32);
             } else if valid_b {
                 let diag = s_a[a_off + k * sm_stride + piv];
-                s_inv_diag[ty] = F::new(1.0) / diag;
+                s_inv_diag[ty] = F::new(1.0_f32) / diag;
             } else {
-                s_inv_diag[ty] = F::new(0.0);
+                s_inv_diag[ty] = F::new(0.0_f32);
             }
         }
         sync_cube();
@@ -2951,7 +2930,7 @@ fn getrf_batched_smem_kernel<F: Float>(
         sync_cube();
 
         // Scale sub-diagonal column k and perform rank-1 trailing update.
-        if valid_b && inv_diag != F::new(0.0) && tx > k && tx < n {
+        if valid_b && inv_diag != F::new(0.0_f32) && tx > k && tx < n {
             let l_ik = s_a[a_off + k * sm_stride + tx] * inv_diag;
             s_a[a_off + k * sm_stride + tx] = l_ik;
             let mut c = k + 1;
@@ -3017,7 +2996,7 @@ fn getrf_batched_general_kernel<F: Float>(
     let mut k = 0usize;
     while k < n {
         // Parallel argmax over rows k..n in column k.
-        let mut local_best = F::new(-1.0);
+        let mut local_best = F::new(-1.0_f32);
         let mut local_idx = k as u32;
         if valid_b {
             let mut r = k + tid;
@@ -3056,16 +3035,16 @@ fn getrf_batched_general_kernel<F: Float>(
             s_meta_piv[0] = piv as u32;
             if valid_b {
                 pivots[b * n + k] = piv as u32;
-                if best == F::new(0.0) {
+                if best == F::new(0.0_f32) {
                     if s_meta_piv[1] == 0u32 {
                         s_meta_piv[1] = (k + 1) as u32;
                     }
-                    s_meta_inv[0] = F::new(0.0);
+                    s_meta_inv[0] = F::new(0.0_f32);
                 } else {
-                    s_meta_inv[0] = F::new(1.0) / a[a_base + piv + k * lda];
+                    s_meta_inv[0] = F::new(1.0_f32) / a[a_base + piv + k * lda];
                 }
             } else {
-                s_meta_inv[0] = F::new(0.0);
+                s_meta_inv[0] = F::new(0.0_f32);
             }
         }
         sync_cube();
@@ -3086,7 +3065,7 @@ fn getrf_batched_general_kernel<F: Float>(
         sync_cube();
 
         // Scale sub-diagonal column k.
-        if valid_b && inv_diag != F::new(0.0) {
+        if valid_b && inv_diag != F::new(0.0_f32) {
             let mut r = k + 1 + tid;
             while r < n {
                 a[a_base + r + k * lda] *= inv_diag;
@@ -3097,7 +3076,7 @@ fn getrf_batched_general_kernel<F: Float>(
 
         // Trailing rank-1 update: A[k+1..n, k+1..n] -= L[k+1..n, k] * U[k, k+1..n].
         let rem = n - k - 1;
-        if valid_b && inv_diag != F::new(0.0) && rem > 0 {
+        if valid_b && inv_diag != F::new(0.0_f32) && rem > 0 {
             let total = rem * rem;
             let mut idx = tid;
             while idx < total {
@@ -3346,7 +3325,7 @@ fn getrs_batched_smem_kernel<F: Float>(
         while c < n {
             let mut val = lu[lu_base + tx + c * ldlu];
             if tx == c {
-                val = F::new(1.0) / val;
+                val = F::new(1.0_f32) / val;
             }
             s_lu[lu_off + c * sm_stride + tx] = val;
             c += 1;
@@ -3972,30 +3951,34 @@ fn geqrf_batched_smem_kernel<F: Float>(
         if tx == 0 {
             if valid_b {
                 let alpha = s_a[a_off + j * sm_stride + j];
-                let mut sigma = F::new(0.0);
+                let mut sigma = F::new(0.0_f32);
                 let mut i = j + 1;
                 while i < m {
                     let v = s_a[a_off + j * sm_stride + i];
                     sigma += v * v;
                     i += 1;
                 }
-                if sigma == F::new(0.0) {
-                    s_tau[ty] = F::new(0.0);
-                    s_scale[ty] = F::new(0.0);
-                    tau[b * k_dim + j] = F::new(0.0);
+                if sigma == F::new(0.0_f32) {
+                    s_tau[ty] = F::new(0.0_f32);
+                    s_scale[ty] = F::new(0.0_f32);
+                    tau[b * k_dim + j] = F::new(0.0_f32);
                 } else {
                     let norm = F::sqrt(alpha * alpha + sigma);
-                    let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        -norm
+                    } else {
+                        norm
+                    };
                     let tau_j = (beta - alpha) / beta;
-                    let scale = F::new(1.0) / (alpha - beta);
+                    let scale = F::new(1.0_f32) / (alpha - beta);
                     s_a[a_off + j * sm_stride + j] = beta;
                     s_tau[ty] = tau_j;
                     s_scale[ty] = scale;
                     tau[b * k_dim + j] = tau_j;
                 }
             } else {
-                s_tau[ty] = F::new(0.0);
-                s_scale[ty] = F::new(0.0);
+                s_tau[ty] = F::new(0.0_f32);
+                s_scale[ty] = F::new(0.0_f32);
             }
         }
         sync_cube();
@@ -4004,13 +3987,13 @@ fn geqrf_batched_smem_kernel<F: Float>(
         let scale = s_scale[ty];
 
         // Scale reflector tail v[j+1..m] in parallel.
-        if valid_b && tau_j != F::new(0.0) && tx > j && tx < m {
+        if valid_b && tau_j != F::new(0.0_f32) && tx > j && tx < m {
             s_a[a_off + j * sm_stride + tx] *= scale;
         }
         sync_cube();
 
         // Update trailing columns c = tx (j < c < n) in parallel with zero inner syncs.
-        if valid_b && tau_j != F::new(0.0) && tx > j && tx < n {
+        if valid_b && tau_j != F::new(0.0_f32) && tx > j && tx < n {
             let mut dot = s_a[a_off + tx * sm_stride + j];
             let mut i = j + 1;
             while i < m {
@@ -4074,7 +4057,7 @@ fn geqrf_batched_general_kernel<F: Float>(
     let mut j = 0usize;
     while j < k_dim {
         // Parallel sum of squares of sub-diagonal entries a[j+1..m, j].
-        let mut local_sq = F::new(0.0);
+        let mut local_sq = F::new(0.0_f32);
         if valid_b {
             let mut i = j + 1 + tid;
             while i < m {
@@ -4100,23 +4083,27 @@ fn geqrf_batched_general_kernel<F: Float>(
             if valid_b {
                 let sigma = s_red[0];
                 let alpha = a[a_base + j + j * lda];
-                if sigma == F::new(0.0) {
-                    s_meta[0] = F::new(0.0);
-                    s_meta[1] = F::new(0.0);
-                    tau[b * k_dim + j] = F::new(0.0);
+                if sigma == F::new(0.0_f32) {
+                    s_meta[0] = F::new(0.0_f32);
+                    s_meta[1] = F::new(0.0_f32);
+                    tau[b * k_dim + j] = F::new(0.0_f32);
                 } else {
                     let norm = F::sqrt(alpha * alpha + sigma);
-                    let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        -norm
+                    } else {
+                        norm
+                    };
                     let tau_j = (beta - alpha) / beta;
-                    let scale = F::new(1.0) / (alpha - beta);
+                    let scale = F::new(1.0_f32) / (alpha - beta);
                     a[a_base + j + j * lda] = beta;
                     s_meta[0] = tau_j;
                     s_meta[1] = scale;
                     tau[b * k_dim + j] = tau_j;
                 }
             } else {
-                s_meta[0] = F::new(0.0);
-                s_meta[1] = F::new(0.0);
+                s_meta[0] = F::new(0.0_f32);
+                s_meta[1] = F::new(0.0_f32);
             }
         }
         sync_cube();
@@ -4124,7 +4111,7 @@ fn geqrf_batched_general_kernel<F: Float>(
         let tau_j = s_meta[0];
         let scale = s_meta[1];
 
-        if valid_b && tau_j != F::new(0.0) {
+        if valid_b && tau_j != F::new(0.0_f32) {
             let mut i = j + 1 + tid;
             while i < m {
                 a[a_base + i + j * lda] *= scale;
@@ -4134,7 +4121,7 @@ fn geqrf_batched_general_kernel<F: Float>(
         sync_cube();
 
         // Update trailing columns c in (j+1)..n (1 thread per column in stride loop).
-        if valid_b && tau_j != F::new(0.0) {
+        if valid_b && tau_j != F::new(0.0_f32) {
             let mut c = j + 1 + tid;
             while c < n {
                 let mut dot = a[a_base + j + c * lda];
@@ -4317,7 +4304,7 @@ fn ormqr_strided_batched_kernel<F: Float>(
             k_dim - 1 - step
         };
         let tau_j = tau[tau_base + j];
-        if tau_j != F::new(0.0) {
+        if tau_j != F::new(0.0_f32) {
             if comptime!(is_left) {
                 let col_off = c_base + line * ldc;
                 let mut dot = c[col_off + j];

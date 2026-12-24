@@ -122,7 +122,7 @@ fn zpcg_update_x_r_kernel<F: Float>(
     if i < n_u32 as usize {
         let pq = pq_re[0];
         let rho = rho_re[0];
-        let zero = F::new(0.0);
+        let zero = F::new(0.0_f32);
         let alpha = if pq > zero && rho > zero {
             rho / pq
         } else {
@@ -155,7 +155,7 @@ fn zpcg_update_p_kernel<F: Float>(
     if i < n_u32 as usize {
         let rn = rho_new_re[0];
         let ro = rho_re[0];
-        let zero = F::new(0.0);
+        let zero = F::new(0.0_f32);
         let beta = if rn > zero && ro > zero {
             rn / ro
         } else {
@@ -194,7 +194,7 @@ fn zcocg_update_x_r_kernel<F: Float>(
         let ri = rho_im[0];
         let pr = pq_re[0];
         let pi = pq_im[0];
-        let zero = F::new(0.0);
+        let zero = F::new(0.0_f32);
         let mut ar = zero;
         let mut ai = zero;
         if pr != zero || pi != zero {
@@ -235,7 +235,7 @@ fn zcocg_update_p_kernel<F: Float>(
         let ni = rho_new_im[0];
         let or = rho_re[0];
         let oi = rho_im[0];
-        let zero = F::new(0.0);
+        let zero = F::new(0.0_f32);
         let mut br = zero;
         let mut bi = zero;
         if (or != zero || oi != zero) && (nr != zero || ni != zero) {

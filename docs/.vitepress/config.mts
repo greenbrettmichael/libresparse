@@ -17,6 +17,11 @@ export default defineConfig({
   ],
 
   vite: {
+    build: {
+      // VitePress packs the full site's lazy-loaded local search index (@localSearchIndexroot, ~1.1 MB)
+      // and the generated C/C++ API reference route chunks (~700-800 kB) as individual async chunks.
+      chunkSizeWarningLimit: 1500,
+    },
     resolve: {
       alias: {
         '@bench-data': path.resolve(__dirname, '../../benches/data'),

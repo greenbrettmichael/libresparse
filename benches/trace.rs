@@ -20,16 +20,14 @@
     allow(dead_code, unused_imports)
 )]
 
-#[allow(unused_imports)]
-use cubecl::__private::Runtime as _;
 use std::f64::consts::PI;
 use std::time::Instant;
 
 use cubecl::prelude::*;
 use libresparse::{
-    Backend, CsrMatrix, DenseMatrix, ExpmvConfig, HutchppConfig, MatrixFunTraceConfig,
-    MatrixFunction, ProbeDistribution, Scalar, XTraceConfig, hutchpp_trace, hutchpp_trace_expmv,
-    hutchpp_trace_fun, xtrace, xtrace_diag,
+    CsrMatrix, DenseMatrix, ExpmvConfig, HutchppConfig, MatrixFunTraceConfig, MatrixFunction,
+    ProbeDistribution, Scalar, XTraceConfig, hutchpp_trace, hutchpp_trace_expmv, hutchpp_trace_fun,
+    xtrace, xtrace_diag,
 };
 
 trait BenchFloat: Scalar {
@@ -483,21 +481,21 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_name: &str) {
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let client = libresparse::CudaRuntime::client(&Default::default());
+        let client = libresparse::GpuContext::cuda_default().into_client();
         run_suite::<f64>(&client, "CUDA");
         run_suite::<f32>(&client, "CUDA");
     }
 
     #[cfg(all(not(feature = "cuda"), feature = "wgpu-spirv"))]
     {
-        let client = libresparse::WgpuRuntime::client(&Default::default());
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f64>(&client, "WGPU-SPIRV");
         run_suite::<f32>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(not(feature = "cuda"), not(feature = "wgpu-spirv"), feature = "wgpu"))]
     {
-        let client = libresparse::WgpuRuntime::client(&Default::default());
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f32>(&client, "WGPU-WGSL");
     }
 

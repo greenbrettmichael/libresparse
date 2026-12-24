@@ -126,7 +126,7 @@ fn zero_f_range_kernel<F: Float>(buf: &mut [F], offset: u32, len: u32) {
     let base = offset as usize;
     let limit = len as usize;
     while i < limit {
-        buf[base + i] = F::new(0.0);
+        buf[base + i] = F::new(0.0_f32);
         i += stride;
     }
 }
@@ -163,7 +163,7 @@ fn batched_zero_chunks_kernel<F: Float>(cb: &mut [F], chunks: &[u32], num_chunks
     let mut i = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     while i < len {
-        cb[base + i] = F::new(0.0);
+        cb[base + i] = F::new(0.0_f32);
         i += stride;
     }
 }
@@ -369,10 +369,10 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
     while k < ncols {
         if tid == 0 {
             let diag = smem[k * SMALL_SMEM_STRIDE + k];
-            if diag > F::new(0.0) {
+            if diag > F::new(0.0_f32) {
                 let r = F::sqrt(diag);
                 smem[k * SMALL_SMEM_STRIDE + k] = r;
-                s_inv[0] = F::new(1.0) / r;
+                s_inv[0] = F::new(1.0_f32) / r;
             } else {
                 status[0] = (col_start + k + 1) as i32;
                 s_flag[0] = 1;
@@ -417,7 +417,7 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
             let val = smem[c * SMALL_SMEM_STRIDE + tid];
             l_values[val_off + tid + c * nrows] = val;
             if c == tid {
-                smem[c * SMALL_SMEM_STRIDE + c] = F::new(1.0) / val;
+                smem[c * SMALL_SMEM_STRIDE + c] = F::new(1.0_f32) / val;
             }
             c += 1;
         }
@@ -584,12 +584,12 @@ fn batched_snode_trsm_right_kernel<F: Float>(
         let mut acc0 = if tx < nr && ty < jb {
             l_values[row_base + tx + (j0 + ty) * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut acc1 = if tx < nr && ty + 16 < jb {
             l_values[row_base + tx + (j0 + ty + 16) * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
 
         // 1. Trailing update: X[:, j0..j0+jb] -= X[:, 0..j0] * L[j0..j0+jb, 0..j0]^T.
@@ -599,17 +599,17 @@ fn batched_snode_trsm_right_kernel<F: Float>(
             s_l[load_k0 * SMALL_SMEM_STRIDE + load_r] = if load_r < jb {
                 l_values[val_off + g_j + (k0 + load_k0) * nrows]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             s_l[load_k1 * SMALL_SMEM_STRIDE + load_r] = if load_r < jb {
                 l_values[val_off + g_j + (k0 + load_k1) * nrows]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             s_l[SYRK_HALF_SMEM + ty * SMALL_SMEM_STRIDE + tx] = if tx < nr {
                 l_values[row_base + tx + (k0 + ty) * nrows]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             sync_cube();
 
@@ -642,7 +642,7 @@ fn batched_snode_trsm_right_kernel<F: Float>(
                 if lane >= c {
                     let val = l_values[val_off + (j0 + lane) + (j0 + c) * nrows];
                     if lane == c {
-                        s_l[c * SMALL_SMEM_STRIDE + c] = F::new(1.0) / val;
+                        s_l[c * SMALL_SMEM_STRIDE + c] = F::new(1.0_f32) / val;
                     } else {
                         s_l[c * SMALL_SMEM_STRIDE + lane] = val;
                     }
@@ -659,12 +659,12 @@ fn batched_snode_trsm_right_kernel<F: Float>(
             let mut xa = if ra < nr && lane < jb {
                 s_x[ra * SMALL_SMEM_STRIDE + lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let mut xb = if rb < nr && lane < jb {
                 s_x[rb * SMALL_SMEM_STRIDE + lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
 
             let mut kk = 0usize;
@@ -769,10 +769,10 @@ fn batched_snode_syrk_tiled_kernel<F: Float>(
         b_smem_off = SYRK_HALF_SMEM;
     }
 
-    let mut c00 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c11 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
 
     let load_r = tid & 31;
     let load_k0 = tid >> 5usize; // 0..8
@@ -785,13 +785,13 @@ fn batched_snode_syrk_tiled_kernel<F: Float>(
         s_l[load_k0 * SMALL_SMEM_STRIDE + load_r] = if g_r < m_off && g_k0 < ncols {
             l_values[val_off + (ncols + g_r) + g_k0 * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let g_k1 = k0 + load_k1;
         s_l[load_k1 * SMALL_SMEM_STRIDE + load_r] = if g_r < m_off && g_k1 < ncols {
             l_values[val_off + (ncols + g_r) + g_k1 * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
 
         if bi != bj {
@@ -800,13 +800,13 @@ fn batched_snode_syrk_tiled_kernel<F: Float>(
                 if g_c < m_off && g_k0 < ncols {
                     l_values[val_off + (ncols + g_c) + g_k0 * nrows]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
             s_l[SYRK_HALF_SMEM + load_k1 * SMALL_SMEM_STRIDE + load_r] =
                 if g_c < m_off && g_k1 < ncols {
                     l_values[val_off + (ncols + g_c) + g_k1 * nrows]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
         }
         sync_cube();
@@ -909,22 +909,22 @@ fn batched_snode_trsm_right_32_kernel<F: Float>(
         let mut acc00 = if tx < nr && ty < jb {
             l_values[row_base + tx + (j0 + ty) * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut acc10 = if tx + 16 < nr && ty < jb {
             l_values[row_base + (tx + 16) + (j0 + ty) * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut acc01 = if tx < nr && ty + 16 < jb {
             l_values[row_base + tx + (j0 + ty + 16) * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut acc11 = if tx + 16 < nr && ty + 16 < jb {
             l_values[row_base + (tx + 16) + (j0 + ty + 16) * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
 
         // 1. Trailing update: X[:, j0..j0+jb] -= X[:, 0..j0] * L[j0..j0+jb, 0..j0]^T.
@@ -934,22 +934,22 @@ fn batched_snode_trsm_right_32_kernel<F: Float>(
             s_l[load_k0 * SMALL_SMEM_STRIDE + load_r] = if load_r < jb {
                 l_values[val_off + g_j + (k0 + load_k0) * nrows]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             s_l[load_k1 * SMALL_SMEM_STRIDE + load_r] = if load_r < jb {
                 l_values[val_off + g_j + (k0 + load_k1) * nrows]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             s_l[SYRK_HALF_SMEM + load_k0 * SMALL_SMEM_STRIDE + load_r] = if load_r < nr {
                 l_values[row_base + load_r + (k0 + load_k0) * nrows]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             s_l[SYRK_HALF_SMEM + load_k1 * SMALL_SMEM_STRIDE + load_r] = if load_r < nr {
                 l_values[row_base + load_r + (k0 + load_k1) * nrows]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             sync_cube();
 
@@ -993,7 +993,7 @@ fn batched_snode_trsm_right_32_kernel<F: Float>(
                 if lane >= c {
                     let val = l_values[val_off + (j0 + lane) + (j0 + c) * nrows];
                     if lane == c {
-                        s_l[c * SMALL_SMEM_STRIDE + c] = F::new(1.0) / val;
+                        s_l[c * SMALL_SMEM_STRIDE + c] = F::new(1.0_f32) / val;
                     } else {
                         s_l[c * SMALL_SMEM_STRIDE + lane] = val;
                     }
@@ -1012,22 +1012,22 @@ fn batched_snode_trsm_right_32_kernel<F: Float>(
             let mut x0 = if rw0 < nr && lane < jb {
                 s_x[rw0 * SMALL_SMEM_STRIDE + lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let mut x1 = if rw1 < nr && lane < jb {
                 s_x[rw1 * SMALL_SMEM_STRIDE + lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let mut x2 = if rw2 < nr && lane < jb {
                 s_x[rw2 * SMALL_SMEM_STRIDE + lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let mut x3 = if rw3 < nr && lane < jb {
                 s_x[rw3 * SMALL_SMEM_STRIDE + lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
 
             let mut kk = 0usize;
@@ -1152,7 +1152,7 @@ fn batched_snode_syrk_64_kernel<F: Float>(
         b_smem_off = SYRK64_HALF_SMEM;
     }
 
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     let mut c00 = zero;
     let mut c10 = zero;
     let mut c20 = zero;
@@ -1448,12 +1448,12 @@ fn batched_fwd_snode_kernel<F: Float>(
         let mut yi = if tid < ncols {
             y[y_base + col_start + tid]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let inv_d = if tid < ncols {
-            F::new(1.0) / l_values[val_off + tid + tid * nrows]
+            F::new(1.0_f32) / l_values[val_off + tid + tid * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut k = 0usize;
         while k < ncols {
@@ -1498,7 +1498,7 @@ fn batched_fwd_snode_kernel<F: Float>(
 
     let mut i = tid;
     while i < m_off {
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut col = 0usize;
         while col < ncols {
             sum += l_values[val_off + (ncols + i) + col * nrows] * s_y[col];
@@ -1534,7 +1534,7 @@ fn level_fwd_gather_sub_kernel<F: Float>(
     let start = row_ptr[t] as usize;
     let end = row_ptr[t + 1] as usize;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut p = start;
     while p < end {
         acc += fwd_work[w_base + (src_indices[p] as usize)];
@@ -1580,14 +1580,14 @@ fn batched_bwd_snode_kernel<F: Float>(
         let mut zi = if tid < ncols {
             z[z_base + col_start + tid]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
 
         // 1. z_1 -= L_21^T * z[U_s] (zero SMEM, zero sync_cube).
         if m_off > 0 {
             let mut col = 0usize;
             while col < ncols {
-                let mut partial = F::new(0.0);
+                let mut partial = F::new(0.0_f32);
                 let mut i = tid;
                 while i < m_off {
                     let r = snode_rows[row_off + ncols + i] as usize;
@@ -1604,9 +1604,9 @@ fn batched_bwd_snode_kernel<F: Float>(
 
         // 2. Solve L_11^T * z_1 = z_1 in registers via plane_sum.
         let inv_d = if tid < ncols {
-            F::new(1.0) / l_values[val_off + tid + tid * nrows]
+            F::new(1.0_f32) / l_values[val_off + tid + tid * nrows]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         let mut step = 0usize;
         while step < ncols {
@@ -1614,7 +1614,7 @@ fn batched_bwd_snode_kernel<F: Float>(
             let prod = if tid > k && tid < ncols {
                 l_values[val_off + tid + k * nrows] * zi
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             let dot = plane_sum(prod);
             if tid == k {
@@ -1639,7 +1639,7 @@ fn batched_bwd_snode_kernel<F: Float>(
         if m_off > 0 {
             let mut col = 0usize;
             while col < ncols {
-                let mut partial = F::new(0.0);
+                let mut partial = F::new(0.0_f32);
                 let mut i = tid;
                 while i < m_off {
                     let r = snode_rows[row_off + ncols + i] as usize;
@@ -1690,7 +1690,7 @@ fn batched_bwd_snode_kernel<F: Float>(
             s_red[tid] = if tid > k && tid < ncols {
                 l_values[val_off + tid + k * nrows] * s_z[tid]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             sync_cube();
 
@@ -1812,12 +1812,12 @@ fn batched_snode_trsv_kernel<F: Float>(
                     let mut xi = if lane < jb {
                         sx[c0 + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let inv_d = if lane < jb {
-                        F::new(1.0) / sa[lane * SOLVE_TRSV_SMEM_STRIDE + lane]
+                        F::new(1.0_f32) / sa[lane * SOLVE_TRSV_SMEM_STRIDE + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let mut k = 0usize;
                     while k < jb {
@@ -1894,7 +1894,7 @@ fn batched_snode_trsv_kernel<F: Float>(
                 let mut step = 0usize;
                 while step < 4 {
                     let k = warp + step * 8;
-                    let mut acc = F::new(0.0);
+                    let mut acc = F::new(0.0_f32);
                     if k < jb {
                         let col_base = val_off + (c0 + k) * nrows;
                         let mut r = tail_start + lane;
@@ -1960,12 +1960,12 @@ fn batched_snode_trsv_kernel<F: Float>(
                     let mut xi = if lane < jb {
                         sx[c0 + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let inv_d = if lane < jb {
-                        F::new(1.0) / sa[lane * SOLVE_TRSV_SMEM_STRIDE + lane]
+                        F::new(1.0_f32) / sa[lane * SOLVE_TRSV_SMEM_STRIDE + lane]
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     let mut step = 0usize;
                     while step < jb {
@@ -2051,7 +2051,7 @@ fn batched_snode_fwd_gemv_kernel<F: Float>(
     let valid_row = row < m_off;
 
     let mut s_y = Shared::<[F]>::new_slice(SOLVE_FWD_GEMV_KSTEP);
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
 
     let mut k0 = 0usize;
     while k0 < ncols {
@@ -2134,8 +2134,8 @@ fn batched_snode_bwd_gemv_kernel<F: Float>(
     let col1_base = val_off + ncols + col1 * nrows;
 
     let mut s_zu = Shared::<[F]>::new_slice(256usize);
-    let mut acc0 = F::new(0.0);
-    let mut acc1 = F::new(0.0);
+    let mut acc0 = F::new(0.0_f32);
+    let mut acc1 = F::new(0.0_f32);
 
     let mut i0 = 0usize;
     while i0 < m_off {

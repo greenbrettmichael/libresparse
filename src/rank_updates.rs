@@ -71,11 +71,11 @@ fn gpu_hypot<F: Float>(a: F, b: F) -> F {
     let bb = F::abs(b);
     let mx = if aa > bb { aa } else { bb };
     let mn = if aa > bb { bb } else { aa };
-    if mx == F::new(0.0) {
-        F::new(0.0)
+    if mx == F::new(0.0_f32) {
+        F::new(0.0_f32)
     } else {
         let t = mn / mx;
-        mx * F::sqrt(F::new(1.0) + t * t)
+        mx * F::sqrt(F::new(1.0_f32) + t * t)
     }
 }
 
@@ -91,16 +91,16 @@ fn chol_compute_rot<F: Float>(l_jj: F, w_j: F, #[comptime] is_downdate: bool) ->
         let abs_l = F::abs(l_jj);
         let abs_w = F::abs(w_j);
         let diff = (abs_l - abs_w) * (abs_l + abs_w);
-        if abs_l == F::new(0.0) || diff <= F::new(0.0) {
-            (l_jj, F::new(0.0), F::new(0.0), 1u32)
+        if abs_l == F::new(0.0_f32) || diff <= F::new(0.0_f32) {
+            (l_jj, F::new(0.0_f32), F::new(0.0_f32), 1u32)
         } else {
             let r = F::sqrt(diff);
             (r, r / l_jj, w_j / l_jj, 0u32)
         }
     } else {
         let r = gpu_hypot::<F>(l_jj, w_j);
-        if r == F::new(0.0) {
-            (F::new(0.0), F::new(1.0), F::new(0.0), 0u32)
+        if r == F::new(0.0_f32) {
+            (F::new(0.0_f32), F::new(1.0_f32), F::new(0.0_f32), 0u32)
         } else {
             (r, l_jj / r, w_j / r, 0u32)
         }
@@ -183,14 +183,14 @@ fn cholupdate_diag_rk_kernel<F: Float>(
     let mut failed = status[0] != 0u32;
 
     let g_idx = j0 + tid;
-    let mut w0 = F::new(0.0);
-    let mut w1 = F::new(0.0);
-    let mut w2 = F::new(0.0);
-    let mut w3 = F::new(0.0);
-    let mut w4 = F::new(0.0);
-    let mut w5 = F::new(0.0);
-    let mut w6 = F::new(0.0);
-    let mut w7 = F::new(0.0);
+    let mut w0 = F::new(0.0_f32);
+    let mut w1 = F::new(0.0_f32);
+    let mut w2 = F::new(0.0_f32);
+    let mut w3 = F::new(0.0_f32);
+    let mut w4 = F::new(0.0_f32);
+    let mut w5 = F::new(0.0_f32);
+    let mut w6 = F::new(0.0_f32);
+    let mut w7 = F::new(0.0_f32);
     if !failed && tid < jb {
         if comptime!(kb > 0) {
             w0 = w[g_idx];
@@ -225,7 +225,7 @@ fn cholupdate_diag_rk_kernel<F: Float>(
         } else {
             (j0 + k) + (j0 + tid) * lda
         };
-        let mut l_val = F::new(0.0);
+        let mut l_val = F::new(0.0_f32);
         if !failed && tid >= k && tid < jb {
             l_val = factor[elem_idx];
         }
@@ -259,23 +259,23 @@ fn cholupdate_diag_rk_kernel<F: Float>(
                     if comptime!(is_downdate) && fail_flag != 0u32 {
                         failed = true;
                         status[0] = (j0 + k + 1) as u32;
-                        s_rot[slot] = F::new(0.0);
-                        s_rot[slot + 1] = F::new(0.0);
+                        s_rot[slot] = F::new(0.0_f32);
+                        s_rot[slot + 1] = F::new(0.0_f32);
                     } else {
                         l_val = r_new;
                         s_rot[slot] = p0;
                         s_rot[slot + 1] = p1;
                     }
                 } else {
-                    s_rot[slot] = F::new(0.0);
-                    s_rot[slot + 1] = F::new(0.0);
+                    s_rot[slot] = F::new(0.0_f32);
+                    s_rot[slot + 1] = F::new(0.0_f32);
                 }
             }
             sync_cube();
 
             let p0 = s_rot[slot];
             let p1 = s_rot[slot + 1];
-            if comptime!(is_downdate) && p0 == F::new(0.0) {
+            if comptime!(is_downdate) && p0 == F::new(0.0_f32) {
                 failed = true;
             }
             if !failed && tid > k && tid < jb {
@@ -380,14 +380,14 @@ fn cholupdate_trail_rk_kernel<F: Float>(
     let mut pos = start + ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while pos < n {
-        let mut w0 = F::new(0.0);
-        let mut w1 = F::new(0.0);
-        let mut w2 = F::new(0.0);
-        let mut w3 = F::new(0.0);
-        let mut w4 = F::new(0.0);
-        let mut w5 = F::new(0.0);
-        let mut w6 = F::new(0.0);
-        let mut w7 = F::new(0.0);
+        let mut w0 = F::new(0.0_f32);
+        let mut w1 = F::new(0.0_f32);
+        let mut w2 = F::new(0.0_f32);
+        let mut w3 = F::new(0.0_f32);
+        let mut w4 = F::new(0.0_f32);
+        let mut w5 = F::new(0.0_f32);
+        let mut w6 = F::new(0.0_f32);
+        let mut w7 = F::new(0.0_f32);
         if comptime!(kb > 0) {
             w0 = w[pos];
         }
@@ -777,15 +777,15 @@ pub fn cholupdate_rank_k<F: Float + CubeElement + num_traits::Float>(
 /// Compute Givens rotation `(c, s, r)` such that `c*a + s*b = r`, `-s*a + c*b = 0`.
 #[cube]
 fn gpu_givens<F: Float>(a: F, b: F) -> (F, F, F) {
-    if b == F::new(0.0) {
-        (F::new(1.0), F::new(0.0), a)
-    } else if a == F::new(0.0) {
-        let s = if b >= F::new(0.0) {
-            F::new(1.0)
+    if b == F::new(0.0_f32) {
+        (F::new(1.0_f32), F::new(0.0_f32), a)
+    } else if a == F::new(0.0_f32) {
+        let s = if b >= F::new(0.0_f32) {
+            F::new(1.0_f32)
         } else {
-            F::new(-1.0)
+            F::new(-1.0_f32)
         };
-        (F::new(0.0), s, F::abs(b))
+        (F::new(0.0_f32), s, F::abs(b))
     } else {
         let r = gpu_hypot::<F>(a, b);
         (a / r, b / r, r)
@@ -828,7 +828,7 @@ fn precompute_bottom_up_givens_kernel<F: Float>(
         };
         rot_buf[rk] = c;
         rot_buf[rk + 1] = s;
-        vec[row] = F::new(0.0);
+        vec[row] = F::new(0.0_f32);
         cur = r;
         k += 1;
     }
@@ -979,7 +979,7 @@ fn top_down_hess_diag_kernel<F: Float>(
             let b = r_mat[b_idx];
             let (c, s, r) = gpu_givens::<F>(a, b);
             r_mat[a_idx] = r;
-            r_mat[b_idx] = F::new(0.0);
+            r_mat[b_idx] = F::new(0.0_f32);
             s_rot[0] = c;
             s_rot[1] = s;
             let rk = if 2 * k + 1 < rot_buf.len() {
@@ -1273,9 +1273,9 @@ fn build_q_append_row_kernel<F: Float>(
         let val = if r < m && c < p {
             q_src[r + c * ld_src]
         } else if r == m && c == p {
-            F::new(1.0)
+            F::new(1.0_f32)
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         q_dst[r + c * ld_dst] = val;
         idx += stride;
@@ -1343,7 +1343,7 @@ fn append_row_diag_kernel<F: Float>(
             let b = r_ext[b_idx];
             let (c, s, r) = gpu_givens::<F>(a, b);
             r_ext[a_idx] = r;
-            r_ext[b_idx] = F::new(0.0);
+            r_ext[b_idx] = F::new(0.0_f32);
             s_rot[0] = c;
             s_rot[1] = s;
             let rk = if 2 * k + 1 < rot_buf.len() {
@@ -1589,7 +1589,7 @@ fn build_r_pad_zero_row_kernel<F: Float>(
         r_dst[r + c * ld_dst] = if r < p {
             r_src[r + c * ld_src]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += stride;
     }

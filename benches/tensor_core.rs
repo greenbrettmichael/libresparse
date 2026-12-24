@@ -27,14 +27,14 @@ use std::time::Instant;
 
 use cubecl::prelude::*;
 use libresparse::{
-    Backend, CsrMatrix, DenseMatrix, DeviceVec, LowPrecision, LowPrecisionRefinementConfig,
-    Ordering, RefinementConfig, SparseCholesky, SparseLu, SparseLuConfig, Transpose, bf16,
-    csr_sddmm, csr_sddmm_bf16, csr_sddmm_f16, csr_sddmm_mixed, csr_spmm, csr_spmm_bf16,
-    csr_spmm_f16, csr_spmm_mixed, f16, gemm, gemm_bf16, gemm_f16, gemm_f16_out_f16, gemm_mixed,
-    getrf, getrs_vec, mixed_precision_dense_cholesky_lowp_solve,
-    mixed_precision_dense_cholesky_solve, mixed_precision_dense_lu_lowp_solve,
-    mixed_precision_sparse_cholesky_lowp_solve, mixed_precision_sparse_cholesky_solve,
-    mixed_precision_sparse_lu_lowp_solve, potrf, potrs_vec, tensor_core_capabilities,
+    CsrMatrix, DenseMatrix, DeviceVec, LowPrecision, LowPrecisionRefinementConfig, Ordering,
+    RefinementConfig, SparseCholesky, SparseLu, SparseLuConfig, Transpose, bf16, csr_sddmm,
+    csr_sddmm_bf16, csr_sddmm_f16, csr_sddmm_mixed, csr_spmm, csr_spmm_bf16, csr_spmm_f16,
+    csr_spmm_mixed, f16, gemm, gemm_bf16, gemm_f16, gemm_f16_out_f16, gemm_mixed, getrf, getrs_vec,
+    mixed_precision_dense_cholesky_lowp_solve, mixed_precision_dense_cholesky_solve,
+    mixed_precision_dense_lu_lowp_solve, mixed_precision_sparse_cholesky_lowp_solve,
+    mixed_precision_sparse_cholesky_solve, mixed_precision_sparse_lu_lowp_solve, potrf, potrs_vec,
+    tensor_core_capabilities,
 };
 
 fn median_ms(mut samples: Vec<f64>) -> f64 {

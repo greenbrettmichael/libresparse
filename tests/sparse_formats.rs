@@ -7,16 +7,14 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod suite {
     use cubecl::prelude::*;
     use libresparse::{
-        AdditiveSchwarzPreconditioner, BlockedEllMatrix, BsrMatrix, CoarseSpaceKind, CsrMatrix,
-        DenseMatrix, DeviceVec, GmresConfig, IterativeConfig, LocalSolverKind, SchwarzConfig,
-        SchwarzVariant, SellCsConfig, SellCsMatrix, Transpose, blocked_ell_spmm, blocked_ell_spmv,
+        BlockedEllMatrix, BsrMatrix, CsrMatrix, DenseMatrix, DeviceVec, IterativeConfig,
+        SellCsConfig, SellCsMatrix, Transpose, blocked_ell_spmm, blocked_ell_spmv,
         blocked_ell_spmv_op, blocked_ell_to_csr, bsr_to_blocked_ell, csr_spmm, csr_spmv,
-        csr_spmv_op, csr_to_blocked_ell, csr_to_sellcs, csr_to_sellcs_with_config, gmres_solve,
-        k_way_partition_csr, pcg_solve, sellcs_spmm, sellcs_spmv, sellcs_spmv_op, sellcs_to_csr,
+        csr_spmv_op, csr_to_blocked_ell, csr_to_sellcs, csr_to_sellcs_with_config, pcg_solve,
+        sellcs_spmm, sellcs_spmv, sellcs_spmv_op, sellcs_to_csr,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -47,15 +45,6 @@ mod suite {
         fn is_f64() -> bool {
             true
         }
-    }
-
-    #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> Client {
-        use std::sync::OnceLock;
-        static CLIENT: OnceLock<Client> = OnceLock::new();
-        CLIENT
-            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
-            .clone()
     }
 
     fn lcg(state: &mut u64) -> f64 {
@@ -102,112 +91,6 @@ mod suite {
                 }
                 ci.push(row as i32);
                 vals.push(F::from_f64(4.0));
-                if ix + 1 < nx {
-                    ci.push((row + 1) as i32);
-                    vals.push(F::from_f64(-1.0));
-                }
-                if iy + 1 < ny {
-                    ci.push((row + nx) as i32);
-                    vals.push(F::from_f64(-1.0));
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    /// 2D high-contrast variable-coefficient elliptic PDE (`-div(kappa(x,y) grad u) = f`)
-    /// with horizontal high-conductivity channels (`kappa = contrast`) crossing subdomain boundaries.
-    fn high_contrast_2d_csr<F: TestFloat>(
-        nx: usize,
-        ny: usize,
-        contrast: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-        let n = nx * ny;
-        let kappa = |ix: usize, iy: usize| -> f64 {
-            // Two horizontal high-conductivity channels spanning the full domain width.
-            if (iy >= ny / 4 && iy < ny / 4 + 2) || (iy >= 3 * ny / 4 && iy < 3 * ny / 4 + 2) {
-                let _ = ix;
-                contrast
-            } else {
-                1.0
-            }
-        };
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let row = iy * nx + ix;
-                let k0 = kappa(ix, iy);
-                let mut diag = 0.0;
-                let mut entries = Vec::with_capacity(5);
-                if iy > 0 {
-                    let w = 0.5 * (k0 + kappa(ix, iy - 1));
-                    entries.push((row - nx, -w));
-                    diag += w;
-                } else {
-                    diag += k0; // Dirichlet boundary
-                }
-                if ix > 0 {
-                    let w = 0.5 * (k0 + kappa(ix - 1, iy));
-                    entries.push((row - 1, -w));
-                    diag += w;
-                } else {
-                    diag += k0;
-                }
-                if ix + 1 < nx {
-                    let w = 0.5 * (k0 + kappa(ix + 1, iy));
-                    entries.push((row + 1, -w));
-                    diag += w;
-                } else {
-                    diag += k0;
-                }
-                if iy + 1 < ny {
-                    let w = 0.5 * (k0 + kappa(ix, iy + 1));
-                    entries.push((row + nx, -w));
-                    diag += w;
-                } else {
-                    diag += k0;
-                }
-                entries.push((row, diag));
-                entries.sort_unstable_by_key(|&(c, _)| c);
-                for (c, v) in entries {
-                    ci.push(c as i32);
-                    vals.push(F::from_f64(v));
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    /// 2D non-symmetric upwind convection-diffusion PDE (`-Δu + c_x u_x + c_y u_y = f`).
-    fn convection_diffusion_2d_csr<F: TestFloat>(
-        nx: usize,
-        ny: usize,
-        cx: f64,
-        cy: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-        let n = nx * ny;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let row = iy * nx + ix;
-                if iy > 0 {
-                    ci.push((row - nx) as i32);
-                    vals.push(F::from_f64(-1.0 - cy));
-                }
-                if ix > 0 {
-                    ci.push((row - 1) as i32);
-                    vals.push(F::from_f64(-1.0 - cx));
-                }
-                ci.push(row as i32);
-                vals.push(F::from_f64(4.0 + cx + cy));
                 if ix + 1 < nx {
                     ci.push((row + 1) as i32);
                     vals.push(F::from_f64(-1.0));
@@ -788,8 +671,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn sellcs() {

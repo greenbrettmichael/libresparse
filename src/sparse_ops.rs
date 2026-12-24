@@ -45,8 +45,8 @@ use cubecl::server::Handle;
 use crate::blas1::scal;
 use crate::bsr::{BsrMatrix, BsrTriangularAnalysis, BsrWaveGroup};
 use crate::complex::{
-    Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp, ComplexSymmetry,
-    zcsr_spmm, zcsr_spmv_op,
+    Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp, ComplexSparseHost,
+    ComplexSymmetry, zcsr_spmm, zcsr_spmv_op,
 };
 use crate::complex_sparse::{
     ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr,
@@ -417,7 +417,7 @@ fn spvv_reduce_pass1_kernel<F: Float + CubeElement>(
     let cta = CUBE_POS_X as usize;
     let total_threads = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let mut i = cta * (CUBE_DIM_X as usize) + tid;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while i < nnz as usize {
         let idx = x_indices[i] as usize;
         acc += x_vals[i] * y_dense[idx];
@@ -445,7 +445,7 @@ fn spvv_reduce_pass1_kernel<F: Float + CubeElement>(
 #[cube(launch_unchecked)]
 fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(partials: &[F], out: &mut [F], count: u32) {
     let tid = UNIT_POS_X as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut i = tid;
     while i < count as usize {
         acc += partials[i];
@@ -747,10 +747,22 @@ fn csr_spsm_wide_kernel<F: Float + CubeElement>(
     let has3 = c3 < nc;
 
     let mut s0 = x[c0 * ld + row];
-    let mut s1 = if has1 { x[c1 * ld + row] } else { F::new(0.0) };
-    let mut s2 = if has2 { x[c2 * ld + row] } else { F::new(0.0) };
-    let mut s3 = if has3 { x[c3 * ld + row] } else { F::new(0.0) };
-    let mut diag = F::new(1.0);
+    let mut s1 = if has1 {
+        x[c1 * ld + row]
+    } else {
+        F::new(0.0_f32)
+    };
+    let mut s2 = if has2 {
+        x[c2 * ld + row]
+    } else {
+        F::new(0.0_f32)
+    };
+    let mut s3 = if has3 {
+        x[c3 * ld + row]
+    } else {
+        F::new(0.0_f32)
+    };
+    let mut diag = F::new(1.0_f32);
 
     let mut k = start;
     while k < end {
@@ -776,7 +788,7 @@ fn csr_spsm_wide_kernel<F: Float + CubeElement>(
     }
 
     if !is_unit {
-        let inv_d = F::new(1.0) / diag;
+        let inv_d = F::new(1.0_f32) / diag;
         s0 *= inv_d;
         s1 *= inv_d;
         s2 *= inv_d;
@@ -842,10 +854,22 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
             let end = row_ptr[row + 1] as usize;
 
             let mut s0 = x[c0 * ld + row];
-            let mut s1 = if has1 { x[c1 * ld + row] } else { F::new(0.0) };
-            let mut s2 = if has2 { x[c2 * ld + row] } else { F::new(0.0) };
-            let mut s3 = if has3 { x[c3 * ld + row] } else { F::new(0.0) };
-            let mut diag = F::new(1.0);
+            let mut s1 = if has1 {
+                x[c1 * ld + row]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut s2 = if has2 {
+                x[c2 * ld + row]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut s3 = if has3 {
+                x[c3 * ld + row]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut diag = F::new(1.0_f32);
 
             let mut k = start;
             while k < end {
@@ -871,7 +895,7 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
             }
 
             if !is_unit {
-                let inv_d = F::new(1.0) / diag;
+                let inv_d = F::new(1.0_f32) / diag;
                 s0 *= inv_d;
                 s1 *= inv_d;
                 s2 *= inv_d;
@@ -1150,10 +1174,22 @@ fn csr_spsm_i64_wide_kernel<F: Float + CubeElement>(
     let has3 = c3 < nc;
 
     let mut s0 = x[c0 * ld + row];
-    let mut s1 = if has1 { x[c1 * ld + row] } else { F::new(0.0) };
-    let mut s2 = if has2 { x[c2 * ld + row] } else { F::new(0.0) };
-    let mut s3 = if has3 { x[c3 * ld + row] } else { F::new(0.0) };
-    let mut diag = F::new(1.0);
+    let mut s1 = if has1 {
+        x[c1 * ld + row]
+    } else {
+        F::new(0.0_f32)
+    };
+    let mut s2 = if has2 {
+        x[c2 * ld + row]
+    } else {
+        F::new(0.0_f32)
+    };
+    let mut s3 = if has3 {
+        x[c3 * ld + row]
+    } else {
+        F::new(0.0_f32)
+    };
+    let mut diag = F::new(1.0_f32);
 
     let mut k = start;
     while k < end {
@@ -1179,7 +1215,7 @@ fn csr_spsm_i64_wide_kernel<F: Float + CubeElement>(
     }
 
     if !is_unit {
-        let inv_d = F::new(1.0) / diag;
+        let inv_d = F::new(1.0_f32) / diag;
         s0 *= inv_d;
         s1 *= inv_d;
         s2 *= inv_d;
@@ -1241,10 +1277,22 @@ fn csr_spsm_i64_fused_kernel<F: Float + CubeElement>(
             let end = row_ptr_u32[(row + 1) * 2] as usize;
 
             let mut s0 = x[c0 * ld + row];
-            let mut s1 = if has1 { x[c1 * ld + row] } else { F::new(0.0) };
-            let mut s2 = if has2 { x[c2 * ld + row] } else { F::new(0.0) };
-            let mut s3 = if has3 { x[c3 * ld + row] } else { F::new(0.0) };
-            let mut diag = F::new(1.0);
+            let mut s1 = if has1 {
+                x[c1 * ld + row]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut s2 = if has2 {
+                x[c2 * ld + row]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut s3 = if has3 {
+                x[c3 * ld + row]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut diag = F::new(1.0_f32);
 
             let mut k = start;
             while k < end {
@@ -1270,7 +1318,7 @@ fn csr_spsm_i64_fused_kernel<F: Float + CubeElement>(
             }
 
             if !is_unit {
-                let inv_d = F::new(1.0) / diag;
+                let inv_d = F::new(1.0_f32) / diag;
                 s0 *= inv_d;
                 s1 *= inv_d;
                 s2 *= inv_d;
@@ -1510,15 +1558,15 @@ fn zcsr_spsm_wide_kernel<F: Float + CubeElement>(
     let mut r1 = if has1 {
         x_re[c1 * ld + row]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
     let mut i1 = if has1 {
         x_im[c1 * ld + row]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
-    let mut dr = F::new(1.0);
-    let mut di = F::new(0.0);
+    let mut dr = F::new(1.0_f32);
+    let mut di = F::new(0.0_f32);
 
     let mut k = start;
     while k < end {
@@ -1547,7 +1595,7 @@ fn zcsr_spsm_wide_kernel<F: Float + CubeElement>(
 
     if !is_unit {
         let denom = dr * dr + di * di;
-        let inv_d = F::new(1.0) / denom;
+        let inv_d = F::new(1.0_f32) / denom;
         let nr0 = (r0 * dr + i0 * di) * inv_d;
         let ni0 = (i0 * dr - r0 * di) * inv_d;
         r0 = nr0;
@@ -1743,7 +1791,7 @@ fn bsr_spsm_wide_kernel<F: Float + CubeElement>(
             // BSR blocks are row-major: entry (r, c) at vbase + r * b + c
             let mut r = 0usize;
             while r < b {
-                let mut acc = F::new(0.0);
+                let mut acc = F::new(0.0_f32);
                 let mut c = 0usize;
                 while c < b {
                     acc += values[vbase + r * b + c] * x[x_col_base + src_base + c];
@@ -2011,7 +2059,7 @@ fn csr_sddmm_scalar_kernel<F: Float + CubeElement>(
     let la = lda as usize;
     let lb = ldb as usize;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut p = 0usize;
     while p < k_len {
         let av = if trans_a {
@@ -2065,7 +2113,7 @@ fn csr_sddmm_group_kernel<F: Float + CubeElement>(
     let nz = cta_id * groups_per_cta + group_in_cta;
 
     let mut s_partial = Shared::<[F]>::new_slice(256usize);
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
 
     if nz < nnz as usize {
         let r = row_ind[nz] as usize;
@@ -2199,7 +2247,7 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
                 s_a[tx * SDDMM_K_STRIDE + p] = if tx < rows_in_tile {
                     a[(k_base + p) * la + (r0 + tx)]
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 p += 16usize;
             }
@@ -2223,7 +2271,7 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
         let mut iter = 0usize;
         while iter < num_iters {
             let nz = nz_start + iter * SDDMM_WARP_GROUP + group;
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             if nz < nz_end {
                 // Binary search s_rp[0..rows_in_tile+1] for local row `lr`.
                 let nz_u32 = nz as u32;
@@ -3135,8 +3183,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<F> {
     /// # Errors
     ///
     /// - [`LibreSparseError::DeviceError`] if reading any GPU buffer fails.
-    #[allow(clippy::type_complexity)]
-    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
+    pub fn to_host(&self, client: &Client) -> Result<ComplexSparseHost<F>> {
         self.as_csr_t.to_host(client)
     }
 
@@ -5040,8 +5087,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<F> {
     ///
     /// - [`LibreSparseError::DeviceError`] if reading back the real or imaginary buffers from the
     ///   device fails.
-    #[allow(clippy::type_complexity)]
-    pub fn to_host(&self, client: &Client) -> Result<(Vec<i64>, Vec<i64>, Vec<Complex<F>>)> {
+    pub fn to_host(&self, client: &Client) -> Result<ComplexSparseHost<F, i64>> {
         let (rp, ci, vr) = self.re_csr.to_host(client)?;
         let vi = if self.nnz() == 0 {
             Vec::new()
@@ -5536,8 +5582,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<F> {
     ///
     /// - [`LibreSparseError::DeviceError`] if reading back either the real or imaginary BSR
     ///   channel from the device fails.
-    #[allow(clippy::type_complexity)]
-    pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<Complex<F>>)> {
+    pub fn to_host(&self, client: &Client) -> Result<ComplexSparseHost<F>> {
         let (rp, ci, vr) = self.re_bsr.to_host(client)?;
         let (_, _, vi) = self.im_bsr.to_host(client)?;
         let vals = vr

@@ -7,27 +7,12 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod suite {
     use cubecl::prelude::*;
     use libresparse::{
-        BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu, BsrMatrix,
-        BsrTriangularAnalysis, Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix,
-        ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp,
-        ComplexSparseCholesky64, ComplexSparseLdlt64, ComplexSparseLu64, ComplexSparseQr64,
-        ComplexSymmetry, CooMatrix, CscMatrix, CsrMatrix, CsrMatrix64, CsrTriangularAnalysis,
-        CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, HybridMemoryConfig,
-        HybridSparseCholesky, IrConfig, LdltConfig, Ordering, SchurFactorKind, SparseCholesky,
-        SparseLdlt, SparseLu, SparseLuConfig, SparseSchurSolver, SparseVec, Transpose, Uplo,
-        bsr_spsm, coo_spmv, coo_to_csr_i64, csc_spmm, csc_spmv, csc_spmv_op, csc_to_csr, csr_prune,
-        csr_sddmm, csr_sort_indices, csr_spmm, csr_spmv, csr_spsm, csr_spsm_i64, csr_spsm_op,
-        csr_to_coo, csr_to_csc, csr_to_dense, dense_to_csr, gather_vec, gpsv_strided_batch, gtsv2,
-        gtsv2_nopivot, gtsv2_nopivot_strided_batch, gtsv2_strided_batch, lu_solve, scatter_vec,
-        spvec_axpby, spvec_rot, spvv, zbsr_spmm, zbsr_spmv, zcoo_to_csr, zcsc_spmm, zcsc_spmv,
-        zcsr_geam, zcsr_sddmm, zcsr_spgemm, zcsr_spmm_i64, zcsr_spmv, zcsr_spmv_i64, zcsr_spsm,
-        zcsr_spsm_i64, zcsr_sptrsv_i64, zcsr_to_dense, zcsr_transpose, zdense_to_csr,
-        zgpsv_strided_batch, zgtsv2, zgtsv2_nopivot, zgtsv2_nopivot_strided_batch,
-        zgtsv2_strided_batch,
+        ComplexDeviceVec, DeviceVec, gpsv_strided_batch, gtsv2, gtsv2_nopivot,
+        gtsv2_nopivot_strided_batch, gtsv2_strided_batch, zgpsv_strided_batch, zgtsv2,
+        zgtsv2_nopivot, zgtsv2_nopivot_strided_batch, zgtsv2_strided_batch,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -79,139 +64,12 @@ mod suite {
         num.sqrt() / den.sqrt().max(1e-30)
     }
 
-    fn max_abs_diff(got: &[f64], expected: &[f64]) -> f64 {
-        assert_eq!(got.len(), expected.len());
-        got.iter()
-            .zip(expected.iter())
-            .map(|(&g, &e)| (g - e).abs())
-            .fold(0.0_f64, f64::max)
-    }
-
     fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
             .map(TestFloat::to_f64_val)
             .collect()
-    }
-
-    fn dense_to_f64<F: TestFloat>(client: &Client, m: &DenseMatrix<F>) -> Vec<f64> {
-        m.to_col_major_vec(client)
-            .unwrap()
-            .into_iter()
-            .map(TestFloat::to_f64_val)
-            .collect()
-    }
-
-    /// Build a 2D 5-point SPD grid Laplacian of size `(gx * gy)` with diagonal shift `shift`.
-    fn build_2d_spd_grid(
-        gx: usize,
-        gy: usize,
-        shift: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {
-        let n = gx * gy;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0);
-        for y in 0..gy {
-            for x in 0..gx {
-                let id = y * gx + x;
-                let mut entries = Vec::with_capacity(5);
-                if y > 0 {
-                    entries.push((id - gx, -1.0));
-                }
-                if x > 0 {
-                    entries.push((id - 1, -1.0));
-                }
-                entries.push((id, 4.0 + shift));
-                if x + 1 < gx {
-                    entries.push((id + 1, -1.0));
-                }
-                if y + 1 < gy {
-                    entries.push((id + gx, -1.0));
-                }
-                entries.sort_by_key(|&(c, _)| c);
-                for (c, v) in entries {
-                    ci.push(c as i32);
-                    vals.push(v);
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    /// Build a host dense matrix from CSR (col-major, n x n) and compute exact dense `(sign, log_abs_det, inv_diag)`.
-    fn dense_lu_reference(n: usize, rp: &[i32], ci: &[i32], vals: &[f64]) -> (f64, f64, Vec<f64>) {
-        let mut a = vec![0.0f64; n * n]; // row-major for simplicity
-        for i in 0..n {
-            for k in (rp[i] as usize)..(rp[i + 1] as usize) {
-                a[i * n + ci[k] as usize] += vals[k];
-            }
-        }
-        // Full Gaussian elimination with partial pivoting on augmented [A | I]
-        let mut aug = vec![0.0f64; n * 2 * n];
-        for i in 0..n {
-            for j in 0..n {
-                aug[i * 2 * n + j] = a[i * n + j];
-            }
-            aug[i * 2 * n + n + i] = 1.0;
-        }
-        let mut sign = 1.0f64;
-        let mut log_abs = 0.0f64;
-        for k in 0..n {
-            let mut piv_row = k;
-            let mut piv_abs = aug[k * 2 * n + k].abs();
-            for i in (k + 1)..n {
-                let v = aug[i * 2 * n + k].abs();
-                if v > piv_abs {
-                    piv_abs = v;
-                    piv_row = i;
-                }
-            }
-            assert!(piv_abs > 1e-14, "singular reference matrix at col {k}");
-            if piv_row != k {
-                sign = -sign;
-                for j in k..(2 * n) {
-                    aug.swap(k * 2 * n + j, piv_row * 2 * n + j);
-                }
-            }
-            let piv = aug[k * 2 * n + k];
-            if piv < 0.0 {
-                sign = -sign;
-            }
-            log_abs += piv.abs().ln();
-            let inv_p = 1.0 / piv;
-            for j in k..(2 * n) {
-                aug[k * 2 * n + j] *= inv_p;
-            }
-            for i in 0..n {
-                if i == k {
-                    continue;
-                }
-                let f = aug[i * 2 * n + k];
-                if f != 0.0 {
-                    for j in k..(2 * n) {
-                        aug[i * 2 * n + j] -= f * aug[k * 2 * n + j];
-                    }
-                }
-            }
-        }
-        let inv_diag: Vec<f64> = (0..n).map(|i| aug[i * 2 * n + n + i]).collect();
-        (sign, log_abs, inv_diag)
-    }
-
-    fn csr_matvec_host(n: usize, rp: &[i32], ci: &[i32], vals: &[f64], x: &[f64]) -> Vec<f64> {
-        let mut y = vec![0.0f64; n];
-        for i in 0..n {
-            let mut s = 0.0;
-            for k in (rp[i] as usize)..(rp[i + 1] as usize) {
-                s += vals[k] * x[ci[k] as usize];
-            }
-            y[i] = s;
-        }
-        y
     }
 
     // ============================================================================
@@ -711,8 +569,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn banded_tridiagonal_and_pentadiagonal() {

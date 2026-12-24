@@ -2270,39 +2270,37 @@ fn check_complex_krylov<F: TestFloat>(client: &Client) {
 }
 
 macro_rules! complex_suite {
-    ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
+    ($mod_name:ident, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn complex_blas_and_sparse() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_complex_blas_and_sparse::<$float>(&client);
             }
 
             #[test]
             fn complex_dense_direct() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_complex_dense_direct::<$float>(&client);
             }
 
             #[test]
             fn complex_spectral() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_complex_spectral::<$float>(&client);
             }
 
             #[test]
             fn complex_sparse_direct() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_complex_sparse_direct::<$float>(&client);
             }
 
             #[test]
             fn complex_krylov() {
-                let client = <$runtime>::client(&$device);
+                let client = $get_client;
                 check_complex_krylov::<$float>(&client);
             }
         }
@@ -2312,31 +2310,23 @@ macro_rules! complex_suite {
 #[cfg(feature = "cuda")]
 complex_suite!(
     cuda_f64,
-    cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaDevice::new(0),
+    libresparse::GpuContext::cuda_default().into_client(),
     f64
 );
 
 #[cfg(feature = "cuda")]
 complex_suite!(
     cuda_f32,
-    cubecl::cuda::CudaRuntime,
-    cubecl::cuda::CudaDevice::new(0),
+    libresparse::GpuContext::cuda_default().into_client(),
     f32
 );
 
 #[cfg(feature = "wgpu-spirv")]
 complex_suite!(
     wgpu_spirv_f64,
-    cubecl::wgpu::WgpuRuntime,
-    cubecl::wgpu::WgpuDevice::default(),
+    libresparse::GpuContext::wgpu().into_client(),
     f64
 );
 
 #[cfg(feature = "wgpu")]
-complex_suite!(
-    wgpu_f32,
-    cubecl::wgpu::WgpuRuntime,
-    cubecl::wgpu::WgpuDevice::default(),
-    f32
-);
+complex_suite!(wgpu_f32, libresparse::GpuContext::wgpu().into_client(), f32);

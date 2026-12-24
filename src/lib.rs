@@ -89,10 +89,6 @@
 //! - **Advanced / Low-Level Escape Hatches**: [`low_level`] (custom kernel scratch buffers,
 //!   symbolic ordering internals, multi-stream pool, and the raw `cubecl` crate).
 
-// CubeCL `#[cube]` kernels invoke `F::new(0.0)` (taking `f32`) throughout the crate.
-// Rust 1.100+ warns on untyped float literals falling back to `f32` (rust-lang/rust#154024).
-#![allow(unknown_lints)]
-#![allow(float_literal_f32_fallback)]
 // CubeCL 0.11 switched `#[cube]` kernel parameters from `Array<T>` to `&[T]` / `&mut [T]` and
 // exposes kernel bodies to Clippy, triggering Rust std slice suggestions (`slice.swap`,
 // `copy_from_slice`, `for v in slice`, `a[i] *= x`, by-value `Slice` in `cmma::load`) that are
@@ -353,9 +349,10 @@ pub use vbatched::{
 // ----------------------------------------------------------------------------
 pub use complex::{
     Complex, Complex32, Complex64, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec,
-    ComplexLinearOperator, ComplexOp, ComplexPreconditioner, ComplexSymmetry, zaxpby, zaxpy, zconj,
-    zcsr_spmm, zcsr_spmv, zcsr_spmv_op, zcsr_sptrsv, zdotc, zdotu, zdscal, zgemm, zgemv, zherk,
-    ziamax, znrm2, zscal, zsyrk, ztrsm, ztrsv,
+    ComplexLinearOperator, ComplexOp, ComplexPreconditioner, ComplexSparseHost,
+    ComplexSparseRealImagHost, ComplexSymmetry, zaxpby, zaxpy, zconj, zcsr_spmm, zcsr_spmv,
+    zcsr_spmv_op, zcsr_sptrsv, zdotc, zdotu, zdscal, zgemm, zgemv, zherk, ziamax, znrm2, zscal,
+    zsyrk, ztrsm, ztrsv,
 };
 pub use complex_dense::{
     ComplexDenseCholesky, ComplexDenseLu, ComplexDenseQr, zgeqrf, zgetrf, zgetrs, zgetrs_vec,

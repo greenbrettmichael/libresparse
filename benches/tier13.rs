@@ -134,12 +134,7 @@ fn make_polar_matrix<F: BenchFloat>(m: usize, n: usize, seed: u64) -> Vec<F> {
     a
 }
 
-/// 2D 5-point Dirichlet Laplacian in both i64 and i32 CSR + Lower triangular part for SpTRSV.
-#[allow(clippy::type_complexity)]
-fn make_laplacian_2d<F: BenchFloat>(
-    gx: usize,
-    gy: usize,
-) -> (
+type DualLaplacian<F> = (
     usize,
     Vec<i64>,
     Vec<i64>,
@@ -151,7 +146,10 @@ fn make_laplacian_2d<F: BenchFloat>(
     Vec<i32>,
     Vec<i32>,
     Vec<F>,
-) {
+);
+
+/// 2D 5-point Dirichlet Laplacian in both i64 and i32 CSR + Lower triangular part for SpTRSV.
+fn make_laplacian_2d<F: BenchFloat>(gx: usize, gy: usize) -> DualLaplacian<F> {
     let n = gx * gy;
     let mut rp64 = Vec::with_capacity(n + 1);
     let mut ci64 = Vec::with_capacity(5 * n);

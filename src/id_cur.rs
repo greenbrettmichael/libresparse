@@ -1101,14 +1101,14 @@ fn assemble_col_id_interp_kernel<F: Float>(
         let dst_col = jpvt[p_col] as usize;
         let val = if p_col < k {
             if row == p_col {
-                F::new(1.0)
+                F::new(1.0_f32)
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             }
         } else if row < k_solve {
             t_mat[row + (p_col - k) * ldt]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         z[row + dst_col * ldz] = val;
         idx += stride;
@@ -1144,14 +1144,14 @@ fn assemble_row_id_interp_kernel<F: Float>(
         let dst_row = jpvt[p_row] as usize;
         let val = if p_row < k {
             if col == p_row {
-                F::new(1.0)
+                F::new(1.0_f32)
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             }
         } else if col < k_solve {
             t_mat[col + (p_row - k) * ldt]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         x[dst_row + col * ldx] = val;
         idx += stride;

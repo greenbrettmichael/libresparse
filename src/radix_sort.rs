@@ -549,7 +549,6 @@ fn gather_coo_sorted_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-#[allow(clippy::if_same_then_else)]
 fn mark_unique_runs_kernel(rows: &[i32], cols: &[i32], is_head: &mut [u32], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -557,10 +556,9 @@ fn mark_unique_runs_kernel(rows: &[i32], cols: &[i32], is_head: &mut [u32], n_u3
     while i < n {
         if i == 0 {
             is_head[i] = 1u32;
-        } else if rows[i] != rows[i - 1] || cols[i] != cols[i - 1] {
-            is_head[i] = 1u32;
         } else {
-            is_head[i] = 0u32;
+            let changed = rows[i] != rows[i - 1] || cols[i] != cols[i - 1];
+            is_head[i] = if changed { 1u32 } else { 0u32 };
         }
         i += stride;
     }
@@ -608,7 +606,7 @@ fn merge_unique_entries_kernel<F: Float>(
     while u < limit {
         let start = run_starts[u] as usize;
         let end = run_starts[u + 1] as usize;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut k = start;
         while k < end {
             acc += s_vals[k];

@@ -389,7 +389,7 @@ fn sa_strength_count_kernel<F: Float + CubeElement>(
             if col != row {
                 let v = values[p];
                 let dj = F::abs(diag[col]);
-                if v * v >= theta_sq * di * dj && F::abs(v) > F::new(0.0) {
+                if v * v >= theta_sq * di * dj && F::abs(v) > F::new(0.0_f32) {
                     cnt += 1u32;
                 }
             }
@@ -431,7 +431,7 @@ fn sa_strength_fill_kernel<F: Float + CubeElement>(
             if col != row {
                 let v = values[p];
                 let dj = F::abs(diag[col]);
-                if v * v >= theta_sq * di * dj && F::abs(v) > F::new(0.0) {
+                if v * v >= theta_sq * di * dj && F::abs(v) > F::new(0.0_f32) {
                     s_col_ind[out] = col as i32;
                     out += 1;
                 }
@@ -458,7 +458,7 @@ fn classical_strength_count_kernel<F: Float + CubeElement>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
 
     while row < n {
         let start = row_ptr[row] as usize;
@@ -527,7 +527,7 @@ fn classical_strength_fill_kernel<F: Float + CubeElement>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
 
     while row < n {
         let start = row_ptr[row] as usize;
@@ -745,7 +745,7 @@ fn agg_attach_strongest_kernel<F: Float>(
             let ae = a_row_ptr[row + 1] as usize;
 
             let mut best_agg = cur;
-            let mut best_w = F::new(-1.0);
+            let mut best_w = F::new(-1.0_f32);
             let mut ps = ss;
             let mut pa = as_;
             while ps < se {
@@ -753,7 +753,7 @@ fn agg_attach_strongest_kernel<F: Float>(
                 let cand = agg_in[col as usize];
                 if cand >= 0i32 {
                     // Advance pa in sorted/unsorted A row to fetch |A[row, col]|.
-                    let mut w = F::new(0.0);
+                    let mut w = F::new(0.0_f32);
                     let mut found = false;
                     while pa < ae && !found {
                         if a_col_ind[pa] == col {
@@ -846,7 +846,7 @@ fn aggregate_norms_kernel<F: Float>(
     while k < num_aggs {
         let start = p0t_row_ptr[k] as usize;
         let end = p0t_row_ptr[k + 1] as usize;
-        let mut sum = F::new(0.0);
+        let mut sum = F::new(0.0_f32);
         let mut p = start;
         while p < end {
             let v = p0t_values[p];
@@ -869,7 +869,7 @@ fn p0_normalize_kernel<F: Float>(
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nnz = nnz_u32 as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     while idx < nnz {
         let col = p0_col_ind[idx] as usize;
         let norm = b_coarse[col];
@@ -962,9 +962,9 @@ fn filtered_fill_vals_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
-    let tenth = F::new(0.1);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let tenth = F::new(0.1_f32);
 
     while row < n {
         let as_ = a_row_ptr[row] as usize;
@@ -1048,7 +1048,7 @@ fn build_jacobi_smoother_matrix_kernel<F: Float + CubeElement>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
-    let one = F::new(1.0);
+    let one = F::new(1.0_f32);
 
     while row < n {
         let start = af_row_ptr[row] as usize;
@@ -1279,8 +1279,8 @@ fn classical_p_vals_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
 
     while row < n {
         let ps_out = p_row_ptr[row] as usize;
@@ -1356,7 +1356,7 @@ fn classical_p_vals_kernel<F: Float>(
                 } else {
                     d_eff += sum_s_pos;
                 }
-                if F::abs(d_eff) < F::new(0.1) * F::abs(diag) {
+                if F::abs(d_eff) < F::new(0.1_f32) * F::abs(diag) {
                     d_eff = diag;
                 }
 

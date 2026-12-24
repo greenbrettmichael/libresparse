@@ -994,18 +994,11 @@ mod wgpu_tests {
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod blas1_lm_helpers {
     use cubecl::prelude::*;
     use libresparse::{
-        BatchedDenseMatrix, BlockJacobiPreconditioner, CsrMatrix, CsrTransposePair,
-        CsrTransposePlan, DenseMatrix, DeviceScalar, DeviceVec, Diag, GmresConfig,
-        Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner, IterativeConfig,
-        JacobiPreconditioner, LibreSparseError, Side, Transpose, Uplo, axpby, bicgstab_solve,
-        cgnr_solve, csr_add_diagonal, csr_row_norms_sq, csr_scale_cols, csr_spmm, csr_spmv_op,
-        csr_transpose, dense_add_diagonal, gemm_strided_batched, gmres_solve, minres_solve, nrm2,
-        nrm2_into, pcg_solve, potrf_strided_batched, potrs_strided_batched,
-        potrs_vec_strided_batched, syrk_strided_batched, trsm_strided_batched,
+        CsrMatrix, DenseMatrix, DeviceScalar, DeviceVec, GmresConfig, JacobiPreconditioner, axpby,
+        dense_add_diagonal, gmres_solve, nrm2, nrm2_into,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -1036,18 +1029,6 @@ mod blas1_lm_helpers {
         fn is_f64() -> bool {
             true
         }
-    }
-
-    fn splitmix64(seed: u64) -> u64 {
-        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn det_val(seed: u64) -> f64 {
-        let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-        2.0 * u - 1.0
     }
 
     fn build_poisson_2d<F: TestFloat>(
@@ -1085,111 +1066,6 @@ mod blas1_lm_helpers {
             }
         }
         (n, rp, ci, vals)
-    }
-
-    /// Non-symmetric 2D convection-diffusion CSR matrix (`diag = 4 + shift`, asymmetric off-diagonals).
-    fn build_conv_diff_2d<F: TestFloat>(
-        nx: usize,
-        ny: usize,
-        conv_x: f64,
-        conv_y: f64,
-        diag_shift: f64,
-    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-        let n = nx * ny;
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for y in 0..ny {
-            for x in 0..nx {
-                let r = y * nx + x;
-                if y > 0 {
-                    ci.push((r - nx) as i32);
-                    vals.push(F::from_f64_lossy(-1.0 - conv_y));
-                }
-                if x > 0 {
-                    ci.push((r - 1) as i32);
-                    vals.push(F::from_f64_lossy(-1.0 - conv_x));
-                }
-                ci.push(r as i32);
-                vals.push(F::from_f64_lossy(4.0 + diag_shift));
-                if x + 1 < nx {
-                    ci.push((r + 1) as i32);
-                    vals.push(F::from_f64_lossy(-1.0 + conv_x));
-                }
-                if y + 1 < ny {
-                    ci.push((r + nx) as i32);
-                    vals.push(F::from_f64_lossy(-1.0 + conv_y));
-                }
-                rp.push(ci.len() as i32);
-            }
-        }
-        (n, rp, ci, vals)
-    }
-
-    /// Symmetric indefinite saddle-point / shifted 2D matrix: alternating positive & negative signs
-    /// with strong off-diagonal coupling so eigenvalues span both signs.
-    fn build_symmetric_indefinite<F: TestFloat>(n: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
-        let mut rp = Vec::with_capacity(n + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for i in 0..n {
-            if i >= 2 {
-                ci.push((i - 2) as i32);
-                vals.push(F::from_f64_lossy(0.35));
-            }
-            if i >= 1 {
-                ci.push((i - 1) as i32);
-                vals.push(F::from_f64_lossy(-0.8));
-            }
-            let d = if i % 2 == 0 { 3.5 } else { -3.2 };
-            ci.push(i as i32);
-            vals.push(F::from_f64_lossy(d));
-            if i + 1 < n {
-                ci.push((i + 1) as i32);
-                vals.push(F::from_f64_lossy(-0.8));
-            }
-            if i + 2 < n {
-                ci.push((i + 2) as i32);
-                vals.push(F::from_f64_lossy(0.35));
-            }
-            rp.push(ci.len() as i32);
-        }
-        (rp, ci, vals)
-    }
-
-    /// Build a rectangular overdetermined sparse Jacobian `J` (`m × n`, `m > n`) with full column rank.
-    fn build_rect_jacobian<F: TestFloat>(m: usize, n: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
-        let mut rp = Vec::with_capacity(m + 1);
-        let mut ci = Vec::new();
-        let mut vals = Vec::new();
-        rp.push(0i32);
-        for r in 0..m {
-            let mut cols = Vec::new();
-            let c0 = r % n;
-            cols.push(c0);
-            let c1 = (r * 3 + 1) % n;
-            if !cols.contains(&c1) {
-                cols.push(c1);
-            }
-            let c2 = (r * 7 + 5) % n;
-            if !cols.contains(&c2) {
-                cols.push(c2);
-            }
-            cols.sort_unstable();
-            for &c in &cols {
-                let v = if c == c0 {
-                    2.5 + 0.3 * det_val((r * 31 + c) as u64)
-                } else {
-                    0.5 * det_val((r * 37 + c + 11) as u64)
-                };
-                ci.push(c as i32);
-                vals.push(F::from_f64_lossy(v));
-            }
-            rp.push(ci.len() as i32);
-        }
-        (rp, ci, vals)
     }
 
     fn rel_err(got: &[f64], expected: &[f64]) -> f64 {
@@ -1283,8 +1159,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn blas1_and_lm_helpers() {

@@ -156,7 +156,7 @@ fn latrd_col0_householder_kernel<F: Float>(
 
     if j0 + 1 < n {
         let col_base = j0 * lda;
-        let mut local_max = F::new(0.0);
+        let mut local_max = F::new(0.0_f32);
         let mut r = 1 + tid;
         while r < pm {
             let v = F::abs(a[(j0 + r) + col_base]);
@@ -173,21 +173,25 @@ fn latrd_col0_householder_kernel<F: Float>(
         let max_val = s_scalar[0];
 
         let wv_v_base = nb * pm;
-        if max_val == F::new(0.0) {
+        if max_val == F::new(0.0_f32) {
             if tid == 0 {
-                e_out[j0] = F::new(0.0);
-                tau_out[j0] = F::new(0.0);
+                e_out[j0] = F::new(0.0_f32);
+                tau_out[j0] = F::new(0.0_f32);
             }
             let mut rr = tid;
             while rr < pm {
-                let val = if rr == 1 { F::new(1.0) } else { F::new(0.0) };
+                let val = if rr == 1 {
+                    F::new(1.0_f32)
+                } else {
+                    F::new(0.0_f32)
+                };
                 vw_panel[rr] = val;
                 wv_panel[wv_v_base + rr] = val;
                 rr += block_size;
             }
         } else {
-            let inv_max = F::new(1.0) / max_val;
-            let mut local_sq = F::new(0.0);
+            let inv_max = F::new(1.0_f32) / max_val;
+            let mut local_sq = F::new(0.0_f32);
             let mut r2 = 2 + tid;
             while r2 < pm {
                 let s = a[(j0 + r2) + col_base] * inv_max;
@@ -198,16 +202,20 @@ fn latrd_col0_householder_kernel<F: Float>(
 
             if tid == 0 {
                 let alpha = a[(j0 + 1) + col_base];
-                if tail_sq == F::new(0.0) {
+                if tail_sq == F::new(0.0_f32) {
                     e_out[j0] = alpha;
-                    tau_out[j0] = F::new(0.0);
-                    s_scalar[1] = F::new(0.0);
+                    tau_out[j0] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
                 } else {
                     let alpha_s = alpha * inv_max;
                     let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
-                    let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        -norm
+                    } else {
+                        norm
+                    };
                     let tau = (beta - alpha) / beta;
-                    let inv_denom = F::new(1.0) / (alpha - beta);
+                    let inv_denom = F::new(1.0_f32) / (alpha - beta);
                     e_out[j0] = beta;
                     tau_out[j0] = tau;
                     s_scalar[1] = inv_denom;
@@ -218,10 +226,10 @@ fn latrd_col0_householder_kernel<F: Float>(
 
             let mut rr = tid;
             while rr < pm {
-                let mut val = F::new(0.0);
+                let mut val = F::new(0.0_f32);
                 if rr == 1 {
-                    val = F::new(1.0);
-                } else if rr > 1 && inv_denom != F::new(0.0) {
+                    val = F::new(1.0_f32);
+                } else if rr > 1 && inv_denom != F::new(0.0_f32) {
                     let vi = a[(j0 + rr) + col_base] * inv_denom;
                     a[(j0 + rr) + col_base] = vi;
                     val = vi;
@@ -315,8 +323,8 @@ fn sytrd_symv_u_kernel<F: Float>(
         if col1 < m_rem {
             let base0 = a_off + col0 * lda;
             let base1 = a_off + col1 * lda;
-            let mut acc0 = F::new(0.0);
-            let mut acc1 = F::new(0.0);
+            let mut acc0 = F::new(0.0_f32);
+            let mut acc1 = F::new(0.0_f32);
             let mut r = lane;
             while r + 32 < m_rem {
                 let x0 = vw_panel[v_off + r];
@@ -339,7 +347,7 @@ fn sytrd_symv_u_kernel<F: Float>(
             }
         } else if col0 < m_rem {
             let base0 = a_off + col0 * lda;
-            let mut acc0 = F::new(0.0);
+            let mut acc0 = F::new(0.0_f32);
             let mut r = lane;
             while r + 32 < m_rem {
                 acc0 += a[base0 + r] * vw_panel[v_off + r]
@@ -359,8 +367,8 @@ fn sytrd_symv_u_kernel<F: Float>(
         let k = bx - grid_a;
         let k_base = (c + 1) + k * pm;
         let tid = warp * 32 + lane;
-        let mut acc1 = F::new(0.0);
-        let mut acc2 = F::new(0.0);
+        let mut acc1 = F::new(0.0_f32);
+        let mut acc2 = F::new(0.0_f32);
         let mut r = tid;
         while r < m_rem {
             let vc = vw_panel[v_off + r];
@@ -440,15 +448,15 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
 
     // Zero top entries 0..=c of column c of W in both panels.
     if tid <= c {
-        wv_panel[w_col_base + tid] = F::new(0.0);
-        vw_panel[vw_w_base + tid] = F::new(0.0);
+        wv_panel[w_col_base + tid] = F::new(0.0_f32);
+        vw_panel[vw_w_base + tid] = F::new(0.0_f32);
     }
 
-    if tau_c == F::new(0.0) {
+    if tau_c == F::new(0.0_f32) {
         let mut r = c + 1 + tid;
         while r < pm {
-            wv_panel[w_col_base + r] = F::new(0.0);
-            vw_panel[vw_w_base + r] = F::new(0.0);
+            wv_panel[w_col_base + r] = F::new(0.0_f32);
+            vw_panel[vw_w_base + r] = F::new(0.0_f32);
             r += block_size;
         }
     } else {
@@ -464,8 +472,8 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
                 let mut step = 0usize;
                 while step < iters {
                     let k = warp + step * num_warps;
-                    let mut acc1 = F::new(0.0);
-                    let mut acc2 = F::new(0.0);
+                    let mut acc1 = F::new(0.0_f32);
+                    let mut acc2 = F::new(0.0_f32);
                     if k < c {
                         let k_base = k * pm;
                         let mut r = c + 1 + lane;
@@ -489,7 +497,7 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
         sync_cube();
 
         // 2. Subtract V*u1 + W*u2 (4x unrolled), scale by tau_c, and accumulate dot(p, v_c).
-        let mut local_pv = F::new(0.0);
+        let mut local_pv = F::new(0.0_f32);
         let mut r = c + 1 + tid;
         while r < pm {
             let mut y = wv_panel[w_col_base + r];
@@ -522,7 +530,7 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
 
         let pv = block_reduce_sum::<F>(local_pv, block_size, use_plane, num_warps);
         if tid == 0 {
-            s_scalar[0] = F::new(-0.5) * tau_c * pv;
+            s_scalar[0] = F::new(-0.5_f32) * tau_c * pv;
         }
         sync_cube();
         let alpha_w = s_scalar[0];
@@ -586,7 +594,7 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
         }
 
         if jn + 1 < n {
-            let mut local_max = F::new(0.0);
+            let mut local_max = F::new(0.0_f32);
             let mut r_m = cn + 1 + tid;
             while r_m < pm {
                 let v = F::abs(a[(j0 + r_m) + col_base]);
@@ -605,25 +613,25 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
             let vn_col_base = cn * pm;
             let wv_vn_base = (nb + cn) * pm;
 
-            if max_val == F::new(0.0) {
+            if max_val == F::new(0.0_f32) {
                 if tid == 0 {
-                    e_out[jn] = F::new(0.0);
-                    tau_out[jn] = F::new(0.0);
+                    e_out[jn] = F::new(0.0_f32);
+                    tau_out[jn] = F::new(0.0_f32);
                 }
                 let mut rr = tid;
                 while rr < pm {
                     let val = if rr == cn + 1 {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     vw_panel[vn_col_base + rr] = val;
                     wv_panel[wv_vn_base + rr] = val;
                     rr += block_size;
                 }
             } else {
-                let inv_max = F::new(1.0) / max_val;
-                let mut local_sq = F::new(0.0);
+                let inv_max = F::new(1.0_f32) / max_val;
+                let mut local_sq = F::new(0.0_f32);
                 let mut r2 = cn + 2 + tid;
                 while r2 < pm {
                     let s = a[(j0 + r2) + col_base] * inv_max;
@@ -634,16 +642,20 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
 
                 if tid == 0 {
                     let alpha = a[(jn + 1) + col_base];
-                    if tail_sq == F::new(0.0) {
+                    if tail_sq == F::new(0.0_f32) {
                         e_out[jn] = alpha;
-                        tau_out[jn] = F::new(0.0);
-                        s_scalar[1] = F::new(0.0);
+                        tau_out[jn] = F::new(0.0_f32);
+                        s_scalar[1] = F::new(0.0_f32);
                     } else {
                         let alpha_s = alpha * inv_max;
                         let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
-                        let beta = if alpha >= F::new(0.0) { -norm } else { norm };
+                        let beta = if alpha >= F::new(0.0_f32) {
+                            -norm
+                        } else {
+                            norm
+                        };
                         let tau = (beta - alpha) / beta;
-                        let inv_denom = F::new(1.0) / (alpha - beta);
+                        let inv_denom = F::new(1.0_f32) / (alpha - beta);
                         e_out[jn] = beta;
                         tau_out[jn] = tau;
                         s_scalar[1] = inv_denom;
@@ -654,10 +666,10 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
 
                 let mut rr = tid;
                 while rr < pm {
-                    let mut val = F::new(0.0);
+                    let mut val = F::new(0.0_f32);
                     if rr == cn + 1 {
-                        val = F::new(1.0);
-                    } else if rr > cn + 1 && inv_denom != F::new(0.0) {
+                        val = F::new(1.0_f32);
+                    } else if rr > cn + 1 && inv_denom != F::new(0.0_f32) {
                         let vi = a[(j0 + rr) + col_base] * inv_denom;
                         a[(j0 + rr) + col_base] = vi;
                         val = vi;
@@ -720,22 +732,22 @@ fn sytrd_syr2k_sym_kernel<F: Float>(
     let mut sa = Shared::<[F]>::new_slice(16usize * 65usize);
     let mut sb = Shared::<[F]>::new_slice(16usize * 65usize);
 
-    let mut acc00 = F::new(0.0);
-    let mut acc01 = F::new(0.0);
-    let mut acc02 = F::new(0.0);
-    let mut acc03 = F::new(0.0);
-    let mut acc10 = F::new(0.0);
-    let mut acc11 = F::new(0.0);
-    let mut acc12 = F::new(0.0);
-    let mut acc13 = F::new(0.0);
-    let mut acc20 = F::new(0.0);
-    let mut acc21 = F::new(0.0);
-    let mut acc22 = F::new(0.0);
-    let mut acc23 = F::new(0.0);
-    let mut acc30 = F::new(0.0);
-    let mut acc31 = F::new(0.0);
-    let mut acc32 = F::new(0.0);
-    let mut acc33 = F::new(0.0);
+    let mut acc00 = F::new(0.0_f32);
+    let mut acc01 = F::new(0.0_f32);
+    let mut acc02 = F::new(0.0_f32);
+    let mut acc03 = F::new(0.0_f32);
+    let mut acc10 = F::new(0.0_f32);
+    let mut acc11 = F::new(0.0_f32);
+    let mut acc12 = F::new(0.0_f32);
+    let mut acc13 = F::new(0.0_f32);
+    let mut acc20 = F::new(0.0_f32);
+    let mut acc21 = F::new(0.0_f32);
+    let mut acc22 = F::new(0.0_f32);
+    let mut acc23 = F::new(0.0_f32);
+    let mut acc30 = F::new(0.0_f32);
+    let mut acc31 = F::new(0.0_f32);
+    let mut acc32 = F::new(0.0_f32);
+    let mut acc33 = F::new(0.0_f32);
 
     // 256 threads load 64 x 16 = 1024 elements (4 elements/thread, coalesced along row/col).
     let l_row = tid & 63usize;
@@ -752,12 +764,12 @@ fn sytrd_syr2k_sym_kernel<F: Float>(
             sa[lk * 65 + l_row] = if gr < trail && gk < k_dim {
                 vw_panel[v_off + gr + gk * pm]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             sb[lk * 65 + l_row] = if gc < trail && gk < k_dim {
                 wv_panel[v_off + gc + gk * pm]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
         }
         sync_cube();
@@ -1002,23 +1014,24 @@ fn sytrd_syr2k_sym_kernel<F: Float>(
     }
 }
 
-/// GPU blocked Householder symmetric tridiagonalization (`sytrd`).
-///
-/// Symmetrizes `a` (reading `uplo`) into a padded `ld_work x n` working buffer `work`, reduces
-/// `work` to tridiagonal `(d, e)`, and leaves the Householder reflectors `v_j` in
-/// `work[j+2..n, j]` (leading dimension `ld_work`) with scalars `tau[0..n-1]`.
-#[allow(clippy::type_complexity)]
-fn sytrd_gpu<F: Float + CubeElement + num_traits::Float>(
-    client: &Client,
-    uplo: Uplo,
-    a: &DenseMatrix<F>,
-) -> Result<(
+type SytrdOutput<F> = (
     DeviceVec<F>,
     usize,
     DeviceVec<F>,
     DeviceVec<F>,
     DeviceVec<F>,
-)> {
+);
+
+/// GPU blocked Householder symmetric tridiagonalization (`sytrd`).
+///
+/// Symmetrizes `a` (reading `uplo`) into a padded `ld_work x n` working buffer `work`, reduces
+/// `work` to tridiagonal `(d, e)`, and leaves the Householder reflectors `v_j` in
+/// `work[j+2..n, j]` (leading dimension `ld_work`) with scalars `tau[0..n-1]`.
+fn sytrd_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    uplo: Uplo,
+    a: &DenseMatrix<F>,
+) -> Result<SytrdOutput<F>> {
     let n = a.nrows();
     // Pad power-of-two leading dimensions by 8 elements (64 B in f64) to eliminate L1/L2 set conflicts.
     let ld_work = if n >= 256 && n.is_multiple_of(16) {
@@ -1971,13 +1984,13 @@ fn stedc_build_qp_kernel<F: Float>(
             if row < n1 {
                 q1[row + orig * n1]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             }
         } else if row >= n1 {
             let j2 = orig - n1;
             q2[(row - n1) + j2 * n2]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         q_p[row + col * n] = val;
         idx += stride;
@@ -2010,7 +2023,7 @@ fn stedc_apply_givens_kernel<F: Float>(
             let qp = q_p[ia];
             let qi = q_p[ib];
             q_p[ia] = c * qp + s * qi;
-            q_p[ib] = (F::new(0.0) - s) * qp + c * qi;
+            q_p[ib] = (F::new(0.0_f32) - s) * qp + c * qi;
             t += 1;
         }
         row += stride;
@@ -2051,8 +2064,8 @@ fn stedc_gather_q_half_kernel<F: Float>(
 #[cube]
 fn stedc_shifted_diff<F: Float>(d_j: F, d_orig: F, tau_c: F) -> F {
     let delta = d_j - d_orig;
-    if delta == F::new(0.0) {
-        F::new(0.0) - tau_c
+    if delta == F::new(0.0_f32) {
+        F::new(0.0_f32) - tau_c
     } else {
         let s = F::abs(delta) + F::abs(tau_c);
         s * (delta / s - tau_c / s)
@@ -2090,12 +2103,12 @@ fn stedc_build_u_kernel<F: Float>(
     let d_orig = root_d_orig[col];
     let tau_c = root_tau[col];
 
-    let mut local_sq = F::new(0.0);
+    let mut local_sq = F::new(0.0_f32);
     let mut j = tid;
     while j < k {
         let diff = stedc_shifted_diff::<F>(d_act[j], d_orig, tau_c);
-        let val = if diff == F::new(0.0) {
-            F::new(1.0)
+        let val = if diff == F::new(0.0_f32) {
+            F::new(1.0_f32)
         } else {
             z_tilde[j] / diff
         };
@@ -2107,10 +2120,10 @@ fn stedc_build_u_kernel<F: Float>(
     let mut s_inv = Shared::<[F]>::new_slice(1usize);
     if tid == 0 {
         let nrm = F::sqrt(norm_sq);
-        s_inv[0] = if nrm > F::new(0.0) {
-            F::new(1.0) / nrm
+        s_inv[0] = if nrm > F::new(0.0_f32) {
+            F::new(1.0_f32) / nrm
         } else {
-            F::new(1.0)
+            F::new(1.0_f32)
         };
     }
     sync_cube();
@@ -2120,8 +2133,8 @@ fn stedc_build_u_kernel<F: Float>(
     while p < k_top {
         let jj = top_rows[p] as usize;
         let diff = stedc_shifted_diff::<F>(d_act[jj], d_orig, tau_c);
-        let val = if diff == F::new(0.0) {
-            F::new(1.0)
+        let val = if diff == F::new(0.0_f32) {
+            F::new(1.0_f32)
         } else {
             z_tilde[jj] / diff
         };
@@ -2133,8 +2146,8 @@ fn stedc_build_u_kernel<F: Float>(
     while p2 < k_bot {
         let jj = bot_rows[p2] as usize;
         let diff = stedc_shifted_diff::<F>(d_act[jj], d_orig, tau_c);
-        let val = if diff == F::new(0.0) {
-            F::new(1.0)
+        let val = if diff == F::new(0.0_f32) {
+            F::new(1.0_f32)
         } else {
             z_tilde[jj] / diff
         };
@@ -2172,7 +2185,7 @@ fn stedc_assemble_q_from_qp_kernel<F: Float>(
         let row = idx % n;
         let col = idx / n;
         let src = col_src[col];
-        let mut val = F::new(0.0);
+        let mut val = F::new(0.0_f32);
         if src < 0i32 {
             let d_col = (-1i32 - src) as usize;
             val = q_p[row + d_col * n];
@@ -3592,7 +3605,7 @@ fn copy_triangle_zero_other_kernel<F: Float>(
         dst[r + c * n] = if keep {
             src[r + c * ld_src]
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
         idx += stride;
     }
@@ -3606,7 +3619,7 @@ fn symmetrize_average_kernel<F: Float>(src: &[F], dst: &mut [F], n_u32: u32) {
     let total = n * n;
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let half = F::new(0.5);
+    let half = F::new(0.5_f32);
     while idx < total {
         let r = idx % n;
         let c = idx / n;

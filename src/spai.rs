@@ -198,7 +198,7 @@ fn spai_gather_rhs_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
 
     while row < n {
         let mut pm = m_row_ptr[row] as usize;
@@ -259,9 +259,9 @@ fn spai_solve_rows_kernel<F: Float + CubeElement>(
 
     let tid = UNIT_POS_X as usize;
     let bdim = CUBE_DIM_X as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
-    let eps = F::new(1.0e-12);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let eps = F::new(1.0e-12_f32);
 
     let mut s_cols = Shared::<[i32]>::new_slice(SPAI_MAX_GPU_S);
     let mut s_x = Shared::<[F]>::new_slice(SPAI_MAX_GPU_S);

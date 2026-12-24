@@ -120,8 +120,8 @@ fn extract_l1_inv_diag_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
 
     while row < nrows {
         let start = row_ptr[row] as usize;
@@ -153,8 +153,8 @@ fn extract_safe_inv_diag_kernel<F: Float>(
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let nrows = nrows_u32 as usize;
-    let zero = F::new(0.0);
-    let one = F::new(1.0);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
 
     while row < nrows {
         let start = row_ptr[row] as usize;
@@ -224,7 +224,7 @@ pub(crate) fn zero_vec_in_place_kernel<F: Float>(x: &mut [F], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     while i < n {
         x[i] = zero;
         i += stride;
@@ -516,14 +516,14 @@ fn multicolor_sor_color_kernel<F: Float + CubeElement>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let start_off = start_u32 as usize;
     let count = count_u32 as usize;
-    let one = F::new(1.0);
+    let one = F::new(1.0_f32);
 
     while idx < count {
         let row = color_rows[start_off + idx] as usize;
         let rs = row_ptr[row] as usize;
         let re = row_ptr[row + 1] as usize;
         let row_i32 = row as i32;
-        let mut off_sum = F::new(0.0);
+        let mut off_sum = F::new(0.0_f32);
         let mut p = rs;
         while p < re {
             let col = col_ind[p];

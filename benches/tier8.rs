@@ -795,7 +795,7 @@ fn main() {
     {
         let client = libresparse::GpuContext::cuda_default().into_client();
         run_all::<f64>(&client, "cuda");
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         run_all::<f32>(&client, "cuda");
     }
 
@@ -803,7 +803,7 @@ fn main() {
     {
         let client = libresparse::GpuContext::wgpu().into_client();
         run_all::<f64>(&client, "wgpu-spirv");
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         run_all::<f32>(&client, "wgpu-spirv");
     }
 

@@ -19,8 +19,6 @@
     allow(dead_code, unused_imports)
 )]
 
-#[allow(unused_imports)]
-use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -1206,30 +1204,27 @@ fn run_mixed_precision_benchmarks(client: &Client, backend: &str) {
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        use cubecl::cuda::{CudaDevice, CudaRuntime};
         let client = libresparse::GpuContext::cuda_default().into_client();
         run_tier7_benchmarks::<f64>(&client, "CUDA");
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         run_tier7_benchmarks::<f32>(&client, "CUDA");
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         run_mixed_precision_benchmarks(&client, "CUDA");
     }
 
     #[cfg(feature = "wgpu-spirv")]
     {
-        use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_tier7_benchmarks::<f64>(&client, "WGPU-SPIRV");
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         run_tier7_benchmarks::<f32>(&client, "WGPU-SPIRV");
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         run_mixed_precision_benchmarks(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
     {
-        use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_tier7_benchmarks::<f32>(&client, "WGPU-WGSL");
     }
 

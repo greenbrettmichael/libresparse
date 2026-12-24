@@ -34,8 +34,6 @@
     allow(dead_code, unused_imports)
 )]
 
-#[allow(unused_imports)]
-use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -1147,14 +1145,14 @@ fn main() {
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_backend::<f64>(&client, "WGPU-SPIRV");
         run_backend::<f32>(&client, "WGPU-SPIRV");
     }
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let client = cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default());
+        let client = libresparse::GpuContext::wgpu().into_client();
         run_backend::<f32>(&client, "WGPU-WGSL");
     }
 

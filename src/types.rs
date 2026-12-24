@@ -193,7 +193,7 @@ fn extract_diag_kernel<F: Float>(
         let start = row_ptr[row] as usize;
         let end = row_ptr[row + 1] as usize;
         let target = row as i32;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut idx = start;
         while idx < end {
             if col_ind[idx] == target {
@@ -1337,7 +1337,7 @@ fn csr_row_norms_sq_kernel<F: Float>(row_ptr: &[i32], values: &[F], out: &mut [F
     while row < nrows {
         let start = row_ptr[row] as usize;
         let end = row_ptr[row + 1] as usize;
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let mut idx = start;
         while idx < end {
             let v = values[idx];
@@ -1727,7 +1727,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     }
 
     /// Construct a `CsrMatrix64` directly from device handles (internal / GPU-interop helper).
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_raw_parts(
         nrows: usize,
         ncols: usize,
@@ -2051,13 +2051,11 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn row_ptr_handle(&self) -> &Handle {
         &self.row_ptr
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn col_ind_handle(&self) -> &Handle {
         &self.col_ind
     }

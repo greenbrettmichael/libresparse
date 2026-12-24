@@ -9,14 +9,19 @@
 //! cargo bench --bench distributed --features cuda
 //! ```
 
+#![cfg_attr(
+    not(any(feature = "cuda", feature = "wgpu")),
+    allow(dead_code, unused_imports, unused_variables)
+)]
+
 use std::time::Instant;
 
 use libresparse::{
-    Backend, BlockJacobiLocalSolver, Communicator, DistBlockJacobiPreconditioner,
-    DistRasPreconditioner, DistributedCsrMatrix, DistributedDenseMatrix, DistributedVec,
-    GmresConfig, IterativeConfig, LdltConfig, MpiComm, MultiGpuContext, MultiGpuSparseCholesky,
-    MultiGpuSparseLdlt, MultiGpuSparseLu, Ordering, RowPartition, Scalar, SparseLuConfig,
-    dist_csr_spmm, dist_csr_spmv, dist_gmres_solve, dist_pcg_solve, sync_device,
+    BlockJacobiLocalSolver, Communicator, DistBlockJacobiPreconditioner, DistRasPreconditioner,
+    DistributedCsrMatrix, DistributedDenseMatrix, DistributedVec, GmresConfig, IterativeConfig,
+    LdltConfig, MpiComm, MultiGpuContext, MultiGpuSparseCholesky, MultiGpuSparseLdlt,
+    MultiGpuSparseLu, Ordering, RowPartition, Scalar, SparseLuConfig, dist_csr_spmm, dist_csr_spmv,
+    dist_gmres_solve, dist_pcg_solve, sync_device,
 };
 
 fn grid_2d(nx: usize, ny: usize, diag: f64, nonsym: bool) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {

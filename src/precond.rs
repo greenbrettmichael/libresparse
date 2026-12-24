@@ -196,7 +196,7 @@ fn ic0_factorize_row<F: Float>(
     let row_start = l_row_ptr[row] as usize;
     let row_end = l_row_ptr[row + 1] as usize;
     let row_diag = row_end - 1;
-    let mut diag_sum = F::new(0.0);
+    let mut diag_sum = F::new(0.0_f32);
 
     let mut p = row_start;
     while p < row_diag {
@@ -205,7 +205,7 @@ fn ic0_factorize_row<F: Float>(
         let mut k = entry_meta[base + 1] as usize;
         let k_end = entry_meta[base + 3] as usize;
 
-        let mut dot_val = F::new(0.0);
+        let mut dot_val = F::new(0.0_f32);
         while k < k_end {
             let pi = dot_pairs[k * 2] as usize;
             let pj = dot_pairs[k * 2 + 1] as usize;
@@ -220,14 +220,14 @@ fn ic0_factorize_row<F: Float>(
     }
 
     let d = l_vals[row_diag] - diag_sum;
-    if d > F::new(0.0) {
+    if d > F::new(0.0_f32) {
         let diag = F::sqrt(d);
         l_vals[row_diag] = diag;
-        inv_diag[row] = F::new(1.0) / diag;
+        inv_diag[row] = F::new(1.0_f32) / diag;
     } else {
         status[0] = (row + 1) as i32;
-        l_vals[row_diag] = F::new(1.0);
-        inv_diag[row] = F::new(1.0);
+        l_vals[row_diag] = F::new(1.0_f32);
+        inv_diag[row] = F::new(1.0_f32);
     }
 }
 
@@ -828,12 +828,12 @@ fn ilu0_factorize_row<F: Float>(
     }
 
     let u_ii = lu_vals[diag_i];
-    if u_ii == F::new(0.0) {
+    if u_ii == F::new(0.0_f32) {
         status[0] = (row + 1) as i32;
-        lu_vals[diag_i] = F::new(1.0);
-        inv_diag[row] = F::new(1.0);
+        lu_vals[diag_i] = F::new(1.0_f32);
+        inv_diag[row] = F::new(1.0_f32);
     } else {
-        inv_diag[row] = F::new(1.0) / u_ii;
+        inv_diag[row] = F::new(1.0_f32) / u_ii;
     }
 }
 
@@ -1429,9 +1429,9 @@ fn extract_diag_blocks_kernel<F: Float>(
         while c < bs {
             let mut r = 0usize;
             while r < bs {
-                let mut init = F::new(0.0);
+                let mut init = F::new(0.0_f32);
                 if r == c && row0 + r >= n {
-                    init = F::new(1.0);
+                    init = F::new(1.0_f32);
                 }
                 blocks[out_base + r + c * bs] = init;
                 r += 1;

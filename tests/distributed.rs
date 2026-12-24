@@ -15,14 +15,17 @@
 
 #![cfg(any(feature = "cuda", feature = "wgpu"))]
 
+#[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
 use libresparse::{
-    BlockJacobiLocalSolver, Communicator, CsrMatrix, DistBlockJacobiPreconditioner,
-    DistIdentityPreconditioner, DistJacobiPreconditioner, DistRasPreconditioner,
-    DistributedCsrMatrix, DistributedDenseMatrix, DistributedVec, GmresConfig, InProcessComm,
-    IterativeConfig, LdltConfig, MultiGpuContext, MultiGpuSparseCholesky, MultiGpuSparseLdlt,
-    MultiGpuSparseLu, Ordering, RowPartition, SingleRankComm, SparseCholesky, SparseLdlt,
-    SparseLuConfig, Transpose, dist_axpy, dist_bicgstab_solve, dist_csr_spmm, dist_csr_spmv,
-    dist_dot, dist_gmres_solve, dist_nrm2, dist_pcg_solve, dist_scal,
+    BlockJacobiLocalSolver, CsrMatrix, DistBlockJacobiPreconditioner, DistIdentityPreconditioner,
+    DistributedDenseMatrix, SparseCholesky, SparseLdlt, dist_axpy, dist_bicgstab_solve,
+    dist_csr_spmm, dist_dot, dist_nrm2, dist_scal,
+};
+use libresparse::{
+    Communicator, DistJacobiPreconditioner, DistRasPreconditioner, DistributedCsrMatrix,
+    DistributedVec, GmresConfig, InProcessComm, IterativeConfig, LdltConfig, MultiGpuContext,
+    MultiGpuSparseCholesky, MultiGpuSparseLdlt, MultiGpuSparseLu, Ordering, RowPartition,
+    SingleRankComm, SparseLuConfig, Transpose, dist_csr_spmv, dist_gmres_solve, dist_pcg_solve,
 };
 
 // ============================================================================
@@ -138,7 +141,7 @@ fn grid_2d_nonsym(nx: usize, ny: usize) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>)
 
 /// Swap rows 0 and 1 (and two interior rows) of a non-symmetric CSR matrix so that several
 /// diagonal entries are structurally zero, exercising global Hopcroft–Karp matching.
-#[allow(dead_code)]
+#[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
 fn permute_rows_for_zero_diag(
     n: usize,
     rp: &[i32],
@@ -186,7 +189,7 @@ fn csr_spmv_trans_host(n: usize, rp: &[i32], ci: &[i32], vals: &[f64], x: &[f64]
     y
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
 fn rel_err_f64(a: &[f64], b: &[f64]) -> f64 {
     let mut num = 0.0;
     let mut den = 0.0;
@@ -266,7 +269,7 @@ fn communicator_collectives_inprocess() {
 // Generic Multi-GPU Test Suite (Runs on CUDA f64/f32 and WGPU/Vulkan f32/f64)
 // ============================================================================
 
-#[allow(dead_code)]
+#[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
 fn run_distributed_spblas_and_krylov_f64(mg: &MultiGpuContext) {
     let p = mg.num_devices();
     let (n, rp, ci, vals) = grid_2d_spd(16, 16, 0.25);
@@ -454,7 +457,7 @@ fn run_distributed_spblas_and_krylov_f64(mg: &MultiGpuContext) {
     .unwrap();
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
 fn run_distributed_direct_solvers_f64(mg: &MultiGpuContext) {
     // 1. MultiGpuSparseCholesky (single RHS, multi-RHS, refactorize, compare with single-GPU)
     let (n, rp, ci, vals) = grid_2d_spd(20, 20, 0.2);

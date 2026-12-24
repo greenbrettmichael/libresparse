@@ -207,24 +207,25 @@ fn project_out_b_ortho_views<F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
+type SvqbOutput<F> = (
+    DenseMatrix<F>,
+    Option<DenseMatrix<F>>,
+    Option<DenseMatrix<F>>,
+    bool,
+);
+
 /// SVQB $B$-orthonormalization of `(V, AV, BV)` (Stathopoulos–Wu 2002 / Duersch et al. 2018).
 ///
 /// When `bv` is `None` (standard $B = I$), computes $G = V^T V$ directly and skips all `BV` work.
 /// Returns `(V_out, AV_out, BV_out, well_conditioned)` where `well_conditioned` indicates whether
 /// the kept correlation eigenvalues had $\sigma_{\min} / \sigma_{\max} \ge 10^{-4}$ (no 2nd pass needed).
-#[allow(clippy::type_complexity)]
 fn svqb_b_orthonormalize_opt<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     v: &DenseMatrix<F>,
     av: Option<&DenseMatrix<F>>,
     bv: Option<&DenseMatrix<F>>,
     tau_drop: f64,
-) -> Result<(
-    DenseMatrix<F>,
-    Option<DenseMatrix<F>>,
-    Option<DenseMatrix<F>>,
-    bool,
-)> {
+) -> Result<SvqbOutput<F>> {
     let n = v.nrows();
     let m = v.ncols();
     if m == 0 {

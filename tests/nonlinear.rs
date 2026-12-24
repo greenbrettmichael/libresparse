@@ -7,21 +7,17 @@
 
 mod common;
 
-#[allow(dead_code, unused_imports)]
 mod suite {
     use std::cell::RefCell;
     use std::rc::Rc;
 
     use cubecl::prelude::*;
     use libresparse::{
-        AdditiveSchwarzPreconditioner, AdmmQpConfig, AdmmQpSolver, AmgPreconditioner,
-        AndersonAccelerator, AndersonConfig, BlockSchurMethod, BlockSchurNormalEquations,
-        BlockSchurProblem, CoarseSpaceKind, CsrMatrix, DenseMatrix, DeviceVec, DoglegConfig,
-        DoglegSolver, FiniteDiffScheme, ForcingStrategy, JfnkConfig, JfnkKrylovMethod, JfnkSolver,
-        LevenbergMarquardtSolver, LmConfig, LocalSolverKind, NllsJacobian, NllsLinearSolver,
-        NllsProblem, NonlinearSystem, Ordering, ParIlu0Preconditioner, Preconditioner, QpStatus,
-        RectangularOperator, Result, RobustLoss, SchwarzConfig, SchwarzVariant, SparseCholesky,
-        SparseLu, VbsrMatrix, eval_robust_loss_and_weights,
+        AdditiveSchwarzPreconditioner, AmgPreconditioner, AndersonAccelerator, AndersonConfig,
+        CoarseSpaceKind, CsrMatrix, DeviceVec, FiniteDiffScheme, ForcingStrategy, JfnkConfig,
+        JfnkKrylovMethod, JfnkSolver, LocalSolverKind, NonlinearSystem, Ordering,
+        ParIlu0Preconditioner, Preconditioner, Result, SchwarzConfig, SchwarzVariant,
+        SparseCholesky, SparseLu,
     };
 
     pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -54,29 +50,12 @@ mod suite {
         }
     }
 
-    #[cfg(feature = "wgpu")]
-    fn shared_wgpu_client() -> Client {
-        use std::sync::OnceLock;
-        static CLIENT: OnceLock<Client> = OnceLock::new();
-        CLIENT
-            .get_or_init(|| libresparse::GpuContext::wgpu().into_client())
-            .clone()
-    }
-
     fn vec_to_f64<F: TestFloat>(client: &Client, v: &DeviceVec<F>) -> Vec<f64> {
         v.to_vec(client)
             .unwrap()
             .into_iter()
             .map(TestFloat::to_f64_val)
             .collect()
-    }
-
-    fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
-        assert_eq!(a.len(), b.len());
-        a.iter()
-            .zip(b.iter())
-            .map(|(&x, &y)| (x - y).abs())
-            .fold(0.0_f64, f64::max)
     }
 
     fn rel_l2_err(got: &[f64], expected: &[f64]) -> f64 {
@@ -529,8 +508,6 @@ macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
-            #[allow(unused_imports)]
-            use cubecl::__private::Runtime;
 
             #[test]
             fn jfnk_and_anderson() {

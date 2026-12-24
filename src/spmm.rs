@@ -156,9 +156,7 @@ fn transpose_scatter_kernel(
     let k = k_start + tid;
     if k < nnz {
         let target = k as i32;
-        #[allow(unused_assignments)]
-        let mut orig_row = 0usize;
-        if span <= TRANSPOSE_BLOCK {
+        let orig_row = if span <= TRANSPOSE_BLOCK {
             let mut lo = 0usize;
             let mut hi = span;
             while lo + 1 < hi {
@@ -169,7 +167,7 @@ fn transpose_scatter_kernel(
                     hi = mid;
                 }
             }
-            orig_row = r_start + lo;
+            r_start + lo
         } else {
             let mut lo = r_start;
             let mut hi = r_end + 1;
@@ -181,8 +179,8 @@ fn transpose_scatter_kernel(
                     hi = mid;
                 }
             }
-            orig_row = lo;
-        }
+            lo
+        };
 
         let col = col_ind[k] as usize;
         let pos = write_pos[col].fetch_add(1u32) as usize;
@@ -800,7 +798,7 @@ fn csr_spmm_col1_kernel<F: Float + CubeElement>(
 
     let start = row_ptr[row] as usize;
     let end = row_ptr[row + 1] as usize;
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     let mut p = start;
     while p < end {
         let k = col_ind[p] as usize;
@@ -855,10 +853,10 @@ fn csr_spmm_col4_kernel<F: Float + CubeElement>(
         let bo1 = bo0 + ldb;
         let bo2 = bo1 + ldb;
         let bo3 = bo2 + ldb;
-        let mut a0 = F::new(0.0);
-        let mut a1 = F::new(0.0);
-        let mut a2 = F::new(0.0);
-        let mut a3 = F::new(0.0);
+        let mut a0 = F::new(0.0_f32);
+        let mut a1 = F::new(0.0_f32);
+        let mut a2 = F::new(0.0_f32);
+        let mut a3 = F::new(0.0_f32);
         let mut p = start;
         while p < end {
             let k = col_ind[p] as usize;
@@ -888,7 +886,7 @@ fn csr_spmm_col4_kernel<F: Float + CubeElement>(
         let mut j = col0;
         while j < n {
             let bo = j * ldb;
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             let mut p = start;
             while p < end {
                 let k = col_ind[p] as usize;
@@ -948,14 +946,14 @@ fn csr_spmm_col8_kernel<F: Float + CubeElement>(
         let bo5 = bo4 + ldb;
         let bo6 = bo5 + ldb;
         let bo7 = bo6 + ldb;
-        let mut a0 = F::new(0.0);
-        let mut a1 = F::new(0.0);
-        let mut a2 = F::new(0.0);
-        let mut a3 = F::new(0.0);
-        let mut a4 = F::new(0.0);
-        let mut a5 = F::new(0.0);
-        let mut a6 = F::new(0.0);
-        let mut a7 = F::new(0.0);
+        let mut a0 = F::new(0.0_f32);
+        let mut a1 = F::new(0.0_f32);
+        let mut a2 = F::new(0.0_f32);
+        let mut a3 = F::new(0.0_f32);
+        let mut a4 = F::new(0.0_f32);
+        let mut a5 = F::new(0.0_f32);
+        let mut a6 = F::new(0.0_f32);
+        let mut a7 = F::new(0.0_f32);
         let mut p = start;
         while p < end {
             let k = col_ind[p] as usize;
@@ -1001,7 +999,7 @@ fn csr_spmm_col8_kernel<F: Float + CubeElement>(
         let mut j = col0;
         while j < n {
             let bo = j * ldb;
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             let mut p = start;
             while p < end {
                 let k = col_ind[p] as usize;
@@ -1070,10 +1068,10 @@ fn csr_spmm_subwarp_col4_kernel<F: Float + CubeElement>(
         let bo1 = bo0 + ldb;
         let bo2 = bo1 + ldb;
         let bo3 = bo2 + ldb;
-        let mut a0 = F::new(0.0);
-        let mut a1 = F::new(0.0);
-        let mut a2 = F::new(0.0);
-        let mut a3 = F::new(0.0);
+        let mut a0 = F::new(0.0_f32);
+        let mut a1 = F::new(0.0_f32);
+        let mut a2 = F::new(0.0_f32);
+        let mut a3 = F::new(0.0_f32);
         if valid_row {
             let mut p = start + sub_lane;
             while p < end {
@@ -1134,7 +1132,7 @@ fn csr_spmm_subwarp_col4_kernel<F: Float + CubeElement>(
         let mut j = col0;
         while j < n {
             let bo = j * ldb;
-            let mut acc = F::new(0.0);
+            let mut acc = F::new(0.0_f32);
             if valid_row {
                 let mut p = start + sub_lane;
                 while p < end {

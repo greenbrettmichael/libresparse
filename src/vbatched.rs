@@ -875,7 +875,7 @@ fn gemm_vbatched_small16_kernel<F: Float + CubeElement>(
             if valid && ar < m && p < k {
                 sa[p * VGEMM_SMALL_STRIDE + ar] = a[ao + ar + p * lda];
             } else {
-                sa[p * VGEMM_SMALL_STRIDE + ar] = F::new(0.0);
+                sa[p * VGEMM_SMALL_STRIDE + ar] = F::new(0.0_f32);
             }
         }
     } else {
@@ -887,7 +887,7 @@ fn gemm_vbatched_small16_kernel<F: Float + CubeElement>(
             if valid && ar < m && ak < k {
                 sa[ak * VGEMM_SMALL_STRIDE + ar] = a[ao + ak + ar * lda];
             } else {
-                sa[ak * VGEMM_SMALL_STRIDE + ar] = F::new(0.0);
+                sa[ak * VGEMM_SMALL_STRIDE + ar] = F::new(0.0_f32);
             }
         }
     }
@@ -902,7 +902,7 @@ fn gemm_vbatched_small16_kernel<F: Float + CubeElement>(
             if valid && bk < k && bc < n {
                 sb[bk * VGEMM_SMALL_STRIDE + bc] = b[bo + bk + bc * ldb];
             } else {
-                sb[bk * VGEMM_SMALL_STRIDE + bc] = F::new(0.0);
+                sb[bk * VGEMM_SMALL_STRIDE + bc] = F::new(0.0_f32);
             }
         }
     } else {
@@ -914,17 +914,17 @@ fn gemm_vbatched_small16_kernel<F: Float + CubeElement>(
             if valid && p < k && bc < n {
                 sb[p * VGEMM_SMALL_STRIDE + bc] = b[bo + bc + p * ldb];
             } else {
-                sb[p * VGEMM_SMALL_STRIDE + bc] = F::new(0.0);
+                sb[p * VGEMM_SMALL_STRIDE + bc] = F::new(0.0_f32);
             }
         }
     }
 
     sync_cube();
 
-    let mut c00 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c11 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
 
     if valid {
         #[unroll]
@@ -1076,22 +1076,22 @@ fn gemm_vbatched_tile32_kernel<F: Float + CubeElement>(
     let r0 = tm * VGEMM_TILE;
     let c0 = tn * VGEMM_TILE;
 
-    let mut c00 = F::new(0.0);
-    let mut c10 = F::new(0.0);
-    let mut c20 = F::new(0.0);
-    let mut c30 = F::new(0.0);
-    let mut c01 = F::new(0.0);
-    let mut c11 = F::new(0.0);
-    let mut c21 = F::new(0.0);
-    let mut c31 = F::new(0.0);
-    let mut c02 = F::new(0.0);
-    let mut c12 = F::new(0.0);
-    let mut c22 = F::new(0.0);
-    let mut c32 = F::new(0.0);
-    let mut c03 = F::new(0.0);
-    let mut c13 = F::new(0.0);
-    let mut c23 = F::new(0.0);
-    let mut c33 = F::new(0.0);
+    let mut c00 = F::new(0.0_f32);
+    let mut c10 = F::new(0.0_f32);
+    let mut c20 = F::new(0.0_f32);
+    let mut c30 = F::new(0.0_f32);
+    let mut c01 = F::new(0.0_f32);
+    let mut c11 = F::new(0.0_f32);
+    let mut c21 = F::new(0.0_f32);
+    let mut c31 = F::new(0.0_f32);
+    let mut c02 = F::new(0.0_f32);
+    let mut c12 = F::new(0.0_f32);
+    let mut c22 = F::new(0.0_f32);
+    let mut c32 = F::new(0.0_f32);
+    let mut c03 = F::new(0.0_f32);
+    let mut c13 = F::new(0.0_f32);
+    let mut c23 = F::new(0.0_f32);
+    let mut c33 = F::new(0.0_f32);
 
     let max_kt = max_k_tiles_u32 as usize;
     let mut kt = 0usize;
@@ -1111,7 +1111,7 @@ fn gemm_vbatched_tile32_kernel<F: Float + CubeElement>(
                 if active_k && row_a < m && ak < k {
                     sa[p * VGEMM_SMEM_STRIDE + ar] = a[ao + row_a + ak * lda];
                 } else {
-                    sa[p * VGEMM_SMEM_STRIDE + ar] = F::new(0.0);
+                    sa[p * VGEMM_SMEM_STRIDE + ar] = F::new(0.0_f32);
                 }
             }
         } else {
@@ -1125,7 +1125,7 @@ fn gemm_vbatched_tile32_kernel<F: Float + CubeElement>(
                 if active_k && row_a < m && ak < k {
                     sa[ak_l * VGEMM_SMEM_STRIDE + ar] = a[ao + ak + row_a * lda];
                 } else {
-                    sa[ak_l * VGEMM_SMEM_STRIDE + ar] = F::new(0.0);
+                    sa[ak_l * VGEMM_SMEM_STRIDE + ar] = F::new(0.0_f32);
                 }
             }
         }
@@ -1142,7 +1142,7 @@ fn gemm_vbatched_tile32_kernel<F: Float + CubeElement>(
                 if active_k && bk < k && col_b < n {
                     sb[bk_l * VGEMM_SMEM_STRIDE + bc] = b[bo + bk + col_b * ldb];
                 } else {
-                    sb[bk_l * VGEMM_SMEM_STRIDE + bc] = F::new(0.0);
+                    sb[bk_l * VGEMM_SMEM_STRIDE + bc] = F::new(0.0_f32);
                 }
             }
         } else {
@@ -1156,7 +1156,7 @@ fn gemm_vbatched_tile32_kernel<F: Float + CubeElement>(
                 if active_k && bk < k && col_b < n {
                     sb[p * VGEMM_SMEM_STRIDE + bc] = b[bo + col_b + bk * ldb];
                 } else {
-                    sb[p * VGEMM_SMEM_STRIDE + bc] = F::new(0.0);
+                    sb[p * VGEMM_SMEM_STRIDE + bc] = F::new(0.0_f32);
                 }
             }
         }
@@ -1709,11 +1709,7 @@ pub fn gemm_vbatched<F: Float + CubeElement + num_traits::Float>(
 /// `ty` = RHS column inside a 16-column strip). All 8 Left modes (`Uplo x Transpose x Diag`),
 /// strictly WGSL-uniform via uniform `max_m_u32`.
 #[cube(launch_unchecked)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::collapsible_if,
-    clippy::assign_op_pattern
-)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_vbatched_left_kernel<F: Float + CubeElement>(
     a: &[F],
     b: &mut [F],
@@ -1779,7 +1775,7 @@ fn trsm_vbatched_left_kernel<F: Float + CubeElement>(
     let col_ok = valid && col < n;
 
     // Scale B[:, col] by alpha.
-    if col_ok && alpha != F::new(1.0) {
+    if col_ok && alpha != F::new(1.0_f32) {
         let mut r = tx;
         while r < m {
             b[bo + r + col * ldb] = b[bo + r + col * ldb] * alpha;
@@ -1833,7 +1829,7 @@ fn trsm_vbatched_left_kernel<F: Float + CubeElement>(
             sync_cube();
         } else {
             // Left-looking dot-product sweep (Trans: Upper forward or Lower backward).
-            let mut partial = F::new(0.0);
+            let mut partial = F::new(0.0_f32);
             if active {
                 if comptime!(!is_lower) {
                     // Upper Trans: dot(A[0..k, k], B[0..k, col]).
@@ -1855,7 +1851,7 @@ fn trsm_vbatched_left_kernel<F: Float + CubeElement>(
             sync_cube();
 
             if active && tx == 0 {
-                let mut dot = F::new(0.0);
+                let mut dot = F::new(0.0_f32);
                 let mut i = 0usize;
                 while i < 16 {
                     dot += s_red[i + ty * 16];
@@ -1879,11 +1875,7 @@ fn trsm_vbatched_left_kernel<F: Float + CubeElement>(
 /// a 16-row strip of `B`, `ty` = column worker). All 8 Right modes (`Uplo x Transpose x Diag`),
 /// strictly WGSL-uniform via uniform `max_n_u32`.
 #[cube(launch_unchecked)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::collapsible_if,
-    clippy::assign_op_pattern
-)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_vbatched_right_kernel<F: Float + CubeElement>(
     a: &[F],
     b: &mut [F],
@@ -1948,7 +1940,7 @@ fn trsm_vbatched_right_kernel<F: Float + CubeElement>(
     let row = r0 + tx;
     let row_ok = valid && row < m;
 
-    if row_ok && alpha != F::new(1.0) {
+    if row_ok && alpha != F::new(1.0_f32) {
         let mut c = ty;
         while c < n {
             b[bo + row + c * ldb] = b[bo + row + c * ldb] * alpha;
@@ -1978,7 +1970,7 @@ fn trsm_vbatched_right_kernel<F: Float + CubeElement>(
         if comptime!(!is_trans) {
             // Left-looking dot product along column k of A:
             // X[:, k] * A[k, k] = B[:, k] - sum_j X[:, j] * A[j, k]
-            let mut partial = F::new(0.0);
+            let mut partial = F::new(0.0_f32);
             if active {
                 if comptime!(!is_lower) {
                     // Upper NoTrans: j in 0..k.
@@ -2000,7 +1992,7 @@ fn trsm_vbatched_right_kernel<F: Float + CubeElement>(
             sync_cube();
 
             if active && ty == 0 {
-                let mut dot = F::new(0.0);
+                let mut dot = F::new(0.0_f32);
                 let mut i = 0usize;
                 while i < 16 {
                     dot += s_red[tx + i * 16];
@@ -2059,11 +2051,7 @@ fn trsm_vbatched_right_kernel<F: Float + CubeElement>(
 /// into bank-conflict-free SMEM (`stride 17`, `4.35 KB f32` / `8.70 KB f64` total for `slots = 2`),
 /// and executes the entire solve with **zero global memory loads** and only 2 top-level `sync_cube()`.
 #[cube(launch_unchecked)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::collapsible_if,
-    clippy::assign_op_pattern
-)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_vbatched_left_smem16_kernel<F: Float + CubeElement>(
     a: &[F],
     b: &mut [F],
@@ -2121,7 +2109,7 @@ fn trsm_vbatched_left_smem16_kernel<F: Float + CubeElement>(
         if valid && tx < m {
             let mut c = 0usize;
             while c < nc {
-                b[bo + (c0 + c) * ldb + tx] = F::new(0.0);
+                b[bo + (c0 + c) * ldb + tx] = F::new(0.0_f32);
                 c += 1;
             }
         }
@@ -2153,7 +2141,7 @@ fn trsm_vbatched_left_smem16_kernel<F: Float + CubeElement>(
                     let mut av = a[ao + tx + c_a * lda];
                     if comptime!(!is_unit) {
                         if tx == c_a {
-                            av = F::new(1.0) / av;
+                            av = F::new(1.0_f32) / av;
                         }
                     }
                     if comptime!(!is_trans) {
@@ -2330,11 +2318,7 @@ fn trsm_vbatched_left_smem16_kernel<F: Float + CubeElement>(
 /// solve at 100% full-warp efficiency (`ty == 0`), stages `tile x 8` panels of `op(A)` coalesced
 /// into bank-conflict-free SMEM, and executes a 4-way row-parallel rank-8 trailing GEMM update.
 #[cube(launch_unchecked)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::collapsible_if,
-    clippy::assign_op_pattern
-)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
     a: &[F],
     b: &mut [F],
@@ -2400,7 +2384,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
             while r < m {
                 let mut c = c_half;
                 while c < nc {
-                    b[bo + (c0 + c) * ldb + r] = F::new(0.0);
+                    b[bo + (c0 + c) * ldb + r] = F::new(0.0_f32);
                     c += c_step;
                 }
                 r += 64usize;
@@ -2474,7 +2458,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
                                         let mut av = a[ao + r + col_a * lda];
                                         if comptime!(!is_unit) {
                                             if r == col_a {
-                                                av = F::new(1.0) / av;
+                                                av = F::new(1.0_f32) / av;
                                             }
                                         }
                                         s_a[j * a_stride + r] = av;
@@ -2494,7 +2478,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
                                     let mut av = a[ao + r + col_a * lda];
                                     if comptime!(!is_unit) {
                                         if r == col_a {
-                                            av = F::new(1.0) / av;
+                                            av = F::new(1.0_f32) / av;
                                         }
                                     }
                                     s_a[j * a_stride + r] = av;
@@ -2519,7 +2503,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
                                     let mut av = a[ao + row_a + c * lda];
                                     if comptime!(!is_unit) {
                                         if row_a == c {
-                                            av = F::new(1.0) / av;
+                                            av = F::new(1.0_f32) / av;
                                         }
                                     }
                                     s_a[j * a_stride + c] = av;
@@ -2533,7 +2517,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
                                     let mut av = a[ao + row_a + c * lda];
                                     if comptime!(!is_unit) {
                                         if row_a == c {
-                                            av = F::new(1.0) / av;
+                                            av = F::new(1.0_f32) / av;
                                         }
                                     }
                                     s_a[j * a_stride + c] = av;
@@ -2816,11 +2800,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
 /// Thread `tx` directly owns row `r0 + tx` of `B` across all `n` columns, giving 100%-coalesced
 /// global loads and stores with only **1 single top-level `sync_cube()`** (to make `s_inv` visible).
 #[cube(launch_unchecked)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::collapsible_if,
-    clippy::assign_op_pattern
-)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn trsm_vbatched_right_smem_kernel<F: Float + CubeElement>(
     a: &[F],
     b: &mut [F],
@@ -2872,7 +2852,7 @@ fn trsm_vbatched_right_smem_kernel<F: Float + CubeElement>(
         if row_ok {
             let mut c = 0usize;
             while c < n {
-                b[bo + row + c * ldb] = F::new(0.0);
+                b[bo + row + c * ldb] = F::new(0.0_f32);
                 c += 1;
             }
         }
@@ -2886,7 +2866,7 @@ fn trsm_vbatched_right_smem_kernel<F: Float + CubeElement>(
         if valid && comptime!(!is_unit) {
             let mut c = tx;
             while c < n {
-                s_inv[base_inv + c] = F::new(1.0) / a[ao + c + c * lda];
+                s_inv[base_inv + c] = F::new(1.0_f32) / a[ao + c + c * lda];
                 c += 16;
             }
         }
@@ -3632,7 +3612,7 @@ fn rfp_idx(
 #[cube]
 fn chol_rsqrt<F: Float>(d: F) -> F {
     let y0 = F::inverse_sqrt(d);
-    y0 * (F::new(1.5) - F::new(0.5) * d * y0 * y0)
+    y0 * (F::new(1.5_f32) - F::new(0.5_f32) * d * y0 * y0)
 }
 
 /// Multi-matrix-per-CTA `NB = 4` blocked SMEM Cholesky kernel for `n <= 16`
@@ -3742,22 +3722,22 @@ fn potrf_vbatched_smem_multi_kernel<F: Float>(
                 };
 
                 let mut fail = 0i32;
-                let mut l00 = F::new(0.0);
-                let mut inv0 = F::new(0.0);
-                let mut l10 = F::new(0.0);
-                let mut l20 = F::new(0.0);
-                let mut l30 = F::new(0.0);
-                let mut l11 = F::new(0.0);
-                let mut inv1 = F::new(0.0);
-                let mut l21 = F::new(0.0);
-                let mut l31 = F::new(0.0);
-                let mut l22 = F::new(0.0);
-                let mut inv2 = F::new(0.0);
-                let mut l32 = F::new(0.0);
-                let mut l33 = F::new(0.0);
-                let mut inv3 = F::new(0.0);
+                let mut l00 = F::new(0.0_f32);
+                let mut inv0 = F::new(0.0_f32);
+                let mut l10 = F::new(0.0_f32);
+                let mut l20 = F::new(0.0_f32);
+                let mut l30 = F::new(0.0_f32);
+                let mut l11 = F::new(0.0_f32);
+                let mut inv1 = F::new(0.0_f32);
+                let mut l21 = F::new(0.0_f32);
+                let mut l31 = F::new(0.0_f32);
+                let mut l22 = F::new(0.0_f32);
+                let mut inv2 = F::new(0.0_f32);
+                let mut l32 = F::new(0.0_f32);
+                let mut l33 = F::new(0.0_f32);
+                let mut inv3 = F::new(0.0_f32);
 
-                if !(a00 > F::new(0.0)) {
+                if !(a00 > F::new(0.0_f32)) {
                     fail = (k0 + 1) as i32;
                 } else {
                     inv0 = chol_rsqrt::<F>(a00);
@@ -3766,7 +3746,7 @@ fn potrf_vbatched_smem_multi_kernel<F: Float>(
                     l20 = a20 * inv0;
                     l30 = a30 * inv0;
                     let d1 = a11 - l10 * l10;
-                    if !(d1 > F::new(0.0)) {
+                    if !(d1 > F::new(0.0_f32)) {
                         fail = (k1 + 1) as i32;
                     } else {
                         inv1 = chol_rsqrt::<F>(d1);
@@ -3774,14 +3754,14 @@ fn potrf_vbatched_smem_multi_kernel<F: Float>(
                         l21 = (a21 - l20 * l10) * inv1;
                         l31 = (a31 - l30 * l10) * inv1;
                         let d2 = a22 - l20 * l20 - l21 * l21;
-                        if !(d2 > F::new(0.0)) {
+                        if !(d2 > F::new(0.0_f32)) {
                             fail = (k2 + 1) as i32;
                         } else {
                             inv2 = chol_rsqrt::<F>(d2);
                             l22 = d2 * inv2;
                             l32 = (a32 - l30 * l20 - l31 * l21) * inv2;
                             let d3 = a33 - l30 * l30 - l31 * l31 - l32 * l32;
-                            if !(d3 > F::new(0.0)) {
+                            if !(d3 > F::new(0.0_f32)) {
                                 fail = (k3 + 1) as i32;
                             } else {
                                 inv3 = chol_rsqrt::<F>(d3);
@@ -3833,7 +3813,7 @@ fn potrf_vbatched_smem_multi_kernel<F: Float>(
                 // Tail corner (`rem = n - kb` in `{1, 2, 3}`): factor in place.
                 let rem = n - kb;
                 let a00 = s_a[base + k0 + k0 * 17usize];
-                if !(a00 > F::new(0.0)) {
+                if !(a00 > F::new(0.0_f32)) {
                     s_fail[ty] = (k0 + 1) as i32;
                 } else {
                     let inv0 = chol_rsqrt::<F>(a00);
@@ -3851,7 +3831,7 @@ fn potrf_vbatched_smem_multi_kernel<F: Float>(
                             s_a[base + k0 + k1 * 17usize] = l10;
                         }
                         let d1 = s_a[base + k1 + k1 * 17usize] - l10 * l10;
-                        if !(d1 > F::new(0.0)) {
+                        if !(d1 > F::new(0.0_f32)) {
                             s_fail[ty] = (k1 + 1) as i32;
                         } else {
                             let inv1 = chol_rsqrt::<F>(d1);
@@ -3876,7 +3856,7 @@ fn potrf_vbatched_smem_multi_kernel<F: Float>(
                                     s_a[base + k1 + k2 * 17usize] = l21;
                                 }
                                 let d2 = s_a[base + k2 + k2 * 17usize] - l20 * l20 - l21 * l21;
-                                if !(d2 > F::new(0.0)) {
+                                if !(d2 > F::new(0.0_f32)) {
                                     s_fail[ty] = (k2 + 1) as i32;
                                 } else {
                                     s_a[base + k2 + k2 * 17usize] = d2 * chol_rsqrt::<F>(d2);
@@ -4069,7 +4049,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                     let a31 = s_a[rfp_idx(k3, k1, tile, half, stride)];
                     let a32 = s_a[rfp_idx(k3, k2, tile, half, stride)];
 
-                    if !(a00 > F::new(0.0)) {
+                    if !(a00 > F::new(0.0_f32)) {
                         s_fail[0] = (k0 + 1) as i32;
                     } else {
                         let inv0 = chol_rsqrt::<F>(a00);
@@ -4078,7 +4058,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                         let l20 = a20 * inv0;
                         let l30 = a30 * inv0;
                         let d1 = a11 - l10 * l10;
-                        if !(d1 > F::new(0.0)) {
+                        if !(d1 > F::new(0.0_f32)) {
                             s_fail[0] = (k1 + 1) as i32;
                         } else {
                             let inv1 = chol_rsqrt::<F>(d1);
@@ -4086,14 +4066,14 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                             let l21 = (a21 - l20 * l10) * inv1;
                             let l31 = (a31 - l30 * l10) * inv1;
                             let d2 = a22 - l20 * l20 - l21 * l21;
-                            if !(d2 > F::new(0.0)) {
+                            if !(d2 > F::new(0.0_f32)) {
                                 s_fail[0] = (k2 + 1) as i32;
                             } else {
                                 let inv2 = chol_rsqrt::<F>(d2);
                                 let l22 = d2 * inv2;
                                 let l32 = (a32 - l30 * l20 - l31 * l21) * inv2;
                                 let d3 = a33 - l30 * l30 - l31 * l31 - l32 * l32;
-                                if !(d3 > F::new(0.0)) {
+                                if !(d3 > F::new(0.0_f32)) {
                                     s_fail[0] = (k3 + 1) as i32;
                                 } else {
                                     let inv3 = chol_rsqrt::<F>(d3);
@@ -4125,7 +4105,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                 } else {
                     let rem = n - kb;
                     let a00 = s_a[rfp_idx(k0, k0, tile, half, stride)];
-                    if !(a00 > F::new(0.0)) {
+                    if !(a00 > F::new(0.0_f32)) {
                         s_fail[0] = (k0 + 1) as i32;
                     } else {
                         let inv0 = chol_rsqrt::<F>(a00);
@@ -4134,7 +4114,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                             let l10 = s_a[rfp_idx(k1, k0, tile, half, stride)] * inv0;
                             s_a[rfp_idx(k1, k0, tile, half, stride)] = l10;
                             let d1 = s_a[rfp_idx(k1, k1, tile, half, stride)] - l10 * l10;
-                            if !(d1 > F::new(0.0)) {
+                            if !(d1 > F::new(0.0_f32)) {
                                 s_fail[0] = (k1 + 1) as i32;
                             } else {
                                 let inv1 = chol_rsqrt::<F>(d1);
@@ -4149,7 +4129,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                                     let d2 = s_a[rfp_idx(k2, k2, tile, half, stride)]
                                         - l20 * l20
                                         - l21 * l21;
-                                    if !(d2 > F::new(0.0)) {
+                                    if !(d2 > F::new(0.0_f32)) {
                                         s_fail[0] = (k2 + 1) as i32;
                                     } else {
                                         s_a[rfp_idx(k2, k2, tile, half, stride)] =
@@ -4203,22 +4183,22 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                 let a32 = s_a[rfp_idx(k3, k2, tile, half, stride)];
 
                 let mut fail = 0i32;
-                let mut l00 = F::new(0.0);
-                let mut inv0 = F::new(0.0);
-                let mut l10 = F::new(0.0);
-                let mut l20 = F::new(0.0);
-                let mut l30 = F::new(0.0);
-                let mut l11 = F::new(0.0);
-                let mut inv1 = F::new(0.0);
-                let mut l21 = F::new(0.0);
-                let mut l31 = F::new(0.0);
-                let mut l22 = F::new(0.0);
-                let mut inv2 = F::new(0.0);
-                let mut l32 = F::new(0.0);
-                let mut l33 = F::new(0.0);
-                let mut inv3 = F::new(0.0);
+                let mut l00 = F::new(0.0_f32);
+                let mut inv0 = F::new(0.0_f32);
+                let mut l10 = F::new(0.0_f32);
+                let mut l20 = F::new(0.0_f32);
+                let mut l30 = F::new(0.0_f32);
+                let mut l11 = F::new(0.0_f32);
+                let mut inv1 = F::new(0.0_f32);
+                let mut l21 = F::new(0.0_f32);
+                let mut l31 = F::new(0.0_f32);
+                let mut l22 = F::new(0.0_f32);
+                let mut inv2 = F::new(0.0_f32);
+                let mut l32 = F::new(0.0_f32);
+                let mut l33 = F::new(0.0_f32);
+                let mut inv3 = F::new(0.0_f32);
 
-                if !(a00 > F::new(0.0)) {
+                if !(a00 > F::new(0.0_f32)) {
                     fail = (k0 + 1) as i32;
                 } else {
                     inv0 = chol_rsqrt::<F>(a00);
@@ -4227,7 +4207,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                     l20 = a20 * inv0;
                     l30 = a30 * inv0;
                     let d1 = a11 - l10 * l10;
-                    if !(d1 > F::new(0.0)) {
+                    if !(d1 > F::new(0.0_f32)) {
                         fail = (k1 + 1) as i32;
                     } else {
                         inv1 = chol_rsqrt::<F>(d1);
@@ -4235,14 +4215,14 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                         l21 = (a21 - l20 * l10) * inv1;
                         l31 = (a31 - l30 * l10) * inv1;
                         let d2 = a22 - l20 * l20 - l21 * l21;
-                        if !(d2 > F::new(0.0)) {
+                        if !(d2 > F::new(0.0_f32)) {
                             fail = (k2 + 1) as i32;
                         } else {
                             inv2 = chol_rsqrt::<F>(d2);
                             l22 = d2 * inv2;
                             l32 = (a32 - l30 * l20 - l31 * l21) * inv2;
                             let d3 = a33 - l30 * l30 - l31 * l31 - l32 * l32;
-                            if !(d3 > F::new(0.0)) {
+                            if !(d3 > F::new(0.0_f32)) {
                                 fail = (k3 + 1) as i32;
                             } else {
                                 inv3 = chol_rsqrt::<F>(d3);
@@ -4284,7 +4264,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
             } else if tx == 0 {
                 let rem = n - kb;
                 let a00 = s_a[rfp_idx(k0, k0, tile, half, stride)];
-                if !(a00 > F::new(0.0)) {
+                if !(a00 > F::new(0.0_f32)) {
                     s_fail[0] = (k0 + 1) as i32;
                 } else {
                     let inv0 = chol_rsqrt::<F>(a00);
@@ -4293,7 +4273,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                         let l10 = s_a[rfp_idx(k1, k0, tile, half, stride)] * inv0;
                         s_a[rfp_idx(k1, k0, tile, half, stride)] = l10;
                         let d1 = s_a[rfp_idx(k1, k1, tile, half, stride)] - l10 * l10;
-                        if !(d1 > F::new(0.0)) {
+                        if !(d1 > F::new(0.0_f32)) {
                             s_fail[0] = (k1 + 1) as i32;
                         } else {
                             let inv1 = chol_rsqrt::<F>(d1);
@@ -4307,7 +4287,7 @@ fn potrf_vbatched_smem_2d_kernel<F: Float>(
                                 let d2 = s_a[rfp_idx(k2, k2, tile, half, stride)]
                                     - l20 * l20
                                     - l21 * l21;
-                                if !(d2 > F::new(0.0)) {
+                                if !(d2 > F::new(0.0_f32)) {
                                     s_fail[0] = (k2 + 1) as i32;
                                 } else {
                                     s_a[rfp_idx(k2, k2, tile, half, stride)] =
@@ -4496,7 +4476,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                         a[ao + k2 + k3 * lda]
                     };
 
-                    if !(a00 > F::new(0.0)) {
+                    if !(a00 > F::new(0.0_f32)) {
                         s_fail[0] = (k0 + 1) as i32;
                     } else {
                         let inv0 = chol_rsqrt::<F>(a00);
@@ -4505,7 +4485,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                         let l20 = a20 * inv0;
                         let l30 = a30 * inv0;
                         let d1 = a11 - l10 * l10;
-                        if !(d1 > F::new(0.0)) {
+                        if !(d1 > F::new(0.0_f32)) {
                             s_fail[0] = (k1 + 1) as i32;
                         } else {
                             let inv1 = chol_rsqrt::<F>(d1);
@@ -4513,14 +4493,14 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                             let l21 = (a21 - l20 * l10) * inv1;
                             let l31 = (a31 - l30 * l10) * inv1;
                             let d2 = a22 - l20 * l20 - l21 * l21;
-                            if !(d2 > F::new(0.0)) {
+                            if !(d2 > F::new(0.0_f32)) {
                                 s_fail[0] = (k2 + 1) as i32;
                             } else {
                                 let inv2 = chol_rsqrt::<F>(d2);
                                 let l22 = d2 * inv2;
                                 let l32 = (a32 - l30 * l20 - l31 * l21) * inv2;
                                 let d3 = a33 - l30 * l30 - l31 * l31 - l32 * l32;
-                                if !(d3 > F::new(0.0)) {
+                                if !(d3 > F::new(0.0_f32)) {
                                     s_fail[0] = (k3 + 1) as i32;
                                 } else {
                                     let inv3 = chol_rsqrt::<F>(d3);
@@ -4561,7 +4541,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                 } else {
                     let rem = n - kb;
                     let a00 = a[ao + k0 + k0 * lda];
-                    if !(a00 > F::new(0.0)) {
+                    if !(a00 > F::new(0.0_f32)) {
                         s_fail[0] = (k0 + 1) as i32;
                     } else {
                         let inv0 = chol_rsqrt::<F>(a00);
@@ -4578,7 +4558,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                                 a[ao + k0 + k1 * lda] = l10;
                             }
                             let d1 = a[ao + k1 + k1 * lda] - l10 * l10;
-                            if !(d1 > F::new(0.0)) {
+                            if !(d1 > F::new(0.0_f32)) {
                                 s_fail[0] = (k1 + 1) as i32;
                             } else {
                                 let inv1 = chol_rsqrt::<F>(d1);
@@ -4602,7 +4582,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                                         a[ao + k1 + k2 * lda] = l21;
                                     }
                                     let d2 = a[ao + k2 + k2 * lda] - l20 * l20 - l21 * l21;
-                                    if !(d2 > F::new(0.0)) {
+                                    if !(d2 > F::new(0.0_f32)) {
                                         s_fail[0] = (k2 + 1) as i32;
                                     } else {
                                         a[ao + k2 + k2 * lda] = d2 * chol_rsqrt::<F>(d2);
@@ -4706,22 +4686,22 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                 };
 
                 let mut fail = 0i32;
-                let mut l00 = F::new(0.0);
-                let mut inv0 = F::new(0.0);
-                let mut l10 = F::new(0.0);
-                let mut l20 = F::new(0.0);
-                let mut l30 = F::new(0.0);
-                let mut l11 = F::new(0.0);
-                let mut inv1 = F::new(0.0);
-                let mut l21 = F::new(0.0);
-                let mut l31 = F::new(0.0);
-                let mut l22 = F::new(0.0);
-                let mut inv2 = F::new(0.0);
-                let mut l32 = F::new(0.0);
-                let mut l33 = F::new(0.0);
-                let mut inv3 = F::new(0.0);
+                let mut l00 = F::new(0.0_f32);
+                let mut inv0 = F::new(0.0_f32);
+                let mut l10 = F::new(0.0_f32);
+                let mut l20 = F::new(0.0_f32);
+                let mut l30 = F::new(0.0_f32);
+                let mut l11 = F::new(0.0_f32);
+                let mut inv1 = F::new(0.0_f32);
+                let mut l21 = F::new(0.0_f32);
+                let mut l31 = F::new(0.0_f32);
+                let mut l22 = F::new(0.0_f32);
+                let mut inv2 = F::new(0.0_f32);
+                let mut l32 = F::new(0.0_f32);
+                let mut l33 = F::new(0.0_f32);
+                let mut inv3 = F::new(0.0_f32);
 
-                if !(a00 > F::new(0.0)) {
+                if !(a00 > F::new(0.0_f32)) {
                     fail = (k0 + 1) as i32;
                 } else {
                     inv0 = chol_rsqrt::<F>(a00);
@@ -4730,7 +4710,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                     l20 = a20 * inv0;
                     l30 = a30 * inv0;
                     let d1 = a11 - l10 * l10;
-                    if !(d1 > F::new(0.0)) {
+                    if !(d1 > F::new(0.0_f32)) {
                         fail = (k1 + 1) as i32;
                     } else {
                         inv1 = chol_rsqrt::<F>(d1);
@@ -4738,14 +4718,14 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                         l21 = (a21 - l20 * l10) * inv1;
                         l31 = (a31 - l30 * l10) * inv1;
                         let d2 = a22 - l20 * l20 - l21 * l21;
-                        if !(d2 > F::new(0.0)) {
+                        if !(d2 > F::new(0.0_f32)) {
                             fail = (k2 + 1) as i32;
                         } else {
                             inv2 = chol_rsqrt::<F>(d2);
                             l22 = d2 * inv2;
                             l32 = (a32 - l30 * l20 - l31 * l21) * inv2;
                             let d3 = a33 - l30 * l30 - l31 * l31 - l32 * l32;
-                            if !(d3 > F::new(0.0)) {
+                            if !(d3 > F::new(0.0_f32)) {
                                 fail = (k3 + 1) as i32;
                             } else {
                                 inv3 = chol_rsqrt::<F>(d3);
@@ -4812,7 +4792,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                 // Tail corner (`rem = n - kb` in `{1, 2, 3}`): factor in place.
                 let rem = n - kb;
                 let a00 = a[ao + k0 + k0 * lda];
-                if !(a00 > F::new(0.0)) {
+                if !(a00 > F::new(0.0_f32)) {
                     s_fail[0] = (k0 + 1) as i32;
                 } else {
                     let inv0 = chol_rsqrt::<F>(a00);
@@ -4830,7 +4810,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                             a[ao + k0 + k1 * lda] = l10;
                         }
                         let d1 = a[ao + k1 + k1 * lda] - l10 * l10;
-                        if !(d1 > F::new(0.0)) {
+                        if !(d1 > F::new(0.0_f32)) {
                             s_fail[0] = (k1 + 1) as i32;
                         } else {
                             let inv1 = chol_rsqrt::<F>(d1);
@@ -4855,7 +4835,7 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                                     a[ao + k1 + k2 * lda] = l21;
                                 }
                                 let d2 = a[ao + k2 + k2 * lda] - l20 * l20 - l21 * l21;
-                                if !(d2 > F::new(0.0)) {
+                                if !(d2 > F::new(0.0_f32)) {
                                     s_fail[0] = (k2 + 1) as i32;
                                 } else {
                                     a[ao + k2 + k2 * lda] = d2 * chol_rsqrt::<F>(d2);
@@ -4995,13 +4975,13 @@ fn potrf_vbatched_general_kernel<F: Float>(
     while k < max_n {
         if valid && k < n && s_fail[0] == 0i32 {
             let d = a[ao + k + k * lda];
-            if !(d > F::new(0.0)) {
+            if !(d > F::new(0.0_f32)) {
                 if tid == 0 {
                     s_fail[0] = (k + 1) as i32;
                 }
             } else {
                 let r = F::sqrt(d);
-                let inv_r = F::new(1.0) / r;
+                let inv_r = F::new(1.0_f32) / r;
                 if tid == 0 {
                     a[ao + k + k * lda] = r;
                 }
@@ -5559,7 +5539,7 @@ fn getrf_vbatched_smem_multi_kernel<F: Float>(
     if tx == 0 {
         s_meta[sub * 2] = 0u32;
         s_meta[sub * 2 + 1] = 0u32;
-        s_piv_inv[sub] = F::new(0.0);
+        s_piv_inv[sub] = F::new(0.0_f32);
     }
 
     let mut batch = 0usize;
@@ -5605,7 +5585,7 @@ fn getrf_vbatched_smem_multi_kernel<F: Float>(
         // Phase 1: SMEM pivot scan by lane 0 of each sub-matrix.
         if active && tx == 0 {
             let col_off = a_base + k * ld_s;
-            let mut pmax = F::new(-1.0);
+            let mut pmax = F::new(-1.0_f32);
             let mut prow = k as u32;
             let mut r = k;
             while r < m {
@@ -5618,13 +5598,13 @@ fn getrf_vbatched_smem_multi_kernel<F: Float>(
             }
             piv_out[po + k] = (prow + 1u32) as i32;
             s_meta[sub * 2] = prow;
-            if pmax == F::new(0.0) {
+            if pmax == F::new(0.0_f32) {
                 if s_meta[sub * 2 + 1] == 0u32 {
                     s_meta[sub * 2 + 1] = (k + 1) as u32;
                 }
-                s_piv_inv[sub] = F::new(0.0);
+                s_piv_inv[sub] = F::new(0.0_f32);
             } else {
-                s_piv_inv[sub] = F::new(1.0) / s_a[col_off + (prow as usize)];
+                s_piv_inv[sub] = F::new(1.0_f32) / s_a[col_off + (prow as usize)];
             }
         }
         sync_cube();
@@ -5641,7 +5621,7 @@ fn getrf_vbatched_smem_multi_kernel<F: Float>(
 
         // Phase 3: Fused column k scale + trailing rank-1 update (thread tx owns row tx).
         let inv_p = s_piv_inv[sub];
-        if active && inv_p != F::new(0.0) && tx > k && tx < m {
+        if active && inv_p != F::new(0.0_f32) && tx > k && tx < m {
             let l_ik = s_a[a_base + k * ld_s + tx] * inv_p;
             s_a[a_base + k * ld_s + tx] = l_ik;
             let mut c = k + 1;
@@ -5707,7 +5687,7 @@ fn getrf_vbatched_smem_2d_kernel<F: Float>(
     if tx == 0 && ty == 0 {
         s_meta[0] = 0u32;
         s_meta[1] = 0u32;
-        s_piv_inv[0] = F::new(0.0);
+        s_piv_inv[0] = F::new(0.0_f32);
     }
 
     let mut batch = 0usize;
@@ -5748,7 +5728,7 @@ fn getrf_vbatched_smem_2d_kernel<F: Float>(
 
     // Pre-loop: find pivot for k = 0.
     if valid && k_dim > 0 && tx == 0 && ty == 0 {
-        let mut pmax = F::new(-1.0);
+        let mut pmax = F::new(-1.0_f32);
         let mut prow = 0u32;
         let mut r = 0usize;
         while r < m {
@@ -5761,11 +5741,11 @@ fn getrf_vbatched_smem_2d_kernel<F: Float>(
         }
         piv_out[po] = (prow + 1u32) as i32;
         s_meta[0] = prow;
-        if pmax == F::new(0.0) {
+        if pmax == F::new(0.0_f32) {
             s_meta[1] = 1u32;
-            s_piv_inv[0] = F::new(0.0);
+            s_piv_inv[0] = F::new(0.0_f32);
         } else {
-            s_piv_inv[0] = F::new(1.0) / s_a[prow as usize];
+            s_piv_inv[0] = F::new(1.0_f32) / s_a[prow as usize];
         }
     }
     sync_cube();
@@ -5787,7 +5767,7 @@ fn getrf_vbatched_smem_2d_kernel<F: Float>(
         sync_cube();
 
         // Phase B: 2D parallel trailing rank-1 update (col `k` is read-only here).
-        if active && inv_p != F::new(0.0) && tx > k && tx < m {
+        if active && inv_p != F::new(0.0_f32) && tx > k && tx < m {
             let l_ik = s_a[k * ld_s + tx] * inv_p;
             let mut c = k + 1 + ty;
             while c < n {
@@ -5800,13 +5780,13 @@ fn getrf_vbatched_smem_2d_kernel<F: Float>(
         sync_cube();
 
         // Phase C (overlapped): scale col `k` (ty == 0) + scan pivot for `k + 1` (ty == 1, tx == 0).
-        if active && inv_p != F::new(0.0) && ty == 0 && tx > k && tx < m {
+        if active && inv_p != F::new(0.0_f32) && ty == 0 && tx > k && tx < m {
             s_a[k * ld_s + tx] = s_a[k * ld_s + tx] * inv_p;
         }
         let k_next = k + 1;
         if valid && k_next < k_dim && ty == 1 && tx == 0 {
             let col_off = k_next * ld_s;
-            let mut pmax = F::new(-1.0);
+            let mut pmax = F::new(-1.0_f32);
             let mut prow = k_next as u32;
             let mut r = k_next;
             while r < m {
@@ -5819,13 +5799,13 @@ fn getrf_vbatched_smem_2d_kernel<F: Float>(
             }
             piv_out[po + k_next] = (prow + 1u32) as i32;
             s_meta[0] = prow;
-            if pmax == F::new(0.0) {
+            if pmax == F::new(0.0_f32) {
                 if s_meta[1] == 0u32 {
                     s_meta[1] = (k_next + 1) as u32;
                 }
-                s_piv_inv[0] = F::new(0.0);
+                s_piv_inv[0] = F::new(0.0_f32);
             } else {
-                s_piv_inv[0] = F::new(1.0) / s_a[col_off + (prow as usize)];
+                s_piv_inv[0] = F::new(1.0_f32) / s_a[col_off + (prow as usize)];
             }
         }
         sync_cube();
@@ -5880,7 +5860,7 @@ fn getrf_vbatched_l2_2d_kernel<F: Float>(
     if tx == 0 && ty == 0 {
         s_meta[0] = 0u32;
         s_meta[1] = 0u32;
-        s_piv_inv[0] = F::new(0.0);
+        s_piv_inv[0] = F::new(0.0_f32);
     }
 
     let mut batch = 0usize;
@@ -5922,7 +5902,7 @@ fn getrf_vbatched_l2_2d_kernel<F: Float>(
 
         // Phase 1: SMEM pivot scan on s_col[k..m].
         if active && ty == 0 && tx == 0 {
-            let mut pmax = F::new(-1.0);
+            let mut pmax = F::new(-1.0_f32);
             let mut prow = k as u32;
             let mut r = k;
             while r < m {
@@ -5935,13 +5915,13 @@ fn getrf_vbatched_l2_2d_kernel<F: Float>(
             }
             piv_out[po + k] = (prow + 1u32) as i32;
             s_meta[0] = prow;
-            if pmax == F::new(0.0) {
+            if pmax == F::new(0.0_f32) {
                 if s_meta[1] == 0u32 {
                     s_meta[1] = (k + 1) as u32;
                 }
-                s_piv_inv[0] = F::new(0.0);
+                s_piv_inv[0] = F::new(0.0_f32);
             } else {
-                s_piv_inv[0] = F::new(1.0) / s_col[prow as usize];
+                s_piv_inv[0] = F::new(1.0_f32) / s_col[prow as usize];
             }
         }
         sync_cube();
@@ -5970,7 +5950,7 @@ fn getrf_vbatched_l2_2d_kernel<F: Float>(
             }
         }
         if active && ty == 1 {
-            if inv_p != F::new(0.0) {
+            if inv_p != F::new(0.0_f32) {
                 if tx > k && tx < m {
                     let v = if tx == piv_r { s_col[k] } else { s_col[tx] };
                     let l_ik = v * inv_p;
@@ -5985,7 +5965,7 @@ fn getrf_vbatched_l2_2d_kernel<F: Float>(
 
         // Phase 3: 2D coalesced trailing rank-1 update in L1/L2, capturing next pivot col k+1
         // directly into s_col[tx] with zero extra loads or barriers.
-        if active && inv_p != F::new(0.0) && tx > k && tx < m {
+        if active && inv_p != F::new(0.0_f32) && tx > k && tx < m {
             let l_ik = s_l[tx];
             let mut c = k + 1 + ty;
             while c < n {
@@ -6100,7 +6080,7 @@ fn getrf_vbatched_l2_panel4_kernel<F: Float>(
             let j_base = comptime!(j * panel_stride);
             if active && j < plen && ty == 0 && tx < 16usize {
                 let k_row = kb + j;
-                let mut lmax = F::new(-1.0);
+                let mut lmax = F::new(-1.0_f32);
                 let mut lidx = k_row as u32;
                 let mut r = k_row + tx;
                 while r < m {
@@ -6118,7 +6098,7 @@ fn getrf_vbatched_l2_panel4_kernel<F: Float>(
 
             if active && j < plen && ty == 0 && tx == 0 {
                 let k_row = kb + j;
-                let mut pmax = F::new(-1.0);
+                let mut pmax = F::new(-1.0_f32);
                 let mut prow = k_row as u32;
                 let mut t = 0usize;
                 while t < 16usize {
@@ -6144,20 +6124,20 @@ fn getrf_vbatched_l2_panel4_kernel<F: Float>(
                         }
                     }
                 }
-                if pmax == F::new(0.0) {
+                if pmax == F::new(0.0_f32) {
                     if s_meta[0] == 0u32 {
                         s_meta[0] = (k_row + 1) as u32;
                     }
-                    s_inv[j] = F::new(0.0);
+                    s_inv[j] = F::new(0.0_f32);
                 } else {
-                    s_inv[j] = F::new(1.0) / s_l[j_base + k_row];
+                    s_inv[j] = F::new(1.0_f32) / s_l[j_base + k_row];
                 }
             }
             sync_cube();
 
             if active && j < plen && ty == 0 {
                 let inv_j = s_inv[j];
-                if inv_j != F::new(0.0) {
+                if inv_j != F::new(0.0_f32) {
                     let k_row = kb + j;
                     let mut r = tx;
                     while r < m {
@@ -6328,7 +6308,7 @@ fn getrf_vbatched_general_kernel<F: Float>(
     if tid == 0 {
         s_meta[0] = 0u32;
         s_meta[1] = 0u32;
-        s_piv_inv[0] = F::new(0.0);
+        s_piv_inv[0] = F::new(0.0_f32);
     }
     sync_cube();
 
@@ -6362,7 +6342,7 @@ fn getrf_vbatched_general_kernel<F: Float>(
     let mut k = 0usize;
     while k < max_k {
         let active = valid && k < k_dim;
-        let mut lmax = F::new(-1.0);
+        let mut lmax = F::new(-1.0_f32);
         let mut lidx = k as u32;
         if active {
             let mut r = k + tid;
@@ -6379,13 +6359,13 @@ fn getrf_vbatched_general_kernel<F: Float>(
         if active && tid == 0 {
             s_meta[0] = prow;
             piv_out[po + k] = (prow + 1u32) as i32;
-            if pmax == F::new(0.0) {
+            if pmax == F::new(0.0_f32) {
                 if s_meta[1] == 0u32 {
                     s_meta[1] = (k + 1) as u32;
                 }
-                s_piv_inv[0] = F::new(0.0);
+                s_piv_inv[0] = F::new(0.0_f32);
             } else {
-                s_piv_inv[0] = F::new(1.0) / a[ao + (prow as usize) + k * lda];
+                s_piv_inv[0] = F::new(1.0_f32) / a[ao + (prow as usize) + k * lda];
             }
         }
         sync_cube();
@@ -6404,7 +6384,7 @@ fn getrf_vbatched_general_kernel<F: Float>(
         sync_cube();
 
         let inv_p = s_piv_inv[0];
-        if active && inv_p != F::new(0.0) {
+        if active && inv_p != F::new(0.0_f32) {
             let mut r = k + 1 + tid;
             while r < m {
                 a[ao + r + k * lda] = a[ao + r + k * lda] * inv_p;
@@ -6414,7 +6394,7 @@ fn getrf_vbatched_general_kernel<F: Float>(
         sync_cube();
 
         // Coalesced 2D trailing rank-1 update with register-cached `ark` and zero integer div/mod.
-        if active && inv_p != F::new(0.0) {
+        if active && inv_p != F::new(0.0_f32) {
             let mut r = k + 1 + tx;
             while r < m {
                 let ark = a[ao + r + k * lda];
@@ -7206,7 +7186,7 @@ fn geqrf_vbatched_kernel<F: Float>(
     while k < max_k {
         let active = valid && k < k_dim;
         // 1. Overflow-safe Householder reflector on A[k..m, k].
-        let mut lmax = F::new(0.0);
+        let mut lmax = F::new(0.0_f32);
         if active {
             let mut r = k + 1 + tid;
             while r < m {
@@ -7228,12 +7208,12 @@ fn geqrf_vbatched_kernel<F: Float>(
         sync_cube();
 
         let scale = s_sc[0];
-        let inv_scale = if scale > F::new(0.0) {
-            F::new(1.0) / scale
+        let inv_scale = if scale > F::new(0.0_f32) {
+            F::new(1.0_f32) / scale
         } else {
-            F::new(0.0)
+            F::new(0.0_f32)
         };
-        let mut lsq = F::new(0.0);
+        let mut lsq = F::new(0.0_f32);
         if active {
             let mut r = k + 1 + tid;
             while r < m {
@@ -7245,27 +7225,27 @@ fn geqrf_vbatched_kernel<F: Float>(
         let tail_sq = vbatch_reduce_sum::<F>(lsq, block_size);
         if active && tid == 0 {
             let head = s_sc[1];
-            if s_sc[2] == F::new(0.0) {
-                s_sc[3] = F::new(0.0); // tau
-                s_sc[4] = F::new(0.0); // inv_alpha
-                tau_out[to + k] = F::new(0.0);
+            if s_sc[2] == F::new(0.0_f32) {
+                s_sc[3] = F::new(0.0_f32); // tau
+                s_sc[4] = F::new(0.0_f32); // inv_alpha
+                tau_out[to + k] = F::new(0.0_f32);
             } else {
                 let hs = head * inv_scale;
                 let norm = F::sqrt(hs * hs + tail_sq) * scale;
-                let beta = if head >= F::new(0.0) { -norm } else { norm };
+                let beta = if head >= F::new(0.0_f32) { -norm } else { norm };
                 let alpha = head - beta;
                 let tau = (beta - head) / beta;
                 a[ao + k + k * lda] = beta;
                 tau_out[to + k] = tau;
                 s_sc[3] = tau;
-                s_sc[4] = F::new(1.0) / alpha;
+                s_sc[4] = F::new(1.0_f32) / alpha;
             }
         }
         sync_cube();
 
         let tau = s_sc[3];
         let inv_alpha = s_sc[4];
-        if active && tau != F::new(0.0) {
+        if active && tau != F::new(0.0_f32) {
             let mut r = k + 1 + tid;
             while r < m {
                 a[ao + r + k * lda] = a[ao + r + k * lda] * inv_alpha;
@@ -7275,7 +7255,7 @@ fn geqrf_vbatched_kernel<F: Float>(
         sync_cube();
 
         // 2. Apply reflector (I - tau * v * v^T) to trailing columns k+1..n in parallel across columns!
-        if active && tau != F::new(0.0) {
+        if active && tau != F::new(0.0_f32) {
             let mut c = k + 1 + tid;
             while c < n {
                 let mut dot = a[ao + k + c * lda];
@@ -7344,7 +7324,7 @@ fn ormqr_vbatched_kernel<F: Float>(
             k_dim - 1 - step
         };
         let t = tau[to + k];
-        if t != F::new(0.0) {
+        if t != F::new(0.0_f32) {
             let mut dot = c_mat[co + k + col * ldc];
             let mut r = k + 1;
             while r < m {
@@ -7753,16 +7733,16 @@ pub struct BatchedEigenResult<F: Float> {
 fn sym_jacobi_cs<F: Float>(a_pp: F, a_qq: F, a_pq: F, eps: F) -> (F, F) {
     let abs_pq = F::abs(a_pq);
     let scale = F::sqrt(F::abs(a_pp * a_qq));
-    if abs_pq <= eps * scale || abs_pq == F::new(0.0) {
-        (F::new(1.0), F::new(0.0))
+    if abs_pq <= eps * scale || abs_pq == F::new(0.0_f32) {
+        (F::new(1.0_f32), F::new(0.0_f32))
     } else {
-        let tau = (a_qq - a_pp) / (F::new(2.0) * a_pq);
-        let t = if tau >= F::new(0.0) {
-            F::new(1.0) / (tau + F::sqrt(F::new(1.0) + tau * tau))
+        let tau = (a_qq - a_pp) / (F::new(2.0_f32) * a_pq);
+        let t = if tau >= F::new(0.0_f32) {
+            F::new(1.0_f32) / (tau + F::sqrt(F::new(1.0_f32) + tau * tau))
         } else {
-            -F::new(1.0) / (-tau + F::sqrt(F::new(1.0) + tau * tau))
+            -F::new(1.0_f32) / (-tau + F::sqrt(F::new(1.0_f32) + tau * tau))
         };
-        let c = F::new(1.0) / F::sqrt(F::new(1.0) + t * t);
+        let c = F::new(1.0_f32) / F::sqrt(F::new(1.0_f32) + t * t);
         let s = t * c;
         (c, s)
     }
@@ -7828,7 +7808,11 @@ fn syevd_batched_tiny_kernel<F: Float + CubeElement>(
             };
             s_a[off + r + c * n] = val;
             if comptime!(want_v) {
-                s_v[off + r + c * n] = if r == c { F::new(1.0) } else { F::new(0.0) };
+                s_v[off + r + c * n] = if r == c {
+                    F::new(1.0_f32)
+                } else {
+                    F::new(0.0_f32)
+                };
             }
             r += 1;
         }
@@ -7846,7 +7830,7 @@ fn syevd_batched_tiny_kernel<F: Float + CubeElement>(
                 let aqq = s_a[off + q + q * n];
                 let apq = s_a[off + p + q * n];
                 let (cs, sn) = sym_jacobi_cs::<F>(app, aqq, apq, eps);
-                if sn != F::new(0.0) {
+                if sn != F::new(0.0_f32) {
                     // Rotate rows/cols p and q of symmetric A.
                     let mut i = 0usize;
                     while i < n {
@@ -7864,11 +7848,11 @@ fn syevd_batched_tiny_kernel<F: Float + CubeElement>(
                     }
                     let c2 = cs * cs;
                     let s2 = sn * sn;
-                    let two_cs = F::new(2.0) * cs * sn * apq;
+                    let two_cs = F::new(2.0_f32) * cs * sn * apq;
                     s_a[off + p + p * n] = c2 * app - two_cs + s2 * aqq;
                     s_a[off + q + q * n] = s2 * app + two_cs + c2 * aqq;
-                    s_a[off + p + q * n] = F::new(0.0);
-                    s_a[off + q + p * n] = F::new(0.0);
+                    s_a[off + p + q * n] = F::new(0.0_f32);
+                    s_a[off + q + p * n] = F::new(0.0_f32);
 
                     if comptime!(want_v) {
                         let mut r = 0usize;
@@ -8010,7 +7994,11 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
             };
             s_a[r + c * ld_s] = val;
             if comptime!(want_v) {
-                s_v[r + c * ld_s] = if r == c { F::new(1.0) } else { F::new(0.0) };
+                s_v[r + c * ld_s] = if r == c {
+                    F::new(1.0_f32)
+                } else {
+                    F::new(0.0_f32)
+                };
             }
             idx += total_threads;
         }
@@ -8047,12 +8035,12 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
                     );
                     s_c[pair] = cs;
                     s_s[pair] = sn;
-                    if sn != F::new(0.0) {
+                    if sn != F::new(0.0_f32) {
                         s_rot_any[pair] = 1u32;
                     }
                 } else {
-                    s_c[pair] = F::new(1.0);
-                    s_s[pair] = F::new(0.0);
+                    s_c[pair] = F::new(1.0_f32);
+                    s_s[pair] = F::new(0.0_f32);
                 }
             }
             sync_cube();
@@ -8063,7 +8051,7 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
                 let q = s_q[pair] as usize;
                 let cs = s_c[pair];
                 let sn = s_s[pair];
-                if q < n && sn != F::new(0.0) {
+                if q < n && sn != F::new(0.0_f32) {
                     let mut col = kt;
                     while col < n {
                         let ap = s_a[p + col * ld_s];
@@ -8082,18 +8070,18 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
                 let q = s_q[pair] as usize;
                 let cs = s_c[pair];
                 let sn = s_s[pair];
-                if q < n && sn != F::new(0.0) {
+                if q < n && sn != F::new(0.0_f32) {
                     let mut row = kt;
                     while row < n {
                         let ap = s_a[row + p * ld_s];
                         let aq = s_a[row + q * ld_s];
                         let np_val = if row == q {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         } else {
                             cs * ap - sn * aq
                         };
                         let nq_val = if row == p {
-                            F::new(0.0)
+                            F::new(0.0_f32)
                         } else {
                             sn * ap + cs * aq
                         };
@@ -8475,7 +8463,11 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
         }
         let mut rv = 0usize;
         while rv < n {
-            s_v[off + rv + c * n] = if rv == c { F::new(1.0) } else { F::new(0.0) };
+            s_v[off + rv + c * n] = if rv == c {
+                F::new(1.0_f32)
+            } else {
+                F::new(0.0_f32)
+            };
             rv += 1;
         }
         c += 1;
@@ -8488,9 +8480,9 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
         while p < n {
             let mut q = p + 1;
             while q < n {
-                let mut g_pp = F::new(0.0);
-                let mut g_qq = F::new(0.0);
-                let mut g_pq = F::new(0.0);
+                let mut g_pp = F::new(0.0_f32);
+                let mut g_qq = F::new(0.0_f32);
+                let mut g_pq = F::new(0.0_f32);
                 let mut r = 0usize;
                 while r < m {
                     let up = s_u[off + r + p * m];
@@ -8501,7 +8493,7 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
                     r += 1;
                 }
                 let (cs, sn) = sym_jacobi_cs::<F>(g_pp, g_qq, g_pq, eps);
-                if sn != F::new(0.0) {
+                if sn != F::new(0.0_f32) {
                     let mut r2 = 0usize;
                     while r2 < m {
                         let up = s_u[off + r2 + p * m];
@@ -8529,7 +8521,7 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
     // Column norms -> singular values.
     let mut j = 0usize;
     while j < n {
-        let mut nsq = F::new(0.0);
+        let mut nsq = F::new(0.0_f32);
         let mut r = 0usize;
         while r < m {
             let v = s_u[off + r + j * m];
@@ -8584,10 +8576,10 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
         while col < u_cols_needed {
             let mut needs_complete = true;
             if col < n {
-                needs_complete = s_sig[soff + col] <= eps * (s_sig[soff] + F::new(1.0e-30));
+                needs_complete = s_sig[soff + col] <= eps * (s_sig[soff] + F::new(1.0e-30_f32));
             }
             if !needs_complete {
-                let inv = F::new(1.0) / s_sig[soff + col];
+                let inv = F::new(1.0_f32) / s_sig[soff + col];
                 let mut r = 0usize;
                 while r < m {
                     s_u[off + r + col * m] = s_u[off + r + col * m] * inv;
@@ -8595,18 +8587,18 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
                 }
             } else {
                 // Find canonical basis vector e_e0 with largest orthogonal projection against 0..col.
-                let mut best_norm = F::new(-1.0);
+                let mut best_norm = F::new(-1.0_f32);
                 let mut best_e = 0usize;
                 let mut e0 = 0usize;
                 while e0 < m {
-                    let mut proj_sq = F::new(0.0);
+                    let mut proj_sq = F::new(0.0_f32);
                     let mut prev = 0usize;
                     while prev < col {
                         let c_val = s_u[off + e0 + prev * m];
                         proj_sq += c_val * c_val;
                         prev += 1;
                     }
-                    let rem = F::new(1.0) - proj_sq;
+                    let rem = F::new(1.0_f32) - proj_sq;
                     if rem > best_norm {
                         best_norm = rem;
                         best_e = e0;
@@ -8616,9 +8608,9 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
                 let mut r = 0usize;
                 while r < m {
                     s_u[off + r + col * m] = if r == best_e {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     r += 1;
                 }
@@ -8627,7 +8619,7 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
                 for _pass in 0..2usize {
                     let mut prev = 0usize;
                     while prev < col {
-                        let mut dot = F::new(0.0);
+                        let mut dot = F::new(0.0_f32);
                         let mut rr = 0usize;
                         while rr < m {
                             dot += s_u[off + rr + prev * m] * s_u[off + rr + col * m];
@@ -8642,17 +8634,17 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
                         prev += 1;
                     }
                 }
-                let mut nsq = F::new(0.0);
+                let mut nsq = F::new(0.0_f32);
                 let mut rr = 0usize;
                 while rr < m {
                     let val = s_u[off + rr + col * m];
                     nsq += val * val;
                     rr += 1;
                 }
-                let inv = if nsq > F::new(0.0) {
-                    F::new(1.0) / F::sqrt(nsq)
+                let inv = if nsq > F::new(0.0_f32) {
+                    F::new(1.0_f32) / F::sqrt(nsq)
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 let mut rr2 = 0usize;
                 while rr2 < m {
@@ -8816,7 +8808,11 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
             while idx2 < nn {
                 let r = idx2 % n;
                 let c = idx2 / n;
-                s_v[r + c * ld_s] = if r == c { F::new(1.0) } else { F::new(0.0) };
+                s_v[r + c * ld_s] = if r == c {
+                    F::new(1.0_f32)
+                } else {
+                    F::new(0.0_f32)
+                };
                 idx2 += total_threads;
             }
         }
@@ -8851,9 +8847,9 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
             }
 
             // 1. Parallel partial Gram inner products across `kt`.
-            let mut g_pp = F::new(0.0);
-            let mut g_qq = F::new(0.0);
-            let mut g_pq = F::new(0.0);
+            let mut g_pp = F::new(0.0_f32);
+            let mut g_qq = F::new(0.0_f32);
+            let mut g_pq = F::new(0.0_f32);
             if valid && s_done[0] == 0u32 && n > 1 && pair < half && q < n {
                 let mut r = kt;
                 while r < m {
@@ -8874,9 +8870,9 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
             if valid && s_done[0] == 0u32 && n > 1 && pair < half && kt == 0 {
                 if q < n {
                     let base = pair * comptime!(kt_dim);
-                    let mut sum_pp = F::new(0.0);
-                    let mut sum_qq = F::new(0.0);
-                    let mut sum_pq = F::new(0.0);
+                    let mut sum_pp = F::new(0.0_f32);
+                    let mut sum_qq = F::new(0.0_f32);
+                    let mut sum_pq = F::new(0.0_f32);
                     let mut i = 0usize;
                     while i < comptime!(kt_dim) {
                         sum_pp += s_gpp[base + i];
@@ -8887,12 +8883,12 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
                     let (cs, sn) = sym_jacobi_cs::<F>(sum_pp, sum_qq, sum_pq, eps);
                     s_c[pair] = cs;
                     s_s[pair] = sn;
-                    if sn != F::new(0.0) {
+                    if sn != F::new(0.0_f32) {
                         s_rot_any[pair] = 1u32;
                     }
                 } else {
-                    s_c[pair] = F::new(1.0);
-                    s_s[pair] = F::new(0.0);
+                    s_c[pair] = F::new(1.0_f32);
+                    s_s[pair] = F::new(0.0_f32);
                 }
             }
             sync_cube();
@@ -8901,7 +8897,7 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
             if valid && s_done[0] == 0u32 && n > 1 && pair < half && q < n {
                 let cs = s_c[pair];
                 let sn = s_s[pair];
-                if sn != F::new(0.0) {
+                if sn != F::new(0.0_f32) {
                     let mut r2 = kt;
                     while r2 < m {
                         let up = s_u[r2 + p * ld_s];
@@ -8944,7 +8940,7 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
 
     // Compute singular values in parallel across columns 0..n.
     if valid && tid < n {
-        let mut nsq = F::new(0.0);
+        let mut nsq = F::new(0.0_f32);
         let mut r = 0usize;
         while r < m {
             let v = s_u[r + tid * ld_s];
@@ -8990,14 +8986,14 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
     let s_max = if valid {
         s_sig[s_perm[0] as usize]
     } else {
-        F::new(0.0)
+        F::new(0.0_f32)
     };
-    let tol = eps * (s_max + F::new(1.0e-30));
+    let tol = eps * (s_max + F::new(1.0e-30_f32));
 
     if valid && comptime!(want_u) && tid < n {
         let sg = s_sig[tid];
         if sg > tol {
-            let inv = F::new(1.0) / sg;
+            let inv = F::new(1.0_f32) / sg;
             let mut r = 0usize;
             while r < m {
                 s_u[r + tid * ld_s] = s_u[r + tid * ld_s] * inv;
@@ -9036,11 +9032,11 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
                 needs_comp = s_sig[s_perm[col] as usize] <= tol;
             }
             if needs_comp {
-                let mut best_rem = F::new(-1.0);
+                let mut best_rem = F::new(-1.0_f32);
                 let mut best_e = 0usize;
                 let mut e0 = 0usize;
                 while e0 < m {
-                    let mut psq = F::new(0.0);
+                    let mut psq = F::new(0.0_f32);
                     let mut prev = 0usize;
                     while prev < col {
                         let cv = if comptime!(!transposed_input) {
@@ -9051,7 +9047,7 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
                         psq += cv * cv;
                         prev += 1;
                     }
-                    let rem = F::new(1.0) - psq;
+                    let rem = F::new(1.0_f32) - psq;
                     if rem > best_rem {
                         best_rem = rem;
                         best_e = e0;
@@ -9061,9 +9057,9 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
                 let mut r = 0usize;
                 while r < m {
                     let v0 = if r == best_e {
-                        F::new(1.0)
+                        F::new(1.0_f32)
                     } else {
-                        F::new(0.0)
+                        F::new(0.0_f32)
                     };
                     if comptime!(!transposed_input) {
                         u_out[u_base + r + col * ldu] = v0;
@@ -9076,7 +9072,7 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
                 for _pass in 0..2usize {
                     let mut prev = 0usize;
                     while prev < col {
-                        let mut dot = F::new(0.0);
+                        let mut dot = F::new(0.0_f32);
                         let mut rr = 0usize;
                         while rr < m {
                             let vp = if comptime!(!transposed_input) {
@@ -9109,7 +9105,7 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
                         prev += 1;
                     }
                 }
-                let mut nsq = F::new(0.0);
+                let mut nsq = F::new(0.0_f32);
                 let mut rr = 0usize;
                 while rr < m {
                     let vc = if comptime!(!transposed_input) {
@@ -9120,10 +9116,10 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
                     nsq += vc * vc;
                     rr += 1;
                 }
-                let inv = if nsq > F::new(0.0) {
-                    F::new(1.0) / F::sqrt(nsq)
+                let inv = if nsq > F::new(0.0_f32) {
+                    F::new(1.0_f32) / F::sqrt(nsq)
                 } else {
-                    F::new(0.0)
+                    F::new(0.0_f32)
                 };
                 let mut rr2 = 0usize;
                 while rr2 < m {

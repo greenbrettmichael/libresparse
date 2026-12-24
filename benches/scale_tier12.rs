@@ -34,8 +34,6 @@
     allow(dead_code, unused_imports)
 )]
 
-#[allow(unused_imports)]
-use cubecl::__private::Runtime as _;
 use std::time::Instant;
 
 use cubecl::prelude::*;
@@ -599,7 +597,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
             drop(a);
             drop(b);
             drop(c);
-            client.memory_cleanup();
+            let _ = client.memory_cleanup();
         }
 
         {
@@ -641,7 +639,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
             let gflops = 4.0 * (n as f64).powi(3) / (ms * 1e6);
             println!("  ztrsm (2048x2048):     {ms:8.3} ms  ({gflops:8.1} GFLOP/s)");
         }
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
     }
 
     // ------------------------------------------------------------------------
@@ -653,12 +651,12 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
             let (n, rp, ci, vals) = make_2d_magnetic_laplacian::<F>(512, 512, 0.2, 0.35);
             bench_sparse_case::<F>(client, "2D 512^2", n, &rp, &ci, &vals);
         }
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
         {
             let (n, rp, ci, vals) = make_3d_magnetic_laplacian::<F>(64, 64, 64, 0.2, 0.35);
             bench_sparse_case::<F>(client, "3D 64^3", n, &rp, &ci, &vals);
         }
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
     }
 
     // ------------------------------------------------------------------------
@@ -688,7 +686,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                 let gflops = (4.0 / 3.0) * (n as f64).powi(3) / (ms * 1e6);
                 println!("  zpotrf ({n:4}x{n:<4}):   {ms:8.3} ms  ({gflops:7.1} GFLOP/s)");
             }
-            client.memory_cleanup();
+            let _ = client.memory_cleanup();
 
             {
                 let gen_h = make_complex_general::<F>(n, n, 800);
@@ -726,7 +724,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                 let gflops = (16.0 / 3.0) * (n as f64).powi(3) / (ms * 1e6);
                 println!("  zgeqrf ({n:4}x{n:<4}):   {ms:8.3} ms  ({gflops:7.1} GFLOP/s)");
             }
-            client.memory_cleanup();
+            let _ = client.memory_cleanup();
         }
     }
 
@@ -792,7 +790,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                 times.push(t0.elapsed().as_secs_f64() * 1e3);
             }
             println!("  zgesvd ({n:4}x{n:<4}):   {:8.3} ms", median_ms(times));
-            client.memory_cleanup();
+            let _ = client.memory_cleanup();
         }
     }
 
@@ -847,7 +845,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                     median_ms(f_times),
                     median_ms(s_times)
                 );
-                client.memory_cleanup();
+                let _ = client.memory_cleanup();
             }
         }
 
@@ -892,7 +890,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                     median_ms(f_times),
                     median_ms(s_times)
                 );
-                client.memory_cleanup();
+                let _ = client.memory_cleanup();
             }
         }
 
@@ -942,7 +940,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                     median_ms(f_times),
                     median_ms(s_times)
                 );
-                client.memory_cleanup();
+                let _ = client.memory_cleanup();
             }
         }
 
@@ -992,7 +990,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                     median_ms(f_times),
                     median_ms(s_times)
                 );
-                client.memory_cleanup();
+                let _ = client.memory_cleanup();
             }
         }
 
@@ -1026,7 +1024,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                 median_ms(f_times),
                 median_ms(s_times)
             );
-            client.memory_cleanup();
+            let _ = client.memory_cleanup();
         }
     }
 
@@ -1138,7 +1136,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                 rep.converged
             );
         }
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
 
         {
             let (n16, hrp, hci, hvals) = make_2d_helmholtz_sym::<F>(128, 128, 1.35, 0.55);
@@ -1186,15 +1184,14 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_label: &str) {
                 rep.converged
             );
         }
-        client.memory_cleanup();
+        let _ = client.memory_cleanup();
     }
 }
 
 fn main() {
     #[cfg(feature = "cuda")]
     {
-        let device = cubecl::cuda::CudaDevice::new(0);
-        let client = cubecl::cuda::CudaRuntime::client(&device);
+        let client = libresparse::GpuContext::cuda_default().into_client();
         if should_run_prec("f64") {
             run_suite::<f64>(&client, "CUDA");
         }
@@ -1205,8 +1202,7 @@ fn main() {
 
     #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
     {
-        let device = cubecl::wgpu::WgpuDevice::default();
-        let client = cubecl::wgpu::WgpuRuntime::client(&device);
+        let client = libresparse::GpuContext::wgpu().into_client();
         if should_run_prec("f64") {
             run_suite::<f64>(&client, "WGPU-SPIRV");
         }
@@ -1217,8 +1213,7 @@ fn main() {
 
     #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
     {
-        let device = cubecl::wgpu::WgpuDevice::default();
-        let client = cubecl::wgpu::WgpuRuntime::client(&device);
+        let client = libresparse::GpuContext::wgpu().into_client();
         if should_run_prec("f32") {
             run_suite::<f32>(&client, "WGPU-WGSL");
         }

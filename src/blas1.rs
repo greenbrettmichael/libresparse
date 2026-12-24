@@ -102,12 +102,12 @@ pub(crate) fn block_reduce_sum<F: Float>(
             smem[warp_id] = warp_sum;
         }
         sync_cube();
-        let mut res = F::new(0.0);
+        let mut res = F::new(0.0_f32);
         if warp_id == 0 {
             let v = if lane < num_warps {
                 smem[lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             res = plane_sum(v);
         }
@@ -151,12 +151,12 @@ pub(crate) fn block_reduce_max<F: Float>(
             smem[warp_id] = warp_max;
         }
         sync_cube();
-        let mut res = F::new(0.0);
+        let mut res = F::new(0.0_f32);
         if warp_id == 0 {
             let v = if lane < num_warps {
                 smem[lane]
             } else {
-                F::new(0.0)
+                F::new(0.0_f32)
             };
             res = plane_max(v);
         }
@@ -359,10 +359,10 @@ fn dot_stage1_kernel<F: Float, N: Size>(
     let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
 
-    let mut acc0 = Vector::<F, N>::new(F::new(0.0));
-    let mut acc1 = Vector::<F, N>::new(F::new(0.0));
-    let mut acc2 = Vector::<F, N>::new(F::new(0.0));
-    let mut acc3 = Vector::<F, N>::new(F::new(0.0));
+    let mut acc0 = Vector::<F, N>::new(F::new(0.0_f32));
+    let mut acc1 = Vector::<F, N>::new(F::new(0.0_f32));
+    let mut acc2 = Vector::<F, N>::new(F::new(0.0_f32));
+    let mut acc3 = Vector::<F, N>::new(F::new(0.0_f32));
     while base + dim3 < limit {
         acc0 += x[base] * y[base];
         acc1 += x[base + dim] * y[base + dim];
@@ -381,7 +381,7 @@ fn dot_stage1_kernel<F: Float, N: Size>(
     }
     let acc_vec = (acc0 + acc1) + (acc2 + acc3);
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     #[unroll]
     for k in 0..N::value() {
         acc += acc_vec.extract(k);
@@ -406,7 +406,7 @@ fn reduce_sum_stage_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
 
-    let mut acc = F::new(0.0);
+    let mut acc = F::new(0.0_f32);
     while i < limit {
         acc += input[i];
         i += stride;
@@ -433,8 +433,8 @@ fn reduce_sum_dual_stage_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
 
-    let mut acc_a = F::new(0.0);
-    let mut acc_b = F::new(0.0);
+    let mut acc_a = F::new(0.0_f32);
+    let mut acc_b = F::new(0.0_f32);
     while i < limit {
         acc_a += in_a[i];
         acc_b += in_b[i];
@@ -466,8 +466,8 @@ fn inf_norm_stage1_kernel<F: Float, N: Size>(
     let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
 
-    let mut best0 = Vector::<F, N>::new(F::new(0.0));
-    let mut best1 = Vector::<F, N>::new(F::new(0.0));
+    let mut best0 = Vector::<F, N>::new(F::new(0.0_f32));
+    let mut best1 = Vector::<F, N>::new(F::new(0.0_f32));
     while base + dim3 < limit {
         let v0 = x[base];
         let v1 = x[base + dim];
@@ -514,7 +514,7 @@ fn inf_norm_stage1_kernel<F: Float, N: Size>(
         }
     }
 
-    let mut best = F::new(0.0);
+    let mut best = F::new(0.0_f32);
     #[unroll]
     for k in 0..N::value() {
         best = F::max(best, F::max(best0.extract(k), best1.extract(k)));
@@ -539,7 +539,7 @@ fn reduce_max_stage_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
 
-    let mut best = F::new(0.0);
+    let mut best = F::new(0.0_f32);
     while i < limit {
         best = F::max(best, input[i]);
         i += stride;
@@ -582,7 +582,7 @@ fn block_reduce_argmax_write<F: Float>(
         sync_cube();
 
         if warp_id == 0 {
-            let mut v = F::new(-1.0);
+            let mut v = F::new(-1.0_f32);
             let mut idx = 0xFFFF_FFFFu32;
             if lane < num_warps {
                 v = svals[lane];
@@ -647,7 +647,7 @@ fn iamax_stage1_kernel<F: Float, N: Size>(
     let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
 
-    let mut best_val = F::new(-1.0);
+    let mut best_val = F::new(-1.0_f32);
     let mut best_idx = 0xFFFF_FFFFu32;
 
     while base_i + dim < limit {
@@ -728,7 +728,7 @@ fn iamax_stage2_kernel<F: Float>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
 
-    let mut best_val = F::new(-1.0);
+    let mut best_val = F::new(-1.0_f32);
     let mut best_idx = 0xFFFF_FFFFu32;
 
     while i < limit {
@@ -755,7 +755,7 @@ fn compute_alpha_kernel<F: Float>(rho: &[F], pap: &[F], alpha: &mut [F]) {
     if ABSOLUTE_POS == 0 {
         let r = rho[0];
         let d = pap[0];
-        let zero = F::new(0.0);
+        let zero = F::new(0.0_f32);
         if d == zero {
             alpha[0] = zero;
         } else {
@@ -769,7 +769,7 @@ fn compute_beta_kernel<F: Float>(rho_new: &[F], rho_old: &[F], beta: &mut [F]) {
     if ABSOLUTE_POS == 0 {
         let r_new = rho_new[0];
         let r_old = rho_old[0];
-        let zero = F::new(0.0);
+        let zero = F::new(0.0_f32);
         if r_old == zero {
             beta[0] = zero;
         } else {
@@ -811,7 +811,7 @@ fn pcg_update_x_r_from_scalars_kernel<F: Float, N: Size>(
 ) {
     let r0 = rho[0];
     let d0 = pap[0];
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     let a_scalar = if r0 == zero && d0 == zero {
         zero
     } else if d0 <= zero {
@@ -860,7 +860,7 @@ fn pcg_update_p_from_rho_kernel<F: Float, N: Size>(
     n_vecs: u32,
 ) {
     let r_old = rho_old[0];
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     let b_scalar = if r_old == zero {
         zero
     } else {
@@ -901,7 +901,7 @@ fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
 ) {
     let r0 = rho[0];
     let d0 = pap[0];
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     let a_scalar = if r0 == zero && d0 == zero {
         zero
     } else if d0 <= zero {
@@ -918,8 +918,8 @@ fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n_vecs as usize;
 
-    let mut acc_rz = Vector::<F, N>::new(F::new(0.0));
-    let mut acc_rr = Vector::<F, N>::new(F::new(0.0));
+    let mut acc_rz = Vector::<F, N>::new(F::new(0.0_f32));
+    let mut acc_rr = Vector::<F, N>::new(F::new(0.0_f32));
 
     while i < limit {
         let p_v = p[i];
@@ -937,7 +937,7 @@ fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
         i += stride;
     }
 
-    let mut sum_rz = F::new(0.0);
+    let mut sum_rz = F::new(0.0_f32);
     #[unroll]
     for k in 0..N::value() {
         sum_rz += acc_rz.extract(k);
@@ -948,7 +948,7 @@ fn pcg_update_x_r_jacobi_dot_kernel<F: Float, N: Size>(
     }
 
     if comptime!(compute_rr) {
-        let mut sum_rr = F::new(0.0);
+        let mut sum_rr = F::new(0.0_f32);
         #[unroll]
         for k in 0..N::value() {
             sum_rr += acc_rr.extract(k);
@@ -980,7 +980,7 @@ fn pcg_update_x_r_identity_dot_kernel<F: Float, N: Size>(
 ) {
     let r0 = rho[0];
     let d0 = pap[0];
-    let zero = F::new(0.0);
+    let zero = F::new(0.0_f32);
     let a_scalar = if r0 == zero && d0 == zero {
         zero
     } else if d0 <= zero {
@@ -997,7 +997,7 @@ fn pcg_update_x_r_identity_dot_kernel<F: Float, N: Size>(
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n_vecs as usize;
 
-    let mut acc_rr = Vector::<F, N>::new(F::new(0.0));
+    let mut acc_rr = Vector::<F, N>::new(F::new(0.0_f32));
     while i < limit {
         let x_new = x[i] + a * p[i];
         let r_new = r[i] - a * ap[i];
@@ -1008,7 +1008,7 @@ fn pcg_update_x_r_identity_dot_kernel<F: Float, N: Size>(
         i += stride;
     }
 
-    let mut sum_rr = F::new(0.0);
+    let mut sum_rr = F::new(0.0_f32);
     #[unroll]
     for k in 0..N::value() {
         sum_rr += acc_rr.extract(k);
