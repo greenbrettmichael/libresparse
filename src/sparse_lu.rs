@@ -1178,8 +1178,10 @@ fn laswp_submatrix_kernel<F: Float>(
         } else {
             k_start + step
         };
-        let p = pivots[piv_off + k] as usize;
-        if p != k {
+        let p_raw = piv_off + k;
+        let p_idx = if p_raw < pivots.len() { p_raw } else { 0usize };
+        let p = pivots[p_idx] as usize;
+        if p != k && col_base + k < buf.len() && col_base + p < buf.len() {
             let tmp = buf[col_base + k];
             buf[col_base + k] = buf[col_base + p];
             buf[col_base + p] = tmp;
@@ -1498,13 +1500,24 @@ fn batched_lu_bwd_diag_kernel<F: Float>(
         let mut step = 0usize;
         while step < k_s {
             let i = k_s - 1 - step;
-            let mut sum = y[y_base + i];
+            let yi = if y_base + i < y.len() {
+                y_base + i
+            } else {
+                0usize
+            };
+            let mut sum = y[yi];
             let mut j = i + 1;
             while j < k_s {
                 sum -= l_values[l_off + i + j * m_s] * y[y_base + j];
                 j += 1;
             }
-            y[y_base + i] = sum / l_values[l_off + i + i * m_s];
+            let d_raw = l_off + i + i * m_s;
+            let d_idx = if d_raw < l_values.len() {
+                d_raw
+            } else {
+                0usize
+            };
+            y[yi] = sum / l_values[d_idx];
             step += 1;
         }
     } else {
@@ -1512,21 +1525,28 @@ fn batched_lu_bwd_diag_kernel<F: Float>(
         let mut step = 0usize;
         while step < k_s {
             let i = k_s - 1 - step;
-            let mut sum = y[y_base + i];
+            let yi = if y_base + i < y.len() {
+                y_base + i
+            } else {
+                0usize
+            };
+            let mut sum = y[yi];
             let mut j = i + 1;
             while j < k_s {
                 sum -= l_values[l_off + j + i * m_s] * y[y_base + j];
                 j += 1;
             }
-            y[y_base + i] = sum;
+            y[yi] = sum;
             step += 1;
         }
         // Apply inverse swaps P_s^T.
         let mut step = 0usize;
         while step < k_s {
             let k = k_s - 1 - step;
-            let p = pivots[c0 + k] as usize;
-            if p != k {
+            let p_raw = c0 + k;
+            let p_idx = if p_raw < pivots.len() { p_raw } else { 0usize };
+            let p = pivots[p_idx] as usize;
+            if p != k && y_base + k < y.len() && y_base + p < y.len() {
                 let tmp = y[y_base + k];
                 y[y_base + k] = y[y_base + p];
                 y[y_base + p] = tmp;

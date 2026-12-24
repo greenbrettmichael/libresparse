@@ -1270,11 +1270,15 @@ fn laswp_vec_kernel<F: Float>(x: &mut [F], ipiv: &[i32], n_u32: u32, #[comptime]
     if comptime!(!reverse) {
         let mut k = 0usize;
         while k < n {
-            let piv = ipiv[k] as usize;
-            if piv != k {
-                let va = x[k];
+            // Guard against Mesa Lavapipe gallivm executing UniformId scalar loads on dead
+            // exit iterations (`k == n` -> OOB).
+            let k_safe = if k < ipiv.len() { k } else { 0usize };
+            let piv_raw = ipiv[k_safe] as usize;
+            let piv = if piv_raw < x.len() { piv_raw } else { 0usize };
+            if piv != k_safe && k_safe < x.len() {
+                let va = x[k_safe];
                 let vb = x[piv];
-                x[k] = vb;
+                x[k_safe] = vb;
                 x[piv] = va;
             }
             k += 1;
@@ -1283,11 +1287,15 @@ fn laswp_vec_kernel<F: Float>(x: &mut [F], ipiv: &[i32], n_u32: u32, #[comptime]
         let mut k = n;
         while k > 0 {
             k -= 1;
-            let piv = ipiv[k] as usize;
-            if piv != k {
-                let va = x[k];
+            // Guard against Mesa Lavapipe gallivm executing UniformId scalar loads on dead
+            // exit iterations (`k == 0` -> `k - 1` wraps to `u32::MAX` -> +4 GiB OOB).
+            let k_safe = if k < ipiv.len() { k } else { 0usize };
+            let piv_raw = ipiv[k_safe] as usize;
+            let piv = if piv_raw < x.len() { piv_raw } else { 0usize };
+            if piv != k_safe && k_safe < x.len() {
+                let va = x[k_safe];
                 let vb = x[piv];
-                x[k] = vb;
+                x[k_safe] = vb;
                 x[piv] = va;
             }
         }

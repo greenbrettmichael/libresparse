@@ -5271,8 +5271,10 @@ fn batched_zlu_fwd_snode_kernel<F: Float>(
         if tid == 0 {
             let mut i = 0usize;
             while i < k_s {
-                let p = pivots[col_start + i] as usize;
-                if p != i {
+                let p_raw = col_start + i;
+                let p_idx = if p_raw < pivots.len() { p_raw } else { 0usize };
+                let p = pivots[p_idx] as usize;
+                if p != i && i < SMALL_SOLVE_K && p < SMALL_SOLVE_K {
                     let tr = sy_re[i];
                     let ti = sy_im[i];
                     sy_re[i] = sy_re[p];
@@ -5306,7 +5308,8 @@ fn batched_zlu_fwd_snode_kernel<F: Float>(
         let mut c = 0usize;
         while c < k_s {
             if tid == 0 {
-                let g = val_off + c + c * nrows;
+                let g_raw = val_off + c + c * nrows;
+                let g = if g_raw < l_re.len() { g_raw } else { 0usize };
                 let dr = l_re[g];
                 let mut di = l_im[g];
                 if comptime!(op_mode == 2u32) {
@@ -5496,9 +5499,15 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
     if comptime!(op_mode == 0u32) {
         let mut step = 0usize;
         while step < k_s {
-            let col = k_s - 1usize - step;
+            let col_raw = k_s - 1usize - step;
+            let col = if col_raw < SMALL_SOLVE_K {
+                col_raw
+            } else {
+                0usize
+            };
             if tid == 0 {
-                let g = val_off + col + col * nrows;
+                let g_raw = val_off + col + col * nrows;
+                let g = if g_raw < l_re.len() { g_raw } else { 0usize };
                 let dr = l_re[g];
                 let di = l_im[g];
                 let ir = zinv_re::<F>(dr, di);
@@ -5525,7 +5534,12 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
         // Solve unit-upper op(L_11) * z = sy, then apply P_s^T (reverse swaps).
         let mut step = 0usize;
         while step < k_s {
-            let col = k_s - 1usize - step;
+            let col_raw = k_s - 1usize - step;
+            let col = if col_raw < SMALL_SOLVE_K {
+                col_raw
+            } else {
+                0usize
+            };
             let xcr = sy_re[col];
             let xci = sy_im[col];
             if tid < col {
@@ -5544,9 +5558,12 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
         if tid == 0 {
             let mut step = 0usize;
             while step < k_s {
-                let i = k_s - 1usize - step;
-                let p = pivots[col_start + i] as usize;
-                if p != i {
+                let i_raw = k_s - 1usize - step;
+                let i = if i_raw < SMALL_SOLVE_K { i_raw } else { 0usize };
+                let p_raw = col_start + i;
+                let p_idx = if p_raw < pivots.len() { p_raw } else { 0usize };
+                let p = pivots[p_idx] as usize;
+                if p != i && p < SMALL_SOLVE_K {
                     let tr = sy_re[i];
                     let ti = sy_im[i];
                     sy_re[i] = sy_re[p];

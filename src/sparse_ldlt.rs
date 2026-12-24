@@ -308,8 +308,19 @@ fn ldlt_parent_extend_add_kernel<F: Float>(
 
     let mut ci = 0usize;
     while ci < c_count {
-        let c = child_ids[c_start + ci] as usize;
-        let c_base = c * 8;
+        let cid_raw = c_start + ci;
+        let cid_idx = if cid_raw < child_ids.len() {
+            cid_raw
+        } else {
+            0usize
+        };
+        let c = child_ids[cid_idx] as usize;
+        let c_base_raw = c * 8;
+        let c_base = if c_base_raw + 7 < snode_meta.len() {
+            c_base_raw
+        } else {
+            0usize
+        };
         let c_ncols = snode_meta[c_base + 1] as usize;
         let c_nrows = snode_meta[c_base + 2] as usize;
         let c_cb_off = snode_meta[c_base + 4] as usize;

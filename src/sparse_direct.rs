@@ -3376,7 +3376,12 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
     // 2. Forward solve: L y = P b
     let mut s = 0usize;
     while s < ns {
-        let sb = s * 8;
+        let sb_raw = s * 8;
+        let sb = if sb_raw + 7 < snode_meta.len() {
+            sb_raw
+        } else {
+            0usize
+        };
         let col_start = snode_meta[sb] as usize;
         let ncols = snode_meta[sb + 1] as usize;
         let nrows = snode_meta[sb + 2] as usize;
@@ -3387,15 +3392,33 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
             if tid == 0 {
                 let mut j = 0usize;
                 while j < ncols {
-                    let mut val = y_work[ybase + col_start + j];
+                    let yj_raw = ybase + col_start + j;
+                    let yj_idx = if yj_raw < y_work.len() {
+                        yj_raw
+                    } else {
+                        0usize
+                    };
+                    let mut val = y_work[yj_idx];
                     let mut p = 0usize;
                     while p < j {
-                        val -= l_vals[val_off + p * nrows + j] * s_y[p];
+                        let lv_raw = val_off + p * nrows + j;
+                        let lv_idx = if lv_raw < l_vals.len() {
+                            lv_raw
+                        } else {
+                            0usize
+                        };
+                        val -= l_vals[lv_idx] * s_y[p];
                         p += 1;
                     }
-                    let yj = val / l_vals[val_off + j * nrows + j];
+                    let diag_raw = val_off + j * nrows + j;
+                    let diag_idx = if diag_raw < l_vals.len() {
+                        diag_raw
+                    } else {
+                        0usize
+                    };
+                    let yj = val / l_vals[diag_idx];
                     s_y[j] = yj;
-                    y_work[ybase + col_start + j] = yj;
+                    y_work[yj_idx] = yj;
                     j += 1;
                 }
             }
@@ -3421,11 +3444,23 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
             // Right-looking solve on larger L_11
             let mut j = 0usize;
             while j < ncols {
+                let yj_raw = ybase + col_start + j;
+                let yj_idx = if yj_raw < y_work.len() {
+                    yj_raw
+                } else {
+                    0usize
+                };
                 if tid == 0 {
-                    y_work[ybase + col_start + j] /= l_vals[val_off + j * nrows + j];
+                    let diag_raw = val_off + j * nrows + j;
+                    let diag_idx = if diag_raw < l_vals.len() {
+                        diag_raw
+                    } else {
+                        0usize
+                    };
+                    y_work[yj_idx] /= l_vals[diag_idx];
                 }
                 sync_cube();
-                let yj = y_work[ybase + col_start + j];
+                let yj = y_work[yj_idx];
                 let mut r = j + 1 + tid;
                 while r < ncols {
                     y_work[ybase + col_start + r] -= l_vals[val_off + j * nrows + r] * yj;
@@ -3458,7 +3493,12 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
     let mut sr = ns;
     while sr > 0 {
         let s_idx = sr - 1;
-        let sb = s_idx * 8;
+        let sb_raw = s_idx * 8;
+        let sb = if sb_raw + 7 < snode_meta.len() {
+            sb_raw
+        } else {
+            0usize
+        };
         let col_start = snode_meta[sb] as usize;
         let ncols = snode_meta[sb + 1] as usize;
         let nrows = snode_meta[sb + 2] as usize;
@@ -3481,7 +3521,13 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
             } else if tid == 0 {
                 let mut p = 0usize;
                 while p < ncols {
-                    s_y[p] = y_work[ybase + col_start + p];
+                    let yp_raw = ybase + col_start + p;
+                    let yp_idx = if yp_raw < y_work.len() {
+                        yp_raw
+                    } else {
+                        0usize
+                    };
+                    s_y[p] = y_work[yp_idx];
                     p += 1;
                 }
             }
@@ -3489,16 +3535,34 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
             if tid == 0 {
                 let mut j = ncols;
                 while j > 0 {
-                    let col = j - 1;
+                    let col = if j > 0 && j <= 16usize { j - 1 } else { 0usize };
                     let mut val = s_y[col];
                     let mut r = col + 1;
                     while r < ncols {
-                        val -= l_vals[val_off + col * nrows + r] * s_y[r];
+                        let lv_raw = val_off + col * nrows + r;
+                        let lv_idx = if lv_raw < l_vals.len() {
+                            lv_raw
+                        } else {
+                            0usize
+                        };
+                        val -= l_vals[lv_idx] * s_y[r];
                         r += 1;
                     }
-                    let zcol = val / l_vals[val_off + col * nrows + col];
+                    let diag_raw = val_off + col * nrows + col;
+                    let diag_idx = if diag_raw < l_vals.len() {
+                        diag_raw
+                    } else {
+                        0usize
+                    };
+                    let zcol = val / l_vals[diag_idx];
                     s_y[col] = zcol;
-                    y_work[ybase + col_start + col] = zcol;
+                    let yc_raw = ybase + col_start + col;
+                    let yc_idx = if yc_raw < y_work.len() {
+                        yc_raw
+                    } else {
+                        0usize
+                    };
+                    y_work[yc_idx] = zcol;
                     j -= 1;
                 }
             }
@@ -3523,11 +3587,23 @@ fn batched_cholesky_solve_cta_kernel<F: Float + CubeElement>(
             let mut j = ncols;
             while j > 0 {
                 let col = j - 1;
+                let yc_raw = ybase + col_start + col;
+                let yc_idx = if yc_raw < y_work.len() {
+                    yc_raw
+                } else {
+                    0usize
+                };
                 if tid == 0 {
-                    y_work[ybase + col_start + col] /= l_vals[val_off + col * nrows + col];
+                    let diag_raw = val_off + col * nrows + col;
+                    let diag_idx = if diag_raw < l_vals.len() {
+                        diag_raw
+                    } else {
+                        0usize
+                    };
+                    y_work[yc_idx] /= l_vals[diag_idx];
                 }
                 sync_cube();
-                let zcol = y_work[ybase + col_start + col];
+                let zcol = y_work[yc_idx];
                 let mut p = tid;
                 while p < col {
                     y_work[ybase + col_start + p] -= l_vals[val_off + p * nrows + col] * zcol;

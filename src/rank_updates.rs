@@ -815,11 +815,19 @@ fn precompute_bottom_up_givens_kernel<F: Float>(
     let mut cur = vec[end_idx];
     let mut k = 0usize;
     while k < num_rot {
-        let row = end_idx - k;
-        let top = vec[row - 1];
+        let row_raw = end_idx - k;
+        let top_raw = row_raw - 1;
+        let row = if row_raw < vec.len() { row_raw } else { 0usize };
+        let top_idx = if top_raw < vec.len() { top_raw } else { 0usize };
+        let top = vec[top_idx];
         let (c, s, r) = gpu_givens::<F>(top, cur);
-        rot_buf[2 * k] = c;
-        rot_buf[2 * k + 1] = s;
+        let rk = if 2 * k + 1 < rot_buf.len() {
+            2 * k
+        } else {
+            0usize
+        };
+        rot_buf[rk] = c;
+        rot_buf[rk + 1] = s;
         vec[row] = F::new(0.0);
         cur = r;
         k += 1;
@@ -858,8 +866,13 @@ fn apply_bottom_up_givens_left_r_kernel<F: Float>(
         while k < num_rot {
             let row = end_idx - k;
             let top = r_mat[(row - 1) + base];
-            let c = rot_buf[2 * k];
-            let s = rot_buf[2 * k + 1];
+            let rk = if 2 * k + 1 < rot_buf.len() {
+                2 * k
+            } else {
+                0usize
+            };
+            let c = rot_buf[rk];
+            let s = rot_buf[rk + 1];
             let new_top = c * top + s * bot;
             let new_bot = -s * top + c * bot;
             r_mat[row + base] = new_bot;
@@ -899,8 +912,13 @@ fn apply_bottom_up_givens_right_q_kernel<F: Float>(
         while k < num_rot {
             let col = end_idx - k;
             let top = q_mat[row + (col - 1) * ldq];
-            let c = rot_buf[2 * k];
-            let s = rot_buf[2 * k + 1];
+            let rk = if 2 * k + 1 < rot_buf.len() {
+                2 * k
+            } else {
+                0usize
+            };
+            let c = rot_buf[rk];
+            let s = rot_buf[rk + 1];
             let new_top = c * top + s * bot;
             let new_bot = -s * top + c * bot;
             q_mat[row + col * ldq] = new_bot;
@@ -953,15 +971,24 @@ fn top_down_hess_diag_kernel<F: Float>(
     while k < jb {
         if tid == 0 {
             let j = j0 + k;
-            let a = r_mat[j + j * ldr];
-            let b = r_mat[(j + 1) + j * ldr];
+            let a_raw = j + j * ldr;
+            let b_raw = (j + 1) + j * ldr;
+            let a_idx = if a_raw < r_mat.len() { a_raw } else { 0usize };
+            let b_idx = if b_raw < r_mat.len() { b_raw } else { 0usize };
+            let a = r_mat[a_idx];
+            let b = r_mat[b_idx];
             let (c, s, r) = gpu_givens::<F>(a, b);
-            r_mat[j + j * ldr] = r;
-            r_mat[(j + 1) + j * ldr] = F::new(0.0);
+            r_mat[a_idx] = r;
+            r_mat[b_idx] = F::new(0.0);
             s_rot[0] = c;
             s_rot[1] = s;
-            rot_buf[2 * k] = c;
-            rot_buf[2 * k + 1] = s;
+            let rk = if 2 * k + 1 < rot_buf.len() {
+                2 * k
+            } else {
+                0usize
+            };
+            rot_buf[rk] = c;
+            rot_buf[rk + 1] = s;
         }
         sync_cube();
 
@@ -1308,15 +1335,24 @@ fn append_row_diag_kernel<F: Float>(
     while k < jb {
         if tid == 0 {
             let j = j0 + k;
-            let a = r_ext[j + j * ldr];
-            let b = r_ext[bot_row + j * ldr];
+            let a_raw = j + j * ldr;
+            let b_raw = bot_row + j * ldr;
+            let a_idx = if a_raw < r_ext.len() { a_raw } else { 0usize };
+            let b_idx = if b_raw < r_ext.len() { b_raw } else { 0usize };
+            let a = r_ext[a_idx];
+            let b = r_ext[b_idx];
             let (c, s, r) = gpu_givens::<F>(a, b);
-            r_ext[j + j * ldr] = r;
-            r_ext[bot_row + j * ldr] = F::new(0.0);
+            r_ext[a_idx] = r;
+            r_ext[b_idx] = F::new(0.0);
             s_rot[0] = c;
             s_rot[1] = s;
-            rot_buf[2 * k] = c;
-            rot_buf[2 * k + 1] = s;
+            let rk = if 2 * k + 1 < rot_buf.len() {
+                2 * k
+            } else {
+                0usize
+            };
+            rot_buf[rk] = c;
+            rot_buf[rk + 1] = s;
         }
         sync_cube();
 

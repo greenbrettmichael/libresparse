@@ -1223,14 +1223,21 @@ fn spgemm_numeric_global_accum_kernel<F: Float>(
     let a_end = a_row_ptr[row + 1] as usize;
     let mut pa = a_start;
     while pa < a_end {
-        let k = a_col_ind[pa] as usize;
-        let av = a_values[pa];
+        let pa_idx = if pa < a_col_ind.len() { pa } else { 0usize };
+        let k_raw = a_col_ind[pa_idx] as usize;
+        let k = if k_raw + 1 < b_row_ptr.len() {
+            k_raw
+        } else {
+            0usize
+        };
+        let av = a_values[pa_idx];
         let b_start = b_row_ptr[k] as usize;
         let b_end = b_row_ptr[k + 1] as usize;
         let mut pb = b_start;
         while pb < b_end {
-            let col = b_col_ind[pb] as u32;
-            let prod = av * b_values[pb];
+            let pb_idx = if pb < b_col_ind.len() { pb } else { 0usize };
+            let col = b_col_ind[pb_idx] as u32;
+            let prod = av * b_values[pb_idx];
             let mut h = hash_col(col, mask);
             let mut done = false;
             while !done {
@@ -1317,10 +1324,15 @@ fn spgemm_global_compact_sort_kernel<F: Float>(
     let mut dst = c_start;
     let mut s = 0usize;
     while s < tcap {
-        let key = g_keys[base + s];
-        if key != EMPTY_KEY {
+        let g_idx = if base + s < g_keys.len() {
+            base + s
+        } else {
+            0usize
+        };
+        let key = g_keys[g_idx];
+        if key != EMPTY_KEY && dst < c_col_ind.len() {
             c_col_ind[dst] = key as i32;
-            c_values[dst] = g_vals[base + s];
+            c_values[dst] = g_vals[g_idx];
             dst += 1;
         }
         s += 1;
@@ -1330,16 +1342,22 @@ fn spgemm_global_compact_sort_kernel<F: Float>(
         let mut k = len / 2;
         while k > 0 {
             k -= 1;
-            sift_down_col_val(c_col_ind, c_values, c_start, k, len);
+            let k_safe = if k < len { k } else { 0usize };
+            sift_down_col_val(c_col_ind, c_values, c_start, k_safe, len);
         }
         let mut heap_end = len - 1;
         while heap_end > 0 {
+            let he_idx = if c_start + heap_end < c_col_ind.len() {
+                c_start + heap_end
+            } else {
+                c_start
+            };
             let tc = c_col_ind[c_start];
             let tv = c_values[c_start];
-            c_col_ind[c_start] = c_col_ind[c_start + heap_end];
-            c_values[c_start] = c_values[c_start + heap_end];
-            c_col_ind[c_start + heap_end] = tc;
-            c_values[c_start + heap_end] = tv;
+            c_col_ind[c_start] = c_col_ind[he_idx];
+            c_values[c_start] = c_values[he_idx];
+            c_col_ind[he_idx] = tc;
+            c_values[he_idx] = tv;
             sift_down_col_val(c_col_ind, c_values, c_start, 0, heap_end);
             heap_end -= 1;
         }

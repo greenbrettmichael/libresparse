@@ -1043,8 +1043,14 @@ fn batched_qr_apply_q_kernel<F: Float>(
         } else {
             p_s - 1 - step
         };
-        let tau_j = tau_values[t_off + j];
-        if tau_j != F::new(0.0) {
+        let t_raw = t_off + j;
+        let t_idx = if t_raw < tau_values.len() {
+            t_raw
+        } else {
+            0usize
+        };
+        let tau_j = tau_values[t_idx];
+        if tau_j != F::new(0.0) && j < h_s {
             let mut dot = rhs_front[c_col + j];
             let mut i = j + 1;
             while i < h_s {
@@ -1190,22 +1196,35 @@ fn qr_bwd_diag_kernel<F: Float>(
     let mut step = 0usize;
     while step < k_s {
         let i = k_s - 1 - step;
-        if i >= h_s {
-            status[0] = (c0 + i + 1) as i32;
-            y[y_base + i] = F::new(0.0);
+        let yi = if y_base + i < y.len() {
+            y_base + i
         } else {
-            let mut sum = y[y_base + i];
+            0usize
+        };
+        if i >= h_s {
+            if i < k_s {
+                status[0] = (c0 + i + 1) as i32;
+                y[yi] = F::new(0.0);
+            }
+        } else {
+            let mut sum = y[yi];
             let mut j = i + 1;
             while j < k_s {
                 sum -= front_values[f_off + i + j * h_s] * y[y_base + j];
                 j += 1;
             }
-            let diag = front_values[f_off + i + i * h_s];
+            let d_raw = f_off + i + i * h_s;
+            let d_idx = if d_raw < front_values.len() {
+                d_raw
+            } else {
+                0usize
+            };
+            let diag = front_values[d_idx];
             if diag == F::new(0.0) {
                 status[0] = (c0 + i + 1) as i32;
-                y[y_base + i] = F::new(0.0);
+                y[yi] = F::new(0.0);
             } else {
-                y[y_base + i] = sum / diag;
+                y[yi] = sum / diag;
             }
         }
         step += 1;

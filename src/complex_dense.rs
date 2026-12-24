@@ -4057,8 +4057,14 @@ fn ztsqr_apply_q_kernel<F: Float>(
     let mut back = jb;
     while back > 0 {
         back -= 1usize;
-        let tr = tau_loc_re[b * jb + back];
-        let ti = tau_loc_im[b * jb + back];
+        let tau_raw = b * jb + back;
+        let tau_idx = if tau_raw < tau_loc_re.len() {
+            tau_raw
+        } else {
+            0usize
+        };
+        let tr = tau_loc_re[tau_idx];
+        let ti = tau_loc_im[tau_idx];
         if tr != F::new(0.0) || ti != F::new(0.0) {
             let v_col = back * q_ld + r_begin;
             if use_sv {

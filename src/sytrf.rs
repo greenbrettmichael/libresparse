@@ -751,21 +751,27 @@ fn sytrs_lower_fwd_panel_kernel<F: Float>(
 
     let mut k = k0;
     while k < k1 {
-        let p = ipiv[k];
+        let k_safe = if k < ipiv.len() { k } else { 0usize };
+        let p = ipiv[k_safe];
         if p > 0 {
-            let bk = b[k + b_col];
-            let mut r = k + 1;
+            let bk = b[k_safe + b_col];
+            let mut r = k_safe + 1;
             while r < k1 {
-                b[r + b_col] -= l_mat[r + k * lda] * bk;
+                b[r + b_col] -= l_mat[r + k_safe * lda] * bk;
                 r += 1;
             }
             k += 1;
         } else {
-            let b0 = b[k + b_col];
-            let b1 = b[(k + 1) + b_col];
-            let mut r = k + 2;
+            let k1_safe = if k_safe + 1 < ipiv.len() {
+                k_safe + 1
+            } else {
+                0usize
+            };
+            let b0 = b[k_safe + b_col];
+            let b1 = b[k1_safe + b_col];
+            let mut r = k_safe + 2;
             while r < k1 {
-                b[r + b_col] -= l_mat[r + k * lda] * b0 + l_mat[r + (k + 1) * lda] * b1;
+                b[r + b_col] -= l_mat[r + k_safe * lda] * b0 + l_mat[r + k1_safe * lda] * b1;
                 r += 1;
             }
             k += 2;
@@ -798,9 +804,14 @@ fn sytrs_lower_bwd_panel_kernel<F: Float>(
 
     let mut k = k1;
     while k > k0 {
-        let p = ipiv[k - 1];
+        let idx_raw = k - 1;
+        let idx = if idx_raw < ipiv.len() {
+            idx_raw
+        } else {
+            0usize
+        };
+        let p = ipiv[idx];
         if p > 0 {
-            let idx = k - 1;
             let mut acc = b[idx + b_col];
             let mut r = idx + 1;
             while r < k1 {
@@ -810,8 +821,9 @@ fn sytrs_lower_bwd_panel_kernel<F: Float>(
             b[idx + b_col] = acc;
             k -= 1;
         } else {
-            let i0 = k - 2;
-            let i1 = k - 1;
+            let i0_raw = k - 2;
+            let i0 = if i0_raw < ipiv.len() { i0_raw } else { 0usize };
+            let i1 = idx;
             let mut acc0 = b[i0 + b_col];
             let mut acc1 = b[i1 + b_col];
             let mut r = k;
@@ -853,9 +865,14 @@ fn sytrs_upper_fwd_panel_kernel<F: Float>(
 
     let mut k = k1;
     while k > k0 {
-        let p = ipiv[k - 1];
+        let idx_raw = k - 1;
+        let idx = if idx_raw < ipiv.len() {
+            idx_raw
+        } else {
+            0usize
+        };
+        let p = ipiv[idx];
         if p > 0 {
-            let idx = k - 1;
             let bk = b[idx + b_col];
             let mut r = k0;
             while r < idx {
@@ -864,8 +881,9 @@ fn sytrs_upper_fwd_panel_kernel<F: Float>(
             }
             k -= 1;
         } else {
-            let i0 = k - 2;
-            let i1 = k - 1;
+            let i0_raw = k - 2;
+            let i0 = if i0_raw < ipiv.len() { i0_raw } else { 0usize };
+            let i1 = idx;
             let b0 = b[i0 + b_col];
             let b1 = b[i1 + b_col];
             let mut r = k0;
@@ -903,19 +921,24 @@ fn sytrs_upper_bwd_panel_kernel<F: Float>(
 
     let mut k = k0;
     while k < k1 {
-        let p = ipiv[k];
+        let k_safe = if k < ipiv.len() { k } else { 0usize };
+        let p = ipiv[k_safe];
         if p > 0 {
-            let mut acc = b[k + b_col];
+            let mut acc = b[k_safe + b_col];
             let mut r = k0;
-            while r < k {
-                acc -= u_mat[r + k * lda] * b[r + b_col];
+            while r < k_safe {
+                acc -= u_mat[r + k_safe * lda] * b[r + b_col];
                 r += 1;
             }
-            b[k + b_col] = acc;
+            b[k_safe + b_col] = acc;
             k += 1;
         } else {
-            let i0 = k;
-            let i1 = k + 1;
+            let i0 = k_safe;
+            let i1 = if k_safe + 1 < ipiv.len() {
+                k_safe + 1
+            } else {
+                0usize
+            };
             let mut acc0 = b[i0 + b_col];
             let mut acc1 = b[i1 + b_col];
             let mut r = k0;

@@ -205,8 +205,14 @@ fn batched_parent_extend_add_kernel<F: Float>(
 
     let mut k = c_start;
     while k < c_end {
-        let c = child_ids[k] as usize;
-        let c_base = c * 8;
+        let k_safe = if k < child_ids.len() { k } else { 0usize };
+        let c = child_ids[k_safe] as usize;
+        let c_base_raw = c * 8;
+        let c_base = if c_base_raw + 7 < snode_meta.len() {
+            c_base_raw
+        } else {
+            0usize
+        };
         let c_ncols = snode_meta[c_base + 1] as usize;
         let c_nrows = snode_meta[c_base + 2] as usize;
         let c_cb_off = snode_meta[c_base + 4] as usize;

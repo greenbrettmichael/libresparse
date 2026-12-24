@@ -1180,7 +1180,13 @@ fn tsqr_apply_q_kernel<F: Float>(
     let mut back = jb;
     while back > 0 {
         back -= 1;
-        let tau_c = tau_local[b * jb + back];
+        let tau_raw = b * jb + back;
+        let tau_idx = if tau_raw < tau_local.len() {
+            tau_raw
+        } else {
+            0usize
+        };
+        let tau_c = tau_local[tau_idx];
         if tau_c != F::new(0.0) {
             let v_col = back * q_ld + r_begin;
             if use_sv {
