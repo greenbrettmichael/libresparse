@@ -4,11 +4,11 @@ outline: [2, 3]
 
 # Core, Sparse Formats, Direct Solvers, Preconditioners & Krylov (Python)
 
-GPU execution contexts, DLPack-enabled containers, sparse matrix formats (`CSR`, `SELL-C-σ`, `Blocked-ELL`), analyze-once/refactorize-many direct solvers, GPU preconditioners, and Krylov iterative solvers. (**18** public symbols.)
+GPU execution contexts, DLPack-enabled containers, sparse matrix formats (`CSR`, `SELL-C-σ`, `Blocked-ELL`), analyze-once/refactorize-many direct solvers, GPU preconditioners, and Krylov iterative solvers. (**21** public symbols.)
 
 ## Sections on This Page
 
-- [Execution Context & GPU Containers](#execution-context-gpu-containers) (4 symbols)
+- [Execution Context & GPU Containers](#execution-context-gpu-containers) (7 symbols)
 - [Sparse Matrix Formats](#sparse-matrix-formats) (3 symbols)
 - [Sparse Direct Solvers](#sparse-direct-solvers) (4 symbols)
 - [GPU Preconditioners](#gpu-preconditioners) (1 symbol)
@@ -22,7 +22,7 @@ GPU execution contexts, DLPack-enabled containers, sparse matrix formats (`CSR`,
 Context(backend="auto", device_id=0)
 ```
 
-GPU execution context managing a CUDA or WGPU compute client.
+GPU execution context managing a CUDA, HIP/ROCm, Metal, Vulkan SPIR-V, or WebGPU client.
 
 `Context` owns the device handle, command queue/stream, and CubeCL compute
 runtime shared by all GPU containers (`DeviceVec`, `DenseMatrix`,
@@ -39,26 +39,28 @@ reside on the same backend and dtype.
 
 **Backend Selection & `float64` Precision Rules**
 
-- `"auto"`: Prefers CUDA when the extension was compiled with the `cuda`
-  feature; otherwise falls back to WGPU.
+- `"auto"`: Selects the highest-performance compiled backend in priority
+  order: CUDA → HIP/ROCm → native Apple Metal → WGPU (SPIR-V / Metal MSL / WebGPU).
 - `"cuda"`: NVIDIA CUDA backend on GPU `device_id`. Supports both
   `float32` and `float64` (`supports_f64 == True`) and zero-copy
   DLPack v1.0 GPU tensor exchange.
-- `"wgpu"` / `"wgpu-spirv"`: Portable WGPU backend (Vulkan, Metal, DX12).
-  When compiled with `wgpu-spirv` (Vulkan SPIR-V), `backend` reports
-  `"wgpu-spirv"` and `supports_f64 == True`. Otherwise `backend` reports
-  `"wgpu"` (WGSL), which supports `float32` only (`supports_f64 == False`).
+- `"hip"` / `"rocm"`: AMD HIP / ROCm backend on GPU `device_id`.
+  Supports both `float32` and `float64`.
+- `"metal"` / `"wgpu-msl"`: Apple Metal backend (prefers native Metal on
+  macOS if compiled, otherwise WGPU Metal MSL). Supports `float32`.
+- `"metal-native"`: Direct Apple Metal (`objc2-metal`) backend on macOS.
+- `"wgpu-spirv"` / `"spirv"` / `"vulkan"`: Vulkan SPIR-V backend via
+  WGPU (supports `float64` when the Vulkan device exposes `shaderFloat64`).
+- `"wgpu"` / `"webgpu"`: Portable WebGPU / WGSL backend (`float32`).
 
 **Parameters**
 
-- **`backend`** (*str, default="auto"*) — GPU backend to initialize. Accepted values (case-insensitive): `"auto"`,
-  `"cuda"`, `"wgpu"`, or `"wgpu-spirv"`.
-- **`device_id`** (*int, default=0*) — Zero-based CUDA GPU device ordinal. Ignored on WGPU backends.
+- **`backend`** (*str, default="auto"*) — GPU backend to initialize (case-insensitive).
+- **`device_id`** (*int, default=0*) — Zero-based GPU device ordinal for CUDA and HIP/ROCm. Ignored on WGPU/Metal.
 
 **Raises**
 
-- **`ValueError`** — If `backend` is not one of `"auto"`, `"cuda"`, `"wgpu"`, or
-  `"wgpu-spirv"`.
+- **`ValueError`** — If `backend` is not a recognized backend identifier.
 - **`RuntimeError`** — If the requested backend was not enabled at compile time, or if no GPU
   backend is compiled into `libresparse`.
 
@@ -68,9 +70,11 @@ Create a new GPU execution context.
 
 **Parameters**
 
-- **`backend`** (*str, default="auto"*) — Target GPU backend: `"auto"`, `"cuda"`, `"wgpu"`, or
-  `"wgpu-spirv"` (case-insensitive).
-- **`device_id`** (*int, default=0*) — Zero-based CUDA device index (ignored on WGPU).
+- **`backend`** (*str, default="auto"*) — Target GPU backend: `"auto"`, `"cuda"`, `"hip"`/`"rocm"`,
+  `"metal"`/`"wgpu-msl"`, `"metal-native"`,
+  `"wgpu-spirv"`/`"spirv"`/`"vulkan"`, or `"wgpu"`/`"webgpu"`
+  (case-insensitive).
+- **`device_id`** (*int, default=0*) — Zero-based device index for CUDA and HIP/ROCm (ignored on WGPU/Metal).
 
 **Returns**
 
@@ -107,6 +111,45 @@ and for synchronizing before external CUDA stream hand-offs.
 
 - **`RuntimeError`** — If device synchronization fails.
 
+### `available_backends`
+
+```python
+libresparse.available_backends()
+```
+
+Return the list of GPU backends compiled into this `_libresparse` binary.
+
+**Returns**
+
+- **`list[str]`** — Subset of `["cuda", "hip", "metal-native", "metal", "wgpu-spirv", "wgpu"]`
+  enabled at compile time.
+
+### `active_flavor`
+
+```python
+libresparse.active_flavor()
+```
+
+Return the active native wheel flavor loaded by `libresparse`.
+
+**Returns**
+
+- **`str`** — One of `"local"`, `"cuda"`, `"hip"`, `"metal"`, `"spirv"`,
+  or `"webgpu"`.
+
+### `installed_flavors`
+
+```python
+libresparse.installed_flavors()
+```
+
+Return the list of installed native backend flavors discoverable in this environment.
+
+**Returns**
+
+- **`list[str]`** — Zero or more of `"local"`, `"cuda"`, `"hip"`, `"metal"`,
+  `"spirv"`, and `"webgpu"`.
+
 ### `class DeviceVec`
 
 GPU-resident 1D dense vector (`float32` or `float64`) with zero-copy DLPack v1.0 interop.
@@ -127,8 +170,8 @@ be constructed via `DeviceVec.from_dlpack` or `libresparse.from_dlpack`:
   `jax.dlpack.from_dlpack(v)` shares the live `CUdeviceptr` with **zero
   copies**; importing a CUDA tensor copies GPU-to-GPU via `cuMemcpyDtoD_v2`
   with zero host round-trip.
-- On WGPU (or when a CPU consumer such as `np.from_dlpack(v)` requests
-  `dl_device=(1, 0)`), data is staged through host memory automatically.
+- On non-CUDA backends (or when a CPU consumer such as `np.from_dlpack(v)`
+  requests `dl_device=(1, 0)`), data is staged through host memory automatically.
 
 **Properties & Attributes**
 
@@ -252,7 +295,7 @@ Return the DLPack device tuple `(device_type, device_id)`.
 **Returns**
 
 - **`tuple[int, int]`** — `(2, device_id)` (`kDLCUDA`) on CUDA contexts, or `(1, 0)`
-  (`kDLCPU`) on WGPU contexts (which export via host staging).
+  (`kDLCPU`) on non-CUDA contexts (which export via host staging).
 
 #### `DeviceVec.__dlpack__`
 
@@ -452,7 +495,7 @@ Return the DLPack device tuple `(device_type, device_id)`.
 **Returns**
 
 - **`tuple[int, int]`** — `(2, device_id)` (`kDLCUDA`) on CUDA contexts, or `(1, 0)`
-  (`kDLCPU`) on WGPU contexts (which export via host staging).
+  (`kDLCPU`) on non-CUDA contexts (which export via host staging).
 
 #### `DenseMatrix.__dlpack__`
 
@@ -2004,7 +2047,7 @@ with `pcg`, `minres`, `gmres`, `bicgstab`, and `lobpcg`.
 
 **Raises**
 
-- **`RuntimeError`** — If `a` is non-square or diagonal extraction fails.
+- **`RuntimeError`** — If `a` is non-square or setup fails.
 
 **References**
 

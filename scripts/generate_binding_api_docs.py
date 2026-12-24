@@ -1484,31 +1484,32 @@ def format_numpydoc_to_markdown(doc: str) -> str:
     return result
 
 
-def parse_py_init(path: Path) -> Tuple[str, List[str], PyFunction]:
-    """Extract module docstring, __all__, and from_dlpack from python/python/libresparse/__init__.py."""
+def parse_py_init(path: Path) -> Tuple[str, List[str], Dict[str, PyFunction]]:
+    """Extract module docstring, __all__, and pure-Python functions from python/python/libresparse/__init__.py."""
     src = path.read_text(encoding="utf-8")
     tree = ast.parse(src)
     mod_doc = ast.get_docstring(tree) or ""
     all_names: List[str] = []
-    from_dlpack_fn: Optional[PyFunction] = None
+    py_funcs: Dict[str, PyFunction] = {}
 
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "__all__":
                     all_names = ast.literal_eval(node.value)
-        elif isinstance(node, ast.FunctionDef) and node.name == "from_dlpack":
+        elif isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
             doc = ast.get_docstring(node) or ""
-            from_dlpack_fn = PyFunction(
-                py_name="from_dlpack",
+            sig = ast.unparse(node.args)
+            py_funcs[node.name] = PyFunction(
+                py_name=node.name,
                 source_file="__init__.py",
-                signature="ctx: Context, obj",
+                signature=sig,
                 doc=doc,
             )
 
-    if from_dlpack_fn is None:
+    if "from_dlpack" not in py_funcs:
         raise RuntimeError("Could not find from_dlpack in __init__.py")
-    return mod_doc, all_names, from_dlpack_fn
+    return mod_doc, all_names, py_funcs
 
 
 def parse_dlpack_overview(path: Path) -> str:
@@ -1610,7 +1611,18 @@ def render_py_function(fn: PyFunction) -> List[str]:
 
 PY_LAYOUT: Dict[str, List[Tuple[str, List[str]]]] = {
     "core-and-solvers": [
-        ("Execution Context & GPU Containers", ["Context", "DeviceVec", "DenseMatrix", "from_dlpack"]),
+        (
+            "Execution Context & GPU Containers",
+            [
+                "Context",
+                "available_backends",
+                "active_flavor",
+                "installed_flavors",
+                "DeviceVec",
+                "DenseMatrix",
+                "from_dlpack",
+            ],
+        ),
         ("Sparse Matrix Formats", ["CsrMatrix", "SellCsMatrix", "BlockedEllMatrix"]),
         ("Sparse Direct Solvers", ["SparseCholesky", "SparseLdlt", "SparseLu", "SparseQr"]),
         ("GPU Preconditioners", ["Preconditioner"]),
@@ -1666,11 +1678,12 @@ def emit_python_docs() -> Dict[str, int]:
     """Parse all Python bindings and emit the 3 VitePress Python API reference pages."""
     DOCS_API_PY.mkdir(parents=True, exist_ok=True)
 
-    mod_doc, all_exports, from_dlpack_fn = parse_py_init(PY_INIT)
+    mod_doc, raw_exports, py_init_funcs = parse_py_init(PY_INIT)
+    all_exports = [s for s in raw_exports if not (s.startswith("__") and s.endswith("__"))]
     dlpack_overview = parse_dlpack_overview(PY_SRC_DIR / "dlpack.rs")
 
     classes_by_name: Dict[str, PyClass] = {}
-    funcs_by_name: Dict[str, PyFunction] = {"from_dlpack": from_dlpack_fn}
+    funcs_by_name: Dict[str, PyFunction] = dict(py_init_funcs)
 
     for rs_path in sorted(PY_SRC_DIR.glob("*.rs")):
         cls_list, fn_list = parse_python_rs_file(rs_path)

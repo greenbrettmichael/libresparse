@@ -3158,7 +3158,8 @@ and distributed preconditioned Krylov solvers (`mg_pcg_solve`,
 **Attributes**
 
 - **`num_devices`** (*int*) — Number of logical GPU ranks `P` in this context.
-- **`backend`** (*str*) — Active GPU backend: `'cuda'`, `'wgpu-spirv'`, or `'wgpu'`.
+- **`backend`** (*str*) — Active GPU backend: `'cuda'`, `'hip'`, `'metal-native'`,
+  `'metal'`, `'wgpu-spirv'`, or `'wgpu'`.
 - **`supports_f64`** (*bool*) — `True` if native double-precision (`float64`) kernels are supported.
 - **`cuda_p2p_enabled`** (*bool*) — `True` if direct CUDA NVLink / PCIe peer-to-peer transfers are enabled
   between participating GPUs.
@@ -3219,6 +3220,44 @@ Equivalent to `MultiGpuContext.from_cuda_ordinals(list(range(cuda_device_count()
 - **`RuntimeError`** — If `libresparse` was compiled without CUDA support or no CUDA
   devices are available.
 
+#### `MultiGpuContext.from_hip_ordinals`
+
+```python
+@staticmethod
+def from_hip_ordinals(ordinals)
+```
+
+Create an AMD HIP / ROCm multi-GPU context over explicit HIP device ordinals.
+
+**Parameters**
+
+- **`ordinals`** (*Sequence[int]*) — Non-empty list of 0-based AMD HIP device ordinals (e.g., `[0, 1]`).
+
+**Returns**
+
+- **`MultiGpuContext`** — Initialized HIP multi-GPU context.
+
+**Raises**
+
+- **`RuntimeError`** — If `libresparse` was compiled without HIP/ROCm support or device
+  initialization fails.
+
+#### `MultiGpuContext.from_metal`
+
+```python
+@staticmethod
+def from_metal(num_devices)
+```
+
+Create an Apple Metal multi-rank context with `num_devices` ranks.
+
+Uses native Apple Metal (`metal-native`) on Apple platforms when compiled in,
+otherwise falls back to WGPU Metal (`metal` / `wgpu-msl`).
+
+**Parameters**
+
+- **`num_devices`** (*int*) — Number of logical Metal ranks `P >= 1`.
+
 #### `MultiGpuContext.from_wgpu`
 
 ```python
@@ -3226,7 +3265,7 @@ Equivalent to `MultiGpuContext.from_cuda_ordinals(list(range(cuda_device_count()
 def from_wgpu(num_devices)
 ```
 
-Create a WGPU multi-rank context with `num_devices` ranks on `DiscreteGpu(0)`.
+Create a WGPU multi-rank context with `num_devices` ranks on `DefaultDevice`.
 
 Useful for portable Vulkan / Metal / DX12 multi-rank domain
 decomposition or testing multi-GPU algorithms on single-GPU hosts.
@@ -3253,8 +3292,8 @@ def auto(num_devices = 2)
 
 Automatically create a multi-GPU context using the best available backend.
 
-Prefers CUDA (round-robin assigning `num_devices` ranks across all
-visible NVIDIA GPUs), falling back to WGPU if CUDA is unavailable.
+Prefers CUDA, then AMD HIP/ROCm, then native Apple Metal, falling back
+to WGPU (Vulkan SPIR-V / Metal MSL / WebGPU WGSL).
 
 **Parameters**
 

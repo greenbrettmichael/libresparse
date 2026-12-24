@@ -4,7 +4,7 @@ outline: [2, 3]
 
 # Python API Reference
 
-Complete reference generated directly from the PyO3 bindings (`python/src/*.rs`) and `libresparse/__init__.py`: **33** classes and **43** functions (**76** total public symbols in `__all__`).
+Complete reference generated directly from the PyO3 bindings (`python/src/*.rs`) and `libresparse/__init__.py`: **33** classes and **46** functions (**79** total public symbols in `__all__`).
 
 > Looking for installation (`maturin`), SciPy / PyTorch / CuPy workflows, or quickstart recipes? See the [Python & Zero-Copy DLPack Guide](/bindings/python).
 
@@ -13,19 +13,33 @@ Complete reference generated directly from the PyO3 bindings (`python/src/*.rs`)
 libresparse: Portable GPU sparse and dense linear solvers with zero-copy DLPack v1.0 interop.
 
 `libresparse` provides high-performance GPU-accelerated sparse and dense linear algebra
-for Python, powered by a Rust + CubeCL backend targeting NVIDIA CUDA, Vulkan SPIR-V
-(`wgpu-spirv`), and WebGPU/WGSL (`wgpu`).
+for Python, powered by a Rust + CubeCL backend targeting all five GPU flavors:
+
+- **NVIDIA CUDA** (`libresparse-cuda`, `pip install "libresparse[cuda]"`)
+- **AMD HIP / ROCm** (`libresparse-hip`, `pip install "libresparse[hip]"`)
+- **Apple Metal** (`libresparse-metal`, `pip install "libresparse[metal]"`; default on macOS)
+- **Vulkan SPIR-V** (`libresparse-spirv`, `pip install "libresparse[spirv]"`; default on Linux/Windows)
+- **WebGPU / WGSL** (`libresparse-webgpu`, `pip install "libresparse[webgpu]"`)
+
+Multiple backend flavor packages can be installed side-by-side without file conflicts.
+Set `LIBRESPARSE_BACKEND` (e.g. `cuda`, `hip`, `metal`, `spirv`, or `webgpu`)
+before importing `libresparse` to force a specific installed flavor.
 
 **Execution Context & Precision Rules**
 
 Create a `Context` before allocating GPU containers:
 
-- `Context("auto")` selects CUDA when compiled with the `cuda` feature, otherwise WGPU.
-- `"cuda"` and `"wgpu-spirv"` support both `float32` and `float64` (`ctx.supports_f64 == True`).
-- `"wgpu"` (WGSL) supports `float32` only (`ctx.supports_f64 == False`).
+- `Context("auto")` selects the highest-priority compiled backend
+  (CUDA → HIP/ROCm → Metal → Vulkan SPIR-V → WebGPU/WGSL).
+- `"cuda"`, `"hip"`/`"rocm"`, and `"spirv"`/`"vulkan"`/`"wgpu-spirv"`
+  support both `float32` and `float64` (`ctx.supports_f64 == True`).
+- `"metal"`/`"metal-native"`/`"wgpu-msl"` and `"webgpu"`/`"wgpu"`
+  support `float32` (`ctx.supports_f64 == False`).
 
 **Core Functional Areas**
 
+- **Backend Introspection**:
+  `available_backends`, `active_flavor`, `installed_flavors`.
 - **GPU Containers & Zero-Copy DLPack v1.0**:
   `Context`, `DeviceVec`, `DenseMatrix`, `from_dlpack` — interoperate with PyTorch,
   CuPy, JAX, and NumPy without host round-trips on CUDA.
@@ -116,10 +130,12 @@ protocol.
 
 | Symbol | Kind | Section |
 | --- | --- | --- |
+| [`active_flavor`](/api-python/core-and-solvers#active-flavor) | function | Execution Context & GPU Containers |
 | [`AdmmQpReport`](/api-python/advanced-and-distributed#class-admmqpreport) | class | Nonlinear Solvers & Optimization |
 | [`AdmmQpSolver`](/api-python/advanced-and-distributed#class-admmqpsolver) | class | Nonlinear Solvers & Optimization |
 | [`AndersonAccelerator`](/api-python/advanced-and-distributed#class-andersonaccelerator) | class | Nonlinear Solvers & Optimization |
 | [`AndersonReport`](/api-python/advanced-and-distributed#class-andersonreport) | class | Nonlinear Solvers & Optimization |
+| [`available_backends`](/api-python/core-and-solvers#available-backends) | function | Execution Context & GPU Containers |
 | [`bicgstab`](/api-python/core-and-solvers#bicgstab) | function | Iterative Krylov Solvers |
 | [`BlockedEllMatrix`](/api-python/core-and-solvers#class-blockedellmatrix) | class | Sparse Matrix Formats |
 | [`Context`](/api-python/core-and-solvers#class-context) | class | Execution Context & GPU Containers |
@@ -144,6 +160,7 @@ protocol.
 | [`hutchpp_trace_expmv`](/api-python/advanced-and-distributed#hutchpp-trace-expmv) | function | Stochastic Trace & Diagonal Estimation |
 | [`hutchpp_trace_fun`](/api-python/advanced-and-distributed#hutchpp-trace-fun) | function | Stochastic Trace & Diagonal Estimation |
 | [`IdResult`](/api-python/advanced-and-distributed#class-idresult) | class | Spectral & Randomized Decompositions |
+| [`installed_flavors`](/api-python/core-and-solvers#installed-flavors) | function | Execution Context & GPU Containers |
 | [`interpolative_decomp`](/api-python/advanced-and-distributed#interpolative-decomp) | function | Spectral & Randomized Decompositions |
 | [`jfnk_solve`](/api-python/advanced-and-distributed#jfnk-solve) | function | Nonlinear Solvers & Optimization |
 | [`JfnkReport`](/api-python/advanced-and-distributed#class-jfnkreport) | class | Nonlinear Solvers & Optimization |

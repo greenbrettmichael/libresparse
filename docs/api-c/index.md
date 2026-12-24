@@ -4,7 +4,7 @@ outline: [2, 3]
 
 # C / C++ API Reference
 
-Complete reference generated directly from [`capi/include/libresparse.h`](https://github.com/greenbrettmichael/libresparse/blob/main/capi/include/libresparse.h): **673** exported `LS_API` functions, **44** fixed-width descriptor enums, **55** opaque handles, **62** POD configuration/report structs, and **4** callback typedefs.
+Complete reference generated directly from [`capi/include/libresparse.h`](https://github.com/greenbrettmichael/libresparse/blob/main/capi/include/libresparse.h): **674** exported `LS_API` functions, **44** fixed-width descriptor enums, **55** opaque handles, **62** POD configuration/report structs, and **4** callback typedefs.
 
 > Looking for build instructions, CMake / `pkg-config` integration, or a step-by-step quickstart? See the [C / C++ ABI Guide](/bindings/c-cpp).
 
@@ -15,7 +15,7 @@ Complete reference generated directly from [`capi/include/libresparse.h`](https:
 | [Overview, Status & Types](/api-c/) | Status codes, diagnostics, enums, opaque handles, POD structs & callbacks | 7 |
 | [Core, Dense, Batched & Tensor Cores](/api-c/core-and-dense) | Contexts, vectors, dense & batched BLAS/LAPACK, iterative refinement, Tensor Cores | 117 |
 | [Sparse, Direct, Banded & Krylov](/api-c/sparse-and-solvers) | CSR/BSR/SELL-C-σ/Blocked-ELL, SpBLAS, multifrontal direct, banded, preconditioners, Krylov | 243 |
-| [Spectral, Complex, Opt & Multi-GPU](/api-c/spectral-complex-opt) | Complex algebra, matrix functions, control, NLLS/JFNK/ADMM, Nyström, ID/CUR, tensors, trace, multi-GPU | 306 |
+| [Spectral, Complex, Opt & Multi-GPU](/api-c/spectral-complex-opt) | Complex algebra, matrix functions, control, NLLS/JFNK/ADMM, Nyström, ID/CUR, tensors, trace, multi-GPU | 307 |
 
 ## ABI Conventions
 
@@ -23,7 +23,9 @@ C99 / C++11 ABI for libresparse — portable GPU dense and sparse linear algebra
 
 Supported GPU backends (selected at runtime via `ls_backend_t`):
   - CUDA (`LS_BACKEND_CUDA`, f32 + f64)
-  - Vulkan / WGPU-SPIRV (`LS_BACKEND_WGPU_SPIRV`, f32 + f64)
+  - AMD HIP / ROCm (`LS_BACKEND_HIP`, f32 + f64)
+  - Apple Metal (`LS_BACKEND_METAL` via wgpu-msl, `LS_BACKEND_METAL_NATIVE` via objc2-metal, f32)
+  - Vulkan / WGPU-SPIRV (`LS_BACKEND_WGPU_SPIRV`, f32 + f64 where supported)
   - WebGPU / WGSL (`LS_BACKEND_WGPU`, f32)
 
 Conventions:
@@ -157,10 +159,13 @@ GPU execution backend selector passed to `ls_context_create()`.
 
 | Constant | Value | Description |
 | --- | ---: | --- |
-| `LS_BACKEND_AUTO` | `0` | Automatically pick the best available compiled GPU backend (prefers CUDA, then WGPU-SPIRV, then WGPU). |
+| `LS_BACKEND_AUTO` | `0` | Automatically pick the best available compiled GPU backend (CUDA -> HIP -> Metal -> WGPU-SPIRV -> WGPU). |
 | `LS_BACKEND_CUDA` | `1` | NVIDIA CUDA backend (supports both `f32` and `f64`). |
 | `LS_BACKEND_WGPU` | `2` | Portable WebGPU / WGSL backend (supports `f32`). |
 | `LS_BACKEND_WGPU_SPIRV` | `3` | Vulkan / WGPU SPIR-V backend (supports `f32` and native `f64` where hardware provides `shaderFloat64`). |
+| `LS_BACKEND_HIP` | `4` | AMD HIP / ROCm backend (supports both `f32` and `f64`). |
+| `LS_BACKEND_METAL` | `5` | Apple Metal MSL backend via wgpu (supports `f32` and Apple Silicon simdgroup_matrix). |
+| `LS_BACKEND_METAL_NATIVE` | `6` | Native Apple Metal backend via objc2-metal (macOS/iOS only; supports `f32`). |
 
 ### `ls_dtype_t`
 

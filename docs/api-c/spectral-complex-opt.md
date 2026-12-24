@@ -4,7 +4,7 @@ outline: [2, 3]
 
 # Spectral, Complex, Optimization, Tensors & Multi-GPU (C / C++)
 
-Complex dense/sparse/spectral solvers, matrix functions and control equations, 64-bit CSR and zero-copy GPU interop, nonlinear optimization (LM, Dogleg, JFNK, Anderson, ADMM), randomized Nyström/ID/CUR, tensor decompositions, stochastic trace estimation, and multi-GPU / distributed solvers. (**306** functions.)
+Complex dense/sparse/spectral solvers, matrix functions and control equations, 64-bit CSR and zero-copy GPU interop, nonlinear optimization (LM, Dogleg, JFNK, Anderson, ADMM), randomized Nyström/ID/CUR, tensor decompositions, stochastic trace estimation, and multi-GPU / distributed solvers. (**307** functions.)
 
 ## Sections on This Page
 
@@ -18,7 +18,7 @@ Complex dense/sparse/spectral solvers, matrix functions and control equations, 6
 - [GPU Tensor Decompositions (DenseTensor, Tucker/HOSVD/HOOI, CP-ALS, TT-SVD)](#gpu-tensor-decompositions-densetensor-tucker-hosvd-hooi-cp-als-tt-svd) (45 functions)
 - [GPU Interpolative Decomposition (ID) & CUR Matrix Factorizations](#gpu-interpolative-decomposition-id-cur-matrix-factorizations) (22 functions)
 - [GPU Stochastic Trace & Diagonal Estimation (Hutch++ / SLQ / XTrace / XDiag)](#gpu-stochastic-trace-diagonal-estimation-hutch-slq-xtrace-xdiag) (19 functions)
-- [Multi-GPU & Distributed Linear Algebra (cuDSS MG / cuSPARSE Mg Parity)](#multi-gpu-distributed-linear-algebra-cudss-mg-cusparse-mg-parity) (31 functions)
+- [Multi-GPU & Distributed Linear Algebra (cuDSS MG / cuSPARSE Mg Parity)](#multi-gpu-distributed-linear-algebra-cudss-mg-cusparse-mg-parity) (32 functions)
 
 ## POD Configuration & Report Structs {#pod-configuration-report-structs}
 
@@ -4784,6 +4784,26 @@ Create a multi-GPU context spanning all visible CUDA GPUs in the node.
 - `out_ctx` — Receives newly allocated multi-GPU context handle (caller frees via `ls_mg_context_destroy()`).
 
 **Returns:** `LS_OK` on success, `LS_ERR_UNSUPPORTED`, or `LS_ERR_DEVICE_ERROR`.
+
+### `ls_mg_context_create_hip`
+
+```c
+LS_API ls_status_t ls_mg_context_create_hip(
+    const size_t*     ordinals,
+    size_t            num_devices,
+    ls_mg_context_t** out_ctx
+);
+```
+
+Create a multi-GPU AMD HIP / ROCm context spanning the specified HIP device ordinals.
+
+**Parameters**
+
+- `ordinals` — Array of `num_devices` 0-based AMD HIP device ordinals.
+- `num_devices` — Number of GPUs (`>= 1`).
+- `out_ctx` — Receives newly allocated multi-GPU context handle (caller frees via `ls_mg_context_destroy()`).
+
+**Returns:** `LS_OK` on success, `LS_ERR_INVALID_ARG`, `LS_ERR_BACKEND_UNAVAILABLE`, or `LS_ERR_DEVICE_ERROR`.
 
 ### `ls_mg_context_create_wgpu`
 
