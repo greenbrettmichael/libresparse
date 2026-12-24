@@ -78,6 +78,27 @@ macro_rules! backend_tests {
             f32
         );
 
+        #[cfg(feature = "hip")]
+        __emit_backend_mod!(
+            hip_f64,
+            libresparse::GpuContext::hip_default().into_client(),
+            f64
+        );
+
+        #[cfg(feature = "hip")]
+        __emit_backend_mod!(
+            hip_f32,
+            libresparse::GpuContext::hip_default().into_client(),
+            f32
+        );
+
+        #[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+        __emit_backend_mod!(
+            metal_native_f32,
+            libresparse::GpuContext::metal_native_default().into_client(),
+            f32
+        );
+
         #[cfg(feature = "wgpu-spirv")]
         __emit_backend_mod!(
             wgpu_spirv_f64,

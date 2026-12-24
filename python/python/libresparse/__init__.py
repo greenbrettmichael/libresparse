@@ -1,19 +1,33 @@
 """libresparse: Portable GPU sparse and dense linear solvers with zero-copy DLPack v1.0 interop.
 
 ``libresparse`` provides high-performance GPU-accelerated sparse and dense linear algebra
-for Python, powered by a Rust + CubeCL backend targeting NVIDIA CUDA, Vulkan SPIR-V
-(``wgpu-spirv``), and WebGPU/WGSL (``wgpu``).
+for Python, powered by a Rust + CubeCL backend targeting all five GPU flavors:
+
+- **NVIDIA CUDA** (``libresparse-cuda``, ``pip install "libresparse[cuda]"``)
+- **AMD HIP / ROCm** (``libresparse-hip``, ``pip install "libresparse[hip]"``)
+- **Apple Metal** (``libresparse-metal``, ``pip install "libresparse[metal]"``; default on macOS)
+- **Vulkan SPIR-V** (``libresparse-spirv``, ``pip install "libresparse[spirv]"``; default on Linux/Windows)
+- **WebGPU / WGSL** (``libresparse-webgpu``, ``pip install "libresparse[webgpu]"``)
+
+Multiple backend flavor packages can be installed side-by-side without file conflicts.
+Set ``LIBRESPARSE_BACKEND`` (e.g. ``cuda``, ``hip``, ``metal``, ``spirv``, or ``webgpu``)
+before importing ``libresparse`` to force a specific installed flavor.
 
 Execution Context & Precision Rules
 -----------------------------------
 Create a ``Context`` before allocating GPU containers:
 
-- ``Context("auto")`` selects CUDA when compiled with the ``cuda`` feature, otherwise WGPU.
-- ``"cuda"`` and ``"wgpu-spirv"`` support both ``float32`` and ``float64`` (``ctx.supports_f64 == True``).
-- ``"wgpu"`` (WGSL) supports ``float32`` only (``ctx.supports_f64 == False``).
+- ``Context("auto")`` selects the highest-priority compiled backend
+  (CUDA → HIP/ROCm → Metal → Vulkan SPIR-V → WebGPU/WGSL).
+- ``"cuda"``, ``"hip"``/``"rocm"``, and ``"spirv"``/``"vulkan"``/``"wgpu-spirv"``
+  support both ``float32`` and ``float64`` (``ctx.supports_f64 == True``).
+- ``"metal"``/``"metal-native"``/``"wgpu-msl"`` and ``"webgpu"``/``"wgpu"``
+  support ``float32`` (``ctx.supports_f64 == False``).
 
 Core Functional Areas
 ---------------------
+- **Backend Introspection**:
+  ``available_backends``, ``active_flavor``, ``installed_flavors``.
 - **GPU Containers & Zero-Copy DLPack v1.0**:
   ``Context``, ``DeviceVec``, ``DenseMatrix``, ``from_dlpack`` — interoperate with PyTorch,
   CuPy, JAX, and NumPy without host round-trips on CUDA.
@@ -60,83 +74,216 @@ Examples
 >>> assert report.converged
 """
 
-from libresparse._libresparse import (
-    AdmmQpReport,
-    AdmmQpSolver,
-    AndersonAccelerator,
-    AndersonReport,
-    BlockedEllMatrix,
-    Context,
-    CpResult,
-    CsrMatrix,
-    CurResult,
-    DenseMatrix,
-    DenseTensor,
-    DeviceVec,
-    IdResult,
-    JfnkReport,
-    MultiGpuContext,
-    MultiGpuSparseCholesky,
-    MultiGpuSparseLdlt,
-    MultiGpuSparseLu,
-    NllsReport,
-    NystromResult,
-    Preconditioner,
-    RefinementReport,
-    SellCsMatrix,
-    SolveReport,
-    SparseCholesky,
-    SparseLdlt,
-    SparseLu,
-    SparseQr,
-    TensorCoreCapabilities,
-    TraceResult,
-    TtResult,
-    TuckerResult,
-    XTraceDiagResult,
-    bicgstab,
-    cp_als,
-    csr_sddmm_mixed,
-    csr_spmm_mixed,
-    cuda_device_count,
-    cuda_peer_matrix,
-    cur_decomp,
-    eval_robust_loss_and_weights,
-    gemm_mixed,
-    gmres,
-    hosvd,
-    hutchpp_trace,
-    hutchpp_trace_expmv,
-    hutchpp_trace_fun,
-    interpolative_decomp,
-    jfnk_solve,
-    lobpcg,
-    mg_bicgstab_solve,
-    mg_csr_spmm,
-    mg_csr_spmv,
-    mg_gmres_solve,
-    mg_pcg_solve,
-    minres,
-    mixed_precision_dense_cholesky_lowp_solve,
-    mixed_precision_dense_lu_lowp_solve,
-    mixed_precision_sparse_cholesky_lowp_solve,
-    mixed_precision_sparse_lu_lowp_solve,
-    mpi_is_available,
-    mttkrp,
-    nlls_dogleg_solve,
-    nlls_lm_solve,
-    nystrom_approx,
-    nystrom_pcg,
-    pcg,
-    rsvd,
-    supports_tensor_core,
-    tensor_core_capabilities,
-    tt_round,
-    tt_svd,
-    tucker_hooi,
-    xtrace,
-    xtrace_diag,
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import os
+from types import ModuleType
+
+__version__ = "0.1.0"
+
+_FLAVOR_PACKAGES: tuple[tuple[str, str], ...] = (
+    ("cuda", "libresparse_cuda._libresparse"),
+    ("hip", "libresparse_hip._libresparse"),
+    ("metal", "libresparse_metal._libresparse"),
+    ("spirv", "libresparse_spirv._libresparse"),
+    ("webgpu", "libresparse_webgpu._libresparse"),
 )
+
+_FLAVOR_ALIASES: dict[str, str] = {
+    "cuda": "cuda",
+    "hip": "hip",
+    "rocm": "hip",
+    "metal": "metal",
+    "metal-native": "metal",
+    "wgpu-msl": "metal",
+    "spirv": "spirv",
+    "vulkan": "spirv",
+    "wgpu-spirv": "spirv",
+    "webgpu": "webgpu",
+    "wgpu": "webgpu",
+}
+
+
+def _spec_exists(mod_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
+def installed_flavors() -> list[str]:
+    """Return the list of installed native backend flavors discoverable in this environment.
+
+    Returns
+    -------
+    list[str]
+        Zero or more of ``"local"``, ``"cuda"``, ``"hip"``, ``"metal"``,
+        ``"spirv"``, and ``"webgpu"``.
+    """
+    found: list[str] = []
+    if _spec_exists("libresparse._libresparse"):
+        found.append("local")
+    for flavor, mod_name in _FLAVOR_PACKAGES:
+        if _spec_exists(mod_name):
+            found.append(flavor)
+    return found
+
+
+def _load_native_extension() -> tuple[str, ModuleType]:
+    errors: list[str] = []
+    requested = (
+        os.environ.get("LIBRESPARSE_BACKEND")
+        or os.environ.get("LIBRESPARSE_FLAVOR")
+        or ""
+    ).strip().lower()
+
+    if requested and requested != "auto":
+        canonical = _FLAVOR_ALIASES.get(requested)
+        if canonical is None:
+            valid = ", ".join(sorted(_FLAVOR_ALIASES))
+            raise ImportError(
+                f"Unknown LIBRESPARSE_BACKEND={requested!r}. "
+                f"Expected 'auto' or one of: {valid}."
+            )
+        mod_name = dict(_FLAVOR_PACKAGES)[canonical]
+        try:
+            return canonical, importlib.import_module(mod_name)
+        except (ImportError, OSError) as exc:
+            errors.append(f"{mod_name}: {exc}")
+        try:
+            return "local", importlib.import_module("libresparse._libresparse")
+        except (ImportError, OSError) as exc:
+            errors.append(f"libresparse._libresparse: {exc}")
+        raise ImportError(
+            f"Requested libresparse backend flavor {canonical!r} is not installed. "
+            f"Install it with `pip install libresparse-{canonical}` (or `pip install \"libresparse[{canonical}]\"`). "
+            f"Details: {'; '.join(errors)}"
+        )
+
+    # Prefer an in-tree / editable local extension when present (e.g. `maturin develop`).
+    if _spec_exists("libresparse._libresparse"):
+        try:
+            return "local", importlib.import_module("libresparse._libresparse")
+        except (ImportError, OSError) as exc:
+            errors.append(f"libresparse._libresparse: {exc}")
+
+    for flavor, mod_name in _FLAVOR_PACKAGES:
+        if _spec_exists(mod_name):
+            try:
+                return flavor, importlib.import_module(mod_name)
+            except (ImportError, OSError) as exc:
+                errors.append(f"{mod_name}: {exc}")
+
+    detail = f" Import attempts failed: {'; '.join(errors)}" if errors else ""
+    raise ImportError(
+        "No compiled libresparse GPU backend package is installed. "
+        "Install one of the flavor packages for your GPU:\n"
+        "  - NVIDIA CUDA:   pip install 'libresparse[cuda]'   (or libresparse-cuda)\n"
+        "  - AMD HIP/ROCm:  pip install 'libresparse[hip]'    (or libresparse-hip)\n"
+        "  - Apple Metal:   pip install 'libresparse[metal]'  (or libresparse-metal)\n"
+        "  - Vulkan SPIR-V: pip install 'libresparse[spirv]'  (or libresparse-spirv)\n"
+        "  - WebGPU/WGSL:   pip install 'libresparse[webgpu]' (or libresparse-webgpu)"
+        + detail
+    )
+
+
+_ACTIVE_FLAVOR, _libresparse = _load_native_extension()
+
+
+def active_flavor() -> str:
+    """Return the active native wheel flavor loaded by ``libresparse``.
+
+    Returns
+    -------
+    str
+        One of ``"local"``, ``"cuda"``, ``"hip"``, ``"metal"``, ``"spirv"``,
+        or ``"webgpu"``.
+    """
+    return _ACTIVE_FLAVOR
+
+
+AdmmQpReport = _libresparse.AdmmQpReport
+AdmmQpSolver = _libresparse.AdmmQpSolver
+AndersonAccelerator = _libresparse.AndersonAccelerator
+AndersonReport = _libresparse.AndersonReport
+BlockedEllMatrix = _libresparse.BlockedEllMatrix
+Context = _libresparse.Context
+CpResult = _libresparse.CpResult
+CsrMatrix = _libresparse.CsrMatrix
+CurResult = _libresparse.CurResult
+DenseMatrix = _libresparse.DenseMatrix
+DenseTensor = _libresparse.DenseTensor
+DeviceVec = _libresparse.DeviceVec
+IdResult = _libresparse.IdResult
+JfnkReport = _libresparse.JfnkReport
+MultiGpuContext = _libresparse.MultiGpuContext
+MultiGpuSparseCholesky = _libresparse.MultiGpuSparseCholesky
+MultiGpuSparseLdlt = _libresparse.MultiGpuSparseLdlt
+MultiGpuSparseLu = _libresparse.MultiGpuSparseLu
+NllsReport = _libresparse.NllsReport
+NystromResult = _libresparse.NystromResult
+Preconditioner = _libresparse.Preconditioner
+RefinementReport = _libresparse.RefinementReport
+SellCsMatrix = _libresparse.SellCsMatrix
+SolveReport = _libresparse.SolveReport
+SparseCholesky = _libresparse.SparseCholesky
+SparseLdlt = _libresparse.SparseLdlt
+SparseLu = _libresparse.SparseLu
+SparseQr = _libresparse.SparseQr
+TensorCoreCapabilities = _libresparse.TensorCoreCapabilities
+TraceResult = _libresparse.TraceResult
+TtResult = _libresparse.TtResult
+TuckerResult = _libresparse.TuckerResult
+XTraceDiagResult = _libresparse.XTraceDiagResult
+available_backends = _libresparse.available_backends
+bicgstab = _libresparse.bicgstab
+cp_als = _libresparse.cp_als
+csr_sddmm_mixed = _libresparse.csr_sddmm_mixed
+csr_spmm_mixed = _libresparse.csr_spmm_mixed
+cuda_device_count = _libresparse.cuda_device_count
+cuda_peer_matrix = _libresparse.cuda_peer_matrix
+cur_decomp = _libresparse.cur_decomp
+eval_robust_loss_and_weights = _libresparse.eval_robust_loss_and_weights
+gemm_mixed = _libresparse.gemm_mixed
+gmres = _libresparse.gmres
+hosvd = _libresparse.hosvd
+hutchpp_trace = _libresparse.hutchpp_trace
+hutchpp_trace_expmv = _libresparse.hutchpp_trace_expmv
+hutchpp_trace_fun = _libresparse.hutchpp_trace_fun
+interpolative_decomp = _libresparse.interpolative_decomp
+jfnk_solve = _libresparse.jfnk_solve
+lobpcg = _libresparse.lobpcg
+mg_bicgstab_solve = _libresparse.mg_bicgstab_solve
+mg_csr_spmm = _libresparse.mg_csr_spmm
+mg_csr_spmv = _libresparse.mg_csr_spmv
+mg_gmres_solve = _libresparse.mg_gmres_solve
+mg_pcg_solve = _libresparse.mg_pcg_solve
+minres = _libresparse.minres
+mixed_precision_dense_cholesky_lowp_solve = (
+    _libresparse.mixed_precision_dense_cholesky_lowp_solve
+)
+mixed_precision_dense_lu_lowp_solve = _libresparse.mixed_precision_dense_lu_lowp_solve
+mixed_precision_sparse_cholesky_lowp_solve = (
+    _libresparse.mixed_precision_sparse_cholesky_lowp_solve
+)
+mixed_precision_sparse_lu_lowp_solve = _libresparse.mixed_precision_sparse_lu_lowp_solve
+mpi_is_available = _libresparse.mpi_is_available
+mttkrp = _libresparse.mttkrp
+nlls_dogleg_solve = _libresparse.nlls_dogleg_solve
+nlls_lm_solve = _libresparse.nlls_lm_solve
+nystrom_approx = _libresparse.nystrom_approx
+nystrom_pcg = _libresparse.nystrom_pcg
+pcg = _libresparse.pcg
+rsvd = _libresparse.rsvd
+supports_tensor_core = _libresparse.supports_tensor_core
+tensor_core_capabilities = _libresparse.tensor_core_capabilities
+tt_round = _libresparse.tt_round
+tt_svd = _libresparse.tt_svd
+tucker_hooi = _libresparse.tucker_hooi
+xtrace = _libresparse.xtrace
+xtrace_diag = _libresparse.xtrace_diag
 
 
 def from_dlpack(ctx: Context, obj):
@@ -222,6 +369,7 @@ def from_dlpack(ctx: Context, obj):
 
 
 __all__ = [
+    "__version__",
     "AdmmQpReport",
     "AdmmQpSolver",
     "AndersonAccelerator",
@@ -255,6 +403,8 @@ __all__ = [
     "TtResult",
     "TuckerResult",
     "XTraceDiagResult",
+    "active_flavor",
+    "available_backends",
     "bicgstab",
     "cp_als",
     "csr_sddmm_mixed",
@@ -270,6 +420,7 @@ __all__ = [
     "hutchpp_trace",
     "hutchpp_trace_expmv",
     "hutchpp_trace_fun",
+    "installed_flavors",
     "interpolative_decomp",
     "jfnk_solve",
     "lobpcg",

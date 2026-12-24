@@ -14,12 +14,12 @@ use libresparse::{
 };
 
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::{
-    ClientHandle, CsrInner, DenseInner, Dtype, PrecondInner, PyContext, PyCsrMatrix, PyDenseMatrix,
-    PyDeviceVec, PyPreconditioner, VecInner, map_err, parse_ordering,
+    CsrInner, DenseInner, Dtype, PrecondInner, PyContext, PyCsrMatrix, PyDenseMatrix, PyDeviceVec,
+    PyPreconditioner, VecInner, map_err, parse_ordering,
 };
 
 // ============================================================================
@@ -120,21 +120,13 @@ fn py_err_to_core(e: PyErr) -> LibreSparseError {
 }
 
 macro_rules! impl_py_scalar_conv {
-    ($f:ty, $cuda_var:ident, $wgpu_var:ident, $wgpu_feat:literal) => {
+    ($f:ty, $var:ident) => {
         impl PyScalarConv for $f {
             fn wrap_vec(ctx: PyContext, v: DeviceVec<$f>) -> PyDeviceVec {
-                let inner = match *ctx.handle {
-                    #[cfg(feature = "cuda")]
-                    ClientHandle::Cuda { .. } => VecInner::$cuda_var(v),
-                    #[cfg(feature = $wgpu_feat)]
-                    ClientHandle::Wgpu { .. } => VecInner::$wgpu_var(v),
-                    #[cfg(all(feature = "wgpu", not(feature = $wgpu_feat)))]
-                    ClientHandle::Wgpu { .. } => {
-                        let _ = v;
-                        unreachable!("f64 on WGPU requires the `wgpu-spirv` feature")
-                    }
-                };
-                PyDeviceVec { ctx, inner }
+                PyDeviceVec {
+                    ctx,
+                    inner: VecInner::$var(v),
+                }
             }
 
             fn copy_py_vec_into(
@@ -144,15 +136,16 @@ macro_rules! impl_py_scalar_conv {
                 out: &mut DeviceVec<$f>,
             ) -> CoreResult<()> {
                 if let Ok(pv) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-                    return match (&*ctx.handle, &pv.inner) {
-                        #[cfg(feature = "cuda")]
-                        (ClientHandle::Cuda { .. }, VecInner::$cuda_var(src)) => {
-                            out.copy_from(client, src)
-                        }
-                        #[cfg(feature = $wgpu_feat)]
-                        (ClientHandle::Wgpu { .. }, VecInner::$wgpu_var(src)) => {
-                            out.copy_from(client, src)
-                        }
+                    ctx.handle
+                        .check_same_backend(&pv.ctx.handle)
+                        .map_err(|_| {
+                            LibreSparseError::InvalidConfig(
+                                "Python callback returned DeviceVec with mismatched backend/dtype"
+                                    .into(),
+                            )
+                        })?;
+                    return match &pv.inner {
+                        VecInner::$var(src) => out.copy_from(client, src),
                         _ => Err(LibreSparseError::InvalidConfig(
                             "Python callback returned DeviceVec with mismatched backend/dtype"
                                 .into(),
@@ -185,15 +178,16 @@ macro_rules! impl_py_scalar_conv {
                 obj: &Bound<'_, PyAny>,
             ) -> CoreResult<NllsJacobian<$f>> {
                 if let Ok(pd) = obj.extract::<PyRef<'_, PyDenseMatrix>>() {
-                    return match (&*ctx.handle, &pd.inner) {
-                        #[cfg(feature = "cuda")]
-                        (ClientHandle::Cuda { .. }, DenseInner::$cuda_var(d)) => {
-                            Ok(NllsJacobian::Dense(d.clone_device(client)))
-                        }
-                        #[cfg(feature = $wgpu_feat)]
-                        (ClientHandle::Wgpu { .. }, DenseInner::$wgpu_var(d)) => {
-                            Ok(NllsJacobian::Dense(d.clone_device(client)))
-                        }
+                    ctx.handle
+                        .check_same_backend(&pd.ctx.handle)
+                        .map_err(|_| {
+                            LibreSparseError::InvalidConfig(
+                                "Python Jacobian callback returned DenseMatrix with mismatched backend/dtype"
+                                    .into(),
+                            )
+                        })?;
+                    return match &pd.inner {
+                        DenseInner::$var(d) => Ok(NllsJacobian::Dense(d.clone_device(client))),
                         _ => Err(LibreSparseError::InvalidConfig(
                             "Python Jacobian callback returned DenseMatrix with mismatched backend/dtype"
                                 .into(),
@@ -201,15 +195,16 @@ macro_rules! impl_py_scalar_conv {
                     };
                 }
                 if let Ok(pc) = obj.extract::<PyRef<'_, PyCsrMatrix>>() {
-                    return match (&*ctx.handle, &pc.inner) {
-                        #[cfg(feature = "cuda")]
-                        (ClientHandle::Cuda { .. }, CsrInner::$cuda_var(c)) => {
-                            Ok(NllsJacobian::Sparse(c.clone_device(client)))
-                        }
-                        #[cfg(feature = $wgpu_feat)]
-                        (ClientHandle::Wgpu { .. }, CsrInner::$wgpu_var(c)) => {
-                            Ok(NllsJacobian::Sparse(c.clone_device(client)))
-                        }
+                    ctx.handle
+                        .check_same_backend(&pc.ctx.handle)
+                        .map_err(|_| {
+                            LibreSparseError::InvalidConfig(
+                                "Python Jacobian callback returned CsrMatrix with mismatched backend/dtype"
+                                    .into(),
+                            )
+                        })?;
+                    return match &pc.inner {
+                        CsrInner::$var(c) => Ok(NllsJacobian::Sparse(c.clone_device(client))),
                         _ => Err(LibreSparseError::InvalidConfig(
                             "Python Jacobian callback returned CsrMatrix with mismatched backend/dtype"
                                 .into(),
@@ -249,8 +244,8 @@ macro_rules! impl_py_scalar_conv {
     };
 }
 
-impl_py_scalar_conv!(f32, CudaF32, WgpuF32, "wgpu");
-impl_py_scalar_conv!(f64, CudaF64, WgpuF64, "wgpu-spirv");
+impl_py_scalar_conv!(f32, F32);
+impl_py_scalar_conv!(f64, F64);
 
 // ============================================================================
 // Reports
@@ -666,9 +661,9 @@ pub fn py_eval_robust_loss_and_weights(
     delta: f64,
 ) -> PyResult<(f64, PyDeviceVec)> {
     let loss_cfg = parse_robust_loss(loss, delta)?;
-    match (&residual.inner, residual.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF32(r), ClientHandle::Cuda { client, .. }) => {
+    let client = residual.ctx.handle.client();
+    match &residual.inner {
+        VecInner::F32(r) => {
             let mut w = DeviceVec::<f32>::zeros(client, r.len());
             let cost = eval_robust_loss_and_weights(client, r, block_size, loss_cfg, &mut w)
                 .map_err(map_err)?;
@@ -676,12 +671,11 @@ pub fn py_eval_robust_loss_and_weights(
                 cost,
                 PyDeviceVec {
                     ctx: residual.ctx.clone(),
-                    inner: VecInner::CudaF32(w),
+                    inner: VecInner::F32(w),
                 },
             ))
         }
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF64(r), ClientHandle::Cuda { client, .. }) => {
+        VecInner::F64(r) => {
             let mut w = DeviceVec::<f64>::zeros(client, r.len());
             let cost = eval_robust_loss_and_weights(client, r, block_size, loss_cfg, &mut w)
                 .map_err(map_err)?;
@@ -689,37 +683,10 @@ pub fn py_eval_robust_loss_and_weights(
                 cost,
                 PyDeviceVec {
                     ctx: residual.ctx.clone(),
-                    inner: VecInner::CudaF64(w),
+                    inner: VecInner::F64(w),
                 },
             ))
         }
-        #[cfg(feature = "wgpu")]
-        (VecInner::WgpuF32(r), ClientHandle::Wgpu { client, .. }) => {
-            let mut w = DeviceVec::<f32>::zeros(client, r.len());
-            let cost = eval_robust_loss_and_weights(client, r, block_size, loss_cfg, &mut w)
-                .map_err(map_err)?;
-            Ok((
-                cost,
-                PyDeviceVec {
-                    ctx: residual.ctx.clone(),
-                    inner: VecInner::WgpuF32(w),
-                },
-            ))
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (VecInner::WgpuF64(r), ClientHandle::Wgpu { client, .. }) => {
-            let mut w = DeviceVec::<f64>::zeros(client, r.len());
-            let cost = eval_robust_loss_and_weights(client, r, block_size, loss_cfg, &mut w)
-                .map_err(map_err)?;
-            Ok((
-                cost,
-                PyDeviceVec {
-                    ctx: residual.ctx.clone(),
-                    inner: VecInner::WgpuF64(w),
-                },
-            ))
-        }
-        _ => unreachable!(),
     }
 }
 
@@ -778,28 +745,16 @@ fn infer_num_residuals<'py>(
     x0: &PyDeviceVec,
     eval_residual: &Bound<'py, PyAny>,
 ) -> PyResult<usize> {
-    let x_clone = match (&x0.inner, x0.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF32(v), ClientHandle::Cuda { client, .. }) => PyDeviceVec {
+    let client = x0.ctx.handle.client();
+    let x_clone = match &x0.inner {
+        VecInner::F32(v) => PyDeviceVec {
             ctx: x0.ctx.clone(),
-            inner: VecInner::CudaF32(v.clone_device(client)),
+            inner: VecInner::F32(v.clone_device(client)),
         },
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF64(v), ClientHandle::Cuda { client, .. }) => PyDeviceVec {
+        VecInner::F64(v) => PyDeviceVec {
             ctx: x0.ctx.clone(),
-            inner: VecInner::CudaF64(v.clone_device(client)),
+            inner: VecInner::F64(v.clone_device(client)),
         },
-        #[cfg(feature = "wgpu")]
-        (VecInner::WgpuF32(v), ClientHandle::Wgpu { client, .. }) => PyDeviceVec {
-            ctx: x0.ctx.clone(),
-            inner: VecInner::WgpuF32(v.clone_device(client)),
-        },
-        #[cfg(feature = "wgpu-spirv")]
-        (VecInner::WgpuF64(v), ClientHandle::Wgpu { client, .. }) => PyDeviceVec {
-            ctx: x0.ctx.clone(),
-            inner: VecInner::WgpuF64(v.clone_device(client)),
-        },
-        _ => unreachable!(),
     };
     let py_obj = Py::new(py, x_clone)?;
     let r = eval_residual.call1((py_obj,))?;
@@ -964,24 +919,10 @@ pub fn nlls_lm_solve(
         }};
     }
 
-    match (&x0.inner, x0.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF32(xv), ClientHandle::Cuda { client, .. }) => {
-            run_lm!(client, xv, f32)
-        }
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF64(xv), ClientHandle::Cuda { client, .. }) => {
-            run_lm!(client, xv, f64)
-        }
-        #[cfg(feature = "wgpu")]
-        (VecInner::WgpuF32(xv), ClientHandle::Wgpu { client, .. }) => {
-            run_lm!(client, xv, f32)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (VecInner::WgpuF64(xv), ClientHandle::Wgpu { client, .. }) => {
-            run_lm!(client, xv, f64)
-        }
-        _ => unreachable!(),
+    let client = x0.ctx.handle.client();
+    match &x0.inner {
+        VecInner::F32(xv) => run_lm!(client, xv, f32),
+        VecInner::F64(xv) => run_lm!(client, xv, f64),
     }
 }
 
@@ -1138,24 +1079,10 @@ pub fn nlls_dogleg_solve(
         }};
     }
 
-    match (&x0.inner, x0.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF32(xv), ClientHandle::Cuda { client, .. }) => {
-            run_dl!(client, xv, f32)
-        }
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF64(xv), ClientHandle::Cuda { client, .. }) => {
-            run_dl!(client, xv, f64)
-        }
-        #[cfg(feature = "wgpu")]
-        (VecInner::WgpuF32(xv), ClientHandle::Wgpu { client, .. }) => {
-            run_dl!(client, xv, f32)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (VecInner::WgpuF64(xv), ClientHandle::Wgpu { client, .. }) => {
-            run_dl!(client, xv, f64)
-        }
-        _ => unreachable!(),
+    let client = x0.ctx.handle.client();
+    match &x0.inner {
+        VecInner::F32(xv) => run_dl!(client, xv, f32),
+        VecInner::F64(xv) => run_dl!(client, xv, f64),
     }
 }
 
@@ -1377,24 +1304,13 @@ pub fn jfnk_solve(
         }};
     }
 
-    match (&x0.inner, x0.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF32(xv), ClientHandle::Cuda { client, .. }) => {
-            run_jfnk!(client, xv, f32, CudaF32)
-        }
-        #[cfg(feature = "cuda")]
-        (VecInner::CudaF64(xv), ClientHandle::Cuda { client, .. }) => {
-            run_jfnk!(client, xv, f64, CudaF64)
-        }
-        #[cfg(feature = "wgpu")]
-        (VecInner::WgpuF32(xv), ClientHandle::Wgpu { client, .. }) => {
-            run_jfnk!(client, xv, f32, WgpuF32)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (VecInner::WgpuF64(xv), ClientHandle::Wgpu { client, .. }) => {
-            run_jfnk!(client, xv, f64, WgpuF64)
-        }
-        _ => unreachable!(),
+    if let Some(pr) = precond {
+        x0.ctx.handle.check_same_backend(&pr.ctx.handle)?;
+    }
+    let client = x0.ctx.handle.client();
+    match &x0.inner {
+        VecInner::F32(xv) => run_jfnk!(client, xv, f32, F32),
+        VecInner::F64(xv) => run_jfnk!(client, xv, f64, F64),
     }
 }
 
@@ -1413,14 +1329,8 @@ impl<F: Scalar> Preconditioner<F> for DynPrecond<'_, F> {
 }
 
 enum AndersonInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(AndersonAccelerator<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(AndersonAccelerator<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(AndersonAccelerator<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(AndersonAccelerator<f64>),
+    F32(AndersonAccelerator<f32>),
+    F64(AndersonAccelerator<f64>),
 }
 
 /// GPU-resident Type-II Anderson Accelerator (`AA(m)`) for fixed-point problems.
@@ -1538,10 +1448,8 @@ impl PyAndersonAccelerator {
         rtol: f64,
     ) -> PyResult<Self> {
         let dt = Dtype::parse(dtype)?;
-        if dt == Dtype::F64 && !ctx.handle.supports_f64() {
-            return Err(PyRuntimeError::new_err(
-                "float64 requires CUDA or wgpu-spirv backend",
-            ));
+        if dt == Dtype::F64 {
+            ctx.handle.require_f64()?;
         }
         let cfg = AndersonConfig {
             history,
@@ -1554,25 +1462,14 @@ impl PyAndersonAccelerator {
             atol,
             rtol,
         };
-        let inner = match (ctx.handle.as_ref(), dt) {
-            #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
-                AndersonInner::CudaF32(AndersonAccelerator::new(client, dim, cfg).map_err(map_err)?)
+        let client = ctx.handle.client();
+        let inner = match dt {
+            Dtype::F32 => {
+                AndersonInner::F32(AndersonAccelerator::new(client, dim, cfg).map_err(map_err)?)
             }
-            #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F64) => {
-                AndersonInner::CudaF64(AndersonAccelerator::new(client, dim, cfg).map_err(map_err)?)
+            Dtype::F64 => {
+                AndersonInner::F64(AndersonAccelerator::new(client, dim, cfg).map_err(map_err)?)
             }
-            #[cfg(feature = "wgpu")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F32) => {
-                AndersonInner::WgpuF32(AndersonAccelerator::new(client, dim, cfg).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
-                AndersonInner::WgpuF64(AndersonAccelerator::new(client, dim, cfg).map_err(map_err)?)
-            }
-            #[allow(unreachable_patterns)]
-            _ => unreachable!(),
         };
         Ok(Self {
             ctx: ctx.clone(),
@@ -1587,14 +1484,8 @@ impl PyAndersonAccelerator {
     /// underlying problem while reusing GPU workspace.
     fn reset(&mut self) {
         match &mut self.inner {
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF32(a) => a.reset(),
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF64(a) => a.reset(),
-            #[cfg(feature = "wgpu")]
-            AndersonInner::WgpuF32(a) => a.reset(),
-            #[cfg(feature = "wgpu-spirv")]
-            AndersonInner::WgpuF64(a) => a.reset(),
+            AndersonInner::F32(a) => a.reset(),
+            AndersonInner::F64(a) => a.reset(),
         }
     }
 
@@ -1602,14 +1493,8 @@ impl PyAndersonAccelerator {
     #[getter]
     fn depth(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF32(a) => a.depth(),
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF64(a) => a.depth(),
-            #[cfg(feature = "wgpu")]
-            AndersonInner::WgpuF32(a) => a.depth(),
-            #[cfg(feature = "wgpu-spirv")]
-            AndersonInner::WgpuF64(a) => a.depth(),
+            AndersonInner::F32(a) => a.depth(),
+            AndersonInner::F64(a) => a.depth(),
         }
     }
 
@@ -1617,14 +1502,8 @@ impl PyAndersonAccelerator {
     #[getter]
     fn dim(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF32(a) => a.dim(),
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF64(a) => a.dim(),
-            #[cfg(feature = "wgpu")]
-            AndersonInner::WgpuF32(a) => a.dim(),
-            #[cfg(feature = "wgpu-spirv")]
-            AndersonInner::WgpuF64(a) => a.dim(),
+            AndersonInner::F32(a) => a.dim(),
+            AndersonInner::F64(a) => a.dim(),
         }
     }
 
@@ -1658,76 +1537,28 @@ impl PyAndersonAccelerator {
     /// RuntimeError
     ///     If vector lengths do not equal `dim` or GPU execution fails.
     fn step(&mut self, x: &PyDeviceVec, g_x: &PyDeviceVec) -> PyResult<(PyDeviceVec, f64)> {
-        match (
-            &mut self.inner,
-            &x.inner,
-            &g_x.inner,
-            self.ctx.handle.as_ref(),
-        ) {
-            #[cfg(feature = "cuda")]
-            (
-                AndersonInner::CudaF32(a),
-                VecInner::CudaF32(xv),
-                VecInner::CudaF32(gv),
-                ClientHandle::Cuda { client, .. },
-            ) => {
+        self.ctx.handle.check_same_backend(&x.ctx.handle)?;
+        self.ctx.handle.check_same_backend(&g_x.ctx.handle)?;
+        let client = self.ctx.handle.client();
+        match (&mut self.inner, &x.inner, &g_x.inner) {
+            (AndersonInner::F32(a), VecInner::F32(xv), VecInner::F32(gv)) => {
                 let mut xn = DeviceVec::<f32>::zeros(client, xv.len());
                 let res = a.step(client, xv, gv, &mut xn).map_err(map_err)?;
                 Ok((
                     PyDeviceVec {
                         ctx: self.ctx.clone(),
-                        inner: VecInner::CudaF32(xn),
+                        inner: VecInner::F32(xn),
                     },
                     res,
                 ))
             }
-            #[cfg(feature = "cuda")]
-            (
-                AndersonInner::CudaF64(a),
-                VecInner::CudaF64(xv),
-                VecInner::CudaF64(gv),
-                ClientHandle::Cuda { client, .. },
-            ) => {
+            (AndersonInner::F64(a), VecInner::F64(xv), VecInner::F64(gv)) => {
                 let mut xn = DeviceVec::<f64>::zeros(client, xv.len());
                 let res = a.step(client, xv, gv, &mut xn).map_err(map_err)?;
                 Ok((
                     PyDeviceVec {
                         ctx: self.ctx.clone(),
-                        inner: VecInner::CudaF64(xn),
-                    },
-                    res,
-                ))
-            }
-            #[cfg(feature = "wgpu")]
-            (
-                AndersonInner::WgpuF32(a),
-                VecInner::WgpuF32(xv),
-                VecInner::WgpuF32(gv),
-                ClientHandle::Wgpu { client, .. },
-            ) => {
-                let mut xn = DeviceVec::<f32>::zeros(client, xv.len());
-                let res = a.step(client, xv, gv, &mut xn).map_err(map_err)?;
-                Ok((
-                    PyDeviceVec {
-                        ctx: self.ctx.clone(),
-                        inner: VecInner::WgpuF32(xn),
-                    },
-                    res,
-                ))
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                AndersonInner::WgpuF64(a),
-                VecInner::WgpuF64(xv),
-                VecInner::WgpuF64(gv),
-                ClientHandle::Wgpu { client, .. },
-            ) => {
-                let mut xn = DeviceVec::<f64>::zeros(client, xv.len());
-                let res = a.step(client, xv, gv, &mut xn).map_err(map_err)?;
-                Ok((
-                    PyDeviceVec {
-                        ctx: self.ctx.clone(),
-                        inner: VecInner::WgpuF64(xn),
+                        inner: VecInner::F64(xn),
                     },
                     res,
                 ))
@@ -1803,31 +1634,11 @@ impl PyAndersonAccelerator {
             }};
         }
 
-        match (&mut self.inner, &x0.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (
-                AndersonInner::CudaF32(a),
-                VecInner::CudaF32(xv),
-                ClientHandle::Cuda { client, .. },
-            ) => run_aa!(client, a, xv, f32),
-            #[cfg(feature = "cuda")]
-            (
-                AndersonInner::CudaF64(a),
-                VecInner::CudaF64(xv),
-                ClientHandle::Cuda { client, .. },
-            ) => run_aa!(client, a, xv, f64),
-            #[cfg(feature = "wgpu")]
-            (
-                AndersonInner::WgpuF32(a),
-                VecInner::WgpuF32(xv),
-                ClientHandle::Wgpu { client, .. },
-            ) => run_aa!(client, a, xv, f32),
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                AndersonInner::WgpuF64(a),
-                VecInner::WgpuF64(xv),
-                ClientHandle::Wgpu { client, .. },
-            ) => run_aa!(client, a, xv, f64),
+        self.ctx.handle.check_same_backend(&x0.ctx.handle)?;
+        let client = self.ctx.handle.client();
+        match (&mut self.inner, &x0.inner) {
+            (AndersonInner::F32(a), VecInner::F32(xv)) => run_aa!(client, a, xv, f32),
+            (AndersonInner::F64(a), VecInner::F64(xv)) => run_aa!(client, a, xv, f64),
             _ => Err(PyTypeError::new_err(
                 "AndersonAccelerator.solve backend/dtype mismatch",
             )),
@@ -1840,14 +1651,8 @@ impl PyAndersonAccelerator {
 // ============================================================================
 
 enum AdmmQpInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(AdmmQpSolver<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(AdmmQpSolver<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(AdmmQpSolver<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(AdmmQpSolver<f64>),
+    F32(AdmmQpSolver<f32>),
+    F64(AdmmQpSolver<f64>),
 }
 
 /// Reusable GPU ADMM convex Quadratic Programming (QP) solver (OSQP-style).
@@ -2008,56 +1813,28 @@ impl PyAdmmQpSolver {
             ordering: parse_ordering(ordering)?,
             ..AdmmQpConfig::default()
         };
-        let inner = match (
-            &p.inner,
-            &q.inner,
-            &a.inner,
-            &l.inner,
-            &u.inner,
-            p.ctx.handle.as_ref(),
-        ) {
-            #[cfg(feature = "cuda")]
+        p.ctx.handle.check_same_backend(&q.ctx.handle)?;
+        p.ctx.handle.check_same_backend(&a.ctx.handle)?;
+        p.ctx.handle.check_same_backend(&l.ctx.handle)?;
+        p.ctx.handle.check_same_backend(&u.ctx.handle)?;
+        let client = p.ctx.handle.client();
+        let inner = match (&p.inner, &q.inner, &a.inner, &l.inner, &u.inner) {
             (
-                CsrInner::CudaF32(pm),
-                VecInner::CudaF32(qv),
-                CsrInner::CudaF32(am),
-                VecInner::CudaF32(lv),
-                VecInner::CudaF32(uv),
-                ClientHandle::Cuda { client, .. },
-            ) => AdmmQpInner::CudaF32(
+                CsrInner::F32(pm),
+                VecInner::F32(qv),
+                CsrInner::F32(am),
+                VecInner::F32(lv),
+                VecInner::F32(uv),
+            ) => AdmmQpInner::F32(
                 AdmmQpSolver::setup(client, pm, qv, am, lv, uv, cfg).map_err(map_err)?,
             ),
-            #[cfg(feature = "cuda")]
             (
-                CsrInner::CudaF64(pm),
-                VecInner::CudaF64(qv),
-                CsrInner::CudaF64(am),
-                VecInner::CudaF64(lv),
-                VecInner::CudaF64(uv),
-                ClientHandle::Cuda { client, .. },
-            ) => AdmmQpInner::CudaF64(
-                AdmmQpSolver::setup(client, pm, qv, am, lv, uv, cfg).map_err(map_err)?,
-            ),
-            #[cfg(feature = "wgpu")]
-            (
-                CsrInner::WgpuF32(pm),
-                VecInner::WgpuF32(qv),
-                CsrInner::WgpuF32(am),
-                VecInner::WgpuF32(lv),
-                VecInner::WgpuF32(uv),
-                ClientHandle::Wgpu { client, .. },
-            ) => AdmmQpInner::WgpuF32(
-                AdmmQpSolver::setup(client, pm, qv, am, lv, uv, cfg).map_err(map_err)?,
-            ),
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                CsrInner::WgpuF64(pm),
-                VecInner::WgpuF64(qv),
-                CsrInner::WgpuF64(am),
-                VecInner::WgpuF64(lv),
-                VecInner::WgpuF64(uv),
-                ClientHandle::Wgpu { client, .. },
-            ) => AdmmQpInner::WgpuF64(
+                CsrInner::F64(pm),
+                VecInner::F64(qv),
+                CsrInner::F64(am),
+                VecInner::F64(lv),
+                VecInner::F64(uv),
+            ) => AdmmQpInner::F64(
                 AdmmQpSolver::setup(client, pm, qv, am, lv, uv, cfg).map_err(map_err)?,
             ),
             _ => {
@@ -2076,14 +1853,8 @@ impl PyAdmmQpSolver {
     #[getter]
     fn num_vars(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            AdmmQpInner::CudaF32(s) => s.num_vars(),
-            #[cfg(feature = "cuda")]
-            AdmmQpInner::CudaF64(s) => s.num_vars(),
-            #[cfg(feature = "wgpu")]
-            AdmmQpInner::WgpuF32(s) => s.num_vars(),
-            #[cfg(feature = "wgpu-spirv")]
-            AdmmQpInner::WgpuF64(s) => s.num_vars(),
+            AdmmQpInner::F32(s) => s.num_vars(),
+            AdmmQpInner::F64(s) => s.num_vars(),
         }
     }
 
@@ -2091,14 +1862,8 @@ impl PyAdmmQpSolver {
     #[getter]
     fn num_constraints(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            AdmmQpInner::CudaF32(s) => s.num_constraints(),
-            #[cfg(feature = "cuda")]
-            AdmmQpInner::CudaF64(s) => s.num_constraints(),
-            #[cfg(feature = "wgpu")]
-            AdmmQpInner::WgpuF32(s) => s.num_constraints(),
-            #[cfg(feature = "wgpu-spirv")]
-            AdmmQpInner::WgpuF64(s) => s.num_constraints(),
+            AdmmQpInner::F32(s) => s.num_constraints(),
+            AdmmQpInner::F64(s) => s.num_constraints(),
         }
     }
 
@@ -2125,84 +1890,44 @@ impl PyAdmmQpSolver {
     /// RuntimeError
     ///     If GPU execution or KKT refactorization fails.
     fn solve(&mut self) -> PyResult<(PyDeviceVec, PyDeviceVec, PyDeviceVec, PyAdmmQpReport)> {
-        match (&mut self.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (AdmmQpInner::CudaF32(s), ClientHandle::Cuda { client, .. }) => {
+        let client = self.ctx.handle.client();
+        match &mut self.inner {
+            AdmmQpInner::F32(s) => {
                 let sol = s.solve(client).map_err(map_err)?;
                 Ok((
                     PyDeviceVec {
                         ctx: self.ctx.clone(),
-                        inner: VecInner::CudaF32(sol.x),
+                        inner: VecInner::F32(sol.x),
                     },
                     PyDeviceVec {
                         ctx: self.ctx.clone(),
-                        inner: VecInner::CudaF32(sol.z),
+                        inner: VecInner::F32(sol.z),
                     },
                     PyDeviceVec {
                         ctx: self.ctx.clone(),
-                        inner: VecInner::CudaF32(sol.y),
+                        inner: VecInner::F32(sol.y),
                     },
                     sol.report.into(),
                 ))
             }
-            #[cfg(feature = "cuda")]
-            (AdmmQpInner::CudaF64(s), ClientHandle::Cuda { client, .. }) => {
+            AdmmQpInner::F64(s) => {
                 let sol = s.solve(client).map_err(map_err)?;
                 Ok((
                     PyDeviceVec {
                         ctx: self.ctx.clone(),
-                        inner: VecInner::CudaF64(sol.x),
+                        inner: VecInner::F64(sol.x),
                     },
                     PyDeviceVec {
                         ctx: self.ctx.clone(),
-                        inner: VecInner::CudaF64(sol.z),
+                        inner: VecInner::F64(sol.z),
                     },
                     PyDeviceVec {
                         ctx: self.ctx.clone(),
-                        inner: VecInner::CudaF64(sol.y),
+                        inner: VecInner::F64(sol.y),
                     },
                     sol.report.into(),
                 ))
             }
-            #[cfg(feature = "wgpu")]
-            (AdmmQpInner::WgpuF32(s), ClientHandle::Wgpu { client, .. }) => {
-                let sol = s.solve(client).map_err(map_err)?;
-                Ok((
-                    PyDeviceVec {
-                        ctx: self.ctx.clone(),
-                        inner: VecInner::WgpuF32(sol.x),
-                    },
-                    PyDeviceVec {
-                        ctx: self.ctx.clone(),
-                        inner: VecInner::WgpuF32(sol.z),
-                    },
-                    PyDeviceVec {
-                        ctx: self.ctx.clone(),
-                        inner: VecInner::WgpuF32(sol.y),
-                    },
-                    sol.report.into(),
-                ))
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (AdmmQpInner::WgpuF64(s), ClientHandle::Wgpu { client, .. }) => {
-                let sol = s.solve(client).map_err(map_err)?;
-                Ok((
-                    PyDeviceVec {
-                        ctx: self.ctx.clone(),
-                        inner: VecInner::WgpuF64(sol.x),
-                    },
-                    PyDeviceVec {
-                        ctx: self.ctx.clone(),
-                        inner: VecInner::WgpuF64(sol.z),
-                    },
-                    PyDeviceVec {
-                        ctx: self.ctx.clone(),
-                        inner: VecInner::WgpuF64(sol.y),
-                    },
-                    sol.report.into(),
-                ))
-            }
-            _ => unreachable!(),
         }
     }
 
@@ -2229,6 +1954,12 @@ impl PyAdmmQpSolver {
     ///     If vector lengths are incompatible or GPU copy fails.
     #[pyo3(signature = (x0=None, y0=None))]
     fn warm_start(&mut self, x0: Option<&PyDeviceVec>, y0: Option<&PyDeviceVec>) -> PyResult<()> {
+        if let Some(v) = x0 {
+            self.ctx.handle.check_same_backend(&v.ctx.handle)?;
+        }
+        if let Some(v) = y0 {
+            self.ctx.handle.check_same_backend(&v.ctx.handle)?;
+        }
         macro_rules! do_ws {
             ($client:expr, $s:expr, $v_var:ident) => {{
                 let xv = match x0 {
@@ -2256,24 +1987,10 @@ impl PyAdmmQpSolver {
                 $s.warm_start($client, xv, yv).map_err(map_err)
             }};
         }
-        match (&mut self.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (AdmmQpInner::CudaF32(s), ClientHandle::Cuda { client, .. }) => {
-                do_ws!(client, s, CudaF32)
-            }
-            #[cfg(feature = "cuda")]
-            (AdmmQpInner::CudaF64(s), ClientHandle::Cuda { client, .. }) => {
-                do_ws!(client, s, CudaF64)
-            }
-            #[cfg(feature = "wgpu")]
-            (AdmmQpInner::WgpuF32(s), ClientHandle::Wgpu { client, .. }) => {
-                do_ws!(client, s, WgpuF32)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (AdmmQpInner::WgpuF64(s), ClientHandle::Wgpu { client, .. }) => {
-                do_ws!(client, s, WgpuF64)
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        match &mut self.inner {
+            AdmmQpInner::F32(s) => do_ws!(client, s, F32),
+            AdmmQpInner::F64(s) => do_ws!(client, s, F64),
         }
     }
 
@@ -2282,16 +1999,10 @@ impl PyAdmmQpSolver {
     /// Preserves the Ruiz equilibration scaling and cached sparse KKT LDLᵀ
     /// factorization so subsequent solves start cold without refactorizing.
     fn reset_state(&mut self) {
-        match (&mut self.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (AdmmQpInner::CudaF32(s), ClientHandle::Cuda { client, .. }) => s.reset_state(client),
-            #[cfg(feature = "cuda")]
-            (AdmmQpInner::CudaF64(s), ClientHandle::Cuda { client, .. }) => s.reset_state(client),
-            #[cfg(feature = "wgpu")]
-            (AdmmQpInner::WgpuF32(s), ClientHandle::Wgpu { client, .. }) => s.reset_state(client),
-            #[cfg(feature = "wgpu-spirv")]
-            (AdmmQpInner::WgpuF64(s), ClientHandle::Wgpu { client, .. }) => s.reset_state(client),
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        match &mut self.inner {
+            AdmmQpInner::F32(s) => s.reset_state(client),
+            AdmmQpInner::F64(s) => s.reset_state(client),
         }
     }
 
@@ -2314,23 +2025,11 @@ impl PyAdmmQpSolver {
     /// RuntimeError
     ///     If ``len(new_q) != num_vars`` or GPU update fails.
     fn update_q(&mut self, new_q: &PyDeviceVec) -> PyResult<()> {
-        match (&mut self.inner, &new_q.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (AdmmQpInner::CudaF32(s), VecInner::CudaF32(qv), ClientHandle::Cuda { client, .. }) => {
-                s.update_q(client, qv).map_err(map_err)
-            }
-            #[cfg(feature = "cuda")]
-            (AdmmQpInner::CudaF64(s), VecInner::CudaF64(qv), ClientHandle::Cuda { client, .. }) => {
-                s.update_q(client, qv).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu")]
-            (AdmmQpInner::WgpuF32(s), VecInner::WgpuF32(qv), ClientHandle::Wgpu { client, .. }) => {
-                s.update_q(client, qv).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (AdmmQpInner::WgpuF64(s), VecInner::WgpuF64(qv), ClientHandle::Wgpu { client, .. }) => {
-                s.update_q(client, qv).map_err(map_err)
-            }
+        self.ctx.handle.check_same_backend(&new_q.ctx.handle)?;
+        let client = self.ctx.handle.client();
+        match (&mut self.inner, &new_q.inner) {
+            (AdmmQpInner::F32(s), VecInner::F32(qv)) => s.update_q(client, qv).map_err(map_err),
+            (AdmmQpInner::F64(s), VecInner::F64(qv)) => s.update_q(client, qv).map_err(map_err),
             _ => Err(PyTypeError::new_err("update_q backend/dtype mismatch")),
         }
     }
@@ -2359,40 +2058,16 @@ impl PyAdmmQpSolver {
     ///     If vector lengths do not equal `num_constraints`, ``l_i > u_i``, or
     ///     GPU update fails.
     fn update_bounds(&mut self, new_l: &PyDeviceVec, new_u: &PyDeviceVec) -> PyResult<()> {
-        match (
-            &mut self.inner,
-            &new_l.inner,
-            &new_u.inner,
-            self.ctx.handle.as_ref(),
-        ) {
-            #[cfg(feature = "cuda")]
-            (
-                AdmmQpInner::CudaF32(s),
-                VecInner::CudaF32(lv),
-                VecInner::CudaF32(uv),
-                ClientHandle::Cuda { client, .. },
-            ) => s.update_bounds(client, lv, uv).map_err(map_err),
-            #[cfg(feature = "cuda")]
-            (
-                AdmmQpInner::CudaF64(s),
-                VecInner::CudaF64(lv),
-                VecInner::CudaF64(uv),
-                ClientHandle::Cuda { client, .. },
-            ) => s.update_bounds(client, lv, uv).map_err(map_err),
-            #[cfg(feature = "wgpu")]
-            (
-                AdmmQpInner::WgpuF32(s),
-                VecInner::WgpuF32(lv),
-                VecInner::WgpuF32(uv),
-                ClientHandle::Wgpu { client, .. },
-            ) => s.update_bounds(client, lv, uv).map_err(map_err),
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                AdmmQpInner::WgpuF64(s),
-                VecInner::WgpuF64(lv),
-                VecInner::WgpuF64(uv),
-                ClientHandle::Wgpu { client, .. },
-            ) => s.update_bounds(client, lv, uv).map_err(map_err),
+        self.ctx.handle.check_same_backend(&new_l.ctx.handle)?;
+        self.ctx.handle.check_same_backend(&new_u.ctx.handle)?;
+        let client = self.ctx.handle.client();
+        match (&mut self.inner, &new_l.inner, &new_u.inner) {
+            (AdmmQpInner::F32(s), VecInner::F32(lv), VecInner::F32(uv)) => {
+                s.update_bounds(client, lv, uv).map_err(map_err)
+            }
+            (AdmmQpInner::F64(s), VecInner::F64(lv), VecInner::F64(uv)) => {
+                s.update_bounds(client, lv, uv).map_err(map_err)
+            }
             _ => Err(PyTypeError::new_err("update_bounds backend/dtype mismatch")),
         }
     }

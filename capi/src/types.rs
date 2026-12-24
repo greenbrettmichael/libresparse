@@ -5,8 +5,8 @@ use core::ffi::{c_int, c_void};
 use libresparse_core::{
     AdditiveSchwarzPreconditioner, AdmmQpConfig, AdmmQpReport, AdmmQpSolver, AinvConfig,
     AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod, AmgPreconditioner, AmgSmootherKind,
-    AndersonAccelerator, AndersonConfig, AndersonReport, ArnoldiConfig, Backend,
-    BatchedDenseMatrix, BatchedLuPivots, BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu,
+    AndersonAccelerator, AndersonConfig, AndersonReport, ArnoldiConfig, BatchedDenseMatrix,
+    BatchedLuPivots, BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu,
     BlockJacobiPreconditioner, BlockedEllMatrix, BsrMatrix, CareMethod, Client, CoarseSpaceKind,
     Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix, ComplexCsrMatrix64,
     ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
@@ -38,9 +38,17 @@ use libresparse_core::{
 };
 
 #[cfg(feature = "cuda")]
-pub use libresparse_core::{CudaBufferView, CudaRuntime};
+pub use libresparse_core::CudaBufferView;
 #[cfg(feature = "wgpu")]
-pub use libresparse_core::{WgpuBufferView, WgpuRuntime};
+pub use libresparse_core::WgpuBufferView;
+
+/// Marker trait for C-ABI generic dispatch over CubeCL's type-erased [`GpuContext`] / [`Client`].
+pub trait Backend {}
+
+/// Single zero-sized backend marker used by all C-ABI dispatch macros so every FFI entrypoint is
+/// monomorphized once per scalar precision (`f32`, `f64`) instead of once per GPU backend.
+pub struct AnyBackend;
+impl Backend for AnyBackend {}
 
 use crate::error::{
     FfiError, FfiResult, LS_ERR_INVALID_ARG, LS_ERR_UNSUPPORTED_PRECISION, LS_OK, LsStatus,
@@ -55,6 +63,9 @@ pub const LS_BACKEND_AUTO: LsBackend = 0;
 pub const LS_BACKEND_CUDA: LsBackend = 1;
 pub const LS_BACKEND_WGPU: LsBackend = 2;
 pub const LS_BACKEND_WGPU_SPIRV: LsBackend = 3;
+pub const LS_BACKEND_HIP: LsBackend = 4;
+pub const LS_BACKEND_METAL: LsBackend = 5;
+pub const LS_BACKEND_METAL_NATIVE: LsBackend = 6;
 
 pub type LsDtype = i32;
 pub const LS_DTYPE_F32: LsDtype = 0;
@@ -392,45 +403,15 @@ impl FfiScalar for f32 {
         self as f64
     }
     #[inline]
-    fn wrap_const_vec(v: &DeviceVec<Self>, is_cuda: bool) -> LsVec {
-        #[cfg(feature = "cuda")]
-        if is_cuda {
-            return LsVec {
-                inner: VecInner::CudaF32(VecStorage::BorrowConst(v as *const _)),
-            };
-        }
-        #[cfg(feature = "wgpu")]
-        {
-            let _ = is_cuda;
-            LsVec {
-                inner: VecInner::WgpuF32(VecStorage::BorrowConst(v as *const _)),
-            }
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            let _ = (v, is_cuda);
-            unreachable!("no GPU backend enabled")
+    fn wrap_const_vec(v: &DeviceVec<Self>, _is_cuda: bool) -> LsVec {
+        LsVec {
+            inner: VecInner::F32(VecStorage::BorrowConst(v as *const _)),
         }
     }
     #[inline]
-    fn wrap_mut_vec(v: &mut DeviceVec<Self>, is_cuda: bool) -> LsVec {
-        #[cfg(feature = "cuda")]
-        if is_cuda {
-            return LsVec {
-                inner: VecInner::CudaF32(VecStorage::BorrowMut(v as *mut _)),
-            };
-        }
-        #[cfg(feature = "wgpu")]
-        {
-            let _ = is_cuda;
-            LsVec {
-                inner: VecInner::WgpuF32(VecStorage::BorrowMut(v as *mut _)),
-            }
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            let _ = (v, is_cuda);
-            unreachable!("no GPU backend enabled")
+    fn wrap_mut_vec(v: &mut DeviceVec<Self>, _is_cuda: bool) -> LsVec {
+        LsVec {
+            inner: VecInner::F32(VecStorage::BorrowMut(v as *mut _)),
         }
     }
 }
@@ -445,45 +426,15 @@ impl FfiScalar for f64 {
         self
     }
     #[inline]
-    fn wrap_const_vec(v: &DeviceVec<Self>, is_cuda: bool) -> LsVec {
-        #[cfg(feature = "cuda")]
-        if is_cuda {
-            return LsVec {
-                inner: VecInner::CudaF64(VecStorage::BorrowConst(v as *const _)),
-            };
-        }
-        #[cfg(feature = "wgpu")]
-        {
-            let _ = is_cuda;
-            LsVec {
-                inner: VecInner::WgpuF64(VecStorage::BorrowConst(v as *const _)),
-            }
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            let _ = (v, is_cuda);
-            unreachable!("no GPU backend enabled")
+    fn wrap_const_vec(v: &DeviceVec<Self>, _is_cuda: bool) -> LsVec {
+        LsVec {
+            inner: VecInner::F64(VecStorage::BorrowConst(v as *const _)),
         }
     }
     #[inline]
-    fn wrap_mut_vec(v: &mut DeviceVec<Self>, is_cuda: bool) -> LsVec {
-        #[cfg(feature = "cuda")]
-        if is_cuda {
-            return LsVec {
-                inner: VecInner::CudaF64(VecStorage::BorrowMut(v as *mut _)),
-            };
-        }
-        #[cfg(feature = "wgpu")]
-        {
-            let _ = is_cuda;
-            LsVec {
-                inner: VecInner::WgpuF64(VecStorage::BorrowMut(v as *mut _)),
-            }
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            let _ = (v, is_cuda);
-            unreachable!("no GPU backend enabled")
+    fn wrap_mut_vec(v: &mut DeviceVec<Self>, _is_cuda: bool) -> LsVec {
+        LsVec {
+            inner: VecInner::F64(VecStorage::BorrowMut(v as *mut _)),
         }
     }
 }
@@ -2537,32 +2488,16 @@ pub trait VecBorrowWrap<R: Backend, F: Scalar> {
 // Opaque Context Handle (`LsContext`)
 // ============================================================================
 
-pub enum ContextInner {
-    #[cfg(feature = "cuda")]
-    Cuda(GpuContext),
-    #[cfg(feature = "wgpu")]
-    Wgpu(GpuContext),
-    #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-    _None,
-}
-
 /// Opaque GPU execution context handle (`ls_context_t`).
 pub struct LsContext {
-    pub(crate) inner: ContextInner,
+    pub(crate) ctx: GpuContext,
     pub(crate) backend: LsBackend,
     pub(crate) supports_f64: bool,
 }
 
 #[inline]
 pub fn is_cuda_backend<R: Backend>() -> bool {
-    #[cfg(feature = "cuda")]
-    {
-        core::any::TypeId::of::<R>() == core::any::TypeId::of::<CudaRuntime>()
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        false
-    }
+    false
 }
 
 impl LsContext {
@@ -2571,80 +2506,35 @@ impl LsContext {
         if dt == LS_DTYPE_F64 && !self.supports_f64 {
             return Err(FfiError::new(
                 LS_ERR_UNSUPPORTED_PRECISION,
-                "f64 precision is not supported on this backend (compile with `cuda` or `wgpu-spirv`)",
+                "f64 precision is not supported on this backend/device (use CUDA, HIP, or Vulkan SPIR-V with shaderFloat64)",
             ));
         }
         Ok(dt)
     }
 
     pub fn gpu_context(&self) -> FfiResult<&GpuContext> {
-        match &self.inner {
-            #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => Ok(c),
-            #[cfg(feature = "wgpu")]
-            ContextInner::Wgpu(c) => Ok(c),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            ContextInner::_None => Err(FfiError::new(
-                LS_ERR_BACKEND_UNAVAILABLE,
-                "libresparse-capi was compiled without any GPU backend feature (`cuda` or `wgpu`)",
-            )),
-        }
+        Ok(&self.ctx)
     }
 
     #[inline]
-    pub fn from_client_for_backend(client: &Client, is_cuda: bool) -> LsContext {
-        #[cfg(feature = "cuda")]
-        if is_cuda {
-            return LsContext {
-                inner: ContextInner::Cuda(GpuContext::from_client(client.clone())),
-                backend: LS_BACKEND_CUDA,
-                supports_f64: true,
-            };
-        }
-        #[cfg(feature = "wgpu")]
-        {
-            let _ = is_cuda;
-            let supports_f64 = cfg!(feature = "wgpu-spirv");
-            LsContext {
-                inner: ContextInner::Wgpu(GpuContext::from_client(client.clone())),
-                backend: if supports_f64 {
-                    LS_BACKEND_WGPU_SPIRV
-                } else {
-                    LS_BACKEND_WGPU
-                },
-                supports_f64,
-            }
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            let _ = (client, is_cuda);
-            unreachable!("no GPU backend enabled")
+    pub fn from_client_for_backend(client: &Client, _is_cuda: bool) -> LsContext {
+        let ctx = GpuContext::from_client(client.clone());
+        let supports_f64 = ctx.supports_f64();
+        LsContext {
+            ctx,
+            backend: LS_BACKEND_AUTO,
+            supports_f64,
         }
     }
 }
 
-#[cfg(feature = "cuda")]
-impl ContextBuild<CudaRuntime> for LsContext {
+impl ContextBuild<AnyBackend> for LsContext {
     fn make_context(client: &Client) -> LsContext {
+        let ctx = GpuContext::from_client(client.clone());
+        let supports_f64 = ctx.supports_f64();
         LsContext {
-            inner: ContextInner::Cuda(GpuContext::from_client(client.clone())),
-            backend: LS_BACKEND_CUDA,
-            supports_f64: true,
-        }
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl ContextBuild<WgpuRuntime> for LsContext {
-    fn make_context(client: &Client) -> LsContext {
-        let supports_f64 = cfg!(feature = "wgpu-spirv");
-        LsContext {
-            inner: ContextInner::Wgpu(GpuContext::from_client(client.clone())),
-            backend: if supports_f64 {
-                LS_BACKEND_WGPU_SPIRV
-            } else {
-                LS_BACKEND_WGPU
-            },
+            ctx,
+            backend: LS_BACKEND_AUTO,
             supports_f64,
         }
     }
@@ -2684,16 +2574,8 @@ impl<F: Scalar> VecStorage<F> {
 }
 
 pub enum VecInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(VecStorage<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(VecStorage<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(VecStorage<f32>),
-    #[cfg(feature = "wgpu")]
-    WgpuF64(VecStorage<f64>),
-    #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-    _None,
+    F32(VecStorage<f32>),
+    F64(VecStorage<f64>),
 }
 
 /// Opaque GPU vector handle (`ls_vec_t`).
@@ -2704,31 +2586,15 @@ pub struct LsVec {
 impl LsVec {
     pub fn dtype(&self) -> LsDtype {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            VecInner::CudaF32(_) => LS_DTYPE_F32,
-            #[cfg(feature = "cuda")]
-            VecInner::CudaF64(_) => LS_DTYPE_F64,
-            #[cfg(feature = "wgpu")]
-            VecInner::WgpuF32(_) => LS_DTYPE_F32,
-            #[cfg(feature = "wgpu")]
-            VecInner::WgpuF64(_) => LS_DTYPE_F64,
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            VecInner::_None => LS_DTYPE_F32,
+            VecInner::F32(_) => LS_DTYPE_F32,
+            VecInner::F64(_) => LS_DTYPE_F64,
         }
     }
 
     pub fn len(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            VecInner::CudaF32(v) => v.get_ref().len(),
-            #[cfg(feature = "cuda")]
-            VecInner::CudaF64(v) => v.get_ref().len(),
-            #[cfg(feature = "wgpu")]
-            VecInner::WgpuF32(v) => v.get_ref().len(),
-            #[cfg(feature = "wgpu")]
-            VecInner::WgpuF64(v) => v.get_ref().len(),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            VecInner::_None => 0,
+            VecInner::F32(v) => v.get_ref().len(),
+            VecInner::F64(v) => v.get_ref().len(),
         }
     }
 
@@ -2737,162 +2603,70 @@ impl LsVec {
     }
 }
 
-#[cfg(feature = "cuda")]
-impl TypedRef<CudaRuntime, f32> for LsVec {
+impl TypedRef<AnyBackend, f32> for LsVec {
     type Target = DeviceVec<f32>;
     fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         match &self.inner {
-            VecInner::CudaF32(v) => Ok(v.get_ref()),
-            VecInner::CudaF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-            #[cfg(feature = "wgpu")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
+            VecInner::F32(v) => Ok(v.get_ref()),
+            VecInner::F64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
         }
     }
     fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target> {
         match &mut self.inner {
-            VecInner::CudaF32(v) => v.get_mut(),
-            VecInner::CudaF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-            #[cfg(feature = "wgpu")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
+            VecInner::F32(v) => v.get_mut(),
+            VecInner::F64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
         }
     }
     fn from_typed(val: Self::Target) -> Self {
         Self {
-            inner: VecInner::CudaF32(VecStorage::Owned(val)),
+            inner: VecInner::F32(VecStorage::Owned(val)),
         }
     }
 }
 
-#[cfg(feature = "cuda")]
-impl TypedRef<CudaRuntime, f64> for LsVec {
+impl TypedRef<AnyBackend, f64> for LsVec {
     type Target = DeviceVec<f64>;
     fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
         match &self.inner {
-            VecInner::CudaF64(v) => Ok(v.get_ref()),
-            VecInner::CudaF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-            #[cfg(feature = "wgpu")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
+            VecInner::F64(v) => Ok(v.get_ref()),
+            VecInner::F32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
         }
     }
     fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target> {
         match &mut self.inner {
-            VecInner::CudaF64(v) => v.get_mut(),
-            VecInner::CudaF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-            #[cfg(feature = "wgpu")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
+            VecInner::F64(v) => v.get_mut(),
+            VecInner::F32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
         }
     }
     fn from_typed(val: Self::Target) -> Self {
         Self {
-            inner: VecInner::CudaF64(VecStorage::Owned(val)),
+            inner: VecInner::F64(VecStorage::Owned(val)),
         }
     }
 }
 
-#[cfg(feature = "wgpu")]
-impl TypedRef<WgpuRuntime, f32> for LsVec {
-    type Target = DeviceVec<f32>;
-    fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
-        match &self.inner {
-            VecInner::WgpuF32(v) => Ok(v.get_ref()),
-            VecInner::WgpuF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-            #[cfg(feature = "cuda")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
-        }
-    }
-    fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target> {
-        match &mut self.inner {
-            VecInner::WgpuF32(v) => v.get_mut(),
-            VecInner::WgpuF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-            #[cfg(feature = "cuda")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
-        }
-    }
-    fn from_typed(val: Self::Target) -> Self {
-        Self {
-            inner: VecInner::WgpuF32(VecStorage::Owned(val)),
-        }
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl TypedRef<WgpuRuntime, f64> for LsVec {
-    type Target = DeviceVec<f64>;
-    fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
-        match &self.inner {
-            VecInner::WgpuF64(v) => Ok(v.get_ref()),
-            VecInner::WgpuF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-            #[cfg(feature = "cuda")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
-        }
-    }
-    fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target> {
-        match &mut self.inner {
-            VecInner::WgpuF64(v) => v.get_mut(),
-            VecInner::WgpuF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-            #[cfg(feature = "cuda")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
-        }
-    }
-    fn from_typed(val: Self::Target) -> Self {
-        Self {
-            inner: VecInner::WgpuF64(VecStorage::Owned(val)),
-        }
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl VecBorrowWrap<CudaRuntime, f32> for LsVec {
+impl VecBorrowWrap<AnyBackend, f32> for LsVec {
     fn wrap_const(v: &DeviceVec<f32>) -> LsVec {
         LsVec {
-            inner: VecInner::CudaF32(VecStorage::BorrowConst(v as *const _)),
+            inner: VecInner::F32(VecStorage::BorrowConst(v as *const _)),
         }
     }
     fn wrap_mut(v: &mut DeviceVec<f32>) -> LsVec {
         LsVec {
-            inner: VecInner::CudaF32(VecStorage::BorrowMut(v as *mut _)),
+            inner: VecInner::F32(VecStorage::BorrowMut(v as *mut _)),
         }
     }
 }
 
-#[cfg(feature = "cuda")]
-impl VecBorrowWrap<CudaRuntime, f64> for LsVec {
+impl VecBorrowWrap<AnyBackend, f64> for LsVec {
     fn wrap_const(v: &DeviceVec<f64>) -> LsVec {
         LsVec {
-            inner: VecInner::CudaF64(VecStorage::BorrowConst(v as *const _)),
+            inner: VecInner::F64(VecStorage::BorrowConst(v as *const _)),
         }
     }
     fn wrap_mut(v: &mut DeviceVec<f64>) -> LsVec {
         LsVec {
-            inner: VecInner::CudaF64(VecStorage::BorrowMut(v as *mut _)),
-        }
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl VecBorrowWrap<WgpuRuntime, f32> for LsVec {
-    fn wrap_const(v: &DeviceVec<f32>) -> LsVec {
-        LsVec {
-            inner: VecInner::WgpuF32(VecStorage::BorrowConst(v as *const _)),
-        }
-    }
-    fn wrap_mut(v: &mut DeviceVec<f32>) -> LsVec {
-        LsVec {
-            inner: VecInner::WgpuF32(VecStorage::BorrowMut(v as *mut _)),
-        }
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl VecBorrowWrap<WgpuRuntime, f64> for LsVec {
-    fn wrap_const(v: &DeviceVec<f64>) -> LsVec {
-        LsVec {
-            inner: VecInner::WgpuF64(VecStorage::BorrowConst(v as *const _)),
-        }
-    }
-    fn wrap_mut(v: &mut DeviceVec<f64>) -> LsVec {
-        LsVec {
-            inner: VecInner::WgpuF64(VecStorage::BorrowMut(v as *mut _)),
+            inner: VecInner::F64(VecStorage::BorrowMut(v as *mut _)),
         }
     }
 }
@@ -3546,16 +3320,8 @@ impl<F: FfiScalar> ComplexPreconditioner<F> for ComplexPrecondInner<F> {
 macro_rules! define_typed_handle {
     ($(#[$meta:meta])* pub struct $Name:ident / $EnumName:ident ($Inner:ident);) => {
         pub enum $EnumName {
-            #[cfg(feature = "cuda")]
-            CudaF32($Inner<f32>),
-            #[cfg(feature = "cuda")]
-            CudaF64($Inner<f64>),
-            #[cfg(feature = "wgpu")]
-            WgpuF32($Inner<f32>),
-            #[cfg(feature = "wgpu")]
-            WgpuF64($Inner<f64>),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            _None,
+            F32($Inner<f32>),
+            F64($Inner<f64>),
         }
 
         $(#[$meta])*
@@ -3567,163 +3333,66 @@ macro_rules! define_typed_handle {
         impl $Name {
             pub fn dtype(&self) -> LsDtype {
                 match &self.inner {
-                    #[cfg(feature = "cuda")]
-                    $EnumName::CudaF32(_) => LS_DTYPE_F32,
-                    #[cfg(feature = "cuda")]
-                    $EnumName::CudaF64(_) => LS_DTYPE_F64,
-                    #[cfg(feature = "wgpu")]
-                    $EnumName::WgpuF32(_) => LS_DTYPE_F32,
-                    #[cfg(feature = "wgpu")]
-                    $EnumName::WgpuF64(_) => LS_DTYPE_F64,
-                    #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-                    $EnumName::_None => LS_DTYPE_F32,
+                    $EnumName::F32(_) => LS_DTYPE_F32,
+                    $EnumName::F64(_) => LS_DTYPE_F64,
                 }
             }
         }
 
-        #[cfg(feature = "cuda")]
-        impl TypedRef<CudaRuntime, f32> for $Name {
+        impl TypedRef<AnyBackend, f32> for $Name {
             type Target = $Inner<f32>;
             fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
                 match &self.inner {
-                    $EnumName::CudaF32(v) => Ok(v),
-                    $EnumName::CudaF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "wgpu")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                    $EnumName::F32(v) => Ok(v),
+                    $EnumName::F64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
                 }
             }
             fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target> {
                 match &mut self.inner {
-                    $EnumName::CudaF32(v) => Ok(v),
-                    $EnumName::CudaF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "wgpu")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                    $EnumName::F32(v) => Ok(v),
+                    $EnumName::F64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
                 }
             }
             fn from_typed(val: Self::Target) -> Self {
-                Self { inner: $EnumName::CudaF32(val) }
+                Self { inner: $EnumName::F32(val) }
             }
         }
 
-        #[cfg(feature = "cuda")]
-        impl TypedRef<CudaRuntime, f64> for $Name {
+        impl TypedRef<AnyBackend, f64> for $Name {
             type Target = $Inner<f64>;
             fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
                 match &self.inner {
-                    $EnumName::CudaF64(v) => Ok(v),
-                    $EnumName::CudaF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "wgpu")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                    $EnumName::F64(v) => Ok(v),
+                    $EnumName::F32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
                 }
             }
             fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target> {
                 match &mut self.inner {
-                    $EnumName::CudaF64(v) => Ok(v),
-                    $EnumName::CudaF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "wgpu")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                    $EnumName::F64(v) => Ok(v),
+                    $EnumName::F32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
                 }
             }
             fn from_typed(val: Self::Target) -> Self {
-                Self { inner: $EnumName::CudaF64(val) }
+                Self { inner: $EnumName::F64(val) }
             }
         }
 
-        #[cfg(feature = "wgpu")]
-        impl TypedRef<WgpuRuntime, f32> for $Name {
-            type Target = $Inner<f32>;
-            fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
-                match &self.inner {
-                    $EnumName::WgpuF32(v) => Ok(v),
-                    $EnumName::WgpuF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "cuda")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
-                }
-            }
-            fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target> {
-                match &mut self.inner {
-                    $EnumName::WgpuF32(v) => Ok(v),
-                    $EnumName::WgpuF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "cuda")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
-                }
-            }
-            fn from_typed(val: Self::Target) -> Self {
-                Self { inner: $EnumName::WgpuF32(val) }
-            }
-        }
-
-        #[cfg(feature = "wgpu")]
-        impl TypedRef<WgpuRuntime, f64> for $Name {
-            type Target = $Inner<f64>;
-            fn borrow_typed(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
-                match &self.inner {
-                    $EnumName::WgpuF64(v) => Ok(v),
-                    $EnumName::WgpuF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "cuda")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
-                }
-            }
-            fn borrow_typed_mut(&mut self, ctx_name: &str) -> FfiResult<&mut Self::Target> {
-                match &mut self.inner {
-                    $EnumName::WgpuF64(v) => Ok(v),
-                    $EnumName::WgpuF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "cuda")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
-                }
-            }
-            fn from_typed(val: Self::Target) -> Self {
-                Self { inner: $EnumName::WgpuF64(val) }
-            }
-        }
-        #[cfg(feature = "cuda")]
-        impl TypedInto<CudaRuntime, f32> for $Name {
+        impl TypedInto<AnyBackend, f32> for $Name {
             type Target = $Inner<f32>;
             fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
                 match self.inner {
-                    $EnumName::CudaF32(v) => Ok(v),
-                    $EnumName::CudaF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "wgpu")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                    $EnumName::F32(v) => Ok(v),
+                    $EnumName::F64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
                 }
             }
         }
 
-        #[cfg(feature = "cuda")]
-        impl TypedInto<CudaRuntime, f64> for $Name {
+        impl TypedInto<AnyBackend, f64> for $Name {
             type Target = $Inner<f64>;
             fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
                 match self.inner {
-                    $EnumName::CudaF64(v) => Ok(v),
-                    $EnumName::CudaF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "wgpu")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
-                }
-            }
-        }
-
-        #[cfg(feature = "wgpu")]
-        impl TypedInto<WgpuRuntime, f32> for $Name {
-            type Target = $Inner<f32>;
-            fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
-                match self.inner {
-                    $EnumName::WgpuF32(v) => Ok(v),
-                    $EnumName::WgpuF64(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "cuda")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
-                }
-            }
-        }
-
-        #[cfg(feature = "wgpu")]
-        impl TypedInto<WgpuRuntime, f64> for $Name {
-            type Target = $Inner<f64>;
-            fn into_typed(self, ctx_name: &str) -> FfiResult<Self::Target> {
-                match self.inner {
-                    $EnumName::WgpuF64(v) => Ok(v),
-                    $EnumName::WgpuF32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
-                    #[cfg(feature = "cuda")]
-                    _ => Err(FfiError::backend_mismatch(ctx_name)),
+                    $EnumName::F64(v) => Ok(v),
+                    $EnumName::F32(_) => Err(FfiError::dtype_mismatch(ctx_name)),
                 }
             }
         }
@@ -3814,53 +3483,18 @@ define_typed_handle!(
     /// Opaque 64-bit-index CSR sparse GPU matrix handle (`ls_csr64_t`).
     pub struct LsCsr64 / Csr64Inner(CsrMatrix64);
 );
-pub enum TriAnalysis64Inner {
-    #[cfg(feature = "cuda")]
-    Cuda(CsrTriangularAnalysis64),
-    #[cfg(feature = "wgpu")]
-    Wgpu(CsrTriangularAnalysis64),
-    #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-    _None,
-}
-
 /// Opaque 64-bit-index CSR triangular level-set analysis handle (`ls_tri_analysis64_t`).
 pub struct LsTriAnalysis64 {
-    pub(crate) inner: TriAnalysis64Inner,
+    pub(crate) inner: CsrTriangularAnalysis64,
 }
 
-#[cfg(feature = "cuda")]
-impl BackendRef<CudaRuntime> for LsTriAnalysis64 {
+impl BackendRef<AnyBackend> for LsTriAnalysis64 {
     type Target = CsrTriangularAnalysis64;
-    fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
-        let _ = ctx_name;
-        match &self.inner {
-            TriAnalysis64Inner::Cuda(a) => Ok(a),
-            #[cfg(feature = "wgpu")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
-        }
+    fn borrow_backend(&self, _ctx_name: &str) -> FfiResult<&Self::Target> {
+        Ok(&self.inner)
     }
     fn from_backend(val: Self::Target) -> Self {
-        Self {
-            inner: TriAnalysis64Inner::Cuda(val),
-        }
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl BackendRef<WgpuRuntime> for LsTriAnalysis64 {
-    type Target = CsrTriangularAnalysis64;
-    fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
-        let _ = ctx_name;
-        match &self.inner {
-            TriAnalysis64Inner::Wgpu(a) => Ok(a),
-            #[cfg(feature = "cuda")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
-        }
-    }
-    fn from_backend(val: Self::Target) -> Self {
-        Self {
-            inner: TriAnalysis64Inner::Wgpu(val),
-        }
+        Self { inner: val }
     }
 }
 define_typed_handle!(
@@ -3981,53 +3615,18 @@ pub struct LsGpuBufView {
     pub(crate) desc: LsGpuBufferDesc,
 }
 
-pub enum BatchedLuPivotsInner {
-    #[cfg(feature = "cuda")]
-    Cuda(BatchedLuPivots),
-    #[cfg(feature = "wgpu")]
-    Wgpu(BatchedLuPivots),
-    #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-    _None,
-}
-
 /// Opaque strided-batched LU pivot table handle (`ls_batched_lu_pivots_t`).
 pub struct LsBatchedLuPivots {
-    pub(crate) inner: BatchedLuPivotsInner,
+    pub(crate) inner: BatchedLuPivots,
 }
 
-#[cfg(feature = "cuda")]
-impl BackendRef<CudaRuntime> for LsBatchedLuPivots {
+impl BackendRef<AnyBackend> for LsBatchedLuPivots {
     type Target = BatchedLuPivots;
-    fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
-        let _ = ctx_name;
-        match &self.inner {
-            BatchedLuPivotsInner::Cuda(p) => Ok(p),
-            #[cfg(feature = "wgpu")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
-        }
+    fn borrow_backend(&self, _ctx_name: &str) -> FfiResult<&Self::Target> {
+        Ok(&self.inner)
     }
     fn from_backend(val: Self::Target) -> Self {
-        Self {
-            inner: BatchedLuPivotsInner::Cuda(val),
-        }
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl BackendRef<WgpuRuntime> for LsBatchedLuPivots {
-    type Target = BatchedLuPivots;
-    fn borrow_backend(&self, ctx_name: &str) -> FfiResult<&Self::Target> {
-        let _ = ctx_name;
-        match &self.inner {
-            BatchedLuPivotsInner::Wgpu(p) => Ok(p),
-            #[cfg(feature = "cuda")]
-            _ => Err(FfiError::backend_mismatch(ctx_name)),
-        }
-    }
-    fn from_backend(val: Self::Target) -> Self {
-        Self {
-            inner: BatchedLuPivotsInner::Wgpu(val),
-        }
+        Self { inner: val }
     }
 }
 
@@ -4035,59 +3634,27 @@ impl BackendRef<WgpuRuntime> for LsBatchedLuPivots {
 // Runtime Backend + Dtype Dispatch Macros
 // ============================================================================
 
-/// Dispatch a generic function `fn<R: Backend>(ctx: &GpuContext<R>, ...)` over the active GPU backend.
+/// Dispatch a generic function `fn<R: Backend>(ctx: &GpuContext, ...)` over the active GPU context.
 #[macro_export]
 macro_rules! dispatch_ctx {
     ($ctx:expr, $func:ident $(, $arg:expr)* $(,)?) => {{
-        match &$ctx.inner {
-            #[cfg(feature = "cuda")]
-            $crate::types::ContextInner::Cuda(c) => $func::<$crate::types::CudaRuntime>(c $(, $arg)*),
-            #[cfg(feature = "wgpu")]
-            $crate::types::ContextInner::Wgpu(c) => $func::<$crate::types::WgpuRuntime>(c $(, $arg)*),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            $crate::types::ContextInner::_None => {
-                $(let _ = &$arg;)*
-                Err($crate::error::FfiError::new(
-                    $crate::error::LS_ERR_BACKEND_UNAVAILABLE,
-                    "libresparse-capi was compiled without any GPU backend feature (`cuda` or `wgpu`)",
-                ))
-            }
-        }
+        $func::<$crate::types::AnyBackend>(&$ctx.ctx $(, $arg)*)
     }};
 }
 
-/// Dispatch a generic function `fn<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, ...)` over
-/// `(backend, dtype)` after validating `dtype` against the context's precision capabilities.
+/// Dispatch a generic function `fn<R: Backend, F: FfiScalar>(ctx: &GpuContext, ...)` over
+/// `dtype` after validating `dtype` against the context's precision capabilities.
 #[macro_export]
 macro_rules! dispatch_ctx_dtype {
     ($ctx:expr, $dtype:expr, $func:ident $(, $arg:expr)* $(,)?) => {{
         let dt = $ctx.check_dtype($dtype)?;
-        match (&$ctx.inner, dt) {
-            #[cfg(feature = "cuda")]
-            ($crate::types::ContextInner::Cuda(c), $crate::types::LS_DTYPE_F32) => {
-                $func::<$crate::types::CudaRuntime, f32>(c $(, $arg)*)
+        match dt {
+            $crate::types::LS_DTYPE_F32 => {
+                $func::<$crate::types::AnyBackend, f32>(&$ctx.ctx $(, $arg)*)
             }
-            #[cfg(feature = "cuda")]
-            ($crate::types::ContextInner::Cuda(c), $crate::types::LS_DTYPE_F64) => {
-                $func::<$crate::types::CudaRuntime, f64>(c $(, $arg)*)
+            $crate::types::LS_DTYPE_F64 => {
+                $func::<$crate::types::AnyBackend, f64>(&$ctx.ctx $(, $arg)*)
             }
-            #[cfg(feature = "wgpu")]
-            ($crate::types::ContextInner::Wgpu(c), $crate::types::LS_DTYPE_F32) => {
-                $func::<$crate::types::WgpuRuntime, f32>(c $(, $arg)*)
-            }
-            #[cfg(feature = "wgpu")]
-            ($crate::types::ContextInner::Wgpu(c), $crate::types::LS_DTYPE_F64) => {
-                $func::<$crate::types::WgpuRuntime, f64>(c $(, $arg)*)
-            }
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            ($crate::types::ContextInner::_None, _) => {
-                $(let _ = &$arg;)*
-                Err($crate::error::FfiError::new(
-                    $crate::error::LS_ERR_BACKEND_UNAVAILABLE,
-                    "libresparse-capi was compiled without any GPU backend feature (`cuda` or `wgpu`)",
-                ))
-            }
-            #[cfg(any(feature = "cuda", feature = "wgpu"))]
             _ => Err($crate::error::FfiError::invalid(format!(
                 "invalid ls_dtype_t value: {dt}"
             ))),
@@ -4095,29 +3662,12 @@ macro_rules! dispatch_ctx_dtype {
     }};
 }
 
-/// Dispatch a generic function `fn<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, ...)` for a
+/// Dispatch a generic function `fn<R: Backend, F: FfiScalar>(ctx: &GpuContext, ...)` for a
 /// compile-time fixed scalar type (`f32` or `f64`).
 #[macro_export]
 macro_rules! dispatch_ctx_fixed {
     ($ctx:expr, $dtype_const:expr, $scalar:ty, $func:ident $(, $arg:expr)* $(,)?) => {{
         $ctx.check_dtype($dtype_const)?;
-        match &$ctx.inner {
-            #[cfg(feature = "cuda")]
-            $crate::types::ContextInner::Cuda(c) => {
-                $func::<$crate::types::CudaRuntime, $scalar>(c $(, $arg)*)
-            }
-            #[cfg(feature = "wgpu")]
-            $crate::types::ContextInner::Wgpu(c) => {
-                $func::<$crate::types::WgpuRuntime, $scalar>(c $(, $arg)*)
-            }
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            $crate::types::ContextInner::_None => {
-                $(let _ = &$arg;)*
-                Err($crate::error::FfiError::new(
-                    $crate::error::LS_ERR_BACKEND_UNAVAILABLE,
-                    "libresparse-capi was compiled without any GPU backend feature (`cuda` or `wgpu`)",
-                ))
-            }
-        }
+        $func::<$crate::types::AnyBackend, $scalar>(&$ctx.ctx $(, $arg)*)
     }};
 }

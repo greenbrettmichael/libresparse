@@ -5,9 +5,28 @@ edition = "2024"
 rust-version = "1.95"
 description = "Portable GPU dense and sparse matrix linear solver library built on CubeCL"
 license = "MIT OR Apache-2.0"
+readme = "README.md"
+homepage = "https://greenbrettmichael.github.io/libresparse/"
+documentation = "https://docs.rs/libresparse"
 repository = "https://github.com/greenbrettmichael/libresparse"
 keywords = ["sparse", "linear-algebra", "gpu", "cubecl", "pcg"]
 categories = ["science", "mathematics", "algorithms"]
+exclude = [
+    ".github/",
+    "benches/*.cpp",
+    "benches/RESULTS.md",
+    "benches/data/",
+    "capi/",
+    "conan/",
+    "docs/",
+    "packaging/",
+    "python/",
+    "scripts/",
+]
+
+[package.metadata.docs.rs]
+features = ["wgpu-spirv", "metal", "all-interop"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [workspace]
 members = [".", "capi"]
@@ -17,8 +36,16 @@ exclude = ["python"]
 [features]
 default = []
 cuda = ["cubecl/cuda", "dep:llvm-sys"]
+hip = ["cubecl/hip", "dep:llvm-sys"]
+rocm = ["hip"]
 wgpu = ["cubecl/wgpu", "dep:wgpu", "dep:ash"]
+webgpu = ["wgpu"]
 wgpu-spirv = ["wgpu", "cubecl/wgpu-spirv"]
+spirv = ["wgpu-spirv"]
+vulkan = ["wgpu-spirv"]
+wgpu-msl = ["wgpu", "cubecl/wgpu-msl"]
+metal = ["wgpu-msl"]
+metal-native = ["cubecl/metal-native"]
 nalgebra-interop = ["dep:nalgebra"]
 sprs-interop = ["dep:sprs"]
 faer-interop = ["dep:faer"]

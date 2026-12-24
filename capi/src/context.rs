@@ -4,21 +4,20 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    Backend, BatchedDenseMatrix, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, cast_dense,
-    cast_vec, csr_add_diagonal, csr_cast_values, csr_row_norms_sq, csr_scale_cols,
-    dense_add_diagonal,
+    BatchedDenseMatrix, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, cast_dense, cast_vec,
+    csr_add_diagonal, csr_cast_values, csr_row_norms_sq, csr_scale_cols, dense_add_diagonal,
 };
 
-#[cfg(not(all(feature = "cuda", feature = "wgpu-spirv")))]
+#[allow(unused_imports)]
 use crate::error::LS_ERR_BACKEND_UNAVAILABLE;
 use crate::error::{
     FfiError, FfiResult, LS_ERR_DIMENSION_MISMATCH, LsStatus, destroy_handle, ffi_exec, mut_or_err,
     mut_slice_or_err, ref_or_err, slice_or_err, write_out_handle,
 };
 use crate::types::{
-    ContextInner, FfiScalar, LS_BACKEND_AUTO, LS_BACKEND_CUDA, LS_BACKEND_WGPU,
-    LS_BACKEND_WGPU_SPIRV, LS_DTYPE_F32, LS_DTYPE_F64, LsBackend, LsBatched, LsContext, LsCsr,
-    LsDense, LsDtype, LsUplo, LsVec, TypedRef, parse_uplo,
+    Backend, FfiScalar, LS_BACKEND_AUTO, LS_BACKEND_CUDA, LS_BACKEND_HIP, LS_BACKEND_METAL,
+    LS_BACKEND_METAL_NATIVE, LS_BACKEND_WGPU, LS_BACKEND_WGPU_SPIRV, LS_DTYPE_F32, LS_DTYPE_F64,
+    LsBackend, LsBatched, LsContext, LsCsr, LsDense, LsDtype, LsUplo, LsVec, TypedRef, parse_uplo,
 };
 
 // ============================================================================
@@ -29,10 +28,18 @@ use crate::types::{
 #[unsafe(no_mangle)]
 pub extern "C" fn ls_backend_is_available(backend: LsBackend) -> c_int {
     let avail = match backend {
-        LS_BACKEND_AUTO => cfg!(feature = "cuda") || cfg!(feature = "wgpu"),
+        LS_BACKEND_AUTO => {
+            cfg!(feature = "cuda")
+                || cfg!(feature = "hip")
+                || cfg!(all(feature = "metal-native", target_vendor = "apple"))
+                || cfg!(feature = "wgpu")
+        }
         LS_BACKEND_CUDA => cfg!(feature = "cuda"),
         LS_BACKEND_WGPU => cfg!(feature = "wgpu"),
         LS_BACKEND_WGPU_SPIRV => cfg!(feature = "wgpu-spirv"),
+        LS_BACKEND_HIP => cfg!(feature = "hip"),
+        LS_BACKEND_METAL => cfg!(feature = "metal"),
+        LS_BACKEND_METAL_NATIVE => cfg!(all(feature = "metal-native", target_vendor = "apple")),
         _ => false,
     };
     i32::from(avail)
@@ -40,7 +47,7 @@ pub extern "C" fn ls_backend_is_available(backend: LsBackend) -> c_int {
 
 /// Create a GPU execution context on the requested backend and device index.
 ///
-/// `device_index` selects the GPU device ordinal on CUDA (`0` = first GPU); pass `0` for WGPU.
+/// `device_index` selects the GPU device ordinal on CUDA / HIP (`0` = first GPU); pass `0` for WGPU/Metal.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ls_context_create(
     backend: LsBackend,
@@ -56,28 +63,68 @@ pub unsafe extern "C" fn ls_context_create(
                 #[cfg(feature = "cuda")]
                 {
                     let c = GpuContext::cuda(device_index);
+                    let supports_f64 = c.supports_f64();
                     LsContext {
-                        inner: ContextInner::Cuda(c),
+                        ctx: c,
                         backend: LS_BACKEND_CUDA,
-                        supports_f64: true,
-                    }
-                }
-                #[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
-                {
-                    let _ = device_index;
-                    let c = GpuContext::wgpu();
-                    let supports_f64 = cfg!(feature = "wgpu-spirv");
-                    LsContext {
-                        inner: ContextInner::Wgpu(c),
-                        backend: if supports_f64 {
-                            LS_BACKEND_WGPU_SPIRV
-                        } else {
-                            LS_BACKEND_WGPU
-                        },
                         supports_f64,
                     }
                 }
-                #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
+                #[cfg(all(not(feature = "cuda"), feature = "hip"))]
+                {
+                    let c = GpuContext::hip(device_index);
+                    let supports_f64 = c.supports_f64();
+                    LsContext {
+                        ctx: c,
+                        backend: LS_BACKEND_HIP,
+                        supports_f64,
+                    }
+                }
+                #[cfg(all(
+                    not(feature = "cuda"),
+                    not(feature = "hip"),
+                    feature = "metal-native",
+                    target_vendor = "apple"
+                ))]
+                {
+                    let _ = device_index;
+                    let c = GpuContext::metal_native_default();
+                    let supports_f64 = c.supports_f64();
+                    LsContext {
+                        ctx: c,
+                        backend: LS_BACKEND_METAL_NATIVE,
+                        supports_f64,
+                    }
+                }
+                #[cfg(all(
+                    not(feature = "cuda"),
+                    not(feature = "hip"),
+                    not(all(feature = "metal-native", target_vendor = "apple")),
+                    feature = "wgpu"
+                ))]
+                {
+                    let _ = device_index;
+                    let c = GpuContext::wgpu();
+                    let supports_f64 = c.supports_f64();
+                    let chosen = if cfg!(all(feature = "metal", target_os = "macos")) {
+                        LS_BACKEND_METAL
+                    } else if cfg!(feature = "wgpu-spirv") {
+                        LS_BACKEND_WGPU_SPIRV
+                    } else {
+                        LS_BACKEND_WGPU
+                    };
+                    LsContext {
+                        ctx: c,
+                        backend: chosen,
+                        supports_f64,
+                    }
+                }
+                #[cfg(not(any(
+                    feature = "cuda",
+                    feature = "hip",
+                    all(feature = "metal-native", target_vendor = "apple"),
+                    feature = "wgpu"
+                )))]
                 {
                     let _ = device_index;
                     return Err(FfiError::new(
@@ -90,10 +137,11 @@ pub unsafe extern "C" fn ls_context_create(
                 #[cfg(feature = "cuda")]
                 {
                     let c = GpuContext::cuda(device_index);
+                    let supports_f64 = c.supports_f64();
                     LsContext {
-                        inner: ContextInner::Cuda(c),
+                        ctx: c,
                         backend: LS_BACKEND_CUDA,
-                        supports_f64: true,
+                        supports_f64,
                     }
                 }
                 #[cfg(not(feature = "cuda"))]
@@ -105,16 +153,80 @@ pub unsafe extern "C" fn ls_context_create(
                     ));
                 }
             }
+            LS_BACKEND_HIP => {
+                #[cfg(feature = "hip")]
+                {
+                    let c = GpuContext::hip(device_index);
+                    let supports_f64 = c.supports_f64();
+                    LsContext {
+                        ctx: c,
+                        backend: LS_BACKEND_HIP,
+                        supports_f64,
+                    }
+                }
+                #[cfg(not(feature = "hip"))]
+                {
+                    let _ = device_index;
+                    return Err(FfiError::new(
+                        LS_ERR_BACKEND_UNAVAILABLE,
+                        "HIP/ROCm backend was not enabled when building libresparse-capi",
+                    ));
+                }
+            }
+            LS_BACKEND_METAL => {
+                #[cfg(feature = "metal")]
+                {
+                    let _ = device_index;
+                    let c = GpuContext::wgpu();
+                    let supports_f64 = c.supports_f64();
+                    LsContext {
+                        ctx: c,
+                        backend: LS_BACKEND_METAL,
+                        supports_f64,
+                    }
+                }
+                #[cfg(not(feature = "metal"))]
+                {
+                    let _ = device_index;
+                    return Err(FfiError::new(
+                        LS_ERR_BACKEND_UNAVAILABLE,
+                        "Metal (wgpu-msl) backend was not enabled when building libresparse-capi",
+                    ));
+                }
+            }
+            LS_BACKEND_METAL_NATIVE => {
+                #[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+                {
+                    let _ = device_index;
+                    let c = GpuContext::metal_native_default();
+                    let supports_f64 = c.supports_f64();
+                    LsContext {
+                        ctx: c,
+                        backend: LS_BACKEND_METAL_NATIVE,
+                        supports_f64,
+                    }
+                }
+                #[cfg(not(all(feature = "metal-native", target_vendor = "apple")))]
+                {
+                    let _ = device_index;
+                    return Err(FfiError::new(
+                        LS_ERR_BACKEND_UNAVAILABLE,
+                        "native Metal backend requires an Apple target with the `metal-native` feature enabled",
+                    ));
+                }
+            }
             LS_BACKEND_WGPU => {
                 #[cfg(feature = "wgpu")]
                 {
                     let _ = device_index;
                     let c = GpuContext::wgpu();
-                    let supports_f64 = cfg!(feature = "wgpu-spirv");
+                    let supports_f64 = c.supports_f64();
                     LsContext {
-                        inner: ContextInner::Wgpu(c),
-                        backend: if supports_f64 {
+                        ctx: c,
+                        backend: if cfg!(feature = "wgpu-spirv") {
                             LS_BACKEND_WGPU_SPIRV
+                        } else if cfg!(all(feature = "metal", target_os = "macos")) {
+                            LS_BACKEND_METAL
                         } else {
                             LS_BACKEND_WGPU
                         },
@@ -135,10 +247,11 @@ pub unsafe extern "C" fn ls_context_create(
                 {
                     let _ = device_index;
                     let c = GpuContext::wgpu();
+                    let supports_f64 = c.supports_f64();
                     LsContext {
-                        inner: ContextInner::Wgpu(c),
+                        ctx: c,
                         backend: LS_BACKEND_WGPU_SPIRV,
-                        supports_f64: true,
+                        supports_f64,
                     }
                 }
                 #[cfg(not(feature = "wgpu-spirv"))]
@@ -156,7 +269,10 @@ pub unsafe extern "C" fn ls_context_create(
                 )));
             }
         };
-        unsafe { write_out_handle(out_ctx, ctx, "out_ctx") }
+        #[allow(unreachable_code)]
+        unsafe {
+            write_out_handle(out_ctx, ctx, "out_ctx")
+        }
     })
 }
 
@@ -1020,16 +1136,8 @@ pub unsafe extern "C" fn ls_dense_nrows(mat: *const LsDense) -> usize {
         return 0;
     }
     match unsafe { &(*mat).inner } {
-        #[cfg(feature = "cuda")]
-        crate::types::DenseInner::CudaF32(m) => m.nrows(),
-        #[cfg(feature = "cuda")]
-        crate::types::DenseInner::CudaF64(m) => m.nrows(),
-        #[cfg(feature = "wgpu")]
-        crate::types::DenseInner::WgpuF32(m) => m.nrows(),
-        #[cfg(feature = "wgpu")]
-        crate::types::DenseInner::WgpuF64(m) => m.nrows(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        crate::types::DenseInner::_None => 0,
+        crate::types::DenseInner::F32(m) => m.nrows(),
+        crate::types::DenseInner::F64(m) => m.nrows(),
     }
 }
 
@@ -1039,16 +1147,8 @@ pub unsafe extern "C" fn ls_dense_ncols(mat: *const LsDense) -> usize {
         return 0;
     }
     match unsafe { &(*mat).inner } {
-        #[cfg(feature = "cuda")]
-        crate::types::DenseInner::CudaF32(m) => m.ncols(),
-        #[cfg(feature = "cuda")]
-        crate::types::DenseInner::CudaF64(m) => m.ncols(),
-        #[cfg(feature = "wgpu")]
-        crate::types::DenseInner::WgpuF32(m) => m.ncols(),
-        #[cfg(feature = "wgpu")]
-        crate::types::DenseInner::WgpuF64(m) => m.ncols(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        crate::types::DenseInner::_None => 0,
+        crate::types::DenseInner::F32(m) => m.ncols(),
+        crate::types::DenseInner::F64(m) => m.ncols(),
     }
 }
 
@@ -1705,16 +1805,8 @@ pub unsafe extern "C" fn ls_csr_nrows(csr: *const LsCsr) -> usize {
         return 0;
     }
     match unsafe { &(*csr).inner } {
-        #[cfg(feature = "cuda")]
-        crate::types::CsrInner::CudaF32(m) => m.nrows(),
-        #[cfg(feature = "cuda")]
-        crate::types::CsrInner::CudaF64(m) => m.nrows(),
-        #[cfg(feature = "wgpu")]
-        crate::types::CsrInner::WgpuF32(m) => m.nrows(),
-        #[cfg(feature = "wgpu")]
-        crate::types::CsrInner::WgpuF64(m) => m.nrows(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        crate::types::CsrInner::_None => 0,
+        crate::types::CsrInner::F32(m) => m.nrows(),
+        crate::types::CsrInner::F64(m) => m.nrows(),
     }
 }
 
@@ -1724,16 +1816,8 @@ pub unsafe extern "C" fn ls_csr_ncols(csr: *const LsCsr) -> usize {
         return 0;
     }
     match unsafe { &(*csr).inner } {
-        #[cfg(feature = "cuda")]
-        crate::types::CsrInner::CudaF32(m) => m.ncols(),
-        #[cfg(feature = "cuda")]
-        crate::types::CsrInner::CudaF64(m) => m.ncols(),
-        #[cfg(feature = "wgpu")]
-        crate::types::CsrInner::WgpuF32(m) => m.ncols(),
-        #[cfg(feature = "wgpu")]
-        crate::types::CsrInner::WgpuF64(m) => m.ncols(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        crate::types::CsrInner::_None => 0,
+        crate::types::CsrInner::F32(m) => m.ncols(),
+        crate::types::CsrInner::F64(m) => m.ncols(),
     }
 }
 
@@ -1743,16 +1827,8 @@ pub unsafe extern "C" fn ls_csr_nnz(csr: *const LsCsr) -> usize {
         return 0;
     }
     match unsafe { &(*csr).inner } {
-        #[cfg(feature = "cuda")]
-        crate::types::CsrInner::CudaF32(m) => m.nnz(),
-        #[cfg(feature = "cuda")]
-        crate::types::CsrInner::CudaF64(m) => m.nnz(),
-        #[cfg(feature = "wgpu")]
-        crate::types::CsrInner::WgpuF32(m) => m.nnz(),
-        #[cfg(feature = "wgpu")]
-        crate::types::CsrInner::WgpuF64(m) => m.nnz(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        crate::types::CsrInner::_None => 0,
+        crate::types::CsrInner::F32(m) => m.nnz(),
+        crate::types::CsrInner::F64(m) => m.nnz(),
     }
 }
 
@@ -1956,16 +2032,8 @@ pub unsafe extern "C" fn ls_batched_batch_count(batched: *const LsBatched) -> us
         return 0;
     }
     match unsafe { &(*batched).inner } {
-        #[cfg(feature = "cuda")]
-        crate::types::BatchedInner::CudaF32(b) => b.batch_count(),
-        #[cfg(feature = "cuda")]
-        crate::types::BatchedInner::CudaF64(b) => b.batch_count(),
-        #[cfg(feature = "wgpu")]
-        crate::types::BatchedInner::WgpuF32(b) => b.batch_count(),
-        #[cfg(feature = "wgpu")]
-        crate::types::BatchedInner::WgpuF64(b) => b.batch_count(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        crate::types::BatchedInner::_None => 0,
+        crate::types::BatchedInner::F32(b) => b.batch_count(),
+        crate::types::BatchedInner::F64(b) => b.batch_count(),
     }
 }
 
@@ -1975,16 +2043,8 @@ pub unsafe extern "C" fn ls_batched_nrows(batched: *const LsBatched) -> usize {
         return 0;
     }
     match unsafe { &(*batched).inner } {
-        #[cfg(feature = "cuda")]
-        crate::types::BatchedInner::CudaF32(b) => b.nrows(),
-        #[cfg(feature = "cuda")]
-        crate::types::BatchedInner::CudaF64(b) => b.nrows(),
-        #[cfg(feature = "wgpu")]
-        crate::types::BatchedInner::WgpuF32(b) => b.nrows(),
-        #[cfg(feature = "wgpu")]
-        crate::types::BatchedInner::WgpuF64(b) => b.nrows(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        crate::types::BatchedInner::_None => 0,
+        crate::types::BatchedInner::F32(b) => b.nrows(),
+        crate::types::BatchedInner::F64(b) => b.nrows(),
     }
 }
 
@@ -1994,16 +2054,8 @@ pub unsafe extern "C" fn ls_batched_ncols(batched: *const LsBatched) -> usize {
         return 0;
     }
     match unsafe { &(*batched).inner } {
-        #[cfg(feature = "cuda")]
-        crate::types::BatchedInner::CudaF32(b) => b.ncols(),
-        #[cfg(feature = "cuda")]
-        crate::types::BatchedInner::CudaF64(b) => b.ncols(),
-        #[cfg(feature = "wgpu")]
-        crate::types::BatchedInner::WgpuF32(b) => b.ncols(),
-        #[cfg(feature = "wgpu")]
-        crate::types::BatchedInner::WgpuF64(b) => b.ncols(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        crate::types::BatchedInner::_None => 0,
+        crate::types::BatchedInner::F32(b) => b.ncols(),
+        crate::types::BatchedInner::F64(b) => b.ncols(),
     }
 }
 

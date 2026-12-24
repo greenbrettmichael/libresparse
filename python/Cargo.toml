@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 description = "PyO3 + DLPack v1.0 Python bindings for libresparse"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/greenbrettmichael/libresparse"
 
 [lib]
 name = "_libresparse"
@@ -13,12 +14,24 @@ crate-type = ["cdylib"]
 [features]
 default = ["cuda", "wgpu", "wgpu-spirv"]
 cuda = ["libresparse/cuda"]
+hip = ["libresparse/hip"]
+rocm = ["hip"]
 wgpu = ["libresparse/wgpu"]
+webgpu = ["wgpu"]
 wgpu-spirv = ["wgpu", "libresparse/wgpu-spirv"]
+spirv = ["wgpu-spirv"]
+vulkan = ["wgpu-spirv"]
+wgpu-msl = ["wgpu", "libresparse/wgpu-msl"]
+metal = ["wgpu-msl"]
+metal-native = ["libresparse/metal-native"]
 
 [dependencies]
 libresparse = { path = ".." }
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
 
 [workspace]

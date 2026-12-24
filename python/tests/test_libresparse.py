@@ -62,8 +62,14 @@ def make_high_contrast_2d(nx: int, ny: int, contrast: float = 1e6) -> sp.csr_mat
 
 @pytest.fixture(scope="module")
 def ctx():
-    c = ls.Context("auto")
-    assert c.backend in ("cuda", "wgpu", "wgpu-spirv")
+    import os
+
+    backend = os.environ.get("LIBRESPARSE_BACKEND", "auto")
+    c = ls.Context(backend)
+    assert c.backend in ("cuda", "hip", "metal", "metal-native", "wgpu", "wgpu-spirv")
+    assert len(ls.available_backends()) >= 1
+    assert ls.active_flavor() in ("local", "cuda", "hip", "metal", "spirv", "webgpu")
+    assert len(ls.installed_flavors()) >= 1
     return c
 
 

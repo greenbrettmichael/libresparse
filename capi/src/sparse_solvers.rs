@@ -4,7 +4,7 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    Backend, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, LdltConfig, Ordering, RefinementConfig,
+    CsrMatrix, DenseMatrix, DeviceVec, GpuContext, LdltConfig, Ordering, RefinementConfig,
     SparseCholesky, SparseLdlt, SparseLu, SparseLuConfig, SparseQr, Transpose,
     mixed_precision_dense_cholesky_solve, mixed_precision_sparse_cholesky_refine,
     mixed_precision_sparse_cholesky_solve,
@@ -15,7 +15,7 @@ use crate::error::{
     write_out_handle,
 };
 use crate::types::{
-    FfiScalar, LS_DTYPE_F32, LS_DTYPE_F64, LsContext, LsCsr, LsDense, LsDtype, LsInertia,
+    Backend, FfiScalar, LS_DTYPE_F32, LS_DTYPE_F64, LsContext, LsCsr, LsDense, LsDtype, LsInertia,
     LsLdltConfig, LsOrdering, LsRefinementConfig, LsRefinementReport, LsSparseCholesky,
     LsSparseLdlt, LsSparseLu, LsSparseLuConfig, LsSparseQr, LsTranspose, LsVec,
     SparseCholeskyInner, SparseLdltInner, SparseLuInner, SparseQrInner, TypedRef, parse_ordering,
@@ -223,16 +223,8 @@ pub unsafe extern "C" fn ls_sparse_cholesky_dim(solver: *const LsSparseCholesky)
         return 0;
     }
     match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseCholeskyInner::CudaF32(s) => s.dim(),
-        #[cfg(feature = "cuda")]
-        SparseCholeskyInner::CudaF64(s) => s.dim(),
-        #[cfg(feature = "wgpu")]
-        SparseCholeskyInner::WgpuF32(s) => s.dim(),
-        #[cfg(feature = "wgpu")]
-        SparseCholeskyInner::WgpuF64(s) => s.dim(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseCholeskyInner::_None => 0,
+        SparseCholeskyInner::F32(s) => s.dim(),
+        SparseCholeskyInner::F64(s) => s.dim(),
     }
 }
 
@@ -252,16 +244,8 @@ pub unsafe extern "C" fn ls_sparse_cholesky_is_factorized(
         return 0;
     }
     let f = match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseCholeskyInner::CudaF32(s) => s.is_factorized(),
-        #[cfg(feature = "cuda")]
-        SparseCholeskyInner::CudaF64(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        SparseCholeskyInner::WgpuF32(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        SparseCholeskyInner::WgpuF64(s) => s.is_factorized(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseCholeskyInner::_None => false,
+        SparseCholeskyInner::F32(s) => s.is_factorized(),
+        SparseCholeskyInner::F64(s) => s.is_factorized(),
     };
     i32::from(f)
 }
@@ -272,16 +256,8 @@ pub unsafe extern "C" fn ls_sparse_cholesky_nnz_l(solver: *const LsSparseCholesk
         return 0;
     }
     match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseCholeskyInner::CudaF32(s) => s.symbolic().nnz_l(),
-        #[cfg(feature = "cuda")]
-        SparseCholeskyInner::CudaF64(s) => s.symbolic().nnz_l(),
-        #[cfg(feature = "wgpu")]
-        SparseCholeskyInner::WgpuF32(s) => s.symbolic().nnz_l(),
-        #[cfg(feature = "wgpu")]
-        SparseCholeskyInner::WgpuF64(s) => s.symbolic().nnz_l(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseCholeskyInner::_None => 0,
+        SparseCholeskyInner::F32(s) => s.symbolic().nnz_l(),
+        SparseCholeskyInner::F64(s) => s.symbolic().nnz_l(),
     }
 }
 
@@ -491,20 +467,8 @@ pub unsafe extern "C" fn ls_sparse_ldlt_inertia(
         let solver = unsafe { ref_or_err(solver, "solver") }?;
         let out = unsafe { mut_or_err(out_inertia, "out_inertia") }?;
         let inertia = match &solver.inner {
-            #[cfg(feature = "cuda")]
-            SparseLdltInner::CudaF32(s) => s.inertia().into(),
-            #[cfg(feature = "cuda")]
-            SparseLdltInner::CudaF64(s) => s.inertia().into(),
-            #[cfg(feature = "wgpu")]
-            SparseLdltInner::WgpuF32(s) => s.inertia().into(),
-            #[cfg(feature = "wgpu")]
-            SparseLdltInner::WgpuF64(s) => s.inertia().into(),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            SparseLdltInner::_None => LsInertia {
-                positive: 0,
-                negative: 0,
-                zero: 0,
-            },
+            SparseLdltInner::F32(s) => s.inertia().into(),
+            SparseLdltInner::F64(s) => s.inertia().into(),
         };
         *out = inertia;
         Ok(())
@@ -517,16 +481,8 @@ pub unsafe extern "C" fn ls_sparse_ldlt_dim(solver: *const LsSparseLdlt) -> usiz
         return 0;
     }
     match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseLdltInner::CudaF32(s) => s.dim(),
-        #[cfg(feature = "cuda")]
-        SparseLdltInner::CudaF64(s) => s.dim(),
-        #[cfg(feature = "wgpu")]
-        SparseLdltInner::WgpuF32(s) => s.dim(),
-        #[cfg(feature = "wgpu")]
-        SparseLdltInner::WgpuF64(s) => s.dim(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseLdltInner::_None => 0,
+        SparseLdltInner::F32(s) => s.dim(),
+        SparseLdltInner::F64(s) => s.dim(),
     }
 }
 
@@ -544,16 +500,8 @@ pub unsafe extern "C" fn ls_sparse_ldlt_is_factorized(solver: *const LsSparseLdl
         return 0;
     }
     let f = match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseLdltInner::CudaF32(s) => s.is_factorized(),
-        #[cfg(feature = "cuda")]
-        SparseLdltInner::CudaF64(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        SparseLdltInner::WgpuF32(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        SparseLdltInner::WgpuF64(s) => s.is_factorized(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseLdltInner::_None => false,
+        SparseLdltInner::F32(s) => s.is_factorized(),
+        SparseLdltInner::F64(s) => s.is_factorized(),
     };
     i32::from(f)
 }
@@ -747,16 +695,8 @@ pub unsafe extern "C" fn ls_sparse_lu_dim(solver: *const LsSparseLu) -> usize {
         return 0;
     }
     match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseLuInner::CudaF32(s) => s.dim(),
-        #[cfg(feature = "cuda")]
-        SparseLuInner::CudaF64(s) => s.dim(),
-        #[cfg(feature = "wgpu")]
-        SparseLuInner::WgpuF32(s) => s.dim(),
-        #[cfg(feature = "wgpu")]
-        SparseLuInner::WgpuF64(s) => s.dim(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseLuInner::_None => 0,
+        SparseLuInner::F32(s) => s.dim(),
+        SparseLuInner::F64(s) => s.dim(),
     }
 }
 
@@ -774,16 +714,8 @@ pub unsafe extern "C" fn ls_sparse_lu_is_factorized(solver: *const LsSparseLu) -
         return 0;
     }
     let f = match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseLuInner::CudaF32(s) => s.is_factorized(),
-        #[cfg(feature = "cuda")]
-        SparseLuInner::CudaF64(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        SparseLuInner::WgpuF32(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        SparseLuInner::WgpuF64(s) => s.is_factorized(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseLuInner::_None => false,
+        SparseLuInner::F32(s) => s.is_factorized(),
+        SparseLuInner::F64(s) => s.is_factorized(),
     };
     i32::from(f)
 }
@@ -794,16 +726,8 @@ pub unsafe extern "C" fn ls_sparse_lu_nnz_lu(solver: *const LsSparseLu) -> usize
         return 0;
     }
     match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseLuInner::CudaF32(s) => s.symbolic().nnz_lu(),
-        #[cfg(feature = "cuda")]
-        SparseLuInner::CudaF64(s) => s.symbolic().nnz_lu(),
-        #[cfg(feature = "wgpu")]
-        SparseLuInner::WgpuF32(s) => s.symbolic().nnz_lu(),
-        #[cfg(feature = "wgpu")]
-        SparseLuInner::WgpuF64(s) => s.symbolic().nnz_lu(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseLuInner::_None => 0,
+        SparseLuInner::F32(s) => s.symbolic().nnz_lu(),
+        SparseLuInner::F64(s) => s.symbolic().nnz_lu(),
     }
 }
 
@@ -984,16 +908,8 @@ pub unsafe extern "C" fn ls_sparse_qr_nrows(solver: *const LsSparseQr) -> usize 
         return 0;
     }
     match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseQrInner::CudaF32(s) => s.nrows(),
-        #[cfg(feature = "cuda")]
-        SparseQrInner::CudaF64(s) => s.nrows(),
-        #[cfg(feature = "wgpu")]
-        SparseQrInner::WgpuF32(s) => s.nrows(),
-        #[cfg(feature = "wgpu")]
-        SparseQrInner::WgpuF64(s) => s.nrows(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseQrInner::_None => 0,
+        SparseQrInner::F32(s) => s.nrows(),
+        SparseQrInner::F64(s) => s.nrows(),
     }
 }
 
@@ -1003,16 +919,8 @@ pub unsafe extern "C" fn ls_sparse_qr_ncols(solver: *const LsSparseQr) -> usize 
         return 0;
     }
     match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseQrInner::CudaF32(s) => s.ncols(),
-        #[cfg(feature = "cuda")]
-        SparseQrInner::CudaF64(s) => s.ncols(),
-        #[cfg(feature = "wgpu")]
-        SparseQrInner::WgpuF32(s) => s.ncols(),
-        #[cfg(feature = "wgpu")]
-        SparseQrInner::WgpuF64(s) => s.ncols(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseQrInner::_None => 0,
+        SparseQrInner::F32(s) => s.ncols(),
+        SparseQrInner::F64(s) => s.ncols(),
     }
 }
 
@@ -1030,16 +938,8 @@ pub unsafe extern "C" fn ls_sparse_qr_is_factorized(solver: *const LsSparseQr) -
         return 0;
     }
     let f = match unsafe { &(*solver).inner } {
-        #[cfg(feature = "cuda")]
-        SparseQrInner::CudaF32(s) => s.is_factorized(),
-        #[cfg(feature = "cuda")]
-        SparseQrInner::CudaF64(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        SparseQrInner::WgpuF32(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        SparseQrInner::WgpuF64(s) => s.is_factorized(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        SparseQrInner::_None => false,
+        SparseQrInner::F32(s) => s.is_factorized(),
+        SparseQrInner::F64(s) => s.is_factorized(),
     };
     i32::from(f)
 }

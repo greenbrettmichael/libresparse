@@ -19,8 +19,8 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::{
-    CholInner, ClientHandle, CsrInner, DenseInner, Dtype, LuInner, PyContext, PyCsrMatrix,
-    PyDenseMatrix, PyDeviceVec, PySparseCholesky, PySparseLu, VecInner, map_err, parse_ordering,
+    CholInner, CsrInner, DenseInner, Dtype, LuInner, PyContext, PyCsrMatrix, PyDenseMatrix,
+    PyDeviceVec, PySparseCholesky, PySparseLu, VecInner, map_err, parse_ordering,
 };
 
 pub(crate) fn parse_low_precision(s: &str) -> PyResult<LowPrecision> {
@@ -224,13 +224,7 @@ impl PyRefinementReport {
 #[pyfunction]
 #[pyo3(name = "tensor_core_capabilities")]
 fn py_tensor_core_capabilities(ctx: &PyContext) -> PyTensorCoreCapabilities {
-    let caps = match ctx.handle.as_ref() {
-        #[cfg(feature = "cuda")]
-        ClientHandle::Cuda { client, .. } => tensor_core_capabilities(client),
-        #[cfg(feature = "wgpu")]
-        ClientHandle::Wgpu { client, .. } => tensor_core_capabilities(client),
-    };
-    caps.into()
+    tensor_core_capabilities(ctx.handle.client()).into()
 }
 
 /// Check whether `ctx` supports hardware Tensor Core MMA for a given precision.
@@ -262,12 +256,7 @@ fn py_tensor_core_capabilities(ctx: &PyContext) -> PyTensorCoreCapabilities {
 #[pyo3(name = "supports_tensor_core")]
 fn py_supports_tensor_core(ctx: &PyContext, precision: &str) -> PyResult<bool> {
     let prec = parse_low_precision(precision)?;
-    Ok(match ctx.handle.as_ref() {
-        #[cfg(feature = "cuda")]
-        ClientHandle::Cuda { client, .. } => supports_tensor_core(client, prec),
-        #[cfg(feature = "wgpu")]
-        ClientHandle::Wgpu { client, .. } => supports_tensor_core(client, prec),
-    })
+    Ok(supports_tensor_core(ctx.handle.client(), prec))
 }
 
 // ============================================================================
@@ -359,6 +348,7 @@ fn py_gemm_mixed(
     let m = if trans_a { am_cols } else { am_rows };
     let n = if trans_b { bm_rows } else { bm_cols };
 
+    a.ctx.handle.check_same_backend(&b.ctx.handle)?;
     let c_py = match out {
         Some(c_existing) => c_existing,
         None => {
@@ -369,21 +359,12 @@ fn py_gemm_mixed(
 
     {
         let mut c_ref = c_py.borrow_mut(py);
-        match (&a.inner, &b.inner, &mut c_ref.inner, a.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (
-                DenseInner::CudaF32(am),
-                DenseInner::CudaF32(bm),
-                DenseInner::CudaF32(cm),
-                ClientHandle::Cuda { client, .. },
-            ) => gemm_mixed(client, prec, ta, tb, alpha, am, bm, beta, cm).map_err(map_err)?,
-            #[cfg(feature = "wgpu")]
-            (
-                DenseInner::WgpuF32(am),
-                DenseInner::WgpuF32(bm),
-                DenseInner::WgpuF32(cm),
-                ClientHandle::Wgpu { client, .. },
-            ) => gemm_mixed(client, prec, ta, tb, alpha, am, bm, beta, cm).map_err(map_err)?,
+        a.ctx.handle.check_same_backend(&c_ref.ctx.handle)?;
+        let client = a.ctx.handle.client();
+        match (&a.inner, &b.inner, &mut c_ref.inner) {
+            (DenseInner::F32(am), DenseInner::F32(bm), DenseInner::F32(cm)) => {
+                gemm_mixed(client, prec, ta, tb, alpha, am, bm, beta, cm).map_err(map_err)?
+            }
             _ => {
                 return Err(PyTypeError::new_err(
                     "gemm_mixed requires float32 DenseMatrix inputs on the same backend",
@@ -459,18 +440,13 @@ fn py_csr_spmm_mixed(
     };
 
     let (ar, ac) = match &a.inner {
-        #[cfg(feature = "cuda")]
-        CsrInner::CudaF32(m) => (m.nrows(), m.ncols()),
-        #[cfg(feature = "cuda")]
-        CsrInner::CudaF64(m) => (m.nrows(), m.ncols()),
-        #[cfg(feature = "wgpu")]
-        CsrInner::WgpuF32(m) => (m.nrows(), m.ncols()),
-        #[cfg(feature = "wgpu-spirv")]
-        CsrInner::WgpuF64(m) => (m.nrows(), m.ncols()),
+        CsrInner::F32(m) => (m.nrows(), m.ncols()),
+        CsrInner::F64(m) => (m.nrows(), m.ncols()),
     };
     let m = if trans_a { ac } else { ar };
     let (_, n) = b.shape_tuple();
 
+    a.ctx.handle.check_same_backend(&b.ctx.handle)?;
     let c_py = match out {
         Some(c_existing) => c_existing,
         None => {
@@ -481,21 +457,12 @@ fn py_csr_spmm_mixed(
 
     {
         let mut c_ref = c_py.borrow_mut(py);
-        match (&a.inner, &b.inner, &mut c_ref.inner, a.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (
-                CsrInner::CudaF32(am),
-                DenseInner::CudaF32(bm),
-                DenseInner::CudaF32(cm),
-                ClientHandle::Cuda { client, .. },
-            ) => csr_spmm_mixed(client, prec, ta, alpha, am, bm, beta, cm).map_err(map_err)?,
-            #[cfg(feature = "wgpu")]
-            (
-                CsrInner::WgpuF32(am),
-                DenseInner::WgpuF32(bm),
-                DenseInner::WgpuF32(cm),
-                ClientHandle::Wgpu { client, .. },
-            ) => csr_spmm_mixed(client, prec, ta, alpha, am, bm, beta, cm).map_err(map_err)?,
+        a.ctx.handle.check_same_backend(&c_ref.ctx.handle)?;
+        let client = a.ctx.handle.client();
+        match (&a.inner, &b.inner, &mut c_ref.inner) {
+            (CsrInner::F32(am), DenseInner::F32(bm), DenseInner::F32(cm)) => {
+                csr_spmm_mixed(client, prec, ta, alpha, am, bm, beta, cm).map_err(map_err)?
+            }
             _ => {
                 return Err(PyTypeError::new_err(
                     "csr_spmm_mixed requires float32 CsrMatrix and DenseMatrix inputs on the same backend",
@@ -576,21 +543,13 @@ fn py_csr_sddmm_mixed(
         Transpose::NoTrans
     };
 
-    match (&a.inner, &b.inner, &mut c.inner, a.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (
-            DenseInner::CudaF32(am),
-            DenseInner::CudaF32(bm),
-            CsrInner::CudaF32(cm),
-            ClientHandle::Cuda { client, .. },
-        ) => csr_sddmm_mixed(client, prec, ta, tb, alpha, am, bm, beta, cm).map_err(map_err),
-        #[cfg(feature = "wgpu")]
-        (
-            DenseInner::WgpuF32(am),
-            DenseInner::WgpuF32(bm),
-            CsrInner::WgpuF32(cm),
-            ClientHandle::Wgpu { client, .. },
-        ) => csr_sddmm_mixed(client, prec, ta, tb, alpha, am, bm, beta, cm).map_err(map_err),
+    a.ctx.handle.check_same_backend(&b.ctx.handle)?;
+    a.ctx.handle.check_same_backend(&c.ctx.handle)?;
+    let client = a.ctx.handle.client();
+    match (&a.inner, &b.inner, &mut c.inner) {
+        (DenseInner::F32(am), DenseInner::F32(bm), CsrInner::F32(cm)) => {
+            csr_sddmm_mixed(client, prec, ta, tb, alpha, am, bm, beta, cm).map_err(map_err)
+        }
         _ => Err(PyTypeError::new_err(
             "csr_sddmm_mixed requires float32 DenseMatrix and CsrMatrix inputs on the same backend",
         )),
@@ -689,47 +648,22 @@ fn py_mp_dense_chol_lowp(
         rtol,
         atol,
     )?;
+    a.ctx.handle.check_same_backend(&b.ctx.handle)?;
     let mut x = PyDeviceVec::zeros_typed(&a.ctx, n, dt)?;
-    let rep =
-        match (&a.inner, &b.inner, &mut x.inner, a.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (
-                DenseInner::CudaF32(am),
-                VecInner::CudaF32(bv),
-                VecInner::CudaF32(xv),
-                ClientHandle::Cuda { client, .. },
-            ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
-                .map_err(map_err)?,
-            #[cfg(feature = "cuda")]
-            (
-                DenseInner::CudaF64(am),
-                VecInner::CudaF64(bv),
-                VecInner::CudaF64(xv),
-                ClientHandle::Cuda { client, .. },
-            ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
-                .map_err(map_err)?,
-            #[cfg(feature = "wgpu")]
-            (
-                DenseInner::WgpuF32(am),
-                VecInner::WgpuF32(bv),
-                VecInner::WgpuF32(xv),
-                ClientHandle::Wgpu { client, .. },
-            ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
-                .map_err(map_err)?,
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                DenseInner::WgpuF64(am),
-                VecInner::WgpuF64(bv),
-                VecInner::WgpuF64(xv),
-                ClientHandle::Wgpu { client, .. },
-            ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
-                .map_err(map_err)?,
-            _ => {
-                return Err(PyTypeError::new_err(
-                    "backend or dtype mismatch between A and b",
-                ));
-            }
-        };
+    let client = a.ctx.handle.client();
+    let rep = match (&a.inner, &b.inner, &mut x.inner) {
+        (DenseInner::F32(am), VecInner::F32(bv), VecInner::F32(xv)) => {
+            mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg).map_err(map_err)?
+        }
+        (DenseInner::F64(am), VecInner::F64(bv), VecInner::F64(xv)) => {
+            mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg).map_err(map_err)?
+        }
+        _ => {
+            return Err(PyTypeError::new_err(
+                "backend or dtype mismatch between A and b",
+            ));
+        }
+    };
     Ok((x, rep.into()))
 }
 
@@ -820,36 +754,16 @@ fn py_mp_dense_lu_lowp(
         rtol,
         atol,
     )?;
+    a.ctx.handle.check_same_backend(&b.ctx.handle)?;
     let mut x = PyDeviceVec::zeros_typed(&a.ctx, n, dt)?;
-    let rep = match (&a.inner, &b.inner, &mut x.inner, a.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (
-            DenseInner::CudaF32(am),
-            VecInner::CudaF32(bv),
-            VecInner::CudaF32(xv),
-            ClientHandle::Cuda { client, .. },
-        ) => mixed_precision_dense_lu_lowp_solve(client, am, bv, xv, &cfg).map_err(map_err)?,
-        #[cfg(feature = "cuda")]
-        (
-            DenseInner::CudaF64(am),
-            VecInner::CudaF64(bv),
-            VecInner::CudaF64(xv),
-            ClientHandle::Cuda { client, .. },
-        ) => mixed_precision_dense_lu_lowp_solve(client, am, bv, xv, &cfg).map_err(map_err)?,
-        #[cfg(feature = "wgpu")]
-        (
-            DenseInner::WgpuF32(am),
-            VecInner::WgpuF32(bv),
-            VecInner::WgpuF32(xv),
-            ClientHandle::Wgpu { client, .. },
-        ) => mixed_precision_dense_lu_lowp_solve(client, am, bv, xv, &cfg).map_err(map_err)?,
-        #[cfg(feature = "wgpu-spirv")]
-        (
-            DenseInner::WgpuF64(am),
-            VecInner::WgpuF64(bv),
-            VecInner::WgpuF64(xv),
-            ClientHandle::Wgpu { client, .. },
-        ) => mixed_precision_dense_lu_lowp_solve(client, am, bv, xv, &cfg).map_err(map_err)?,
+    let client = a.ctx.handle.client();
+    let rep = match (&a.inner, &b.inner, &mut x.inner) {
+        (DenseInner::F32(am), VecInner::F32(bv), VecInner::F32(xv)) => {
+            mixed_precision_dense_lu_lowp_solve(client, am, bv, xv, &cfg).map_err(map_err)?
+        }
+        (DenseInner::F64(am), VecInner::F64(bv), VecInner::F64(xv)) => {
+            mixed_precision_dense_lu_lowp_solve(client, am, bv, xv, &cfg).map_err(map_err)?
+        }
         _ => {
             return Err(PyTypeError::new_err(
                 "backend or dtype mismatch between A and b",
@@ -951,14 +865,8 @@ fn py_mp_sparse_chol_lowp(
 ) -> PyResult<(PyDeviceVec, PyRefinementReport)> {
     let ord = parse_ordering(ordering)?;
     let (n, dt) = match &a.inner {
-        #[cfg(feature = "cuda")]
-        CsrInner::CudaF32(m) => (m.nrows(), Dtype::F32),
-        #[cfg(feature = "cuda")]
-        CsrInner::CudaF64(m) => (m.nrows(), Dtype::F64),
-        #[cfg(feature = "wgpu")]
-        CsrInner::WgpuF32(m) => (m.nrows(), Dtype::F32),
-        #[cfg(feature = "wgpu-spirv")]
-        CsrInner::WgpuF64(m) => (m.nrows(), Dtype::F64),
+        CsrInner::F32(m) => (m.nrows(), Dtype::F32),
+        CsrInner::F64(m) => (m.nrows(), Dtype::F64),
     };
     let cfg = build_lowp_config(
         dt,
@@ -970,19 +878,18 @@ fn py_mp_sparse_chol_lowp(
         rtol,
         atol,
     )?;
+    a.ctx.handle.check_same_backend(&b.ctx.handle)?;
+    if let Some(ref s) = solver {
+        a.ctx.handle.check_same_backend(&s.ctx.handle)?;
+    }
     let mut x = PyDeviceVec::zeros_typed(&a.ctx, n, dt)?;
+    let client = a.ctx.handle.client();
 
-    let rep = match (&a.inner, &b.inner, &mut x.inner, a.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (
-            CsrInner::CudaF32(am),
-            VecInner::CudaF32(bv),
-            VecInner::CudaF32(xv),
-            ClientHandle::Cuda { client, .. },
-        ) => {
+    let rep = match (&a.inner, &b.inner, &mut x.inner) {
+        (CsrInner::F32(am), VecInner::F32(bv), VecInner::F32(xv)) => {
             if let Some(ref mut s) = solver {
                 match &mut s.inner {
-                    CholInner::CudaF32(sf) => {
+                    CholInner::F32(sf) => {
                         mixed_precision_sparse_cholesky_lowp_solve(client, am, sf, bv, xv, &cfg)
                             .map_err(map_err)?
                     }
@@ -999,68 +906,10 @@ fn py_mp_sparse_chol_lowp(
                     .map_err(map_err)?
             }
         }
-        #[cfg(feature = "cuda")]
-        (
-            CsrInner::CudaF64(am),
-            VecInner::CudaF64(bv),
-            VecInner::CudaF64(xv),
-            ClientHandle::Cuda { client, .. },
-        ) => {
+        (CsrInner::F64(am), VecInner::F64(bv), VecInner::F64(xv)) => {
             if let Some(ref mut s) = solver {
                 match &mut s.inner {
-                    CholInner::CudaF32(sf) => {
-                        mixed_precision_sparse_cholesky_lowp_solve(client, am, sf, bv, xv, &cfg)
-                            .map_err(map_err)?
-                    }
-                    _ => {
-                        return Err(PyTypeError::new_err(
-                            "solver must be a float32 SparseCholesky on the same backend",
-                        ));
-                    }
-                }
-            } else {
-                let mut sf =
-                    SparseCholesky::<f32>::analyze_csr(client, am, ord).map_err(map_err)?;
-                mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
-                    .map_err(map_err)?
-            }
-        }
-        #[cfg(feature = "wgpu")]
-        (
-            CsrInner::WgpuF32(am),
-            VecInner::WgpuF32(bv),
-            VecInner::WgpuF32(xv),
-            ClientHandle::Wgpu { client, .. },
-        ) => {
-            if let Some(ref mut s) = solver {
-                match &mut s.inner {
-                    CholInner::WgpuF32(sf) => {
-                        mixed_precision_sparse_cholesky_lowp_solve(client, am, sf, bv, xv, &cfg)
-                            .map_err(map_err)?
-                    }
-                    _ => {
-                        return Err(PyTypeError::new_err(
-                            "solver must be a float32 SparseCholesky on the same backend",
-                        ));
-                    }
-                }
-            } else {
-                let mut sf =
-                    SparseCholesky::<f32>::analyze_csr(client, am, ord).map_err(map_err)?;
-                mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
-                    .map_err(map_err)?
-            }
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (
-            CsrInner::WgpuF64(am),
-            VecInner::WgpuF64(bv),
-            VecInner::WgpuF64(xv),
-            ClientHandle::Wgpu { client, .. },
-        ) => {
-            if let Some(ref mut s) = solver {
-                match &mut s.inner {
-                    CholInner::WgpuF32(sf) => {
+                    CholInner::F32(sf) => {
                         mixed_precision_sparse_cholesky_lowp_solve(client, am, sf, bv, xv, &cfg)
                             .map_err(map_err)?
                     }
@@ -1178,14 +1027,8 @@ fn py_mp_sparse_lu_lowp(
 ) -> PyResult<(PyDeviceVec, PyRefinementReport)> {
     let ord = parse_ordering(ordering)?;
     let (n, dt) = match &a.inner {
-        #[cfg(feature = "cuda")]
-        CsrInner::CudaF32(m) => (m.nrows(), Dtype::F32),
-        #[cfg(feature = "cuda")]
-        CsrInner::CudaF64(m) => (m.nrows(), Dtype::F64),
-        #[cfg(feature = "wgpu")]
-        CsrInner::WgpuF32(m) => (m.nrows(), Dtype::F32),
-        #[cfg(feature = "wgpu-spirv")]
-        CsrInner::WgpuF64(m) => (m.nrows(), Dtype::F64),
+        CsrInner::F32(m) => (m.nrows(), Dtype::F32),
+        CsrInner::F64(m) => (m.nrows(), Dtype::F64),
     };
     let cfg = build_lowp_config(
         dt,
@@ -1201,19 +1044,18 @@ fn py_mp_sparse_lu_lowp(
         ordering: ord,
         ..SparseLuConfig::default()
     };
+    a.ctx.handle.check_same_backend(&b.ctx.handle)?;
+    if let Some(ref s) = solver {
+        a.ctx.handle.check_same_backend(&s.ctx.handle)?;
+    }
     let mut x = PyDeviceVec::zeros_typed(&a.ctx, n, dt)?;
+    let client = a.ctx.handle.client();
 
-    let rep = match (&a.inner, &b.inner, &mut x.inner, a.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (
-            CsrInner::CudaF32(am),
-            VecInner::CudaF32(bv),
-            VecInner::CudaF32(xv),
-            ClientHandle::Cuda { client, .. },
-        ) => {
+    let rep = match (&a.inner, &b.inner, &mut x.inner) {
+        (CsrInner::F32(am), VecInner::F32(bv), VecInner::F32(xv)) => {
             if let Some(ref mut s) = solver {
                 match &mut s.inner {
-                    LuInner::CudaF32(sf) => {
+                    LuInner::F32(sf) => {
                         mixed_precision_sparse_lu_lowp_solve(client, am, sf, bv, xv, &cfg)
                             .map_err(map_err)?
                     }
@@ -1230,69 +1072,10 @@ fn py_mp_sparse_lu_lowp(
                     .map_err(map_err)?
             }
         }
-        #[cfg(feature = "cuda")]
-        (
-            CsrInner::CudaF64(am),
-            VecInner::CudaF64(bv),
-            VecInner::CudaF64(xv),
-            ClientHandle::Cuda { client, .. },
-        ) => {
+        (CsrInner::F64(am), VecInner::F64(bv), VecInner::F64(xv)) => {
             if let Some(ref mut s) = solver {
                 match &mut s.inner {
-                    LuInner::CudaF32(sf) => {
-                        mixed_precision_sparse_lu_lowp_solve(client, am, sf, bv, xv, &cfg)
-                            .map_err(map_err)?
-                    }
-                    _ => {
-                        return Err(PyTypeError::new_err(
-                            "solver must be a float32 SparseLu on the same backend",
-                        ));
-                    }
-                }
-            } else {
-                let am32 = csr_cast_values::<f64, f32>(client, am);
-                let mut sf = SparseLu::<f32>::analyze_csr_with_config(client, &am32, &lu_cfg)
-                    .map_err(map_err)?;
-                mixed_precision_sparse_lu_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
-                    .map_err(map_err)?
-            }
-        }
-        #[cfg(feature = "wgpu")]
-        (
-            CsrInner::WgpuF32(am),
-            VecInner::WgpuF32(bv),
-            VecInner::WgpuF32(xv),
-            ClientHandle::Wgpu { client, .. },
-        ) => {
-            if let Some(ref mut s) = solver {
-                match &mut s.inner {
-                    LuInner::WgpuF32(sf) => {
-                        mixed_precision_sparse_lu_lowp_solve(client, am, sf, bv, xv, &cfg)
-                            .map_err(map_err)?
-                    }
-                    _ => {
-                        return Err(PyTypeError::new_err(
-                            "solver must be a float32 SparseLu on the same backend",
-                        ));
-                    }
-                }
-            } else {
-                let mut sf = SparseLu::<f32>::analyze_csr_with_config(client, am, &lu_cfg)
-                    .map_err(map_err)?;
-                mixed_precision_sparse_lu_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
-                    .map_err(map_err)?
-            }
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (
-            CsrInner::WgpuF64(am),
-            VecInner::WgpuF64(bv),
-            VecInner::WgpuF64(xv),
-            ClientHandle::Wgpu { client, .. },
-        ) => {
-            if let Some(ref mut s) = solver {
-                match &mut s.inner {
-                    LuInner::WgpuF32(sf) => {
+                    LuInner::F32(sf) => {
                         mixed_precision_sparse_lu_lowp_solve(client, am, sf, bv, xv, &cfg)
                             .map_err(map_err)?
                     }

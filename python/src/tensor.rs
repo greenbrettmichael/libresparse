@@ -16,65 +16,30 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::{
-    ClientHandle, DenseInner, Dtype, PyContext, PyDenseMatrix, PyDeviceVec, VecInner, map_err,
-};
+use crate::{DenseInner, Dtype, PyContext, PyDenseMatrix, PyDeviceVec, VecInner, map_err};
 
 // ============================================================================
 // Inner Enums
 // ============================================================================
 
 pub(crate) enum TensorInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(DenseTensor<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(DenseTensor<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(DenseTensor<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(DenseTensor<f64>),
+    F32(DenseTensor<f32>),
+    F64(DenseTensor<f64>),
 }
 
 enum TuckerInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(TuckerDecomposition<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(TuckerDecomposition<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(TuckerDecomposition<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(TuckerDecomposition<f64>),
+    F32(TuckerDecomposition<f32>),
+    F64(TuckerDecomposition<f64>),
 }
 
 enum CpInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(CpDecomposition<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(CpDecomposition<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(CpDecomposition<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(CpDecomposition<f64>),
+    F32(CpDecomposition<f32>),
+    F64(CpDecomposition<f64>),
 }
 
 enum TtInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(TtTensor<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(TtTensor<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(TtTensor<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(TtTensor<f64>),
-}
-
-fn check_f64_supported(ctx: &PyContext) -> PyResult<()> {
-    if !ctx.handle.supports_f64() {
-        return Err(PyValueError::new_err(
-            "float64 is not supported on this backend (use cuda or wgpu-spirv, or pass float32)",
-        ));
-    }
-    Ok(())
+    F32(TtTensor<f32>),
+    F64(TtTensor<f64>),
 }
 
 fn parse_cp_init(s: &str) -> PyResult<CpInit> {
@@ -146,27 +111,15 @@ pub struct PyDenseTensor {
 impl PyDenseTensor {
     fn shape_slice(&self) -> &[usize] {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            TensorInner::CudaF32(t) => t.shape(),
-            #[cfg(feature = "cuda")]
-            TensorInner::CudaF64(t) => t.shape(),
-            #[cfg(feature = "wgpu")]
-            TensorInner::WgpuF32(t) => t.shape(),
-            #[cfg(feature = "wgpu-spirv")]
-            TensorInner::WgpuF64(t) => t.shape(),
+            TensorInner::F32(t) => t.shape(),
+            TensorInner::F64(t) => t.shape(),
         }
     }
 
     fn dtype_str(&self) -> &'static str {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            TensorInner::CudaF32(_) => "float32",
-            #[cfg(feature = "cuda")]
-            TensorInner::CudaF64(_) => "float64",
-            #[cfg(feature = "wgpu")]
-            TensorInner::WgpuF32(_) => "float32",
-            #[cfg(feature = "wgpu-spirv")]
-            TensorInner::WgpuF64(_) => "float64",
+            TensorInner::F32(_) => "float32",
+            TensorInner::F64(_) => "float64",
         }
     }
 }
@@ -203,29 +156,12 @@ impl PyDenseTensor {
     fn zeros(ctx: PyContext, shape: Vec<usize>, dtype: &str) -> PyResult<Self> {
         let dt = Dtype::parse(dtype)?;
         if dt == Dtype::F64 {
-            check_f64_supported(&ctx)?;
+            ctx.handle.require_f64()?;
         }
-        let inner = match (&*ctx.handle, dt) {
-            #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
-                TensorInner::CudaF32(DenseTensor::zeros(client, &shape).map_err(map_err)?)
-            }
-            #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F64) => {
-                TensorInner::CudaF64(DenseTensor::zeros(client, &shape).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F32) => {
-                TensorInner::WgpuF32(DenseTensor::zeros(client, &shape).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
-                TensorInner::WgpuF64(DenseTensor::zeros(client, &shape).map_err(map_err)?)
-            }
-            #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
-            (ClientHandle::Wgpu { .. }, Dtype::F64) => {
-                return Err(PyValueError::new_err("float64 requires cuda or wgpu-spirv"));
-            }
+        let client = ctx.handle.client();
+        let inner = match dt {
+            Dtype::F32 => TensorInner::F32(DenseTensor::zeros(client, &shape).map_err(map_err)?),
+            Dtype::F64 => TensorInner::F64(DenseTensor::zeros(client, &shape).map_err(map_err)?),
         };
         Ok(Self { ctx, inner })
     }
@@ -260,38 +196,22 @@ impl PyDenseTensor {
     #[staticmethod]
     fn from_numpy(ctx: PyContext, array: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(arr) = array.extract::<PyReadonlyArrayDyn<'_, f64>>() {
-            check_f64_supported(&ctx)?;
+            ctx.handle.require_f64()?;
             let shape: Vec<usize> = arr.shape().to_vec();
             let data: Vec<f64> = arr.as_array().iter().copied().collect();
-            let inner = match &*ctx.handle {
-                #[cfg(feature = "cuda")]
-                ClientHandle::Cuda { client, .. } => TensorInner::CudaF64(
-                    DenseTensor::from_row_major_slice(client, &shape, &data).map_err(map_err)?,
-                ),
-                #[cfg(feature = "wgpu-spirv")]
-                ClientHandle::Wgpu { client, .. } => TensorInner::WgpuF64(
-                    DenseTensor::from_row_major_slice(client, &shape, &data).map_err(map_err)?,
-                ),
-                #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
-                ClientHandle::Wgpu { .. } => {
-                    return Err(PyValueError::new_err("float64 requires cuda or wgpu-spirv"));
-                }
-            };
+            let inner = TensorInner::F64(
+                DenseTensor::from_row_major_slice(ctx.handle.client(), &shape, &data)
+                    .map_err(map_err)?,
+            );
             return Ok(Self { ctx, inner });
         }
         if let Ok(arr) = array.extract::<PyReadonlyArrayDyn<'_, f32>>() {
             let shape: Vec<usize> = arr.shape().to_vec();
             let data: Vec<f32> = arr.as_array().iter().copied().collect();
-            let inner = match &*ctx.handle {
-                #[cfg(feature = "cuda")]
-                ClientHandle::Cuda { client, .. } => TensorInner::CudaF32(
-                    DenseTensor::from_row_major_slice(client, &shape, &data).map_err(map_err)?,
-                ),
-                #[cfg(feature = "wgpu")]
-                ClientHandle::Wgpu { client, .. } => TensorInner::WgpuF32(
-                    DenseTensor::from_row_major_slice(client, &shape, &data).map_err(map_err)?,
-                ),
-            };
+            let inner = TensorInner::F32(
+                DenseTensor::from_row_major_slice(ctx.handle.client(), &shape, &data)
+                    .map_err(map_err)?,
+            );
             return Ok(Self { ctx, inner });
         }
         Err(PyTypeError::new_err(
@@ -316,32 +236,18 @@ impl PyDenseTensor {
     ///     If device-to-host transfer fails.
     fn to_numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let shape: Vec<usize> = self.shape_slice().to_vec();
-        match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TensorInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
+        let client = self.ctx.handle.client();
+        match &self.inner {
+            TensorInner::F32(t) => {
                 let data = t.to_row_major_vec(client).map_err(map_err)?;
                 let arr = PyArray1::from_vec(py, data).reshape(shape)?;
                 Ok(arr.into_any())
             }
-            #[cfg(feature = "cuda")]
-            (TensorInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
+            TensorInner::F64(t) => {
                 let data = t.to_row_major_vec(client).map_err(map_err)?;
                 let arr = PyArray1::from_vec(py, data).reshape(shape)?;
                 Ok(arr.into_any())
             }
-            #[cfg(feature = "wgpu")]
-            (TensorInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-                let data = t.to_row_major_vec(client).map_err(map_err)?;
-                let arr = PyArray1::from_vec(py, data).reshape(shape)?;
-                Ok(arr.into_any())
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (TensorInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-                let data = t.to_row_major_vec(client).map_err(map_err)?;
-                let arr = PyArray1::from_vec(py, data).reshape(shape)?;
-                Ok(arr.into_any())
-            }
-            _ => unreachable!(),
         }
     }
 
@@ -415,24 +321,10 @@ impl PyDenseTensor {
     /// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
     /// applications." *SIAM Review*, 51(3), 455–500.
     fn unfold(&self, mode: usize) -> PyResult<PyDenseMatrix> {
-        let inner = match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TensorInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-                DenseInner::CudaF32(t.unfold(client, mode).map_err(map_err)?)
-            }
-            #[cfg(feature = "cuda")]
-            (TensorInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-                DenseInner::CudaF64(t.unfold(client, mode).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (TensorInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-                DenseInner::WgpuF32(t.unfold(client, mode).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (TensorInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-                DenseInner::WgpuF64(t.unfold(client, mode).map_err(map_err)?)
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            TensorInner::F32(t) => DenseInner::F32(t.unfold(client, mode).map_err(map_err)?),
+            TensorInner::F64(t) => DenseInner::F64(t.unfold(client, mode).map_err(map_err)?),
         };
         Ok(PyDenseMatrix {
             ctx: self.ctx.clone(),
@@ -468,24 +360,14 @@ impl PyDenseTensor {
     ///     unfolding dimensions of `shape`.
     #[staticmethod]
     fn fold(mat: &PyDenseMatrix, mode: usize, shape: Vec<usize>) -> PyResult<Self> {
-        let inner = match (&mat.inner, &*mat.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (DenseInner::CudaF32(m), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF32(DenseTensor::fold(client, m, mode, &shape).map_err(map_err)?)
+        let client = mat.ctx.handle.client();
+        let inner = match &mat.inner {
+            DenseInner::F32(m) => {
+                TensorInner::F32(DenseTensor::fold(client, m, mode, &shape).map_err(map_err)?)
             }
-            #[cfg(feature = "cuda")]
-            (DenseInner::CudaF64(m), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF64(DenseTensor::fold(client, m, mode, &shape).map_err(map_err)?)
+            DenseInner::F64(m) => {
+                TensorInner::F64(DenseTensor::fold(client, m, mode, &shape).map_err(map_err)?)
             }
-            #[cfg(feature = "wgpu")]
-            (DenseInner::WgpuF32(m), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF32(DenseTensor::fold(client, m, mode, &shape).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (DenseInner::WgpuF64(m), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF64(DenseTensor::fold(client, m, mode, &shape).map_err(map_err)?)
-            }
-            _ => unreachable!(),
         };
         Ok(Self {
             ctx: mat.ctx.clone(),
@@ -530,36 +412,20 @@ impl PyDenseTensor {
     /// applications." *SIAM Review*, 51(3), 455–500.
     #[pyo3(signature = (mode, mat, trans=false))]
     fn ttm(&self, mode: usize, mat: &PyDenseMatrix, trans: bool) -> PyResult<Self> {
+        self.ctx.handle.check_same_backend(&mat.ctx.handle)?;
+        let client = self.ctx.handle.client();
         let tr = if trans {
             Transpose::Trans
         } else {
             Transpose::NoTrans
         };
-        let inner = match (&self.inner, &mat.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (
-                TensorInner::CudaF32(t),
-                DenseInner::CudaF32(m),
-                ClientHandle::Cuda { client, .. },
-            ) => TensorInner::CudaF32(t.ttm(client, mode, m, tr).map_err(map_err)?),
-            #[cfg(feature = "cuda")]
-            (
-                TensorInner::CudaF64(t),
-                DenseInner::CudaF64(m),
-                ClientHandle::Cuda { client, .. },
-            ) => TensorInner::CudaF64(t.ttm(client, mode, m, tr).map_err(map_err)?),
-            #[cfg(feature = "wgpu")]
-            (
-                TensorInner::WgpuF32(t),
-                DenseInner::WgpuF32(m),
-                ClientHandle::Wgpu { client, .. },
-            ) => TensorInner::WgpuF32(t.ttm(client, mode, m, tr).map_err(map_err)?),
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                TensorInner::WgpuF64(t),
-                DenseInner::WgpuF64(m),
-                ClientHandle::Wgpu { client, .. },
-            ) => TensorInner::WgpuF64(t.ttm(client, mode, m, tr).map_err(map_err)?),
+        let inner = match (&self.inner, &mat.inner) {
+            (TensorInner::F32(t), DenseInner::F32(m)) => {
+                TensorInner::F32(t.ttm(client, mode, m, tr).map_err(map_err)?)
+            }
+            (TensorInner::F64(t), DenseInner::F64(m)) => {
+                TensorInner::F64(t.ttm(client, mode, m, tr).map_err(map_err)?)
+            }
             _ => {
                 return Err(PyValueError::new_err(
                     "tensor and matrix must have matching backend and dtype",
@@ -584,24 +450,10 @@ impl PyDenseTensor {
     /// RuntimeError
     ///     If the GPU reduction fails.
     fn frobenius_norm(&self) -> PyResult<f64> {
-        match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TensorInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-                t.frobenius_norm(client).map_err(map_err)
-            }
-            #[cfg(feature = "cuda")]
-            (TensorInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-                t.frobenius_norm(client).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu")]
-            (TensorInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-                t.frobenius_norm(client).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (TensorInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-                t.frobenius_norm(client).map_err(map_err)
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        match &self.inner {
+            TensorInner::F32(t) => t.frobenius_norm(client).map_err(map_err),
+            TensorInner::F64(t) => t.frobenius_norm(client).map_err(map_err),
         }
     }
 
@@ -628,31 +480,15 @@ impl PyDenseTensor {
     /// RuntimeError
     ///     If tensor shapes differ or GPU execution fails.
     fn relative_error(&self, other: &Self) -> PyResult<f64> {
-        match (&self.inner, &other.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (
-                TensorInner::CudaF32(a),
-                TensorInner::CudaF32(b),
-                ClientHandle::Cuda { client, .. },
-            ) => a.relative_error(client, b).map_err(map_err),
-            #[cfg(feature = "cuda")]
-            (
-                TensorInner::CudaF64(a),
-                TensorInner::CudaF64(b),
-                ClientHandle::Cuda { client, .. },
-            ) => a.relative_error(client, b).map_err(map_err),
-            #[cfg(feature = "wgpu")]
-            (
-                TensorInner::WgpuF32(a),
-                TensorInner::WgpuF32(b),
-                ClientHandle::Wgpu { client, .. },
-            ) => a.relative_error(client, b).map_err(map_err),
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                TensorInner::WgpuF64(a),
-                TensorInner::WgpuF64(b),
-                ClientHandle::Wgpu { client, .. },
-            ) => a.relative_error(client, b).map_err(map_err),
+        self.ctx.handle.check_same_backend(&other.ctx.handle)?;
+        let client = self.ctx.handle.client();
+        match (&self.inner, &other.inner) {
+            (TensorInner::F32(a), TensorInner::F32(b)) => {
+                a.relative_error(client, b).map_err(map_err)
+            }
+            (TensorInner::F64(a), TensorInner::F64(b)) => {
+                a.relative_error(client, b).map_err(map_err)
+            }
             _ => Err(PyValueError::new_err(
                 "tensors must have matching backend and dtype",
             )),
@@ -723,14 +559,8 @@ impl PyTuckerResult {
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let s = match &self.inner {
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF32(t) => t.shape(),
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF64(t) => t.shape(),
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF32(t) => t.shape(),
-            #[cfg(feature = "wgpu-spirv")]
-            TuckerInner::WgpuF64(t) => t.shape(),
+            TuckerInner::F32(t) => t.shape(),
+            TuckerInner::F64(t) => t.shape(),
         };
         PyTuple::new(py, s)
     }
@@ -739,14 +569,8 @@ impl PyTuckerResult {
     #[getter]
     fn ranks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let r = match &self.inner {
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF32(t) => t.ranks(),
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF64(t) => t.ranks(),
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF32(t) => t.ranks(),
-            #[cfg(feature = "wgpu-spirv")]
-            TuckerInner::WgpuF64(t) => t.ranks(),
+            TuckerInner::F32(t) => t.ranks(),
+            TuckerInner::F64(t) => t.ranks(),
         };
         PyTuple::new(py, r)
     }
@@ -755,14 +579,8 @@ impl PyTuckerResult {
     #[getter]
     fn iterations(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF32(t) => t.iterations,
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF64(t) => t.iterations,
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF32(t) => t.iterations,
-            #[cfg(feature = "wgpu-spirv")]
-            TuckerInner::WgpuF64(t) => t.iterations,
+            TuckerInner::F32(t) => t.iterations,
+            TuckerInner::F64(t) => t.iterations,
         }
     }
 
@@ -770,14 +588,8 @@ impl PyTuckerResult {
     #[getter]
     fn converged(&self) -> bool {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF32(t) => t.converged,
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF64(t) => t.converged,
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF32(t) => t.converged,
-            #[cfg(feature = "wgpu-spirv")]
-            TuckerInner::WgpuF64(t) => t.converged,
+            TuckerInner::F32(t) => t.converged,
+            TuckerInner::F64(t) => t.converged,
         }
     }
 
@@ -785,38 +597,18 @@ impl PyTuckerResult {
     #[getter]
     fn compression_ratio(&self) -> f64 {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF32(t) => t.compression_ratio(),
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF64(t) => t.compression_ratio(),
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF32(t) => t.compression_ratio(),
-            #[cfg(feature = "wgpu-spirv")]
-            TuckerInner::WgpuF64(t) => t.compression_ratio(),
+            TuckerInner::F32(t) => t.compression_ratio(),
+            TuckerInner::F64(t) => t.compression_ratio(),
         }
     }
 
     /// Device-cloned GPU core tensor ``G`` of shape `ranks`.
     #[getter]
     fn core(&self) -> PyDenseTensor {
-        let inner = match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TuckerInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF32(t.core.clone_device(client))
-            }
-            #[cfg(feature = "cuda")]
-            (TuckerInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF64(t.core.clone_device(client))
-            }
-            #[cfg(feature = "wgpu")]
-            (TuckerInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF32(t.core.clone_device(client))
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (TuckerInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF64(t.core.clone_device(client))
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            TuckerInner::F32(t) => TensorInner::F32(t.core.clone_device(client)),
+            TuckerInner::F64(t) => TensorInner::F64(t.core.clone_device(client)),
         };
         PyDenseTensor {
             ctx: self.ctx.clone(),
@@ -827,44 +619,24 @@ impl PyTuckerResult {
     /// Device-cloned list of orthonormal mode factor matrices ``[U₁, …, U_d]``.
     #[getter]
     fn factors(&self) -> Vec<PyDenseMatrix> {
-        match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TuckerInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => t
+        let client = self.ctx.handle.client();
+        match &self.inner {
+            TuckerInner::F32(t) => t
                 .factors
                 .iter()
                 .map(|f| PyDenseMatrix {
                     ctx: self.ctx.clone(),
-                    inner: DenseInner::CudaF32(f.clone_device(client)),
+                    inner: DenseInner::F32(f.clone_device(client)),
                 })
                 .collect(),
-            #[cfg(feature = "cuda")]
-            (TuckerInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => t
+            TuckerInner::F64(t) => t
                 .factors
                 .iter()
                 .map(|f| PyDenseMatrix {
                     ctx: self.ctx.clone(),
-                    inner: DenseInner::CudaF64(f.clone_device(client)),
+                    inner: DenseInner::F64(f.clone_device(client)),
                 })
                 .collect(),
-            #[cfg(feature = "wgpu")]
-            (TuckerInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => t
-                .factors
-                .iter()
-                .map(|f| PyDenseMatrix {
-                    ctx: self.ctx.clone(),
-                    inner: DenseInner::WgpuF32(f.clone_device(client)),
-                })
-                .collect(),
-            #[cfg(feature = "wgpu-spirv")]
-            (TuckerInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => t
-                .factors
-                .iter()
-                .map(|f| PyDenseMatrix {
-                    ctx: self.ctx.clone(),
-                    inner: DenseInner::WgpuF64(f.clone_device(client)),
-                })
-                .collect(),
-            _ => unreachable!(),
         }
     }
 
@@ -882,24 +654,10 @@ impl PyTuckerResult {
     /// RuntimeError
     ///     If GPU contraction or allocation fails.
     fn reconstruct(&self) -> PyResult<PyDenseTensor> {
-        let inner = match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TuckerInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF32(t.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "cuda")]
-            (TuckerInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF64(t.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (TuckerInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF32(t.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (TuckerInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF64(t.reconstruct(client).map_err(map_err)?)
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            TuckerInner::F32(t) => TensorInner::F32(t.reconstruct(client).map_err(map_err)?),
+            TuckerInner::F64(t) => TensorInner::F64(t.reconstruct(client).map_err(map_err)?),
         };
         Ok(PyDenseTensor {
             ctx: self.ctx.clone(),
@@ -966,14 +724,8 @@ impl PyCpResult {
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let s = match &self.inner {
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF32(c) => c.shape(),
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF64(c) => c.shape(),
-            #[cfg(feature = "wgpu")]
-            CpInner::WgpuF32(c) => c.shape(),
-            #[cfg(feature = "wgpu-spirv")]
-            CpInner::WgpuF64(c) => c.shape(),
+            CpInner::F32(c) => c.shape(),
+            CpInner::F64(c) => c.shape(),
         };
         PyTuple::new(py, s)
     }
@@ -982,14 +734,8 @@ impl PyCpResult {
     #[getter]
     fn rank(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF32(c) => c.rank(),
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF64(c) => c.rank(),
-            #[cfg(feature = "wgpu")]
-            CpInner::WgpuF32(c) => c.rank(),
-            #[cfg(feature = "wgpu-spirv")]
-            CpInner::WgpuF64(c) => c.rank(),
+            CpInner::F32(c) => c.rank(),
+            CpInner::F64(c) => c.rank(),
         }
     }
 
@@ -997,14 +743,8 @@ impl PyCpResult {
     #[getter]
     fn iterations(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF32(c) => c.iterations,
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF64(c) => c.iterations,
-            #[cfg(feature = "wgpu")]
-            CpInner::WgpuF32(c) => c.iterations,
-            #[cfg(feature = "wgpu-spirv")]
-            CpInner::WgpuF64(c) => c.iterations,
+            CpInner::F32(c) => c.iterations,
+            CpInner::F64(c) => c.iterations,
         }
     }
 
@@ -1012,14 +752,8 @@ impl PyCpResult {
     #[getter]
     fn converged(&self) -> bool {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF32(c) => c.converged,
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF64(c) => c.converged,
-            #[cfg(feature = "wgpu")]
-            CpInner::WgpuF32(c) => c.converged,
-            #[cfg(feature = "wgpu-spirv")]
-            CpInner::WgpuF64(c) => c.converged,
+            CpInner::F32(c) => c.converged,
+            CpInner::F64(c) => c.converged,
         }
     }
 
@@ -1027,38 +761,18 @@ impl PyCpResult {
     #[getter]
     fn fit(&self) -> f64 {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF32(c) => c.fit,
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF64(c) => c.fit,
-            #[cfg(feature = "wgpu")]
-            CpInner::WgpuF32(c) => c.fit,
-            #[cfg(feature = "wgpu-spirv")]
-            CpInner::WgpuF64(c) => c.fit,
+            CpInner::F32(c) => c.fit,
+            CpInner::F64(c) => c.fit,
         }
     }
 
     /// Device-cloned GPU vector of component weights ``λ`` of length `rank`.
     #[getter]
     fn weights(&self) -> PyDeviceVec {
-        let inner = match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (CpInner::CudaF32(c), ClientHandle::Cuda { client, .. }) => {
-                VecInner::CudaF32(c.weights.clone_device(client))
-            }
-            #[cfg(feature = "cuda")]
-            (CpInner::CudaF64(c), ClientHandle::Cuda { client, .. }) => {
-                VecInner::CudaF64(c.weights.clone_device(client))
-            }
-            #[cfg(feature = "wgpu")]
-            (CpInner::WgpuF32(c), ClientHandle::Wgpu { client, .. }) => {
-                VecInner::WgpuF32(c.weights.clone_device(client))
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (CpInner::WgpuF64(c), ClientHandle::Wgpu { client, .. }) => {
-                VecInner::WgpuF64(c.weights.clone_device(client))
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            CpInner::F32(c) => VecInner::F32(c.weights.clone_device(client)),
+            CpInner::F64(c) => VecInner::F64(c.weights.clone_device(client)),
         };
         PyDeviceVec {
             ctx: self.ctx.clone(),
@@ -1069,44 +783,24 @@ impl PyCpResult {
     /// Device-cloned list of unit-column factor matrices ``[A₁, …, A_d]``.
     #[getter]
     fn factors(&self) -> Vec<PyDenseMatrix> {
-        match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (CpInner::CudaF32(c), ClientHandle::Cuda { client, .. }) => c
+        let client = self.ctx.handle.client();
+        match &self.inner {
+            CpInner::F32(c) => c
                 .factors
                 .iter()
                 .map(|f| PyDenseMatrix {
                     ctx: self.ctx.clone(),
-                    inner: DenseInner::CudaF32(f.clone_device(client)),
+                    inner: DenseInner::F32(f.clone_device(client)),
                 })
                 .collect(),
-            #[cfg(feature = "cuda")]
-            (CpInner::CudaF64(c), ClientHandle::Cuda { client, .. }) => c
+            CpInner::F64(c) => c
                 .factors
                 .iter()
                 .map(|f| PyDenseMatrix {
                     ctx: self.ctx.clone(),
-                    inner: DenseInner::CudaF64(f.clone_device(client)),
+                    inner: DenseInner::F64(f.clone_device(client)),
                 })
                 .collect(),
-            #[cfg(feature = "wgpu")]
-            (CpInner::WgpuF32(c), ClientHandle::Wgpu { client, .. }) => c
-                .factors
-                .iter()
-                .map(|f| PyDenseMatrix {
-                    ctx: self.ctx.clone(),
-                    inner: DenseInner::WgpuF32(f.clone_device(client)),
-                })
-                .collect(),
-            #[cfg(feature = "wgpu-spirv")]
-            (CpInner::WgpuF64(c), ClientHandle::Wgpu { client, .. }) => c
-                .factors
-                .iter()
-                .map(|f| PyDenseMatrix {
-                    ctx: self.ctx.clone(),
-                    inner: DenseInner::WgpuF64(f.clone_device(client)),
-                })
-                .collect(),
-            _ => unreachable!(),
         }
     }
 
@@ -1122,24 +816,10 @@ impl PyCpResult {
     /// RuntimeError
     ///     If GPU reconstruction or allocation fails.
     fn reconstruct(&self) -> PyResult<PyDenseTensor> {
-        let inner = match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (CpInner::CudaF32(c), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF32(c.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "cuda")]
-            (CpInner::CudaF64(c), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF64(c.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (CpInner::WgpuF32(c), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF32(c.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (CpInner::WgpuF64(c), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF64(c.reconstruct(client).map_err(map_err)?)
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            CpInner::F32(c) => TensorInner::F32(c.reconstruct(client).map_err(map_err)?),
+            CpInner::F64(c) => TensorInner::F64(c.reconstruct(client).map_err(map_err)?),
         };
         Ok(PyDenseTensor {
             ctx: self.ctx.clone(),
@@ -1200,14 +880,8 @@ impl PyTtResult {
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let s = match &self.inner {
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF32(t) => t.shape(),
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF64(t) => t.shape(),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF32(t) => t.shape(),
-            #[cfg(feature = "wgpu-spirv")]
-            TtInner::WgpuF64(t) => t.shape(),
+            TtInner::F32(t) => t.shape(),
+            TtInner::F64(t) => t.shape(),
         };
         PyTuple::new(py, s)
     }
@@ -1216,14 +890,8 @@ impl PyTtResult {
     #[getter]
     fn ranks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let r = match &self.inner {
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF32(t) => t.ranks(),
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF64(t) => t.ranks(),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF32(t) => t.ranks(),
-            #[cfg(feature = "wgpu-spirv")]
-            TtInner::WgpuF64(t) => t.ranks(),
+            TtInner::F32(t) => t.ranks(),
+            TtInner::F64(t) => t.ranks(),
         };
         PyTuple::new(py, r)
     }
@@ -1232,14 +900,8 @@ impl PyTtResult {
     #[getter]
     fn ndim(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF32(t) => t.ndim(),
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF64(t) => t.ndim(),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF32(t) => t.ndim(),
-            #[cfg(feature = "wgpu-spirv")]
-            TtInner::WgpuF64(t) => t.ndim(),
+            TtInner::F32(t) => t.ndim(),
+            TtInner::F64(t) => t.ndim(),
         }
     }
 
@@ -1247,14 +909,8 @@ impl PyTtResult {
     #[getter]
     fn max_rank(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF32(t) => t.max_rank(),
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF64(t) => t.max_rank(),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF32(t) => t.max_rank(),
-            #[cfg(feature = "wgpu-spirv")]
-            TtInner::WgpuF64(t) => t.max_rank(),
+            TtInner::F32(t) => t.max_rank(),
+            TtInner::F64(t) => t.max_rank(),
         }
     }
 
@@ -1262,58 +918,32 @@ impl PyTtResult {
     #[getter]
     fn compression_ratio(&self) -> f64 {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF32(t) => t.compression_ratio(),
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF64(t) => t.compression_ratio(),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF32(t) => t.compression_ratio(),
-            #[cfg(feature = "wgpu-spirv")]
-            TtInner::WgpuF64(t) => t.compression_ratio(),
+            TtInner::F32(t) => t.compression_ratio(),
+            TtInner::F64(t) => t.compression_ratio(),
         }
     }
 
     /// Device-cloned list of 3-way TT cores ``[G₁, …, G_d]`` on GPU.
     #[getter]
     fn cores(&self) -> Vec<PyDenseTensor> {
-        match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TtInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => t
+        let client = self.ctx.handle.client();
+        match &self.inner {
+            TtInner::F32(t) => t
                 .cores
                 .iter()
                 .map(|c| PyDenseTensor {
                     ctx: self.ctx.clone(),
-                    inner: TensorInner::CudaF32(c.clone_device(client)),
+                    inner: TensorInner::F32(c.clone_device(client)),
                 })
                 .collect(),
-            #[cfg(feature = "cuda")]
-            (TtInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => t
+            TtInner::F64(t) => t
                 .cores
                 .iter()
                 .map(|c| PyDenseTensor {
                     ctx: self.ctx.clone(),
-                    inner: TensorInner::CudaF64(c.clone_device(client)),
+                    inner: TensorInner::F64(c.clone_device(client)),
                 })
                 .collect(),
-            #[cfg(feature = "wgpu")]
-            (TtInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => t
-                .cores
-                .iter()
-                .map(|c| PyDenseTensor {
-                    ctx: self.ctx.clone(),
-                    inner: TensorInner::WgpuF32(c.clone_device(client)),
-                })
-                .collect(),
-            #[cfg(feature = "wgpu-spirv")]
-            (TtInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => t
-                .cores
-                .iter()
-                .map(|c| PyDenseTensor {
-                    ctx: self.ctx.clone(),
-                    inner: TensorInner::WgpuF64(c.clone_device(client)),
-                })
-                .collect(),
-            _ => unreachable!(),
         }
     }
 
@@ -1332,24 +962,10 @@ impl PyTtResult {
     /// RuntimeError
     ///     If GPU contraction or memory allocation fails.
     fn reconstruct(&self) -> PyResult<PyDenseTensor> {
-        let inner = match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TtInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF32(t.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "cuda")]
-            (TtInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF64(t.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (TtInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF32(t.reconstruct(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (TtInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF64(t.reconstruct(client).map_err(map_err)?)
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            TtInner::F32(t) => TensorInner::F32(t.reconstruct(client).map_err(map_err)?),
+            TtInner::F64(t) => TensorInner::F64(t.reconstruct(client).map_err(map_err)?),
         };
         Ok(PyDenseTensor {
             ctx: self.ctx.clone(),
@@ -1372,24 +988,10 @@ impl PyTtResult {
     /// RuntimeError
     ///     If GPU contraction fails.
     fn frobenius_norm(&self) -> PyResult<f64> {
-        match (&self.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TtInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-                t.frobenius_norm(client).map_err(map_err)
-            }
-            #[cfg(feature = "cuda")]
-            (TtInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-                t.frobenius_norm(client).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu")]
-            (TtInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-                t.frobenius_norm(client).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (TtInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-                t.frobenius_norm(client).map_err(map_err)
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        match &self.inner {
+            TtInner::F32(t) => t.frobenius_norm(client).map_err(map_err),
+            TtInner::F64(t) => t.frobenius_norm(client).map_err(map_err),
         }
     }
 
@@ -1416,23 +1018,11 @@ impl PyTtResult {
     /// RuntimeError
     ///     If shapes differ or GPU contraction fails.
     fn dot(&self, other: &Self) -> PyResult<f64> {
-        match (&self.inner, &other.inner, &*self.ctx.handle) {
-            #[cfg(feature = "cuda")]
-            (TtInner::CudaF32(a), TtInner::CudaF32(b), ClientHandle::Cuda { client, .. }) => {
-                a.dot(client, b).map_err(map_err)
-            }
-            #[cfg(feature = "cuda")]
-            (TtInner::CudaF64(a), TtInner::CudaF64(b), ClientHandle::Cuda { client, .. }) => {
-                a.dot(client, b).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu")]
-            (TtInner::WgpuF32(a), TtInner::WgpuF32(b), ClientHandle::Wgpu { client, .. }) => {
-                a.dot(client, b).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (TtInner::WgpuF64(a), TtInner::WgpuF64(b), ClientHandle::Wgpu { client, .. }) => {
-                a.dot(client, b).map_err(map_err)
-            }
+        self.ctx.handle.check_same_backend(&other.ctx.handle)?;
+        let client = self.ctx.handle.client();
+        match (&self.inner, &other.inner) {
+            (TtInner::F32(a), TtInner::F32(b)) => a.dot(client, b).map_err(map_err),
+            (TtInner::F64(a), TtInner::F64(b)) => a.dot(client, b).map_err(map_err),
             _ => Err(PyValueError::new_err(
                 "TT tensors must have matching backend and dtype",
             )),
@@ -1589,24 +1179,14 @@ fn hosvd(
         cfg = cfg.with_seed(s);
     }
 
-    let inner = match (&tensor.inner, &*tensor.ctx.handle) {
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-            TuckerInner::CudaF32(hosvd_with_config(client, t, &cfg).map_err(map_err)?)
+    let client = tensor.ctx.handle.client();
+    let inner = match &tensor.inner {
+        TensorInner::F32(t) => {
+            TuckerInner::F32(hosvd_with_config(client, t, &cfg).map_err(map_err)?)
         }
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-            TuckerInner::CudaF64(hosvd_with_config(client, t, &cfg).map_err(map_err)?)
+        TensorInner::F64(t) => {
+            TuckerInner::F64(hosvd_with_config(client, t, &cfg).map_err(map_err)?)
         }
-        #[cfg(feature = "wgpu")]
-        (TensorInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-            TuckerInner::WgpuF32(hosvd_with_config(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (TensorInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-            TuckerInner::WgpuF64(hosvd_with_config(client, t, &cfg).map_err(map_err)?)
-        }
-        _ => unreachable!(),
     };
     Ok(PyTuckerResult {
         ctx: tensor.ctx.clone(),
@@ -1687,24 +1267,14 @@ fn tucker_hooi(
         cfg = cfg.with_seed(s);
     }
 
-    let inner = match (&tensor.inner, &*tensor.ctx.handle) {
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-            TuckerInner::CudaF32(core_tucker_hooi(client, t, &cfg).map_err(map_err)?)
+    let client = tensor.ctx.handle.client();
+    let inner = match &tensor.inner {
+        TensorInner::F32(t) => {
+            TuckerInner::F32(core_tucker_hooi(client, t, &cfg).map_err(map_err)?)
         }
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-            TuckerInner::CudaF64(core_tucker_hooi(client, t, &cfg).map_err(map_err)?)
+        TensorInner::F64(t) => {
+            TuckerInner::F64(core_tucker_hooi(client, t, &cfg).map_err(map_err)?)
         }
-        #[cfg(feature = "wgpu")]
-        (TensorInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-            TuckerInner::WgpuF32(core_tucker_hooi(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (TensorInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-            TuckerInner::WgpuF64(core_tucker_hooi(client, t, &cfg).map_err(map_err)?)
-        }
-        _ => unreachable!(),
     };
     Ok(PyTuckerResult {
         ctx: tensor.ctx.clone(),
@@ -1759,56 +1329,33 @@ fn mttkrp(
     factors: Vec<PyRef<'_, PyDenseMatrix>>,
     mode: usize,
 ) -> PyResult<PyDenseMatrix> {
-    let inner = match (&tensor.inner, &*tensor.ctx.handle) {
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
+    for f in &factors {
+        tensor.ctx.handle.check_same_backend(&f.ctx.handle)?;
+    }
+    let client = tensor.ctx.handle.client();
+    let inner = match &tensor.inner {
+        TensorInner::F32(t) => {
             let mut fs = Vec::with_capacity(factors.len());
             for f in &factors {
-                if let DenseInner::CudaF32(m) = &f.inner {
+                if let DenseInner::F32(m) = &f.inner {
                     fs.push(m.clone_device(client));
                 } else {
                     return Err(PyValueError::new_err("factor backend/dtype mismatch"));
                 }
             }
-            DenseInner::CudaF32(core_mttkrp(client, t, &fs, mode).map_err(map_err)?)
+            DenseInner::F32(core_mttkrp(client, t, &fs, mode).map_err(map_err)?)
         }
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
+        TensorInner::F64(t) => {
             let mut fs = Vec::with_capacity(factors.len());
             for f in &factors {
-                if let DenseInner::CudaF64(m) = &f.inner {
+                if let DenseInner::F64(m) = &f.inner {
                     fs.push(m.clone_device(client));
                 } else {
                     return Err(PyValueError::new_err("factor backend/dtype mismatch"));
                 }
             }
-            DenseInner::CudaF64(core_mttkrp(client, t, &fs, mode).map_err(map_err)?)
+            DenseInner::F64(core_mttkrp(client, t, &fs, mode).map_err(map_err)?)
         }
-        #[cfg(feature = "wgpu")]
-        (TensorInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-            let mut fs = Vec::with_capacity(factors.len());
-            for f in &factors {
-                if let DenseInner::WgpuF32(m) = &f.inner {
-                    fs.push(m.clone_device(client));
-                } else {
-                    return Err(PyValueError::new_err("factor backend/dtype mismatch"));
-                }
-            }
-            DenseInner::WgpuF32(core_mttkrp(client, t, &fs, mode).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (TensorInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-            let mut fs = Vec::with_capacity(factors.len());
-            for f in &factors {
-                if let DenseInner::WgpuF64(m) = &f.inner {
-                    fs.push(m.clone_device(client));
-                } else {
-                    return Err(PyValueError::new_err("factor backend/dtype mismatch"));
-                }
-            }
-            DenseInner::WgpuF64(core_mttkrp(client, t, &fs, mode).map_err(map_err)?)
-        }
-        _ => unreachable!(),
     };
     Ok(PyDenseMatrix {
         ctx: tensor.ctx.clone(),
@@ -1898,24 +1445,10 @@ fn cp_als(
         cfg = cfg.with_seed(s);
     }
 
-    let inner = match (&tensor.inner, &*tensor.ctx.handle) {
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-            CpInner::CudaF32(core_cp_als(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-            CpInner::CudaF64(core_cp_als(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu")]
-        (TensorInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-            CpInner::WgpuF32(core_cp_als(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (TensorInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-            CpInner::WgpuF64(core_cp_als(client, t, &cfg).map_err(map_err)?)
-        }
-        _ => unreachable!(),
+    let client = tensor.ctx.handle.client();
+    let inner = match &tensor.inner {
+        TensorInner::F32(t) => CpInner::F32(core_cp_als(client, t, &cfg).map_err(map_err)?),
+        TensorInner::F64(t) => CpInner::F64(core_cp_als(client, t, &cfg).map_err(map_err)?),
     };
     Ok(PyCpResult {
         ctx: tensor.ctx.clone(),
@@ -1990,24 +1523,10 @@ fn tt_svd(
         power_iters,
         seed,
     );
-    let inner = match (&tensor.inner, &*tensor.ctx.handle) {
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-            TtInner::CudaF32(core_tt_svd(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "cuda")]
-        (TensorInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-            TtInner::CudaF64(core_tt_svd(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu")]
-        (TensorInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-            TtInner::WgpuF32(core_tt_svd(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (TensorInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-            TtInner::WgpuF64(core_tt_svd(client, t, &cfg).map_err(map_err)?)
-        }
-        _ => unreachable!(),
+    let client = tensor.ctx.handle.client();
+    let inner = match &tensor.inner {
+        TensorInner::F32(t) => TtInner::F32(core_tt_svd(client, t, &cfg).map_err(map_err)?),
+        TensorInner::F64(t) => TtInner::F64(core_tt_svd(client, t, &cfg).map_err(map_err)?),
     };
     Ok(PyTtResult {
         ctx: tensor.ctx.clone(),
@@ -2079,24 +1598,10 @@ fn tt_round(
         power_iters,
         seed,
     );
-    let inner = match (&tt.inner, &*tt.ctx.handle) {
-        #[cfg(feature = "cuda")]
-        (TtInner::CudaF32(t), ClientHandle::Cuda { client, .. }) => {
-            TtInner::CudaF32(core_tt_round(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "cuda")]
-        (TtInner::CudaF64(t), ClientHandle::Cuda { client, .. }) => {
-            TtInner::CudaF64(core_tt_round(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu")]
-        (TtInner::WgpuF32(t), ClientHandle::Wgpu { client, .. }) => {
-            TtInner::WgpuF32(core_tt_round(client, t, &cfg).map_err(map_err)?)
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (TtInner::WgpuF64(t), ClientHandle::Wgpu { client, .. }) => {
-            TtInner::WgpuF64(core_tt_round(client, t, &cfg).map_err(map_err)?)
-        }
-        _ => unreachable!(),
+    let client = tt.ctx.handle.client();
+    let inner = match &tt.inner {
+        TtInner::F32(t) => TtInner::F32(core_tt_round(client, t, &cfg).map_err(map_err)?),
+        TtInner::F64(t) => TtInner::F64(core_tt_round(client, t, &cfg).map_err(map_err)?),
     };
     Ok(PyTtResult {
         ctx: tt.ctx.clone(),

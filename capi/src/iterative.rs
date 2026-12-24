@@ -4,11 +4,11 @@
 use core::ffi::c_void;
 
 use libresparse_core::{
-    Backend, BlockJacobiPreconditioner, Client, CsrMatrix, CsrTransposePair, DeviceVec,
-    GmresConfig, GpuContext, Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner,
-    IterativeConfig, JacobiPreconditioner, LibreSparseError, LinearOperator, Preconditioner,
-    RectangularOperator, Result as CoreResult, bicgstab_solve, cgnr_solve, csr_cast_values,
-    gmres_solve, minres_solve, pcg_solve,
+    BlockJacobiPreconditioner, Client, CsrMatrix, CsrTransposePair, DeviceVec, GmresConfig,
+    GpuContext, Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner, IterativeConfig,
+    JacobiPreconditioner, LibreSparseError, LinearOperator, Preconditioner, RectangularOperator,
+    Result as CoreResult, bicgstab_solve, cgnr_solve, csr_cast_values, gmres_solve, minres_solve,
+    pcg_solve,
 };
 
 use crate::error::{
@@ -16,9 +16,9 @@ use crate::error::{
     slice_or_err, write_out_handle,
 };
 use crate::types::{
-    CallbackOp, ContextBuild, FfiScalar, LsApplyFn, LsContext, LsCsr, LsCsrTransposePair, LsDtype,
-    LsGmresConfig, LsIterativeConfig, LsPrecond, LsSolveReport, LsVec, PrecondInner, TypedRef,
-    VecBorrowWrap, is_cuda_backend,
+    Backend, CallbackOp, ContextBuild, FfiScalar, LsApplyFn, LsContext, LsCsr, LsCsrTransposePair,
+    LsDtype, LsGmresConfig, LsIterativeConfig, LsPrecond, LsSolveReport, LsVec, PrecondInner,
+    TypedRef, VecBorrowWrap, is_cuda_backend,
 };
 
 // ============================================================================

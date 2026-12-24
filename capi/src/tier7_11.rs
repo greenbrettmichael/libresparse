@@ -10,7 +10,7 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    AinvConfig, AinvPreconditioner, AmgConfig, AmgPreconditioner, ArnoldiConfig, Backend,
+    AinvConfig, AinvPreconditioner, AmgConfig, AmgPreconditioner, ArnoldiConfig,
     BatchedDenseMatrix, BsrMatrix, CsrMatrix, DenseLdlt, DenseMatrix, DeviceVec, DirectSolver,
     EigJob, EquilibrationConfig, FcgConfig, GeevJob, GmresConfig, GpuContext, IckConfig,
     IckPreconditioner, IdrsConfig, IlukConfig, IlukPreconditioner, IlutConfig, IlutPreconditioner,
@@ -27,7 +27,7 @@ use crate::error::{
     ref_or_err, slice_or_err, write_out_handle,
 };
 use crate::types::{
-    FfiScalar, LS_DTYPE_F64, LsAinvConfig, LsAmgConfig, LsArnoldiConfig, LsBatched, LsBsr,
+    Backend, FfiScalar, LS_DTYPE_F64, LsAinvConfig, LsAmgConfig, LsArnoldiConfig, LsBatched, LsBsr,
     LsContext, LsCsr, LsDense, LsDenseLdlt, LsEigJob, LsEquilibrationConfig, LsFcgConfig,
     LsGeevJob, LsGmresConfig, LsIdrsConfig, LsIlukConfig, LsIlutConfig, LsInertia, LsLanczosConfig,
     LsLobpcgConfig, LsParIluConfig, LsPrecond, LsRefinementConfig, LsRefinementReport,
@@ -1395,16 +1395,8 @@ pub unsafe extern "C" fn ls_dense_ldlt_inertia(
         let solver = unsafe { ref_or_err(solver, "solver") }?;
         let out = unsafe { mut_or_err(out_inertia, "out_inertia") }?;
         let iner = match &solver.inner {
-            #[cfg(feature = "cuda")]
-            crate::types::DenseLdltInner::CudaF32(s) => s.inertia(),
-            #[cfg(feature = "cuda")]
-            crate::types::DenseLdltInner::CudaF64(s) => s.inertia(),
-            #[cfg(feature = "wgpu")]
-            crate::types::DenseLdltInner::WgpuF32(s) => s.inertia(),
-            #[cfg(feature = "wgpu")]
-            crate::types::DenseLdltInner::WgpuF64(s) => s.inertia(),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            crate::types::DenseLdltInner::_None => Default::default(),
+            crate::types::DenseLdltInner::F32(s) => s.inertia(),
+            crate::types::DenseLdltInner::F64(s) => s.inertia(),
         };
         *out = iner.into();
         Ok(())

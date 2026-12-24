@@ -7,7 +7,7 @@
 
 **Portable GPU dense, sparse, spectral, complex, optimization, and multi-GPU linear algebra in Rust — built on [CubeCL](https://github.com/tracel-ai/cubecl).**
 
-Write linear algebra once and execute natively across **NVIDIA CUDA** (`f16`/`bf16`/`tf32`/`f32`/`f64`, Tensor Cores, NVLink P2P), **Vulkan SPIR-V** (`f32`/`f64` on NVIDIA, AMD, and Intel), and **WebGPU / WGSL** (`f32` on Vulkan, Metal, and DX12), with **C99/C++17** (`libresparse-capi`) and **Python + zero-copy DLPack v1.0** bindings.
+Write linear algebra once and execute natively across **NVIDIA CUDA** (`f16`/`bf16`/`tf32`/`f32`/`f64`, Tensor Cores, NVLink P2P), **AMD HIP / ROCm** (`f16`/`bf16`/`f32`/`f64`), **Apple Metal** (`wgpu-msl` & native `metal-native`), **Vulkan SPIR-V** (`f32`/`f64` on NVIDIA, AMD, and Intel), and **WebGPU / WGSL** (`f32` on Vulkan, Metal, and DX12), packaged for **Rust (`crates.io`)**, **C99/C++17 (`Conan 2` + `CMake`)**, and **Python (`PyPI` + zero-copy DLPack v1.0)**.
 
 ---
 
@@ -51,13 +51,14 @@ Explore all interactive multi-backend charts on the **[GitHub Pages Benchmark Ex
 
 ## Quickstart
 
-### Rust
+### Rust (`crates.io`)
 
-Add `libresparse` with your target backend (`cuda`, `wgpu-spirv`, or `wgpu`):
+Add `libresparse` with your target backend (`cuda`, `hip`/`rocm`, `metal`/`metal-native`, `spirv`/`vulkan`, or `webgpu`; `default = []`):
 
 ```toml
 [dependencies]
-libresparse = { git = "https://github.com/greenbrettmichael/libresparse", features = ["cuda"] }
+libresparse = { version = "0.1", features = ["cuda"] }
+# Alternatives: ["hip"], ["metal", "metal-native"], ["spirv"], ["webgpu"]
 ```
 
 ```rust
@@ -75,46 +76,67 @@ fn solve_spd(ctx: &GpuContext) -> libresparse::Result<Vec<f64>> {
 }
 ```
 
-### Python (NumPy / SciPy / PyTorch DLPack)
+### Python (`PyPI` — NumPy / SciPy / PyTorch DLPack)
+
+```bash
+pip install libresparse             # OS default: Vulkan SPIR-V (Linux/Win) or Metal (macOS)
+pip install "libresparse[cuda]"     # NVIDIA CUDA
+pip install "libresparse[hip]"      # AMD HIP / ROCm (alias: [rocm])
+pip install "libresparse[metal]"    # Apple Metal (wgpu-msl + metal-native)
+pip install "libresparse[spirv]"    # Vulkan SPIR-V (alias: [vulkan])
+pip install "libresparse[webgpu]"   # Portable WebGPU / WGSL
+```
 
 ```python
 import libresparse as ls
 import scipy.sparse as sp
 import numpy as np
 
-ctx = ls.Context("cuda")  # or "wgpu-spirv" / "wgpu"
+ctx = ls.Context("auto")  # or "cuda", "hip", "metal", "spirv", "webgpu"
 A = ls.CsrMatrix.from_scipy(ctx, sp.eye(1024, format="csr", dtype=np.float64) * 4.0)
 b = ls.DeviceVec.from_numpy(ctx, np.ones(1024, dtype=np.float64))
 
-amg = ls.Preconditioner.amg(ctx, A)
-x, report = ls.pcg(ctx, A, b, precond=amg, rtol=1e-10)
+amg = ls.Preconditioner.amg(A)
+x, report = ls.pcg(A, b, precond=amg, rtol=1e-10)
 ```
 
-### C / C++ (`libresparse-capi`)
+### C / C++ (`Conan 2` + `CMake` / `pkg-config`)
 
 ```bash
-cargo build --release -p libresparse-capi --features cuda,wgpu-spirv
-cmake -S capi -B capi/build && cmake --build capi/build && ctest --test-dir capi/build
+# Conan 2.x package (options: -o cuda=True / hip=True / metal=True / metal_native=True / spirv=True / webgpu=True)
+conan create conan/ --build=missing -o spirv=True
+
+# Or direct CMake build, test & install
+cmake -S capi -B capi/build -DLIBRESPARSE_FEATURES="cuda,spirv" -DLIBRESPARSE_PROFILE=release
+cmake --build capi/build && ctest --test-dir capi/build --output-on-failure
+cmake --install capi/build --prefix /usr/local
 ```
+
+See the **[Packaging & Distribution Guide](https://greenbrettmichael.github.io/libresparse/guide/packaging)** for full Rust, PyPI, Conan 2, and CMake details.
 
 ---
 
 ## Feature Flags & Backends
 
-| Feature | Backend | Supported Precisions |
-|---|---|---|
-| `cuda` | NVIDIA CUDA PTX, Tensor Cores, NVLink P2P | `f16`, `bf16`, `tf32`, `f32`, `f64`, `Complex<f32/f64>` |
-| `wgpu-spirv` | Vulkan SPIR-V (NVIDIA, AMD, Intel) | `f32`, `f64`, `Complex<f32/f64>` |
-| `wgpu` | WebGPU / WGSL (Vulkan, Metal, DX12) | `f32`, `Complex<f32>` |
-| `all-interop` | `nalgebra-interop`, `sprs-interop`, `faer-interop` | Conversions with Rust linear algebra crates |
+| Feature | Aliases | Backend | Supported Precisions |
+|---|---|---|---|
+| `cuda` | — | NVIDIA CUDA PTX, Tensor Cores, NVLink P2P | `f16`, `bf16`, `tf32`, `f32`, `f64`, `Complex<f32/f64>` |
+| `hip` | `rocm` | AMD ROCm HIP | `f16`, `bf16`, `f32`, `f64`, `Complex<f32/f64>` |
+| `metal` | `wgpu-msl` | Apple Metal (WGPU MSL) | `f32`, `Complex<f32>` |
+| `metal-native` | — | Direct Native Apple Metal (macOS/iOS) | `f32`, `Complex<f32>` |
+| `spirv` | `wgpu-spirv`, `vulkan` | Vulkan SPIR-V (NVIDIA, AMD, Intel) | `f32`, `f64`, `Complex<f32/f64>` |
+| `webgpu` | `wgpu` | WebGPU / WGSL (Vulkan, Metal, DX12) | `f32`, `Complex<f32>` |
+| `all-interop` | — | `nalgebra-interop`, `sprs-interop`, `faer-interop` | Conversions with Rust linear algebra crates |
 
 ## Running Tests, Benchmarks & Docs
 
 ```bash
 # Tests across backends
 cargo test --release --features cuda
-cargo test --release --features wgpu-spirv
-cargo test --release --features wgpu
+cargo test --release --features hip
+cargo test --release --features metal
+cargo test --release --features spirv
+cargo test --release --features webgpu
 
 # Benchmarks & SVG figure regeneration
 cargo bench --bench scale --features cuda

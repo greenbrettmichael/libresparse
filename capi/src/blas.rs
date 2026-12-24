@@ -1,17 +1,17 @@
 //! BLAS Level 1/2/3 and sparse CSR algebra FFI (`ls_scal`, `ls_gemm`, `ls_csr_spmv`, `ls_csr_spgemm`, etc.).
 
 use libresparse_core::{
-    Backend, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, Transpose, axpby, axpy, csr_geam,
-    csr_gram, csr_spgemm, csr_spmm, csr_spmv, csr_spmv_op, csr_transpose, dot, gemm, gemv, iamax,
-    inf_norm, nrm2, scal, syrk, trsm, trsv,
+    CsrMatrix, DenseMatrix, DeviceVec, GpuContext, Transpose, axpby, axpy, csr_geam, csr_gram,
+    csr_spgemm, csr_spmm, csr_spmv, csr_spmv_op, csr_transpose, dot, gemm, gemv, iamax, inf_norm,
+    nrm2, scal, syrk, trsm, trsv,
 };
 
 use crate::error::{
     FfiError, FfiResult, LsStatus, ffi_exec, mut_or_err, ref_or_err, write_out_handle,
 };
 use crate::types::{
-    FfiScalar, LsContext, LsCsr, LsDense, LsDiag, LsSide, LsTranspose, LsUplo, LsVec, TypedRef,
-    parse_diag, parse_side, parse_transpose, parse_uplo,
+    Backend, FfiScalar, LsContext, LsCsr, LsDense, LsDiag, LsSide, LsTranspose, LsUplo, LsVec,
+    TypedRef, parse_diag, parse_side, parse_transpose, parse_uplo,
 };
 
 // ============================================================================

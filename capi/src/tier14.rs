@@ -7,7 +7,7 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    Backend, ComplexDenseMatrix, CsrMatrix, DenseMatrix, EksmConfig, GpuContext, LogmConfig,
+    ComplexDenseMatrix, CsrMatrix, DenseMatrix, EksmConfig, GpuContext, LogmConfig,
     LowRankAdiConfig, PowmConfig, RiccatiConfig, care, dare, dlyap, dsylvester, expm_frechet, logm,
     lyap, lyap_chol, lyap_low_rank_adi, lyap_low_rank_eksm, powm, sylvester,
     sylvester_low_rank_eksm, zlogm, zpowm,
@@ -15,23 +15,15 @@ use libresparse_core::{
 
 use crate::error::{FfiResult, LsStatus, ffi_exec, ref_or_err, slice_or_err, write_out_handle};
 use crate::types::{
-    ComplexDenseInner, FfiScalar, LS_DTYPE_F32, LS_DTYPE_F64, LsAdiConfig, LsComplexDense,
+    Backend, ComplexDenseInner, FfiScalar, LS_DTYPE_F32, LS_DTYPE_F64, LsAdiConfig, LsComplexDense,
     LsContext, LsCsr, LsDense, LsDtype, LsEksmConfig, LsLogmConfig, LsLowRankReport,
     LsRiccatiConfig, LsRiccatiReport, TypedRef,
 };
 
 fn complex_dense_dtype(m: &LsComplexDense) -> LsDtype {
     match &m.inner {
-        #[cfg(feature = "cuda")]
-        ComplexDenseInner::CudaF32(_) => LS_DTYPE_F32,
-        #[cfg(feature = "cuda")]
-        ComplexDenseInner::CudaF64(_) => LS_DTYPE_F64,
-        #[cfg(feature = "wgpu")]
-        ComplexDenseInner::WgpuF32(_) => LS_DTYPE_F32,
-        #[cfg(feature = "wgpu")]
-        ComplexDenseInner::WgpuF64(_) => LS_DTYPE_F64,
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        ComplexDenseInner::_None => LS_DTYPE_F32,
+        ComplexDenseInner::F32(_) => LS_DTYPE_F32,
+        ComplexDenseInner::F64(_) => LS_DTYPE_F64,
     }
 }
 

@@ -185,6 +185,10 @@ pub use context::{Backend, GpuContext, Scalar, sync_device};
 pub use cubecl::client::Client;
 #[cfg(feature = "cuda")]
 pub use cubecl::cuda::{CudaDevice, CudaRuntime};
+#[cfg(feature = "hip")]
+pub use cubecl::hip::{AmdDevice, HipRuntime};
+#[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+pub use cubecl::metal::{MetalDevice, MetalRuntime};
 #[cfg(feature = "wgpu")]
 pub use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 
@@ -539,8 +543,12 @@ pub use distributed::{cuda_device_count, cuda_peer_matrix};
 /// crate root (e.g., `use libresparse::{GpuContext, CsrMatrix, SparseCholesky};`).
 pub mod prelude {
     pub use crate::context::{Backend, GpuContext, Scalar, sync_device};
+    #[cfg(feature = "hip")]
+    pub use crate::{AmdDevice, HipRuntime};
     #[cfg(feature = "cuda")]
     pub use crate::{CudaBufferView, CudaDevice, CudaRuntime};
+    #[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+    pub use crate::{MetalDevice, MetalRuntime};
     #[cfg(feature = "wgpu")]
     pub use crate::{WgpuBufferView, WgpuDevice, WgpuRuntime};
 

@@ -2724,6 +2724,70 @@ impl MultiGpuContext {
     }
 }
 
+#[cfg(feature = "hip")]
+impl MultiGpuContext {
+    /// Create a multi-GPU AMD HIP / ROCm context on the specified device ordinals.
+    ///
+    /// Instantiates one CubeCL `HipRuntime` client per ordinal and connects them with
+    /// [`InProcessComm`].
+    ///
+    /// # Parameters
+    ///
+    /// - `ordinals`: Non-empty slice of 0-based AMD HIP GPU device ordinals.
+    ///
+    /// # Returns
+    ///
+    /// A HIP [`MultiGpuContext`] spanning `ordinals`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `ordinals` is empty.
+    pub fn from_hip_ordinals(ordinals: &[usize]) -> Result<Self> {
+        if ordinals.is_empty() {
+            return Err(LibreSparseError::InvalidConfig(
+                "MultiGpuContext::from_hip_ordinals: ordinals must be non-empty".into(),
+            ));
+        }
+        use cubecl::__private::Runtime as _;
+        let clients: Vec<_> = ordinals
+            .iter()
+            .map(|&ord| cubecl::hip::HipRuntime::client(&cubecl::hip::AmdDevice::new(ord)))
+            .collect();
+        Self::from_clients(clients)
+    }
+}
+
+#[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+impl MultiGpuContext {
+    /// Create a multi-GPU native Apple Metal context from an explicit list of
+    /// [`cubecl::metal::MetalDevice`] targets.
+    ///
+    /// # Parameters
+    ///
+    /// - `devices`: Non-empty slice of [`cubecl::metal::MetalDevice`] targets (one per rank).
+    ///
+    /// # Returns
+    ///
+    /// A native Metal [`MultiGpuContext`] bound to `devices`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `devices` is empty.
+    pub fn from_metal_devices(devices: &[cubecl::metal::MetalDevice]) -> Result<Self> {
+        if devices.is_empty() {
+            return Err(LibreSparseError::InvalidConfig(
+                "MultiGpuContext::from_metal_devices: devices must be non-empty".into(),
+            ));
+        }
+        use cubecl::__private::Runtime as _;
+        let clients: Vec<_> = devices
+            .iter()
+            .map(cubecl::metal::MetalRuntime::client)
+            .collect();
+        Self::from_clients(clients)
+    }
+}
+
 #[cfg(feature = "wgpu")]
 impl MultiGpuContext {
     /// Create a multi-GPU WGPU/Vulkan/Metal context from an explicit list of

@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "libresparse"
+version = "0.1.0"
+description = "Portable GPU sparse and dense linear solver library with zero-copy DLPack v1.0 interop"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+keywords = [
+    "sparse",
+    "linear-algebra",
+    "gpu",
+    "cuda",
+    "hip",
+    "rocm",
+    "metal",
+    "vulkan",
+    "spirv",
+    "webgpu",
+    "cubecl",
+    "dlpack",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "libresparse-spirv==0.1.0; sys_platform != 'darwin'",
+    "libresparse-metal==0.1.0; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+cuda = ["libresparse-cuda==0.1.0"]
+hip = ["libresparse-hip==0.1.0"]
+rocm = ["libresparse-hip==0.1.0"]
+metal = ["libresparse-metal==0.1.0"]
+spirv = ["libresparse-spirv==0.1.0"]
+vulkan = ["libresparse-spirv==0.1.0"]
+webgpu = ["libresparse-webgpu==0.1.0"]
+dev = ["pytest>=7.4"]
+
+[project.urls]
+Homepage = "https://greenbrettmichael.github.io/libresparse/"
+Documentation = "https://greenbrettmichael.github.io/libresparse/"
+Repository = "https://github.com/greenbrettmichael/libresparse"
+Issues = "https://github.com/greenbrettmichael/libresparse/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

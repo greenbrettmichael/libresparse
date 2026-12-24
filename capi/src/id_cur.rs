@@ -2,7 +2,7 @@
 //! and two-sided CUR Decomposition (`ls_cur_decomp`, `ls_cur_*`).
 
 use libresparse_core::{
-    Backend, CurConfig, CurDecomposition, DenseMatrix, DeviceVec, GpuContext, IdConfig, IdSide,
+    CurConfig, CurDecomposition, DenseMatrix, DeviceVec, GpuContext, IdConfig, IdSide,
     InterpolativeDecomp, cur_decomp, interpolative_decomp,
 };
 
@@ -11,8 +11,8 @@ use crate::error::{
     write_out_handle,
 };
 use crate::types::{
-    CurInner, FfiScalar, IdInner, LS_ID_COLUMN, LS_ID_ROW, LsContext, LsCur, LsCurConfig, LsDense,
-    LsId, LsIdConfig, LsIdSide, LsVec, TypedRef,
+    Backend, CurInner, FfiScalar, IdInner, LS_ID_COLUMN, LS_ID_ROW, LsContext, LsCur, LsCurConfig,
+    LsDense, LsId, LsIdConfig, LsIdSide, LsVec, TypedRef,
 };
 
 // ============================================================================
@@ -126,16 +126,8 @@ pub unsafe extern "C" fn ls_id_info(
     ffi_exec(|| {
         let id = unsafe { ref_or_err(id, "id")? };
         let (side, nrows, ncols, rank, num_rank) = match &id.inner {
-            #[cfg(feature = "cuda")]
-            IdInner::CudaF32(d) => (d.side, d.nrows(), d.ncols(), d.rank(), d.numerical_rank),
-            #[cfg(feature = "cuda")]
-            IdInner::CudaF64(d) => (d.side, d.nrows(), d.ncols(), d.rank(), d.numerical_rank),
-            #[cfg(feature = "wgpu")]
-            IdInner::WgpuF32(d) => (d.side, d.nrows(), d.ncols(), d.rank(), d.numerical_rank),
-            #[cfg(feature = "wgpu")]
-            IdInner::WgpuF64(d) => (d.side, d.nrows(), d.ncols(), d.rank(), d.numerical_rank),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            IdInner::_None => (IdSide::Column, 0, 0, 0, 0),
+            IdInner::F32(d) => (d.side, d.nrows(), d.ncols(), d.rank(), d.numerical_rank),
+            IdInner::F64(d) => (d.side, d.nrows(), d.ncols(), d.rank(), d.numerical_rank),
         };
         unsafe {
             if !out_side.is_null() {
@@ -171,16 +163,8 @@ pub unsafe extern "C" fn ls_id_indices(
     ffi_exec(|| {
         let id = unsafe { ref_or_err(id, "id")? };
         let indices: &[usize] = match &id.inner {
-            #[cfg(feature = "cuda")]
-            IdInner::CudaF32(d) => &d.indices,
-            #[cfg(feature = "cuda")]
-            IdInner::CudaF64(d) => &d.indices,
-            #[cfg(feature = "wgpu")]
-            IdInner::WgpuF32(d) => &d.indices,
-            #[cfg(feature = "wgpu")]
-            IdInner::WgpuF64(d) => &d.indices,
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            IdInner::_None => &[],
+            IdInner::F32(d) => &d.indices,
+            IdInner::F64(d) => &d.indices,
         };
         if len != indices.len() {
             return Err(FfiError::invalid(format!(
@@ -403,16 +387,8 @@ pub unsafe extern "C" fn ls_cur_info(
     ffi_exec(|| {
         let cur = unsafe { ref_or_err(cur, "cur")? };
         let (nrows, ncols, kc, kr) = match &cur.inner {
-            #[cfg(feature = "cuda")]
-            CurInner::CudaF32(d) => (d.nrows(), d.ncols(), d.col_rank(), d.row_rank()),
-            #[cfg(feature = "cuda")]
-            CurInner::CudaF64(d) => (d.nrows(), d.ncols(), d.col_rank(), d.row_rank()),
-            #[cfg(feature = "wgpu")]
-            CurInner::WgpuF32(d) => (d.nrows(), d.ncols(), d.col_rank(), d.row_rank()),
-            #[cfg(feature = "wgpu")]
-            CurInner::WgpuF64(d) => (d.nrows(), d.ncols(), d.col_rank(), d.row_rank()),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            CurInner::_None => (0, 0, 0, 0),
+            CurInner::F32(d) => (d.nrows(), d.ncols(), d.col_rank(), d.row_rank()),
+            CurInner::F64(d) => (d.nrows(), d.ncols(), d.col_rank(), d.row_rank()),
         };
         unsafe {
             if !out_nrows.is_null() {
@@ -442,16 +418,8 @@ pub unsafe extern "C" fn ls_cur_col_indices(
     ffi_exec(|| {
         let cur = unsafe { ref_or_err(cur, "cur")? };
         let indices: &[usize] = match &cur.inner {
-            #[cfg(feature = "cuda")]
-            CurInner::CudaF32(d) => &d.col_indices,
-            #[cfg(feature = "cuda")]
-            CurInner::CudaF64(d) => &d.col_indices,
-            #[cfg(feature = "wgpu")]
-            CurInner::WgpuF32(d) => &d.col_indices,
-            #[cfg(feature = "wgpu")]
-            CurInner::WgpuF64(d) => &d.col_indices,
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            CurInner::_None => &[],
+            CurInner::F32(d) => &d.col_indices,
+            CurInner::F64(d) => &d.col_indices,
         };
         if len != indices.len() {
             return Err(FfiError::invalid(format!(
@@ -475,16 +443,8 @@ pub unsafe extern "C" fn ls_cur_row_indices(
     ffi_exec(|| {
         let cur = unsafe { ref_or_err(cur, "cur")? };
         let indices: &[usize] = match &cur.inner {
-            #[cfg(feature = "cuda")]
-            CurInner::CudaF32(d) => &d.row_indices,
-            #[cfg(feature = "cuda")]
-            CurInner::CudaF64(d) => &d.row_indices,
-            #[cfg(feature = "wgpu")]
-            CurInner::WgpuF32(d) => &d.row_indices,
-            #[cfg(feature = "wgpu")]
-            CurInner::WgpuF64(d) => &d.row_indices,
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            CurInner::_None => &[],
+            CurInner::F32(d) => &d.row_indices,
+            CurInner::F64(d) => &d.row_indices,
         };
         if len != indices.len() {
             return Err(FfiError::invalid(format!(

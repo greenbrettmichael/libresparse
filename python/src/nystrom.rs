@@ -13,12 +13,12 @@ use libresparse::{
 };
 
 use numpy::PyReadonlyArray1;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::{
-    ClientHandle, CsrInner, DenseInner, Dtype, PrecondInner, PyContext, PyCsrMatrix, PyDenseMatrix,
-    PyDeviceVec, PyPreconditioner, PySolveReport, VecInner, map_err,
+    CsrInner, DenseInner, Dtype, PrecondInner, PyContext, PyCsrMatrix, PyDenseMatrix, PyDeviceVec,
+    PyPreconditioner, PySolveReport, VecInner, map_err,
 };
 
 pub(crate) fn parse_nystrom_sketch(s: &str) -> PyResult<NystromSketch> {
@@ -66,13 +66,10 @@ trait PyNystromScalar: Scalar {
 
 impl PyNystromScalar for f32 {
     fn wrap_vec(ctx: PyContext, v: DeviceVec<f32>) -> PyDeviceVec {
-        let inner = match *ctx.handle {
-            #[cfg(feature = "cuda")]
-            ClientHandle::Cuda { .. } => VecInner::CudaF32(v),
-            #[cfg(feature = "wgpu")]
-            ClientHandle::Wgpu { .. } => VecInner::WgpuF32(v),
-        };
-        PyDeviceVec { ctx, inner }
+        PyDeviceVec {
+            ctx,
+            inner: VecInner::F32(v),
+        }
     }
 
     fn copy_py_vec_into(
@@ -82,22 +79,19 @@ impl PyNystromScalar for f32 {
         out: &mut DeviceVec<f32>,
     ) -> CoreResult<()> {
         if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            match (&*ctx.handle, &v.inner) {
-                #[cfg(feature = "cuda")]
-                (ClientHandle::Cuda { .. }, VecInner::CudaF32(dv)) => {
-                    return out.copy_from(client, dv);
-                }
-                #[cfg(feature = "wgpu")]
-                (ClientHandle::Wgpu { .. }, VecInner::WgpuF32(dv)) => {
-                    return out.copy_from(client, dv);
-                }
-                _ => {
-                    return Err(LibreSparseError::DeviceError(
-                        "callback returned DeviceVec with mismatched backend/dtype (expected f32)"
-                            .into(),
-                    ));
-                }
+            if ctx.handle.check_same_backend(&v.ctx.handle).is_err() {
+                return Err(LibreSparseError::DeviceError(
+                    "callback returned DeviceVec with mismatched backend/dtype (expected f32)"
+                        .into(),
+                ));
             }
+            return match &v.inner {
+                VecInner::F32(dv) => out.copy_from(client, dv),
+                _ => Err(LibreSparseError::DeviceError(
+                    "callback returned DeviceVec with mismatched backend/dtype (expected f32)"
+                        .into(),
+                )),
+            };
         }
         if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
             let s = arr
@@ -120,18 +114,10 @@ impl PyNystromScalar for f32 {
 
 impl PyNystromScalar for f64 {
     fn wrap_vec(ctx: PyContext, v: DeviceVec<f64>) -> PyDeviceVec {
-        let inner = match *ctx.handle {
-            #[cfg(feature = "cuda")]
-            ClientHandle::Cuda { .. } => VecInner::CudaF64(v),
-            #[cfg(feature = "wgpu-spirv")]
-            ClientHandle::Wgpu { .. } => VecInner::WgpuF64(v),
-            #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv")))]
-            ClientHandle::Wgpu { .. } => {
-                let _ = v;
-                unreachable!("f64 on WGPU requires the `wgpu-spirv` feature")
-            }
-        };
-        PyDeviceVec { ctx, inner }
+        PyDeviceVec {
+            ctx,
+            inner: VecInner::F64(v),
+        }
     }
 
     fn copy_py_vec_into(
@@ -141,22 +127,19 @@ impl PyNystromScalar for f64 {
         out: &mut DeviceVec<f64>,
     ) -> CoreResult<()> {
         if let Ok(v) = obj.extract::<PyRef<'_, PyDeviceVec>>() {
-            match (&*ctx.handle, &v.inner) {
-                #[cfg(feature = "cuda")]
-                (ClientHandle::Cuda { .. }, VecInner::CudaF64(dv)) => {
-                    return out.copy_from(client, dv);
-                }
-                #[cfg(feature = "wgpu-spirv")]
-                (ClientHandle::Wgpu { .. }, VecInner::WgpuF64(dv)) => {
-                    return out.copy_from(client, dv);
-                }
-                _ => {
-                    return Err(LibreSparseError::DeviceError(
-                        "callback returned DeviceVec with mismatched backend/dtype (expected f64)"
-                            .into(),
-                    ));
-                }
+            if ctx.handle.check_same_backend(&v.ctx.handle).is_err() {
+                return Err(LibreSparseError::DeviceError(
+                    "callback returned DeviceVec with mismatched backend/dtype (expected f64)"
+                        .into(),
+                ));
             }
+            return match &v.inner {
+                VecInner::F64(dv) => out.copy_from(client, dv),
+                _ => Err(LibreSparseError::DeviceError(
+                    "callback returned DeviceVec with mismatched backend/dtype (expected f64)"
+                        .into(),
+                )),
+            };
         }
         if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
             let s = arr
@@ -200,14 +183,8 @@ impl<F: PyNystromScalar> LinearOperator<F> for PyCallbackLinearOp {
 // ============================================================================
 
 enum NystromInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(NystromApprox<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(NystromApprox<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(NystromApprox<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(NystromApprox<f64>),
+    F32(NystromApprox<f32>),
+    F64(NystromApprox<f64>),
 }
 
 /// Result of a GPU Randomized Nyström low-rank approximation.
@@ -257,14 +234,8 @@ impl PyNystromResult {
     #[getter]
     fn nrows(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF32(a) => a.nrows(),
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF64(a) => a.nrows(),
-            #[cfg(feature = "wgpu")]
-            NystromInner::WgpuF32(a) => a.nrows(),
-            #[cfg(feature = "wgpu-spirv")]
-            NystromInner::WgpuF64(a) => a.nrows(),
+            NystromInner::F32(a) => a.nrows(),
+            NystromInner::F64(a) => a.nrows(),
         }
     }
 
@@ -272,38 +243,18 @@ impl PyNystromResult {
     #[getter]
     fn rank(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF32(a) => a.rank(),
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF64(a) => a.rank(),
-            #[cfg(feature = "wgpu")]
-            NystromInner::WgpuF32(a) => a.rank(),
-            #[cfg(feature = "wgpu-spirv")]
-            NystromInner::WgpuF64(a) => a.rank(),
+            NystromInner::F32(a) => a.rank(),
+            NystromInner::F64(a) => a.rank(),
         }
     }
 
     /// GPU-resident `DeviceVec` of the top `k` approximate eigenvalues (descending).
     #[getter]
     fn eigenvalues(&self) -> PyResult<PyDeviceVec> {
-        let inner = match (&self.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (NystromInner::CudaF32(a), ClientHandle::Cuda { client, .. }) => {
-                VecInner::CudaF32(a.eigenvalues.clone_device(client))
-            }
-            #[cfg(feature = "cuda")]
-            (NystromInner::CudaF64(a), ClientHandle::Cuda { client, .. }) => {
-                VecInner::CudaF64(a.eigenvalues.clone_device(client))
-            }
-            #[cfg(feature = "wgpu")]
-            (NystromInner::WgpuF32(a), ClientHandle::Wgpu { client, .. }) => {
-                VecInner::WgpuF32(a.eigenvalues.clone_device(client))
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (NystromInner::WgpuF64(a), ClientHandle::Wgpu { client, .. }) => {
-                VecInner::WgpuF64(a.eigenvalues.clone_device(client))
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            NystromInner::F32(a) => VecInner::F32(a.eigenvalues.clone_device(client)),
+            NystromInner::F64(a) => VecInner::F64(a.eigenvalues.clone_device(client)),
         };
         Ok(PyDeviceVec {
             ctx: self.ctx.clone(),
@@ -315,38 +266,18 @@ impl PyNystromResult {
     #[getter]
     fn eigenvalues_host(&self) -> Vec<f64> {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF32(a) => a.eigenvalues_host.clone(),
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF64(a) => a.eigenvalues_host.clone(),
-            #[cfg(feature = "wgpu")]
-            NystromInner::WgpuF32(a) => a.eigenvalues_host.clone(),
-            #[cfg(feature = "wgpu-spirv")]
-            NystromInner::WgpuF64(a) => a.eigenvalues_host.clone(),
+            NystromInner::F32(a) => a.eigenvalues_host.clone(),
+            NystromInner::F64(a) => a.eigenvalues_host.clone(),
         }
     }
 
     /// GPU-resident `DenseMatrix` (`n x k`) of orthonormal approximate eigenvectors `U`.
     #[getter]
     fn eigenvectors(&self) -> PyResult<PyDenseMatrix> {
-        let inner = match (&self.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (NystromInner::CudaF32(a), ClientHandle::Cuda { client, .. }) => {
-                DenseInner::CudaF32(a.eigenvectors.clone_device(client))
-            }
-            #[cfg(feature = "cuda")]
-            (NystromInner::CudaF64(a), ClientHandle::Cuda { client, .. }) => {
-                DenseInner::CudaF64(a.eigenvectors.clone_device(client))
-            }
-            #[cfg(feature = "wgpu")]
-            (NystromInner::WgpuF32(a), ClientHandle::Wgpu { client, .. }) => {
-                DenseInner::WgpuF32(a.eigenvectors.clone_device(client))
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (NystromInner::WgpuF64(a), ClientHandle::Wgpu { client, .. }) => {
-                DenseInner::WgpuF64(a.eigenvectors.clone_device(client))
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            NystromInner::F32(a) => DenseInner::F32(a.eigenvectors.clone_device(client)),
+            NystromInner::F64(a) => DenseInner::F64(a.eigenvectors.clone_device(client)),
         };
         Ok(PyDenseMatrix {
             ctx: self.ctx.clone(),
@@ -358,14 +289,8 @@ impl PyNystromResult {
     #[getter]
     fn tail_eigenvalue(&self) -> f64 {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF32(a) => a.tail_eigenvalue,
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF64(a) => a.tail_eigenvalue,
-            #[cfg(feature = "wgpu")]
-            NystromInner::WgpuF32(a) => a.tail_eigenvalue,
-            #[cfg(feature = "wgpu-spirv")]
-            NystromInner::WgpuF64(a) => a.tail_eigenvalue,
+            NystromInner::F32(a) => a.tail_eigenvalue,
+            NystromInner::F64(a) => a.tail_eigenvalue,
         }
     }
 
@@ -373,14 +298,8 @@ impl PyNystromResult {
     #[getter]
     fn shift_used(&self) -> f64 {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF32(a) => a.shift_used,
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF64(a) => a.shift_used,
-            #[cfg(feature = "wgpu")]
-            NystromInner::WgpuF32(a) => a.shift_used,
-            #[cfg(feature = "wgpu-spirv")]
-            NystromInner::WgpuF64(a) => a.shift_used,
+            NystromInner::F32(a) => a.shift_used,
+            NystromInner::F64(a) => a.shift_used,
         }
     }
 
@@ -409,14 +328,8 @@ impl PyNystromResult {
     /// 44(2), 718–752.
     fn effective_dimension(&self, mu: f64) -> f64 {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF32(a) => a.effective_dimension(mu),
-            #[cfg(feature = "cuda")]
-            NystromInner::CudaF64(a) => a.effective_dimension(mu),
-            #[cfg(feature = "wgpu")]
-            NystromInner::WgpuF32(a) => a.effective_dimension(mu),
-            #[cfg(feature = "wgpu-spirv")]
-            NystromInner::WgpuF64(a) => a.effective_dimension(mu),
+            NystromInner::F32(a) => a.effective_dimension(mu),
+            NystromInner::F64(a) => a.effective_dimension(mu),
         }
     }
 
@@ -443,47 +356,19 @@ impl PyNystromResult {
     /// RuntimeError
     ///     If ``len(x) != nrows`` or GPU execution fails.
     fn apply(&self, x: &PyDeviceVec) -> PyResult<PyDeviceVec> {
+        self.ctx.handle.check_same_backend(&x.ctx.handle)?;
+        let client = self.ctx.handle.client();
         let n = self.nrows();
-        let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (
-                NystromInner::CudaF32(a),
-                VecInner::CudaF32(xv),
-                ClientHandle::Cuda { client, .. },
-            ) => {
+        let inner = match (&self.inner, &x.inner) {
+            (NystromInner::F32(a), VecInner::F32(xv)) => {
                 let mut y = DeviceVec::<f32>::zeros(client, n);
                 a.apply(client, xv, &mut y).map_err(map_err)?;
-                VecInner::CudaF32(y)
+                VecInner::F32(y)
             }
-            #[cfg(feature = "cuda")]
-            (
-                NystromInner::CudaF64(a),
-                VecInner::CudaF64(xv),
-                ClientHandle::Cuda { client, .. },
-            ) => {
+            (NystromInner::F64(a), VecInner::F64(xv)) => {
                 let mut y = DeviceVec::<f64>::zeros(client, n);
                 a.apply(client, xv, &mut y).map_err(map_err)?;
-                VecInner::CudaF64(y)
-            }
-            #[cfg(feature = "wgpu")]
-            (
-                NystromInner::WgpuF32(a),
-                VecInner::WgpuF32(xv),
-                ClientHandle::Wgpu { client, .. },
-            ) => {
-                let mut y = DeviceVec::<f32>::zeros(client, n);
-                a.apply(client, xv, &mut y).map_err(map_err)?;
-                VecInner::WgpuF32(y)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                NystromInner::WgpuF64(a),
-                VecInner::WgpuF64(xv),
-                ClientHandle::Wgpu { client, .. },
-            ) => {
-                let mut y = DeviceVec::<f64>::zeros(client, n);
-                a.apply(client, xv, &mut y).map_err(map_err)?;
-                VecInner::WgpuF64(y)
+                VecInner::F64(y)
             }
             _ => {
                 return Err(PyTypeError::new_err(
@@ -514,24 +399,10 @@ impl PyNystromResult {
     /// RuntimeError
     ///     If GPU allocation or GEMM fails.
     fn reconstruct_dense(&self) -> PyResult<PyDenseMatrix> {
-        let inner = match (&self.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (NystromInner::CudaF32(a), ClientHandle::Cuda { client, .. }) => {
-                DenseInner::CudaF32(a.reconstruct_dense(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "cuda")]
-            (NystromInner::CudaF64(a), ClientHandle::Cuda { client, .. }) => {
-                DenseInner::CudaF64(a.reconstruct_dense(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (NystromInner::WgpuF32(a), ClientHandle::Wgpu { client, .. }) => {
-                DenseInner::WgpuF32(a.reconstruct_dense(client).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (NystromInner::WgpuF64(a), ClientHandle::Wgpu { client, .. }) => {
-                DenseInner::WgpuF64(a.reconstruct_dense(client).map_err(map_err)?)
-            }
-            _ => unreachable!(),
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            NystromInner::F32(a) => DenseInner::F32(a.reconstruct_dense(client).map_err(map_err)?),
+            NystromInner::F64(a) => DenseInner::F64(a.reconstruct_dense(client).map_err(map_err)?),
         };
         Ok(PyDenseMatrix {
             ctx: self.ctx.clone(),
@@ -573,9 +444,9 @@ impl PyNystromResult {
     #[pyo3(signature = (mu=0.0))]
     fn to_preconditioner(&self, mu: f64) -> PyResult<PyPreconditioner> {
         let n = self.nrows();
-        let inner = match (&self.inner, self.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (NystromInner::CudaF32(a), ClientHandle::Cuda { client, .. }) => {
+        let client = self.ctx.handle.client();
+        let inner = match &self.inner {
+            NystromInner::F32(a) => {
                 let cloned = NystromApprox {
                     eigenvalues: a.eigenvalues.clone_device(client),
                     eigenvalues_host: a.eigenvalues_host.clone(),
@@ -583,12 +454,11 @@ impl PyNystromResult {
                     tail_eigenvalue: a.tail_eigenvalue,
                     shift_used: a.shift_used,
                 };
-                PrecondInner::CudaF32(Box::new(
+                PrecondInner::F32(Box::new(
                     NystromPreconditioner::from_approx(client, cloned, mu).map_err(map_err)?,
                 ))
             }
-            #[cfg(feature = "cuda")]
-            (NystromInner::CudaF64(a), ClientHandle::Cuda { client, .. }) => {
+            NystromInner::F64(a) => {
                 let cloned = NystromApprox {
                     eigenvalues: a.eigenvalues.clone_device(client),
                     eigenvalues_host: a.eigenvalues_host.clone(),
@@ -596,37 +466,10 @@ impl PyNystromResult {
                     tail_eigenvalue: a.tail_eigenvalue,
                     shift_used: a.shift_used,
                 };
-                PrecondInner::CudaF64(Box::new(
+                PrecondInner::F64(Box::new(
                     NystromPreconditioner::from_approx(client, cloned, mu).map_err(map_err)?,
                 ))
             }
-            #[cfg(feature = "wgpu")]
-            (NystromInner::WgpuF32(a), ClientHandle::Wgpu { client, .. }) => {
-                let cloned = NystromApprox {
-                    eigenvalues: a.eigenvalues.clone_device(client),
-                    eigenvalues_host: a.eigenvalues_host.clone(),
-                    eigenvectors: a.eigenvectors.clone_device(client),
-                    tail_eigenvalue: a.tail_eigenvalue,
-                    shift_used: a.shift_used,
-                };
-                PrecondInner::WgpuF32(Box::new(
-                    NystromPreconditioner::from_approx(client, cloned, mu).map_err(map_err)?,
-                ))
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (NystromInner::WgpuF64(a), ClientHandle::Wgpu { client, .. }) => {
-                let cloned = NystromApprox {
-                    eigenvalues: a.eigenvalues.clone_device(client),
-                    eigenvalues_host: a.eigenvalues_host.clone(),
-                    eigenvectors: a.eigenvectors.clone_device(client),
-                    tail_eigenvalue: a.tail_eigenvalue,
-                    shift_used: a.shift_used,
-                };
-                PrecondInner::WgpuF64(Box::new(
-                    NystromPreconditioner::from_approx(client, cloned, mu).map_err(map_err)?,
-                ))
-            }
-            _ => unreachable!(),
         };
         Ok(PyPreconditioner::from_parts(
             self.ctx.clone(),
@@ -754,24 +597,14 @@ fn nystrom_approx(
 
     if let Ok(csr) = a.extract::<PyRef<'_, PyCsrMatrix>>() {
         let (_, _, _, dt) = csr.shape_nnz();
-        let inner = match (&csr.inner, csr.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (CsrInner::CudaF32(m), ClientHandle::Cuda { client, .. }) => {
-                NystromInner::CudaF32(nystrom_approx_csr(client, m, cfg).map_err(map_err)?)
+        let client = csr.ctx.handle.client();
+        let inner = match &csr.inner {
+            CsrInner::F32(m) => {
+                NystromInner::F32(nystrom_approx_csr(client, m, cfg).map_err(map_err)?)
             }
-            #[cfg(feature = "cuda")]
-            (CsrInner::CudaF64(m), ClientHandle::Cuda { client, .. }) => {
-                NystromInner::CudaF64(nystrom_approx_csr(client, m, cfg).map_err(map_err)?)
+            CsrInner::F64(m) => {
+                NystromInner::F64(nystrom_approx_csr(client, m, cfg).map_err(map_err)?)
             }
-            #[cfg(feature = "wgpu")]
-            (CsrInner::WgpuF32(m), ClientHandle::Wgpu { client, .. }) => {
-                NystromInner::WgpuF32(nystrom_approx_csr(client, m, cfg).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (CsrInner::WgpuF64(m), ClientHandle::Wgpu { client, .. }) => {
-                NystromInner::WgpuF64(nystrom_approx_csr(client, m, cfg).map_err(map_err)?)
-            }
-            _ => unreachable!(),
         };
         return Ok(PyNystromResult {
             ctx: csr.ctx.clone(),
@@ -782,24 +615,14 @@ fn nystrom_approx(
 
     if let Ok(dense) = a.extract::<PyRef<'_, PyDenseMatrix>>() {
         let dt = dense.dtype_enum();
-        let inner = match (&dense.inner, dense.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (DenseInner::CudaF32(m), ClientHandle::Cuda { client, .. }) => {
-                NystromInner::CudaF32(nystrom_approx_dense(client, m, cfg).map_err(map_err)?)
+        let client = dense.ctx.handle.client();
+        let inner = match &dense.inner {
+            DenseInner::F32(m) => {
+                NystromInner::F32(nystrom_approx_dense(client, m, cfg).map_err(map_err)?)
             }
-            #[cfg(feature = "cuda")]
-            (DenseInner::CudaF64(m), ClientHandle::Cuda { client, .. }) => {
-                NystromInner::CudaF64(nystrom_approx_dense(client, m, cfg).map_err(map_err)?)
+            DenseInner::F64(m) => {
+                NystromInner::F64(nystrom_approx_dense(client, m, cfg).map_err(map_err)?)
             }
-            #[cfg(feature = "wgpu")]
-            (DenseInner::WgpuF32(m), ClientHandle::Wgpu { client, .. }) => {
-                NystromInner::WgpuF32(nystrom_approx_dense(client, m, cfg).map_err(map_err)?)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (DenseInner::WgpuF64(m), ClientHandle::Wgpu { client, .. }) => {
-                NystromInner::WgpuF64(nystrom_approx_dense(client, m, cfg).map_err(map_err)?)
-            }
-            _ => unreachable!(),
         };
         return Ok(PyNystromResult {
             ctx: dense.ctx.clone(),
@@ -816,38 +639,21 @@ fn nystrom_approx(
             PyValueError::new_err("dim must be provided when `a` is a matrix-free callable")
         })?;
         let dt = Dtype::parse(dtype)?;
+        if dt == Dtype::F64 {
+            ctx.handle.require_f64()?;
+        }
+        let client = ctx.handle.client();
         let op = PyCallbackLinearOp {
             ctx: ctx.clone(),
             dim,
             matvec: a.clone().unbind(),
         };
-        let inner = match (ctx.handle.as_ref(), dt) {
-            #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F32) => NystromInner::CudaF32(
-                core_nystrom_approx::<f32, _>(client, &op, cfg).map_err(map_err)?,
-            ),
-            #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F64) => NystromInner::CudaF64(
-                core_nystrom_approx::<f64, _>(client, &op, cfg).map_err(map_err)?,
-            ),
-            #[cfg(feature = "wgpu")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F32) => NystromInner::WgpuF32(
-                core_nystrom_approx::<f32, _>(client, &op, cfg).map_err(map_err)?,
-            ),
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                ClientHandle::Wgpu {
-                    client,
-                    spirv: true,
-                },
-                Dtype::F64,
-            ) => NystromInner::WgpuF64(
-                core_nystrom_approx::<f64, _>(client, &op, cfg).map_err(map_err)?,
-            ),
-            _ => {
-                return Err(PyRuntimeError::new_err(
-                    "requested dtype is not supported on this backend",
-                ));
+        let inner = match dt {
+            Dtype::F32 => {
+                NystromInner::F32(core_nystrom_approx::<f32, _>(client, &op, cfg).map_err(map_err)?)
+            }
+            Dtype::F64 => {
+                NystromInner::F64(core_nystrom_approx::<f64, _>(client, &op, cfg).map_err(map_err)?)
             }
         };
         return Ok(PyNystromResult {
@@ -878,24 +684,14 @@ pub(crate) fn build_nystrom_precond(
 
     if let Ok(csr) = a.extract::<PyRef<'_, PyCsrMatrix>>() {
         let (n, _, _, dt) = csr.shape_nnz();
-        let inner = match (&csr.inner, csr.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (CsrInner::CudaF32(m), ClientHandle::Cuda { client, .. }) => PrecondInner::CudaF32(
-                Box::new(NystromPreconditioner::from_csr(client, m, mu, cfg).map_err(map_err)?),
-            ),
-            #[cfg(feature = "cuda")]
-            (CsrInner::CudaF64(m), ClientHandle::Cuda { client, .. }) => PrecondInner::CudaF64(
-                Box::new(NystromPreconditioner::from_csr(client, m, mu, cfg).map_err(map_err)?),
-            ),
-            #[cfg(feature = "wgpu")]
-            (CsrInner::WgpuF32(m), ClientHandle::Wgpu { client, .. }) => PrecondInner::WgpuF32(
-                Box::new(NystromPreconditioner::from_csr(client, m, mu, cfg).map_err(map_err)?),
-            ),
-            #[cfg(feature = "wgpu-spirv")]
-            (CsrInner::WgpuF64(m), ClientHandle::Wgpu { client, .. }) => PrecondInner::WgpuF64(
-                Box::new(NystromPreconditioner::from_csr(client, m, mu, cfg).map_err(map_err)?),
-            ),
-            _ => unreachable!(),
+        let client = csr.ctx.handle.client();
+        let inner = match &csr.inner {
+            CsrInner::F32(m) => PrecondInner::F32(Box::new(
+                NystromPreconditioner::from_csr(client, m, mu, cfg).map_err(map_err)?,
+            )),
+            CsrInner::F64(m) => PrecondInner::F64(Box::new(
+                NystromPreconditioner::from_csr(client, m, mu, cfg).map_err(map_err)?,
+            )),
         };
         return Ok(PyPreconditioner::from_parts(
             csr.ctx.clone(),
@@ -909,24 +705,14 @@ pub(crate) fn build_nystrom_precond(
     if let Ok(dense) = a.extract::<PyRef<'_, PyDenseMatrix>>() {
         let (n, _) = dense.shape_tuple();
         let dt = dense.dtype_enum();
-        let inner = match (&dense.inner, dense.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (DenseInner::CudaF32(m), ClientHandle::Cuda { client, .. }) => PrecondInner::CudaF32(
-                Box::new(NystromPreconditioner::from_dense(client, m, mu, cfg).map_err(map_err)?),
-            ),
-            #[cfg(feature = "cuda")]
-            (DenseInner::CudaF64(m), ClientHandle::Cuda { client, .. }) => PrecondInner::CudaF64(
-                Box::new(NystromPreconditioner::from_dense(client, m, mu, cfg).map_err(map_err)?),
-            ),
-            #[cfg(feature = "wgpu")]
-            (DenseInner::WgpuF32(m), ClientHandle::Wgpu { client, .. }) => PrecondInner::WgpuF32(
-                Box::new(NystromPreconditioner::from_dense(client, m, mu, cfg).map_err(map_err)?),
-            ),
-            #[cfg(feature = "wgpu-spirv")]
-            (DenseInner::WgpuF64(m), ClientHandle::Wgpu { client, .. }) => PrecondInner::WgpuF64(
-                Box::new(NystromPreconditioner::from_dense(client, m, mu, cfg).map_err(map_err)?),
-            ),
-            _ => unreachable!(),
+        let client = dense.ctx.handle.client();
+        let inner = match &dense.inner {
+            DenseInner::F32(m) => PrecondInner::F32(Box::new(
+                NystromPreconditioner::from_dense(client, m, mu, cfg).map_err(map_err)?,
+            )),
+            DenseInner::F64(m) => PrecondInner::F64(Box::new(
+                NystromPreconditioner::from_dense(client, m, mu, cfg).map_err(map_err)?,
+            )),
         };
         return Ok(PyPreconditioner::from_parts(
             dense.ctx.clone(),
@@ -1044,34 +830,20 @@ fn nystrom_pcg(
     };
 
     if let Ok(csr) = a.extract::<PyRef<'_, PyCsrMatrix>>() {
-        let (x_inner, rep) = match (&csr.inner, &b.inner, csr.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (CsrInner::CudaF32(am), VecInner::CudaF32(bv), ClientHandle::Cuda { client, .. }) => {
+        csr.ctx.handle.check_same_backend(&b.ctx.handle)?;
+        let client = csr.ctx.handle.client();
+        let (x_inner, rep) = match (&csr.inner, &b.inner) {
+            (CsrInner::F32(am), VecInner::F32(bv)) => {
                 let mut x = DeviceVec::<f32>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
-                (VecInner::CudaF32(x), rep)
+                (VecInner::F32(x), rep)
             }
-            #[cfg(feature = "cuda")]
-            (CsrInner::CudaF64(am), VecInner::CudaF64(bv), ClientHandle::Cuda { client, .. }) => {
+            (CsrInner::F64(am), VecInner::F64(bv)) => {
                 let mut x = DeviceVec::<f64>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
-                (VecInner::CudaF64(x), rep)
-            }
-            #[cfg(feature = "wgpu")]
-            (CsrInner::WgpuF32(am), VecInner::WgpuF32(bv), ClientHandle::Wgpu { client, .. }) => {
-                let mut x = DeviceVec::<f32>::zeros(client, am.nrows());
-                let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
-                    .map_err(map_err)?;
-                (VecInner::WgpuF32(x), rep)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (CsrInner::WgpuF64(am), VecInner::WgpuF64(bv), ClientHandle::Wgpu { client, .. }) => {
-                let mut x = DeviceVec::<f64>::zeros(client, am.nrows());
-                let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
-                    .map_err(map_err)?;
-                (VecInner::WgpuF64(x), rep)
+                (VecInner::F64(x), rep)
             }
             _ => {
                 return Err(PyTypeError::new_err(
@@ -1089,34 +861,20 @@ fn nystrom_pcg(
     }
 
     if let Ok(dense) = a.extract::<PyRef<'_, PyDenseMatrix>>() {
-        let (x_inner, rep) = match (&dense.inner, &b.inner, dense.ctx.handle.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (DenseInner::CudaF32(am), VecInner::CudaF32(bv), ClientHandle::Cuda { client, .. }) => {
+        dense.ctx.handle.check_same_backend(&b.ctx.handle)?;
+        let client = dense.ctx.handle.client();
+        let (x_inner, rep) = match (&dense.inner, &b.inner) {
+            (DenseInner::F32(am), VecInner::F32(bv)) => {
                 let mut x = DeviceVec::<f32>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
-                (VecInner::CudaF32(x), rep)
+                (VecInner::F32(x), rep)
             }
-            #[cfg(feature = "cuda")]
-            (DenseInner::CudaF64(am), VecInner::CudaF64(bv), ClientHandle::Cuda { client, .. }) => {
+            (DenseInner::F64(am), VecInner::F64(bv)) => {
                 let mut x = DeviceVec::<f64>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
-                (VecInner::CudaF64(x), rep)
-            }
-            #[cfg(feature = "wgpu")]
-            (DenseInner::WgpuF32(am), VecInner::WgpuF32(bv), ClientHandle::Wgpu { client, .. }) => {
-                let mut x = DeviceVec::<f32>::zeros(client, am.nrows());
-                let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
-                    .map_err(map_err)?;
-                (VecInner::WgpuF32(x), rep)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (DenseInner::WgpuF64(am), VecInner::WgpuF64(bv), ClientHandle::Wgpu { client, .. }) => {
-                let mut x = DeviceVec::<f64>::zeros(client, am.nrows());
-                let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
-                    .map_err(map_err)?;
-                (VecInner::WgpuF64(x), rep)
+                (VecInner::F64(x), rep)
             }
             _ => {
                 return Err(PyTypeError::new_err(

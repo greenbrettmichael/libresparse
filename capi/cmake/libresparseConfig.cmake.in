@@ -1,0 +1,55 @@
+@PACKAGE_INIT@
+
+set(LIBRESPARSE_VERSION "@PROJECT_VERSION@")
+set(LIBRESPARSE_FEATURES "@LIBRESPARSE_FEATURES@")
+set(LIBRESPARSE_STATIC "@LIBRESPARSE_STATIC@")
+
+if(NOT TARGET libresparse::libresparse)
+    set(_libresparse_include_dir "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+    set(_libresparse_lib_dir "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+    set(_libresparse_bin_dir "@PACKAGE_CMAKE_INSTALL_BINDIR@")
+
+    if(LIBRESPARSE_STATIC)
+        add_library(libresparse::libresparse STATIC IMPORTED)
+        set(_libresparse_location "${_libresparse_lib_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}libresparse${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        set_target_properties(libresparse::libresparse PROPERTIES
+            IMPORTED_LOCATION "${_libresparse_location}"
+            INTERFACE_INCLUDE_DIRECTORIES "${_libresparse_include_dir}"
+            INTERFACE_COMPILE_DEFINITIONS "LIBRESPARSE_STATIC"
+        )
+        if(UNIX AND NOT APPLE)
+            set_property(TARGET libresparse::libresparse APPEND PROPERTY
+                INTERFACE_LINK_LIBRARIES pthread dl m)
+        elseif(APPLE)
+            set_property(TARGET libresparse::libresparse APPEND PROPERTY
+                INTERFACE_LINK_LIBRARIES
+                "-framework Security"
+                "-framework CoreFoundation"
+                "-framework Metal"
+                "-framework QuartzCore"
+                pthread m)
+        elseif(WIN32)
+            set_property(TARGET libresparse::libresparse APPEND PROPERTY
+                INTERFACE_LINK_LIBRARIES ws2_32 bcrypt userenv ntdll)
+        endif()
+    else()
+        add_library(libresparse::libresparse SHARED IMPORTED)
+        if(WIN32)
+            set(_libresparse_dll "${_libresparse_bin_dir}/libresparse.dll")
+            set(_libresparse_implib "${_libresparse_lib_dir}/libresparse.dll.lib")
+            set_target_properties(libresparse::libresparse PROPERTIES
+                IMPORTED_LOCATION "${_libresparse_dll}"
+                IMPORTED_IMPLIB "${_libresparse_implib}"
+                INTERFACE_INCLUDE_DIRECTORIES "${_libresparse_include_dir}"
+            )
+        else()
+            set(_libresparse_location "${_libresparse_lib_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}libresparse${CMAKE_SHARED_LIBRARY_SUFFIX}")
+            set_target_properties(libresparse::libresparse PROPERTIES
+                IMPORTED_LOCATION "${_libresparse_location}"
+                INTERFACE_INCLUDE_DIRECTORIES "${_libresparse_include_dir}"
+            )
+        endif()
+    endif()
+endif()
+
+check_required_components(libresparse)

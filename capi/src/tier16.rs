@@ -2,8 +2,8 @@
 //! Overlapping Domain Decomposition (`AdditiveSchwarzPreconditioner` + `k_way_partition_csr`).
 
 use libresparse_core::{
-    AdditiveSchwarzPreconditioner, Backend, BlockedEllMatrix, BsrMatrix, CsrMatrix, DenseMatrix,
-    DeviceVec, GpuContext, SchwarzConfig, SellCsConfig, SellCsMatrix, Transpose, blocked_ell_spmm,
+    AdditiveSchwarzPreconditioner, BlockedEllMatrix, BsrMatrix, CsrMatrix, DenseMatrix, DeviceVec,
+    GpuContext, SchwarzConfig, SellCsConfig, SellCsMatrix, Transpose, blocked_ell_spmm,
     blocked_ell_spmv_op, blocked_ell_to_csr, bsr_to_blocked_ell, csr_to_blocked_ell,
     csr_to_sellcs_with_config, k_way_partition_csr, sellcs_spmm, sellcs_spmv_op, sellcs_to_csr,
 };
@@ -13,7 +13,7 @@ use crate::error::{
     slice_or_err, write_out_handle,
 };
 use crate::types::{
-    FfiScalar, LsBlockedEll, LsBsr, LsContext, LsCsr, LsDense, LsPrecond, LsSchwarzConfig,
+    Backend, FfiScalar, LsBlockedEll, LsBsr, LsContext, LsCsr, LsDense, LsPrecond, LsSchwarzConfig,
     LsSellCs, LsSellCsConfig, LsTranspose, LsVec, PrecondInner, TypedRef, parse_transpose,
 };
 

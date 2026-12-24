@@ -2,6 +2,8 @@
 
 use core::ffi::{c_int, c_void};
 
+#[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+use libresparse_core::MetalDevice;
 #[cfg(feature = "wgpu")]
 use libresparse_core::WgpuDevice;
 #[cfg(feature = "cuda")]
@@ -38,27 +40,14 @@ pub const LS_DIST_PRECOND_RAS: LsDistPrecond = 6;
 // Opaque Multi-GPU Handles
 // ============================================================================
 
-enum MgContextInner {
-    #[cfg(feature = "cuda")]
-    Cuda(MultiGpuContext),
-    #[cfg(feature = "wgpu")]
-    Wgpu(MultiGpuContext),
-}
-
 /// Opaque single-process multi-GPU execution context (`ls_mg_context_t`).
 pub struct LsMgContext {
-    inner: MgContextInner,
+    ctx: MultiGpuContext,
 }
 
 enum MgCholInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseCholesky<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseCholesky<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseCholesky<f32>),
-    #[cfg(feature = "wgpu")]
-    WgpuF64(MultiGpuSparseCholesky<f64>),
+    F32(MultiGpuSparseCholesky<f32>),
+    F64(MultiGpuSparseCholesky<f64>),
 }
 
 /// Opaque multi-GPU multifrontal sparse Cholesky handle (`ls_mg_sparse_cholesky_t`).
@@ -67,14 +56,8 @@ pub struct LsMgSparseCholesky {
 }
 
 enum MgLdltInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseLdlt<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseLdlt<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseLdlt<f32>),
-    #[cfg(feature = "wgpu")]
-    WgpuF64(MultiGpuSparseLdlt<f64>),
+    F32(MultiGpuSparseLdlt<f32>),
+    F64(MultiGpuSparseLdlt<f64>),
 }
 
 /// Opaque multi-GPU symmetric indefinite sparse LDL^T handle (`ls_mg_sparse_ldlt_t`).
@@ -83,14 +66,8 @@ pub struct LsMgSparseLdlt {
 }
 
 enum MgLuInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseLu<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseLu<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseLu<f32>),
-    #[cfg(feature = "wgpu")]
-    WgpuF64(MultiGpuSparseLu<f64>),
+    F32(MultiGpuSparseLu<f32>),
+    F64(MultiGpuSparseLu<f64>),
 }
 
 /// Opaque multi-GPU general non-symmetric sparse LU handle (`ls_mg_sparse_lu_t`).
@@ -148,15 +125,13 @@ pub unsafe extern "C" fn ls_mg_context_create_cuda(
         {
             let slice = unsafe { core::slice::from_raw_parts(ordinals, num_devices) };
             let ctx = MultiGpuContext::from_cuda_ordinals(slice)?;
-            *out = Box::into_raw(Box::new(LsMgContext {
-                inner: MgContextInner::Cuda(ctx),
-            }));
+            *out = Box::into_raw(Box::new(LsMgContext { ctx }));
             Ok(())
         }
         #[cfg(not(feature = "cuda"))]
         {
             let _ = ordinals;
-            Err(FfiError::invalid(
+            Err(FfiError::backend_unavailable(
                 "ls_mg_context_create_cuda: library was built without the `cuda` feature",
             ))
         }
@@ -172,21 +147,51 @@ pub unsafe extern "C" fn ls_mg_context_create_all_cuda(out_ctx: *mut *mut LsMgCo
         #[cfg(feature = "cuda")]
         {
             let ctx = MultiGpuContext::all_cuda_gpus()?;
-            *out = Box::into_raw(Box::new(LsMgContext {
-                inner: MgContextInner::Cuda(ctx),
-            }));
+            *out = Box::into_raw(Box::new(LsMgContext { ctx }));
             Ok(())
         }
         #[cfg(not(feature = "cuda"))]
         {
-            Err(FfiError::invalid(
+            Err(FfiError::backend_unavailable(
                 "ls_mg_context_create_all_cuda: library was built without the `cuda` feature",
             ))
         }
     })
 }
 
-/// Create a multi-GPU WGPU/Vulkan context with `num_devices` ranks on `DefaultDevice`.
+/// Create a multi-GPU AMD HIP / ROCm context on `ordinals[0..num_devices]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ls_mg_context_create_hip(
+    ordinals: *const usize,
+    num_devices: usize,
+    out_ctx: *mut *mut LsMgContext,
+) -> LsStatus {
+    ffi_exec(|| {
+        let out = unsafe { mut_or_err(out_ctx, "out_ctx") }?;
+        *out = core::ptr::null_mut();
+        if num_devices == 0 || ordinals.is_null() {
+            return Err(FfiError::invalid(
+                "ls_mg_context_create_hip: ordinals must be non-null and num_devices >= 1",
+            ));
+        }
+        #[cfg(feature = "hip")]
+        {
+            let slice = unsafe { core::slice::from_raw_parts(ordinals, num_devices) };
+            let ctx = MultiGpuContext::from_hip_ordinals(slice)?;
+            *out = Box::into_raw(Box::new(LsMgContext { ctx }));
+            Ok(())
+        }
+        #[cfg(not(feature = "hip"))]
+        {
+            let _ = ordinals;
+            Err(FfiError::backend_unavailable(
+                "ls_mg_context_create_hip: library was built without the `hip` feature",
+            ))
+        }
+    })
+}
+
+/// Create a multi-GPU WGPU/Vulkan/Metal/WebGPU context with `num_devices` ranks on `DefaultDevice`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ls_mg_context_create_wgpu(
     num_devices: usize,
@@ -204,22 +209,20 @@ pub unsafe extern "C" fn ls_mg_context_create_wgpu(
         {
             let devs = vec![WgpuDevice::default(); num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devs)?;
-            *out = Box::into_raw(Box::new(LsMgContext {
-                inner: MgContextInner::Wgpu(ctx),
-            }));
+            *out = Box::into_raw(Box::new(LsMgContext { ctx }));
             Ok(())
         }
         #[cfg(not(feature = "wgpu"))]
         {
-            Err(FfiError::invalid(
+            Err(FfiError::backend_unavailable(
                 "ls_mg_context_create_wgpu: library was built without the `wgpu` feature",
             ))
         }
     })
 }
 
-/// Create a multi-GPU context using the best compiled backend (CUDA if enabled, else WGPU) with
-/// `num_devices` ranks (round-robin across available physical GPUs).
+/// Create a multi-GPU context using the best available compiled backend
+/// (CUDA -> HIP -> native Metal on Apple -> WGPU) with `num_devices` ranks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ls_mg_context_create_auto(
     num_devices: usize,
@@ -235,25 +238,42 @@ pub unsafe extern "C" fn ls_mg_context_create_auto(
         }
         #[cfg(feature = "cuda")]
         {
-            let ngpus = cuda_device_count().unwrap_or(1).max(1);
-            let ords: Vec<usize> = (0..num_devices).map(|i| i % ngpus).collect();
-            let ctx = MultiGpuContext::from_cuda_ordinals(&ords)?;
-            *out = Box::into_raw(Box::new(LsMgContext {
-                inner: MgContextInner::Cuda(ctx),
-            }));
-            Ok(())
+            let ngpus = cuda_device_count().unwrap_or(0);
+            if ngpus > 0 {
+                let ords: Vec<usize> = (0..num_devices).map(|i| i % ngpus).collect();
+                if let Ok(ctx) = MultiGpuContext::from_cuda_ordinals(&ords) {
+                    *out = Box::into_raw(Box::new(LsMgContext { ctx }));
+                    return Ok(());
+                }
+            }
         }
-        #[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
+        #[cfg(feature = "hip")]
+        {
+            let ords: Vec<usize> = vec![0; num_devices];
+            if let Ok(ctx) = MultiGpuContext::from_hip_ordinals(&ords) {
+                *out = Box::into_raw(Box::new(LsMgContext { ctx }));
+                return Ok(());
+            }
+        }
+        #[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+        {
+            let devs = vec![MetalDevice::DefaultDevice; num_devices];
+            if let Ok(ctx) = MultiGpuContext::from_metal_devices(&devs) {
+                *out = Box::into_raw(Box::new(LsMgContext { ctx }));
+                return Ok(());
+            }
+        }
+        #[cfg(feature = "wgpu")]
         {
             let devs = vec![WgpuDevice::default(); num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devs)?;
-            *out = Box::into_raw(Box::new(LsMgContext {
-                inner: MgContextInner::Wgpu(ctx),
-            }));
-            Ok(())
+            *out = Box::into_raw(Box::new(LsMgContext { ctx }));
+            return Ok(());
         }
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        Err(FfiError::invalid("no GPU backend compiled"))
+        #[allow(unreachable_code)]
+        Err(FfiError::backend_unavailable(
+            "ls_mg_context_create_auto: no compiled GPU backend could be initialized",
+        ))
     })
 }
 
@@ -263,12 +283,7 @@ pub unsafe extern "C" fn ls_mg_context_num_devices(ctx: *const LsMgContext) -> u
     let Ok(ctx) = (unsafe { ref_or_err(ctx, "ctx") }) else {
         return 0;
     };
-    match &ctx.inner {
-        #[cfg(feature = "cuda")]
-        MgContextInner::Cuda(c) => c.num_devices(),
-        #[cfg(feature = "wgpu")]
-        MgContextInner::Wgpu(c) => c.num_devices(),
-    }
+    ctx.ctx.num_devices()
 }
 
 /// Returns `1` if CUDA NVLink/PCIe P2P is active on `ctx`, else `0`.
@@ -277,13 +292,7 @@ pub unsafe extern "C" fn ls_mg_context_cuda_p2p_enabled(ctx: *const LsMgContext)
     let Ok(ctx) = (unsafe { ref_or_err(ctx, "ctx") }) else {
         return 0;
     };
-    let enabled = match &ctx.inner {
-        #[cfg(feature = "cuda")]
-        MgContextInner::Cuda(c) => c.cuda_p2p_enabled(),
-        #[cfg(feature = "wgpu")]
-        MgContextInner::Wgpu(c) => c.cuda_p2p_enabled(),
-    };
-    i32::from(enabled)
+    i32::from(ctx.ctx.cuda_p2p_enabled())
 }
 
 /// Destroy a multi-GPU context handle.
@@ -355,23 +364,10 @@ pub unsafe extern "C" fn ls_mg_sparse_cholesky_analyze(
             unsafe { core::slice::from_raw_parts(col_idx, nnz) }
         };
 
-        let inner = match (&mg.inner, dtype) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F32) => {
-                MgCholInner::CudaF32(MultiGpuSparseCholesky::analyze(c, n, rp, ci, ord)?)
-            }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F64) => {
-                MgCholInner::CudaF64(MultiGpuSparseCholesky::analyze(c, n, rp, ci, ord)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F32) => {
-                MgCholInner::WgpuF32(MultiGpuSparseCholesky::analyze(c, n, rp, ci, ord)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F64) => {
-                MgCholInner::WgpuF64(MultiGpuSparseCholesky::analyze(c, n, rp, ci, ord)?)
-            }
+        let c = &mg.ctx;
+        let inner = match dtype {
+            LS_DTYPE_F32 => MgCholInner::F32(MultiGpuSparseCholesky::analyze(c, n, rp, ci, ord)?),
+            LS_DTYPE_F64 => MgCholInner::F64(MultiGpuSparseCholesky::analyze(c, n, rp, ci, ord)?),
             _ => return Err(FfiError::invalid(format!("invalid dtype {dtype}"))),
         };
         *out = Box::into_raw(Box::new(LsMgSparseCholesky { inner }));
@@ -389,29 +385,16 @@ pub unsafe extern "C" fn ls_mg_sparse_cholesky_factorize(
     ffi_exec(|| {
         let mg = unsafe { ref_or_err(mg_ctx, "mg_ctx") }?;
         let s = unsafe { mut_or_err(solver, "solver") }?;
-        match (&mg.inner, &mut s.inner) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgCholInner::CudaF32(sol)) => {
+        let c = &mg.ctx;
+        match &mut s.inner {
+            MgCholInner::F32(sol) => {
                 let v = unsafe { slice_from_void::<f32>(values, nnz, "values") }?;
                 sol.factorize(c, v)?;
             }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgCholInner::CudaF64(sol)) => {
+            MgCholInner::F64(sol) => {
                 let v = unsafe { slice_from_void::<f64>(values, nnz, "values") }?;
                 sol.factorize(c, v)?;
             }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgCholInner::WgpuF32(sol)) => {
-                let v = unsafe { slice_from_void::<f32>(values, nnz, "values") }?;
-                sol.factorize(c, v)?;
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgCholInner::WgpuF64(sol)) => {
-                let v = unsafe { slice_from_void::<f64>(values, nnz, "values") }?;
-                sol.factorize(c, v)?;
-            }
-            #[allow(unreachable_patterns)]
-            _ => return Err(FfiError::invalid("context/solver backend mismatch")),
         }
         Ok(())
     })
@@ -438,41 +421,22 @@ pub unsafe extern "C" fn ls_mg_sparse_cholesky_solve_mat(
     ffi_exec(|| {
         let mg = unsafe { ref_or_err(mg_ctx, "mg_ctx") }?;
         let s = unsafe { mut_or_err(solver, "solver") }?;
-        match (&mg.inner, &mut s.inner) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgCholInner::CudaF32(sol)) => {
+        let c = &mg.ctx;
+        match &mut s.inner {
+            MgCholInner::F32(sol) => {
                 let len = sol.dim() * nrhs;
                 let bv = unsafe { slice_from_void::<f32>(b, len, "b") }?;
                 let xv = unsafe { slice_from_void_mut::<f32>(x, len, "x") }?;
                 let res = sol.solve_mat(c, nrhs, bv)?;
                 xv.copy_from_slice(&res);
             }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgCholInner::CudaF64(sol)) => {
+            MgCholInner::F64(sol) => {
                 let len = sol.dim() * nrhs;
                 let bv = unsafe { slice_from_void::<f64>(b, len, "b") }?;
                 let xv = unsafe { slice_from_void_mut::<f64>(x, len, "x") }?;
                 let res = sol.solve_mat(c, nrhs, bv)?;
                 xv.copy_from_slice(&res);
             }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgCholInner::WgpuF32(sol)) => {
-                let len = sol.dim() * nrhs;
-                let bv = unsafe { slice_from_void::<f32>(b, len, "b") }?;
-                let xv = unsafe { slice_from_void_mut::<f32>(x, len, "x") }?;
-                let res = sol.solve_mat(c, nrhs, bv)?;
-                xv.copy_from_slice(&res);
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgCholInner::WgpuF64(sol)) => {
-                let len = sol.dim() * nrhs;
-                let bv = unsafe { slice_from_void::<f64>(b, len, "b") }?;
-                let xv = unsafe { slice_from_void_mut::<f64>(x, len, "x") }?;
-                let res = sol.solve_mat(c, nrhs, bv)?;
-                xv.copy_from_slice(&res);
-            }
-            #[allow(unreachable_patterns)]
-            _ => return Err(FfiError::invalid("context/solver backend mismatch")),
         }
         Ok(())
     })
@@ -486,14 +450,8 @@ pub unsafe extern "C" fn ls_mg_sparse_cholesky_separator_size(
         return 0;
     };
     match &s.inner {
-        #[cfg(feature = "cuda")]
-        MgCholInner::CudaF32(sol) => sol.separator_size(),
-        #[cfg(feature = "cuda")]
-        MgCholInner::CudaF64(sol) => sol.separator_size(),
-        #[cfg(feature = "wgpu")]
-        MgCholInner::WgpuF32(sol) => sol.separator_size(),
-        #[cfg(feature = "wgpu")]
-        MgCholInner::WgpuF64(sol) => sol.separator_size(),
+        MgCholInner::F32(sol) => sol.separator_size(),
+        MgCholInner::F64(sol) => sol.separator_size(),
     }
 }
 
@@ -543,23 +501,10 @@ pub unsafe extern "C" fn ls_mg_sparse_ldlt_analyze(
             unsafe { core::slice::from_raw_parts(col_idx, nnz) }
         };
 
-        let inner = match (&mg.inner, dtype) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F32) => {
-                MgLdltInner::CudaF32(MultiGpuSparseLdlt::analyze(c, n, rp, ci, ord, cfg)?)
-            }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F64) => {
-                MgLdltInner::CudaF64(MultiGpuSparseLdlt::analyze(c, n, rp, ci, ord, cfg)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F32) => {
-                MgLdltInner::WgpuF32(MultiGpuSparseLdlt::analyze(c, n, rp, ci, ord, cfg)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F64) => {
-                MgLdltInner::WgpuF64(MultiGpuSparseLdlt::analyze(c, n, rp, ci, ord, cfg)?)
-            }
+        let c = &mg.ctx;
+        let inner = match dtype {
+            LS_DTYPE_F32 => MgLdltInner::F32(MultiGpuSparseLdlt::analyze(c, n, rp, ci, ord, cfg)?),
+            LS_DTYPE_F64 => MgLdltInner::F64(MultiGpuSparseLdlt::analyze(c, n, rp, ci, ord, cfg)?),
             _ => return Err(FfiError::invalid(format!("invalid dtype {dtype}"))),
         };
         *out = Box::into_raw(Box::new(LsMgSparseLdlt { inner }));
@@ -577,29 +522,16 @@ pub unsafe extern "C" fn ls_mg_sparse_ldlt_factorize(
     ffi_exec(|| {
         let mg = unsafe { ref_or_err(mg_ctx, "mg_ctx") }?;
         let s = unsafe { mut_or_err(solver, "solver") }?;
-        match (&mg.inner, &mut s.inner) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgLdltInner::CudaF32(sol)) => {
+        let c = &mg.ctx;
+        match &mut s.inner {
+            MgLdltInner::F32(sol) => {
                 let v = unsafe { slice_from_void::<f32>(values, nnz, "values") }?;
                 sol.factorize(c, v)?;
             }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgLdltInner::CudaF64(sol)) => {
+            MgLdltInner::F64(sol) => {
                 let v = unsafe { slice_from_void::<f64>(values, nnz, "values") }?;
                 sol.factorize(c, v)?;
             }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgLdltInner::WgpuF32(sol)) => {
-                let v = unsafe { slice_from_void::<f32>(values, nnz, "values") }?;
-                sol.factorize(c, v)?;
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgLdltInner::WgpuF64(sol)) => {
-                let v = unsafe { slice_from_void::<f64>(values, nnz, "values") }?;
-                sol.factorize(c, v)?;
-            }
-            #[allow(unreachable_patterns)]
-            _ => return Err(FfiError::invalid("context/solver backend mismatch")),
         }
         Ok(())
     })
@@ -616,37 +548,20 @@ pub unsafe extern "C" fn ls_mg_sparse_ldlt_solve_mat(
     ffi_exec(|| {
         let mg = unsafe { ref_or_err(mg_ctx, "mg_ctx") }?;
         let s = unsafe { mut_or_err(solver, "solver") }?;
-        match (&mg.inner, &mut s.inner) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgLdltInner::CudaF32(sol)) => {
+        let c = &mg.ctx;
+        match &mut s.inner {
+            MgLdltInner::F32(sol) => {
                 let len = sol.dim() * nrhs;
                 let bv = unsafe { slice_from_void::<f32>(b, len, "b") }?;
                 let xv = unsafe { slice_from_void_mut::<f32>(x, len, "x") }?;
                 xv.copy_from_slice(&sol.solve_mat(c, nrhs, bv)?);
             }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgLdltInner::CudaF64(sol)) => {
+            MgLdltInner::F64(sol) => {
                 let len = sol.dim() * nrhs;
                 let bv = unsafe { slice_from_void::<f64>(b, len, "b") }?;
                 let xv = unsafe { slice_from_void_mut::<f64>(x, len, "x") }?;
                 xv.copy_from_slice(&sol.solve_mat(c, nrhs, bv)?);
             }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgLdltInner::WgpuF32(sol)) => {
-                let len = sol.dim() * nrhs;
-                let bv = unsafe { slice_from_void::<f32>(b, len, "b") }?;
-                let xv = unsafe { slice_from_void_mut::<f32>(x, len, "x") }?;
-                xv.copy_from_slice(&sol.solve_mat(c, nrhs, bv)?);
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgLdltInner::WgpuF64(sol)) => {
-                let len = sol.dim() * nrhs;
-                let bv = unsafe { slice_from_void::<f64>(b, len, "b") }?;
-                let xv = unsafe { slice_from_void_mut::<f64>(x, len, "x") }?;
-                xv.copy_from_slice(&sol.solve_mat(c, nrhs, bv)?);
-            }
-            #[allow(unreachable_patterns)]
-            _ => return Err(FfiError::invalid("context/solver backend mismatch")),
         }
         Ok(())
     })
@@ -671,14 +586,8 @@ pub unsafe extern "C" fn ls_mg_sparse_ldlt_inertia(
         let s = unsafe { ref_or_err(solver, "solver") }?;
         let out = unsafe { mut_or_err(out_inertia, "out_inertia") }?;
         let inertia = match &s.inner {
-            #[cfg(feature = "cuda")]
-            MgLdltInner::CudaF32(sol) => sol.inertia(),
-            #[cfg(feature = "cuda")]
-            MgLdltInner::CudaF64(sol) => sol.inertia(),
-            #[cfg(feature = "wgpu")]
-            MgLdltInner::WgpuF32(sol) => sol.inertia(),
-            #[cfg(feature = "wgpu")]
-            MgLdltInner::WgpuF64(sol) => sol.inertia(),
+            MgLdltInner::F32(sol) => sol.inertia(),
+            MgLdltInner::F64(sol) => sol.inertia(),
         };
         *out = inertia.into();
         Ok(())
@@ -730,23 +639,10 @@ pub unsafe extern "C" fn ls_mg_sparse_lu_analyze(
             unsafe { core::slice::from_raw_parts(col_idx, nnz) }
         };
 
-        let inner = match (&mg.inner, dtype) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F32) => {
-                MgLuInner::CudaF32(MultiGpuSparseLu::analyze(c, n, rp, ci, ord, cfg)?)
-            }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F64) => {
-                MgLuInner::CudaF64(MultiGpuSparseLu::analyze(c, n, rp, ci, ord, cfg)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F32) => {
-                MgLuInner::WgpuF32(MultiGpuSparseLu::analyze(c, n, rp, ci, ord, cfg)?)
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F64) => {
-                MgLuInner::WgpuF64(MultiGpuSparseLu::analyze(c, n, rp, ci, ord, cfg)?)
-            }
+        let c = &mg.ctx;
+        let inner = match dtype {
+            LS_DTYPE_F32 => MgLuInner::F32(MultiGpuSparseLu::analyze(c, n, rp, ci, ord, cfg)?),
+            LS_DTYPE_F64 => MgLuInner::F64(MultiGpuSparseLu::analyze(c, n, rp, ci, ord, cfg)?),
             _ => return Err(FfiError::invalid(format!("invalid dtype {dtype}"))),
         };
         *out = Box::into_raw(Box::new(LsMgSparseLu { inner }));
@@ -764,29 +660,16 @@ pub unsafe extern "C" fn ls_mg_sparse_lu_factorize(
     ffi_exec(|| {
         let mg = unsafe { ref_or_err(mg_ctx, "mg_ctx") }?;
         let s = unsafe { mut_or_err(solver, "solver") }?;
-        match (&mg.inner, &mut s.inner) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgLuInner::CudaF32(sol)) => {
+        let c = &mg.ctx;
+        match &mut s.inner {
+            MgLuInner::F32(sol) => {
                 let v = unsafe { slice_from_void::<f32>(values, nnz, "values") }?;
                 sol.factorize(c, v)?;
             }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgLuInner::CudaF64(sol)) => {
+            MgLuInner::F64(sol) => {
                 let v = unsafe { slice_from_void::<f64>(values, nnz, "values") }?;
                 sol.factorize(c, v)?;
             }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgLuInner::WgpuF32(sol)) => {
-                let v = unsafe { slice_from_void::<f32>(values, nnz, "values") }?;
-                sol.factorize(c, v)?;
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgLuInner::WgpuF64(sol)) => {
-                let v = unsafe { slice_from_void::<f64>(values, nnz, "values") }?;
-                sol.factorize(c, v)?;
-            }
-            #[allow(unreachable_patterns)]
-            _ => return Err(FfiError::invalid("context/solver backend mismatch")),
         }
         Ok(())
     })
@@ -805,37 +688,20 @@ pub unsafe extern "C" fn ls_mg_sparse_lu_solve_mat_op(
         let mg = unsafe { ref_or_err(mg_ctx, "mg_ctx") }?;
         let s = unsafe { mut_or_err(solver, "solver") }?;
         let tr: Transpose = parse_transpose(trans)?;
-        match (&mg.inner, &mut s.inner) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgLuInner::CudaF32(sol)) => {
+        let c = &mg.ctx;
+        match &mut s.inner {
+            MgLuInner::F32(sol) => {
                 let len = sol.dim() * nrhs;
                 let bv = unsafe { slice_from_void::<f32>(b, len, "b") }?;
                 let xv = unsafe { slice_from_void_mut::<f32>(x, len, "x") }?;
                 xv.copy_from_slice(&sol.solve_mat_op(c, tr, nrhs, bv)?);
             }
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), MgLuInner::CudaF64(sol)) => {
+            MgLuInner::F64(sol) => {
                 let len = sol.dim() * nrhs;
                 let bv = unsafe { slice_from_void::<f64>(b, len, "b") }?;
                 let xv = unsafe { slice_from_void_mut::<f64>(x, len, "x") }?;
                 xv.copy_from_slice(&sol.solve_mat_op(c, tr, nrhs, bv)?);
             }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgLuInner::WgpuF32(sol)) => {
-                let len = sol.dim() * nrhs;
-                let bv = unsafe { slice_from_void::<f32>(b, len, "b") }?;
-                let xv = unsafe { slice_from_void_mut::<f32>(x, len, "x") }?;
-                xv.copy_from_slice(&sol.solve_mat_op(c, tr, nrhs, bv)?);
-            }
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), MgLuInner::WgpuF64(sol)) => {
-                let len = sol.dim() * nrhs;
-                let bv = unsafe { slice_from_void::<f64>(b, len, "b") }?;
-                let xv = unsafe { slice_from_void_mut::<f64>(x, len, "x") }?;
-                xv.copy_from_slice(&sol.solve_mat_op(c, tr, nrhs, bv)?);
-            }
-            #[allow(unreachable_patterns)]
-            _ => return Err(FfiError::invalid("context/solver backend mismatch")),
         }
         Ok(())
     })
@@ -1036,9 +902,9 @@ pub unsafe extern "C" fn ls_mg_csr_spmv(
         } else {
             unsafe { core::slice::from_raw_parts(col_idx, nnz) }
         };
-        match (&mg.inner, dtype) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F32) => mg_spmv_typed(
+        let c = &mg.ctx;
+        match dtype {
+            LS_DTYPE_F32 => mg_spmv_typed(
                 c,
                 n,
                 rp,
@@ -1049,32 +915,7 @@ pub unsafe extern "C" fn ls_mg_csr_spmv(
                 beta as f32,
                 unsafe { slice_from_void_mut::<f32>(y, n, "y") }?,
             ),
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F64) => mg_spmv_typed(
-                c,
-                n,
-                rp,
-                ci,
-                unsafe { slice_from_void::<f64>(values, nnz, "values") }?,
-                alpha,
-                unsafe { slice_from_void::<f64>(x, n, "x") }?,
-                beta,
-                unsafe { slice_from_void_mut::<f64>(y, n, "y") }?,
-            ),
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F32) => mg_spmv_typed(
-                c,
-                n,
-                rp,
-                ci,
-                unsafe { slice_from_void::<f32>(values, nnz, "values") }?,
-                alpha as f32,
-                unsafe { slice_from_void::<f32>(x, n, "x") }?,
-                beta as f32,
-                unsafe { slice_from_void_mut::<f32>(y, n, "y") }?,
-            ),
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F64) => mg_spmv_typed(
+            LS_DTYPE_F64 => mg_spmv_typed(
                 c,
                 n,
                 rp,
@@ -1116,9 +957,9 @@ pub unsafe extern "C" fn ls_mg_csr_spmm(
         } else {
             unsafe { core::slice::from_raw_parts(col_idx, nnz) }
         };
-        match (&mg.inner, dtype) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F32) => mg_spmm_typed(
+        let c = &mg.ctx;
+        match dtype {
+            LS_DTYPE_F32 => mg_spmm_typed(
                 c,
                 n,
                 nrhs,
@@ -1130,34 +971,7 @@ pub unsafe extern "C" fn ls_mg_csr_spmm(
                 beta as f32,
                 unsafe { slice_from_void_mut::<f32>(c_out, n * nrhs, "c") }?,
             ),
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F64) => mg_spmm_typed(
-                c,
-                n,
-                nrhs,
-                rp,
-                ci,
-                unsafe { slice_from_void::<f64>(values, nnz, "values") }?,
-                alpha,
-                unsafe { slice_from_void::<f64>(b, n * nrhs, "b") }?,
-                beta,
-                unsafe { slice_from_void_mut::<f64>(c_out, n * nrhs, "c") }?,
-            ),
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F32) => mg_spmm_typed(
-                c,
-                n,
-                nrhs,
-                rp,
-                ci,
-                unsafe { slice_from_void::<f32>(values, nnz, "values") }?,
-                alpha as f32,
-                unsafe { slice_from_void::<f32>(b, n * nrhs, "b") }?,
-                beta as f32,
-                unsafe { slice_from_void_mut::<f32>(c_out, n * nrhs, "c") }?,
-            ),
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F64) => mg_spmm_typed(
+            LS_DTYPE_F64 => mg_spmm_typed(
                 c,
                 n,
                 nrhs,
@@ -1202,9 +1016,9 @@ unsafe fn ls_mg_krylov_common(
         } else {
             unsafe { core::slice::from_raw_parts(col_idx, nnz) }
         };
-        let rep = match (&mg.inner, dtype) {
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F32) => mg_krylov_typed(
+        let c = &mg.ctx;
+        let rep = match dtype {
+            LS_DTYPE_F32 => mg_krylov_typed(
                 c,
                 method,
                 precond_kind,
@@ -1217,36 +1031,7 @@ unsafe fn ls_mg_krylov_common(
                 iter_cfg,
                 gmres_cfg,
             )?,
-            #[cfg(feature = "cuda")]
-            (MgContextInner::Cuda(c), LS_DTYPE_F64) => mg_krylov_typed(
-                c,
-                method,
-                precond_kind,
-                n,
-                rp,
-                ci,
-                unsafe { slice_from_void::<f64>(values, nnz, "values") }?,
-                unsafe { slice_from_void::<f64>(b, n, "b") }?,
-                unsafe { slice_from_void_mut::<f64>(x, n, "x") }?,
-                iter_cfg,
-                gmres_cfg,
-            )?,
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F32) => mg_krylov_typed(
-                c,
-                method,
-                precond_kind,
-                n,
-                rp,
-                ci,
-                unsafe { slice_from_void::<f32>(values, nnz, "values") }?,
-                unsafe { slice_from_void::<f32>(b, n, "b") }?,
-                unsafe { slice_from_void_mut::<f32>(x, n, "x") }?,
-                iter_cfg,
-                gmres_cfg,
-            )?,
-            #[cfg(feature = "wgpu")]
-            (MgContextInner::Wgpu(c), LS_DTYPE_F64) => mg_krylov_typed(
+            LS_DTYPE_F64 => mg_krylov_typed(
                 c,
                 method,
                 precond_kind,

@@ -5,7 +5,7 @@
 use core::ffi::c_void;
 
 use libresparse_core::{
-    AdmmQpConfig, AdmmQpSolver, AndersonAccelerator, AndersonConfig, Backend, Client, CsrMatrix,
+    AdmmQpConfig, AdmmQpSolver, AndersonAccelerator, AndersonConfig, Client, CsrMatrix,
     DenseMatrix, DeviceVec, DoglegConfig, DoglegSolver, GpuContext, JfnkConfig, JfnkSolver,
     LevenbergMarquardtSolver, LibreSparseError, LmConfig, NllsJacobian, NllsProblem,
     NonlinearSystem, Result as CoreResult, eval_robust_loss_and_weights,
@@ -16,11 +16,11 @@ use crate::error::{
     write_out_handle,
 };
 use crate::types::{
-    AndersonInner, ContextBuild, FfiScalar, LsAdmmQp, LsAdmmQpConfig, LsAdmmQpReport, LsAnderson,
-    LsAndersonConfig, LsAndersonReport, LsApplyFn, LsContext, LsCsr, LsDense, LsDoglegConfig,
-    LsDtype, LsJfnkConfig, LsJfnkJvpFn, LsJfnkReport, LsLmConfig, LsNllsCsrJacFn, LsNllsDenseJacFn,
-    LsNllsReport, LsPrecond, LsRobustLossKind, LsVec, PrecondInner, TypedInto, TypedRef,
-    VecBorrowWrap, parse_robust_loss,
+    AndersonInner, Backend, ContextBuild, FfiScalar, LsAdmmQp, LsAdmmQpConfig, LsAdmmQpReport,
+    LsAnderson, LsAndersonConfig, LsAndersonReport, LsApplyFn, LsContext, LsCsr, LsDense,
+    LsDoglegConfig, LsDtype, LsJfnkConfig, LsJfnkJvpFn, LsJfnkReport, LsLmConfig, LsNllsCsrJacFn,
+    LsNllsDenseJacFn, LsNllsReport, LsPrecond, LsRobustLossKind, LsVec, PrecondInner, TypedInto,
+    TypedRef, VecBorrowWrap, parse_robust_loss,
 };
 
 // ============================================================================
@@ -761,16 +761,8 @@ pub unsafe extern "C" fn ls_anderson_reset(handle: *mut LsAnderson) -> LsStatus 
     ffi_exec(|| {
         let h = unsafe { mut_or_err(handle, "handle")? };
         match &mut h.inner {
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF32(a) => a.reset(),
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF64(a) => a.reset(),
-            #[cfg(feature = "wgpu")]
-            AndersonInner::WgpuF32(a) => a.reset(),
-            #[cfg(feature = "wgpu")]
-            AndersonInner::WgpuF64(a) => a.reset(),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            AndersonInner::_None => {}
+            AndersonInner::F32(a) => a.reset(),
+            AndersonInner::F64(a) => a.reset(),
         }
         Ok(())
     })
@@ -786,16 +778,8 @@ pub unsafe extern "C" fn ls_anderson_depth(
         let h = unsafe { ref_or_err(handle, "handle")? };
         let out_depth = unsafe { mut_or_err(out_depth, "out_depth")? };
         *out_depth = match &h.inner {
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF32(a) => a.depth(),
-            #[cfg(feature = "cuda")]
-            AndersonInner::CudaF64(a) => a.depth(),
-            #[cfg(feature = "wgpu")]
-            AndersonInner::WgpuF32(a) => a.depth(),
-            #[cfg(feature = "wgpu")]
-            AndersonInner::WgpuF64(a) => a.depth(),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            AndersonInner::_None => 0,
+            AndersonInner::F32(a) => a.depth(),
+            AndersonInner::F64(a) => a.depth(),
         };
         Ok(())
     })

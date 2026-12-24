@@ -1,32 +1,43 @@
 # Getting Started
 
-`libresparse` is a portable GPU dense and sparse linear algebra library built on [CubeCL](https://github.com/tracel-ai/cubecl). Every algorithm compiles from a single Rust codebase to **NVIDIA CUDA**, **Vulkan SPIR-V** (NVIDIA, AMD, Intel), and **WebGPU / WGSL** (Vulkan, Metal, DirectX 12, browsers).
+`libresparse` is a portable GPU dense and sparse linear algebra library built on [CubeCL](https://github.com/tracel-ai/cubecl). Every algorithm compiles from a single Rust codebase to **NVIDIA CUDA**, **AMD HIP / ROCm**, **Apple Metal** (`wgpu-msl` and native `metal-native`), **Vulkan SPIR-V** (NVIDIA, AMD, Intel), and **WebGPU / WGSL** (Vulkan, Metal, DirectX 12, browsers).
+
+> Looking for **PyPI** (`pip install libresparse[cuda|hip|metal|spirv|webgpu]`), **Conan 2**, or **CMake** installation? See the [Packaging & Distribution Guide](/guide/packaging).
 
 ## Installation & Feature Flags
 
-Add `libresparse` to your `Cargo.toml` and enable at least one GPU backend feature:
+Add `libresparse` to your `Cargo.toml` and enable at least one GPU backend feature (`default = []`):
 
 ```toml
 [dependencies]
 # NVIDIA CUDA (f16, bf16, tf32, f32, f64, NVLink P2P, Tensor Cores)
-libresparse = { git = "https://github.com/greenbrettmichael/libresparse", features = ["cuda"] }
+libresparse = { version = "0.1", features = ["cuda"] }
 
-# Cross-vendor Vulkan SPIR-V (f32 + f64)
-# libresparse = { git = "...", features = ["wgpu-spirv"] }
+# AMD HIP / ROCm (f16, bf16, f32, f64)
+# libresparse = { version = "0.1", features = ["hip"] }
+
+# Apple Metal (WGPU MSL + native CubeCL Metal runtime on macOS)
+# libresparse = { version = "0.1", features = ["metal", "metal-native"] }
+
+# Cross-vendor Vulkan SPIR-V (f32 + f64 on NVIDIA, AMD, Intel)
+# libresparse = { version = "0.1", features = ["spirv"] }
 
 # Portable WebGPU / WGSL (f32 on Vulkan, Metal, DX12)
-# libresparse = { git = "...", features = ["wgpu"] }
+# libresparse = { version = "0.1", features = ["webgpu"] }
 ```
 
-| Feature | Backend / Capability | Precision Support |
-|---|---|---|
-| `cuda` | Native NVIDIA CUDA PTX, Tensor Core CMMA, NVLink P2P | `f16`, `bf16`, `tf32`, `f32`, `f64`, `Complex<f32/f64>` |
-| `wgpu-spirv` | Vulkan SPIR-V compute shaders (NVIDIA, AMD, Intel) | `f32`, `f64`, `Complex<f32/f64>` |
-| `wgpu` | Standard WebGPU / WGSL (Vulkan, Metal, DX12) | `f32`, `Complex<f32>` |
-| `nalgebra-interop` | Zero-boilerplate conversions with `nalgebra` | — |
-| `sprs-interop` | Conversions with `sprs` sparse matrices | — |
-| `faer-interop` | Conversions with `faer` dense/sparse matrices | — |
-| `all-interop` | Enables all Rust ecosystem interop crates | — |
+| Feature | Aliases | Backend / Capability | Precision Support |
+|---|---|---|---|
+| `cuda` | — | Native NVIDIA CUDA PTX, Tensor Core CMMA, NVLink P2P | `f16`, `bf16`, `tf32`, `f32`, `f64`, `Complex<f32/f64>` |
+| `hip` | `rocm` | Native AMD ROCm HIP runtime | `f16`, `bf16`, `f32`, `f64`, `Complex<f32/f64>` |
+| `metal` | `wgpu-msl` | Apple Metal shaders via WGPU MSL | `f32`, `Complex<f32>` |
+| `metal-native` | — | Direct native Apple Metal runtime (macOS/iOS) | `f32`, `Complex<f32>` |
+| `spirv` | `wgpu-spirv`, `vulkan` | Vulkan SPIR-V compute shaders (NVIDIA, AMD, Intel) | `f32`, `f64`, `Complex<f32/f64>` |
+| `webgpu` | `wgpu` | Standard WebGPU / WGSL (Vulkan, Metal, DX12) | `f32`, `Complex<f32>` |
+| `nalgebra-interop` | — | Zero-boilerplate conversions with `nalgebra` | — |
+| `sprs-interop` | — | Conversions with `sprs` sparse matrices | — |
+| `faer-interop` | — | Conversions with `faer` dense/sparse matrices | — |
+| `all-interop` | — | Enables all Rust ecosystem interop crates | — |
 
 ## Quickstart: Sparse Direct SPD Solve
 
@@ -53,10 +64,8 @@ fn solve_spd(ctx: &GpuContext) -> libresparse::Result<Vec<f64>> {
 }
 
 fn main() -> libresparse::Result<()> {
-    #[cfg(feature = "cuda")]
-    let ctx = GpuContext::cuda_default();
-    #[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
-    let ctx = GpuContext::wgpu_default();
+    // Picks the highest-priority compiled backend (CUDA -> HIP -> Metal -> WGPU)
+    let ctx = GpuContext::auto()?;
 
     let x = solve_spd(&ctx)?;
     println!("x = {x:?}");

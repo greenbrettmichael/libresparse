@@ -9,6 +9,8 @@
 
 use std::sync::Arc;
 
+#[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+use libresparse::MetalDevice;
 #[cfg(feature = "wgpu")]
 use libresparse::WgpuDevice;
 use libresparse::{
@@ -315,14 +317,10 @@ fn py_mpi_is_available() -> bool {
 // MultiGpuContext
 // ============================================================================
 
-enum MgCtxInner {
-    #[cfg(feature = "cuda")]
-    Cuda(Arc<MultiGpuContext>),
-    #[cfg(feature = "wgpu")]
-    Wgpu {
-        ctx: Arc<MultiGpuContext>,
-        spirv: bool,
-    },
+struct MgCtxInner {
+    ctx: Arc<MultiGpuContext>,
+    backend: &'static str,
+    supports_f64: bool,
 }
 
 /// Single-node multi-GPU execution context for distributed sparse linear algebra.
@@ -342,7 +340,8 @@ enum MgCtxInner {
 /// num_devices : int
 ///     Number of logical GPU ranks ``P`` in this context.
 /// backend : str
-///     Active GPU backend: ``'cuda'``, ``'wgpu-spirv'``, or ``'wgpu'``.
+///     Active GPU backend: ``'cuda'``, ``'hip'``, ``'metal-native'``,
+///     ``'metal'``, ``'wgpu-spirv'``, or ``'wgpu'``.
 /// supports_f64 : bool
 ///     `True` if native double-precision (``float64``) kernels are supported.
 /// cuda_p2p_enabled : bool
@@ -352,6 +351,17 @@ enum MgCtxInner {
 #[derive(Clone)]
 pub struct PyMultiGpuContext {
     inner: Arc<MgCtxInner>,
+}
+
+impl PyMultiGpuContext {
+    fn check_same_backend(&self, solver_backend: &'static str) -> PyResult<()> {
+        if self.inner.backend != solver_backend {
+            return Err(PyValueError::new_err(
+                "MultiGpuContext backend does not match solver backend",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[pymethods]
@@ -384,7 +394,11 @@ impl PyMultiGpuContext {
         {
             let ctx = MultiGpuContext::from_cuda_ordinals(&ordinals).map_err(map_err)?;
             Ok(Self {
-                inner: Arc::new(MgCtxInner::Cuda(Arc::new(ctx))),
+                inner: Arc::new(MgCtxInner {
+                    ctx: Arc::new(ctx),
+                    backend: "cuda",
+                    supports_f64: true,
+                }),
             })
         }
         #[cfg(not(feature = "cuda"))]
@@ -416,7 +430,11 @@ impl PyMultiGpuContext {
         {
             let ctx = MultiGpuContext::all_cuda_gpus().map_err(map_err)?;
             Ok(Self {
-                inner: Arc::new(MgCtxInner::Cuda(Arc::new(ctx))),
+                inner: Arc::new(MgCtxInner {
+                    ctx: Arc::new(ctx),
+                    backend: "cuda",
+                    supports_f64: true,
+                }),
             })
         }
         #[cfg(not(feature = "cuda"))]
@@ -425,6 +443,92 @@ impl PyMultiGpuContext {
                 "libresparse was compiled without CUDA support",
             ))
         }
+    }
+
+    /// Create an AMD HIP / ROCm multi-GPU context over explicit HIP device ordinals.
+    ///
+    /// Parameters
+    /// ----------
+    /// ordinals : Sequence[int]
+    ///     Non-empty list of 0-based AMD HIP device ordinals (e.g., ``[0, 1]``).
+    ///
+    /// Returns
+    /// -------
+    /// MultiGpuContext
+    ///     Initialized HIP multi-GPU context.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If `libresparse` was compiled without HIP/ROCm support or device
+    ///     initialization fails.
+    #[staticmethod]
+    fn from_hip_ordinals(ordinals: Vec<usize>) -> PyResult<Self> {
+        #[cfg(feature = "hip")]
+        {
+            let ctx = MultiGpuContext::from_hip_ordinals(&ordinals).map_err(map_err)?;
+            Ok(Self {
+                inner: Arc::new(MgCtxInner {
+                    ctx: Arc::new(ctx),
+                    backend: "hip",
+                    supports_f64: true,
+                }),
+            })
+        }
+        #[cfg(not(feature = "hip"))]
+        {
+            let _ = ordinals;
+            Err(PyRuntimeError::new_err(
+                "libresparse was compiled without HIP/ROCm support",
+            ))
+        }
+    }
+
+    /// Create an Apple Metal multi-rank context with `num_devices` ranks.
+    ///
+    /// Uses native Apple Metal (`metal-native`) on Apple platforms when compiled in,
+    /// otherwise falls back to WGPU Metal (`metal` / `wgpu-msl`).
+    ///
+    /// Parameters
+    /// ----------
+    /// num_devices : int
+    ///     Number of logical Metal ranks ``P >= 1``.
+    #[staticmethod]
+    fn from_metal(num_devices: usize) -> PyResult<Self> {
+        if num_devices == 0 {
+            return Err(PyValueError::new_err("num_devices must be >= 1"));
+        }
+        #[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+        {
+            let devices = vec![MetalDevice::DefaultDevice; num_devices];
+            let ctx = MultiGpuContext::from_metal_devices(&devices).map_err(map_err)?;
+            return Ok(Self {
+                inner: Arc::new(MgCtxInner {
+                    ctx: Arc::new(ctx),
+                    backend: "metal-native",
+                    supports_f64: false,
+                }),
+            });
+        }
+        #[cfg(all(
+            not(all(feature = "metal-native", target_vendor = "apple")),
+            feature = "wgpu-msl"
+        ))]
+        {
+            let devices = vec![WgpuDevice::default(); num_devices];
+            let ctx = MultiGpuContext::from_wgpu_devices(&devices).map_err(map_err)?;
+            return Ok(Self {
+                inner: Arc::new(MgCtxInner {
+                    ctx: Arc::new(ctx),
+                    backend: "metal",
+                    supports_f64: false,
+                }),
+            });
+        }
+        #[allow(unreachable_code)]
+        Err(PyRuntimeError::new_err(
+            "libresparse was compiled without Metal support",
+        ))
     }
 
     /// Create a WGPU multi-rank context with `num_devices` ranks on `DefaultDevice`.
@@ -454,10 +558,18 @@ impl PyMultiGpuContext {
             let devices = vec![WgpuDevice::default(); num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devices).map_err(map_err)?;
             let spirv = cfg!(feature = "wgpu-spirv");
+            let backend = if spirv {
+                "wgpu-spirv"
+            } else if cfg!(feature = "wgpu-msl") {
+                "metal"
+            } else {
+                "wgpu"
+            };
             Ok(Self {
-                inner: Arc::new(MgCtxInner::Wgpu {
+                inner: Arc::new(MgCtxInner {
                     ctx: Arc::new(ctx),
-                    spirv,
+                    backend,
+                    supports_f64: spirv,
                 }),
             })
         }
@@ -472,8 +584,8 @@ impl PyMultiGpuContext {
 
     /// Automatically create a multi-GPU context using the best available backend.
     ///
-    /// Prefers CUDA (round-robin assigning `num_devices` ranks across all
-    /// visible NVIDIA GPUs), falling back to WGPU if CUDA is unavailable.
+    /// Prefers CUDA, then AMD HIP/ROCm, then native Apple Metal, falling back
+    /// to WGPU (Vulkan SPIR-V / Metal MSL / WebGPU WGSL).
     ///
     /// Parameters
     /// ----------
@@ -499,11 +611,43 @@ impl PyMultiGpuContext {
         }
         #[cfg(feature = "cuda")]
         {
-            let n_gpus = cuda_device_count().unwrap_or(1).max(1);
-            let ords: Vec<usize> = (0..num_devices).map(|i| i % n_gpus).collect();
-            if let Ok(ctx) = MultiGpuContext::from_cuda_ordinals(&ords) {
+            let n_gpus = cuda_device_count().unwrap_or(0);
+            if n_gpus > 0 {
+                let ords: Vec<usize> = (0..num_devices).map(|i| i % n_gpus).collect();
+                if let Ok(ctx) = MultiGpuContext::from_cuda_ordinals(&ords) {
+                    return Ok(Self {
+                        inner: Arc::new(MgCtxInner {
+                            ctx: Arc::new(ctx),
+                            backend: "cuda",
+                            supports_f64: true,
+                        }),
+                    });
+                }
+            }
+        }
+        #[cfg(feature = "hip")]
+        {
+            let ords = vec![0usize; num_devices];
+            if let Ok(ctx) = MultiGpuContext::from_hip_ordinals(&ords) {
                 return Ok(Self {
-                    inner: Arc::new(MgCtxInner::Cuda(Arc::new(ctx))),
+                    inner: Arc::new(MgCtxInner {
+                        ctx: Arc::new(ctx),
+                        backend: "hip",
+                        supports_f64: true,
+                    }),
+                });
+            }
+        }
+        #[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+        {
+            let devices = vec![MetalDevice::DefaultDevice; num_devices];
+            if let Ok(ctx) = MultiGpuContext::from_metal_devices(&devices) {
+                return Ok(Self {
+                    inner: Arc::new(MgCtxInner {
+                        ctx: Arc::new(ctx),
+                        backend: "metal-native",
+                        supports_f64: false,
+                    }),
                 });
             }
         }
@@ -527,12 +671,7 @@ impl PyMultiGpuContext {
     ///     Active rank count (``>= 1``).
     #[getter]
     fn num_devices(&self) -> usize {
-        match self.inner.as_ref() {
-            #[cfg(feature = "cuda")]
-            MgCtxInner::Cuda(c) => c.num_devices(),
-            #[cfg(feature = "wgpu")]
-            MgCtxInner::Wgpu { ctx, .. } => ctx.num_devices(),
-        }
+        self.inner.ctx.num_devices()
     }
 
     /// Name of the active GPU backend.
@@ -540,17 +679,11 @@ impl PyMultiGpuContext {
     /// Returns
     /// -------
     /// str
-    ///     One of ``'cuda'``, ``'wgpu-spirv'``, or ``'wgpu'``.
+    ///     One of ``'cuda'``, ``'hip'``, ``'metal-native'``, ``'metal'``,
+    ///     ``'wgpu-spirv'``, or ``'wgpu'``.
     #[getter]
     fn backend(&self) -> &'static str {
-        match self.inner.as_ref() {
-            #[cfg(feature = "cuda")]
-            MgCtxInner::Cuda(_) => "cuda",
-            #[cfg(feature = "wgpu")]
-            MgCtxInner::Wgpu { spirv: true, .. } => "wgpu-spirv",
-            #[cfg(feature = "wgpu")]
-            MgCtxInner::Wgpu { spirv: false, .. } => "wgpu",
-        }
+        self.inner.backend
     }
 
     /// Whether double-precision (``float64``) operations are supported on this context.
@@ -558,15 +691,10 @@ impl PyMultiGpuContext {
     /// Returns
     /// -------
     /// bool
-    ///     `True` for CUDA and `wgpu-spirv`; `False` for plain `wgpu`.
+    ///     `True` for CUDA, HIP, and `wgpu-spirv`; `False` for plain `wgpu` and Metal.
     #[getter]
     fn supports_f64(&self) -> bool {
-        match self.inner.as_ref() {
-            #[cfg(feature = "cuda")]
-            MgCtxInner::Cuda(_) => true,
-            #[cfg(feature = "wgpu")]
-            MgCtxInner::Wgpu { spirv, .. } => *spirv,
-        }
+        self.inner.supports_f64
     }
 
     /// Whether direct CUDA NVLink / PCIe peer-to-peer memory transfers are active.
@@ -575,15 +703,10 @@ impl PyMultiGpuContext {
     /// -------
     /// bool
     ///     `True` if P2P access is enabled across participating CUDA GPUs;
-    ///     `False` for single-GPU or WGPU contexts.
+    ///     `False` for single-GPU or non-CUDA contexts.
     #[getter]
     fn cuda_p2p_enabled(&self) -> bool {
-        match self.inner.as_ref() {
-            #[cfg(feature = "cuda")]
-            MgCtxInner::Cuda(c) => c.cuda_p2p_enabled(),
-            #[cfg(feature = "wgpu")]
-            MgCtxInner::Wgpu { .. } => false,
-        }
+        self.inner.ctx.cuda_p2p_enabled()
     }
 
     fn __repr__(&self) -> String {
@@ -601,14 +724,8 @@ impl PyMultiGpuContext {
 // ============================================================================
 
 enum MgCholInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseCholesky<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseCholesky<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseCholesky<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(MultiGpuSparseCholesky<f64>),
+    F32(MultiGpuSparseCholesky<f32>),
+    F64(MultiGpuSparseCholesky<f64>),
 }
 
 /// Multi-GPU multifrontal sparse Cholesky direct solver (`cuDSS MG` parity).
@@ -645,6 +762,7 @@ enum MgCholInner {
 #[pyclass(name = "MultiGpuSparseCholesky")]
 pub struct PyMultiGpuSparseCholesky {
     inner: MgCholInner,
+    backend: &'static str,
     n: usize,
     dtype: Dtype,
 }
@@ -696,86 +814,38 @@ impl PyMultiGpuSparseCholesky {
     ) -> PyResult<Self> {
         let ord = parse_ordering(ordering)?;
         let csr = extract_scipy_csr(a, dtype, ctx.supports_f64())?;
-        match (ctx.inner.as_ref(), csr) {
-            #[cfg(feature = "cuda")]
-            (
-                MgCtxInner::Cuda(mg),
-                HostCsr::F32 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
+        let mg = &ctx.inner.ctx;
+        match csr {
+            HostCsr::F32 {
+                n,
+                row_ptr,
+                col_ind,
+                ..
+            } => {
                 let s = MultiGpuSparseCholesky::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord)
                     .map_err(map_err)?;
                 Ok(Self {
-                    inner: MgCholInner::CudaF32(s),
+                    inner: MgCholInner::F32(s),
+                    backend: ctx.inner.backend,
                     n,
                     dtype: Dtype::F32,
                 })
             }
-            #[cfg(feature = "cuda")]
-            (
-                MgCtxInner::Cuda(mg),
-                HostCsr::F64 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
+            HostCsr::F64 {
+                n,
+                row_ptr,
+                col_ind,
+                ..
+            } => {
                 let s = MultiGpuSparseCholesky::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord)
                     .map_err(map_err)?;
                 Ok(Self {
-                    inner: MgCholInner::CudaF64(s),
+                    inner: MgCholInner::F64(s),
+                    backend: ctx.inner.backend,
                     n,
                     dtype: Dtype::F64,
                 })
             }
-            #[cfg(feature = "wgpu")]
-            (
-                MgCtxInner::Wgpu { ctx: mg, .. },
-                HostCsr::F32 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
-                let s = MultiGpuSparseCholesky::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord)
-                    .map_err(map_err)?;
-                Ok(Self {
-                    inner: MgCholInner::WgpuF32(s),
-                    n,
-                    dtype: Dtype::F32,
-                })
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                MgCtxInner::Wgpu {
-                    ctx: mg,
-                    spirv: true,
-                },
-                HostCsr::F64 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
-                let s = MultiGpuSparseCholesky::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord)
-                    .map_err(map_err)?;
-                Ok(Self {
-                    inner: MgCholInner::WgpuF64(s),
-                    n,
-                    dtype: Dtype::F64,
-                })
-            }
-            #[allow(unreachable_patterns)]
-            _ => Err(PyRuntimeError::new_err(
-                "backend/dtype combination not supported",
-            )),
         }
     }
 
@@ -811,31 +881,17 @@ impl PyMultiGpuSparseCholesky {
         ctx: &PyMultiGpuContext,
         a_or_values: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        match (&mut self.inner, ctx.inner.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (MgCholInner::CudaF32(s), MgCtxInner::Cuda(mg)) => {
+        ctx.check_same_backend(self.backend)?;
+        let mg = &ctx.inner.ctx;
+        match &mut self.inner {
+            MgCholInner::F32(s) => {
                 let vals = extract_values_f32(a_or_values)?;
                 s.factorize(mg, &vals).map_err(map_err)
             }
-            #[cfg(feature = "cuda")]
-            (MgCholInner::CudaF64(s), MgCtxInner::Cuda(mg)) => {
+            MgCholInner::F64(s) => {
                 let vals = extract_values_f64(a_or_values)?;
                 s.factorize(mg, &vals).map_err(map_err)
             }
-            #[cfg(feature = "wgpu")]
-            (MgCholInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }) => {
-                let vals = extract_values_f32(a_or_values)?;
-                s.factorize(mg, &vals).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgCholInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }) => {
-                let vals = extract_values_f64(a_or_values)?;
-                s.factorize(mg, &vals).map_err(map_err)
-            }
-            #[allow(unreachable_patterns)]
-            _ => Err(PyValueError::new_err(
-                "MultiGpuContext backend does not match solver backend",
-            )),
         }
     }
 
@@ -873,58 +929,28 @@ impl PyMultiGpuSparseCholesky {
         ctx: &PyMultiGpuContext,
         b: &Bound<'py, PyAny>,
     ) -> PyResult<Py<PyAny>> {
+        ctx.check_same_backend(self.backend)?;
         let ndim: usize = b.getattr("ndim")?.extract()?;
-        match (&mut self.inner, ctx.inner.as_ref(), ndim) {
-            #[cfg(feature = "cuda")]
-            (MgCholInner::CudaF32(s), MgCtxInner::Cuda(mg), 1) => {
+        let mg = &ctx.inner.ctx;
+        match (&mut self.inner, ndim) {
+            (MgCholInner::F32(s), 1) => {
                 let bv = extract_f32_vec(b)?;
                 let x = s.solve(mg, &bv).map_err(map_err)?;
                 Ok(x.into_pyarray(py).into_any().unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgCholInner::CudaF64(s), MgCtxInner::Cuda(mg), 1) => {
+            (MgCholInner::F64(s), 1) => {
                 let bv = extract_f64_vec(b)?;
                 let x = s.solve(mg, &bv).map_err(map_err)?;
                 Ok(x.into_pyarray(py).into_any().unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgCholInner::CudaF32(s), MgCtxInner::Cuda(mg), 2) => {
+            (MgCholInner::F32(s), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
                 Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
                     .into_any()
                     .unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgCholInner::CudaF64(s), MgCtxInner::Cuda(mg), 2) => {
-                let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
-                let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
-                    .into_any()
-                    .unbind())
-            }
-            #[cfg(feature = "wgpu")]
-            (MgCholInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
-                let bv = extract_f32_vec(b)?;
-                let x = s.solve(mg, &bv).map_err(map_err)?;
-                Ok(x.into_pyarray(py).into_any().unbind())
-            }
-            #[cfg(feature = "wgpu")]
-            (MgCholInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
-                let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
-                let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
-                    .into_any()
-                    .unbind())
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgCholInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
-                let bv = extract_f64_vec(b)?;
-                let x = s.solve(mg, &bv).map_err(map_err)?;
-                Ok(x.into_pyarray(py).into_any().unbind())
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgCholInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
+            (MgCholInner::F64(s), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
                 Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
@@ -968,14 +994,8 @@ impl PyMultiGpuSparseCholesky {
     #[getter]
     fn separator_size(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            MgCholInner::CudaF32(s) => s.separator_size(),
-            #[cfg(feature = "cuda")]
-            MgCholInner::CudaF64(s) => s.separator_size(),
-            #[cfg(feature = "wgpu")]
-            MgCholInner::WgpuF32(s) => s.separator_size(),
-            #[cfg(feature = "wgpu-spirv")]
-            MgCholInner::WgpuF64(s) => s.separator_size(),
+            MgCholInner::F32(s) => s.separator_size(),
+            MgCholInner::F64(s) => s.separator_size(),
         }
     }
 }
@@ -985,14 +1005,8 @@ impl PyMultiGpuSparseCholesky {
 // ============================================================================
 
 enum MgLdltInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseLdlt<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseLdlt<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseLdlt<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(MultiGpuSparseLdlt<f64>),
+    F32(MultiGpuSparseLdlt<f32>),
+    F64(MultiGpuSparseLdlt<f64>),
 }
 
 /// Multi-GPU symmetric indefinite sparse ``L D Lᵀ`` direct solver with exact inertia.
@@ -1030,6 +1044,7 @@ enum MgLdltInner {
 #[pyclass(name = "MultiGpuSparseLdlt")]
 pub struct PyMultiGpuSparseLdlt {
     inner: MgLdltInner,
+    backend: &'static str,
     n: usize,
     dtype: Dtype,
 }
@@ -1095,86 +1110,38 @@ impl PyMultiGpuSparseLdlt {
             ..LdltConfig::default()
         };
         let csr = extract_scipy_csr(a, dtype, ctx.supports_f64())?;
-        match (ctx.inner.as_ref(), csr) {
-            #[cfg(feature = "cuda")]
-            (
-                MgCtxInner::Cuda(mg),
-                HostCsr::F32 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
+        let mg = &ctx.inner.ctx;
+        match csr {
+            HostCsr::F32 {
+                n,
+                row_ptr,
+                col_ind,
+                ..
+            } => {
                 let s = MultiGpuSparseLdlt::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
                     .map_err(map_err)?;
                 Ok(Self {
-                    inner: MgLdltInner::CudaF32(s),
+                    inner: MgLdltInner::F32(s),
+                    backend: ctx.inner.backend,
                     n,
                     dtype: Dtype::F32,
                 })
             }
-            #[cfg(feature = "cuda")]
-            (
-                MgCtxInner::Cuda(mg),
-                HostCsr::F64 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
+            HostCsr::F64 {
+                n,
+                row_ptr,
+                col_ind,
+                ..
+            } => {
                 let s = MultiGpuSparseLdlt::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
                     .map_err(map_err)?;
                 Ok(Self {
-                    inner: MgLdltInner::CudaF64(s),
+                    inner: MgLdltInner::F64(s),
+                    backend: ctx.inner.backend,
                     n,
                     dtype: Dtype::F64,
                 })
             }
-            #[cfg(feature = "wgpu")]
-            (
-                MgCtxInner::Wgpu { ctx: mg, .. },
-                HostCsr::F32 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
-                let s = MultiGpuSparseLdlt::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
-                    .map_err(map_err)?;
-                Ok(Self {
-                    inner: MgLdltInner::WgpuF32(s),
-                    n,
-                    dtype: Dtype::F32,
-                })
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                MgCtxInner::Wgpu {
-                    ctx: mg,
-                    spirv: true,
-                },
-                HostCsr::F64 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
-                let s = MultiGpuSparseLdlt::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
-                    .map_err(map_err)?;
-                Ok(Self {
-                    inner: MgLdltInner::WgpuF64(s),
-                    n,
-                    dtype: Dtype::F64,
-                })
-            }
-            #[allow(unreachable_patterns)]
-            _ => Err(PyRuntimeError::new_err(
-                "backend/dtype combination not supported",
-            )),
         }
     }
 
@@ -1212,36 +1179,18 @@ impl PyMultiGpuSparseLdlt {
         ctx: &PyMultiGpuContext,
         a_or_values: &Bound<'_, PyAny>,
     ) -> PyResult<(usize, usize, usize)> {
-        let inertia = match (&mut self.inner, ctx.inner.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (MgLdltInner::CudaF32(s), MgCtxInner::Cuda(mg)) => {
+        ctx.check_same_backend(self.backend)?;
+        let mg = &ctx.inner.ctx;
+        let inertia = match &mut self.inner {
+            MgLdltInner::F32(s) => {
                 let vals = extract_values_f32(a_or_values)?;
                 s.factorize(mg, &vals).map_err(map_err)?;
                 s.inertia()
             }
-            #[cfg(feature = "cuda")]
-            (MgLdltInner::CudaF64(s), MgCtxInner::Cuda(mg)) => {
+            MgLdltInner::F64(s) => {
                 let vals = extract_values_f64(a_or_values)?;
                 s.factorize(mg, &vals).map_err(map_err)?;
                 s.inertia()
-            }
-            #[cfg(feature = "wgpu")]
-            (MgLdltInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }) => {
-                let vals = extract_values_f32(a_or_values)?;
-                s.factorize(mg, &vals).map_err(map_err)?;
-                s.inertia()
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgLdltInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }) => {
-                let vals = extract_values_f64(a_or_values)?;
-                s.factorize(mg, &vals).map_err(map_err)?;
-                s.inertia()
-            }
-            #[allow(unreachable_patterns)]
-            _ => {
-                return Err(PyValueError::new_err(
-                    "MultiGpuContext backend does not match solver backend",
-                ));
             }
         };
         Ok((inertia.positive, inertia.negative, inertia.zero))
@@ -1281,58 +1230,28 @@ impl PyMultiGpuSparseLdlt {
         ctx: &PyMultiGpuContext,
         b: &Bound<'py, PyAny>,
     ) -> PyResult<Py<PyAny>> {
+        ctx.check_same_backend(self.backend)?;
         let ndim: usize = b.getattr("ndim")?.extract()?;
-        match (&mut self.inner, ctx.inner.as_ref(), ndim) {
-            #[cfg(feature = "cuda")]
-            (MgLdltInner::CudaF32(s), MgCtxInner::Cuda(mg), 1) => {
+        let mg = &ctx.inner.ctx;
+        match (&mut self.inner, ndim) {
+            (MgLdltInner::F32(s), 1) => {
                 let bv = extract_f32_vec(b)?;
                 let x = s.solve(mg, &bv).map_err(map_err)?;
                 Ok(x.into_pyarray(py).into_any().unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgLdltInner::CudaF64(s), MgCtxInner::Cuda(mg), 1) => {
+            (MgLdltInner::F64(s), 1) => {
                 let bv = extract_f64_vec(b)?;
                 let x = s.solve(mg, &bv).map_err(map_err)?;
                 Ok(x.into_pyarray(py).into_any().unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgLdltInner::CudaF32(s), MgCtxInner::Cuda(mg), 2) => {
+            (MgLdltInner::F32(s), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
                 Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
                     .into_any()
                     .unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgLdltInner::CudaF64(s), MgCtxInner::Cuda(mg), 2) => {
-                let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
-                let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
-                    .into_any()
-                    .unbind())
-            }
-            #[cfg(feature = "wgpu")]
-            (MgLdltInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
-                let bv = extract_f32_vec(b)?;
-                let x = s.solve(mg, &bv).map_err(map_err)?;
-                Ok(x.into_pyarray(py).into_any().unbind())
-            }
-            #[cfg(feature = "wgpu")]
-            (MgLdltInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
-                let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
-                let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
-                    .into_any()
-                    .unbind())
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgLdltInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
-                let bv = extract_f64_vec(b)?;
-                let x = s.solve(mg, &bv).map_err(map_err)?;
-                Ok(x.into_pyarray(py).into_any().unbind())
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgLdltInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
+            (MgLdltInner::F64(s), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
                 Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
@@ -1349,14 +1268,8 @@ impl PyMultiGpuSparseLdlt {
     #[getter]
     fn inertia(&self) -> (usize, usize, usize) {
         let i = match &self.inner {
-            #[cfg(feature = "cuda")]
-            MgLdltInner::CudaF32(s) => s.inertia(),
-            #[cfg(feature = "cuda")]
-            MgLdltInner::CudaF64(s) => s.inertia(),
-            #[cfg(feature = "wgpu")]
-            MgLdltInner::WgpuF32(s) => s.inertia(),
-            #[cfg(feature = "wgpu-spirv")]
-            MgLdltInner::WgpuF64(s) => s.inertia(),
+            MgLdltInner::F32(s) => s.inertia(),
+            MgLdltInner::F64(s) => s.inertia(),
         };
         (i.positive, i.negative, i.zero)
     }
@@ -1377,14 +1290,8 @@ impl PyMultiGpuSparseLdlt {
     #[getter]
     fn separator_size(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            MgLdltInner::CudaF32(s) => s.separator_size(),
-            #[cfg(feature = "cuda")]
-            MgLdltInner::CudaF64(s) => s.separator_size(),
-            #[cfg(feature = "wgpu")]
-            MgLdltInner::WgpuF32(s) => s.separator_size(),
-            #[cfg(feature = "wgpu-spirv")]
-            MgLdltInner::WgpuF64(s) => s.separator_size(),
+            MgLdltInner::F32(s) => s.separator_size(),
+            MgLdltInner::F64(s) => s.separator_size(),
         }
     }
 }
@@ -1394,14 +1301,8 @@ impl PyMultiGpuSparseLdlt {
 // ============================================================================
 
 enum MgLuInner {
-    #[cfg(feature = "cuda")]
-    CudaF32(MultiGpuSparseLu<f32>),
-    #[cfg(feature = "cuda")]
-    CudaF64(MultiGpuSparseLu<f64>),
-    #[cfg(feature = "wgpu")]
-    WgpuF32(MultiGpuSparseLu<f32>),
-    #[cfg(feature = "wgpu-spirv")]
-    WgpuF64(MultiGpuSparseLu<f64>),
+    F32(MultiGpuSparseLu<f32>),
+    F64(MultiGpuSparseLu<f64>),
 }
 
 /// Multi-GPU direct sparse LU solver for general non-symmetric linear systems.
@@ -1438,6 +1339,7 @@ enum MgLuInner {
 #[pyclass(name = "MultiGpuSparseLu")]
 pub struct PyMultiGpuSparseLu {
     inner: MgLuInner,
+    backend: &'static str,
     n: usize,
     dtype: Dtype,
 }
@@ -1502,86 +1404,39 @@ impl PyMultiGpuSparseLu {
             ..SparseLuConfig::default()
         };
         let csr = extract_scipy_csr(a, dtype, ctx.supports_f64())?;
-        match (ctx.inner.as_ref(), csr) {
-            #[cfg(feature = "cuda")]
-            (
-                MgCtxInner::Cuda(mg),
-                HostCsr::F32 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
+        let mg = &ctx.inner.ctx;
+        let backend = ctx.inner.backend;
+        match csr {
+            HostCsr::F32 {
+                n,
+                row_ptr,
+                col_ind,
+                ..
+            } => {
                 let s = MultiGpuSparseLu::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
                     .map_err(map_err)?;
                 Ok(Self {
-                    inner: MgLuInner::CudaF32(s),
+                    inner: MgLuInner::F32(s),
+                    backend,
                     n,
                     dtype: Dtype::F32,
                 })
             }
-            #[cfg(feature = "cuda")]
-            (
-                MgCtxInner::Cuda(mg),
-                HostCsr::F64 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
+            HostCsr::F64 {
+                n,
+                row_ptr,
+                col_ind,
+                ..
+            } => {
                 let s = MultiGpuSparseLu::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
                     .map_err(map_err)?;
                 Ok(Self {
-                    inner: MgLuInner::CudaF64(s),
+                    inner: MgLuInner::F64(s),
+                    backend,
                     n,
                     dtype: Dtype::F64,
                 })
             }
-            #[cfg(feature = "wgpu")]
-            (
-                MgCtxInner::Wgpu { ctx: mg, .. },
-                HostCsr::F32 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
-                let s = MultiGpuSparseLu::<f32>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
-                    .map_err(map_err)?;
-                Ok(Self {
-                    inner: MgLuInner::WgpuF32(s),
-                    n,
-                    dtype: Dtype::F32,
-                })
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (
-                MgCtxInner::Wgpu {
-                    ctx: mg,
-                    spirv: true,
-                },
-                HostCsr::F64 {
-                    n,
-                    row_ptr,
-                    col_ind,
-                    ..
-                },
-            ) => {
-                let s = MultiGpuSparseLu::<f64>::analyze(mg, n, &row_ptr, &col_ind, ord, cfg)
-                    .map_err(map_err)?;
-                Ok(Self {
-                    inner: MgLuInner::WgpuF64(s),
-                    n,
-                    dtype: Dtype::F64,
-                })
-            }
-            #[allow(unreachable_patterns)]
-            _ => Err(PyRuntimeError::new_err(
-                "backend/dtype combination not supported",
-            )),
         }
     }
 
@@ -1613,31 +1468,17 @@ impl PyMultiGpuSparseLu {
         ctx: &PyMultiGpuContext,
         a_or_values: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        match (&mut self.inner, ctx.inner.as_ref()) {
-            #[cfg(feature = "cuda")]
-            (MgLuInner::CudaF32(s), MgCtxInner::Cuda(mg)) => {
+        ctx.check_same_backend(self.backend)?;
+        let mg = &ctx.inner.ctx;
+        match &mut self.inner {
+            MgLuInner::F32(s) => {
                 let vals = extract_values_f32(a_or_values)?;
                 s.factorize(mg, &vals).map_err(map_err)
             }
-            #[cfg(feature = "cuda")]
-            (MgLuInner::CudaF64(s), MgCtxInner::Cuda(mg)) => {
+            MgLuInner::F64(s) => {
                 let vals = extract_values_f64(a_or_values)?;
                 s.factorize(mg, &vals).map_err(map_err)
             }
-            #[cfg(feature = "wgpu")]
-            (MgLuInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }) => {
-                let vals = extract_values_f32(a_or_values)?;
-                s.factorize(mg, &vals).map_err(map_err)
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgLuInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }) => {
-                let vals = extract_values_f64(a_or_values)?;
-                s.factorize(mg, &vals).map_err(map_err)
-            }
-            #[allow(unreachable_patterns)]
-            _ => Err(PyValueError::new_err(
-                "MultiGpuContext backend does not match solver backend",
-            )),
         }
     }
 
@@ -1683,59 +1524,29 @@ impl PyMultiGpuSparseLu {
         b: &Bound<'py, PyAny>,
         trans: &str,
     ) -> PyResult<Py<PyAny>> {
+        ctx.check_same_backend(self.backend)?;
         let tr = parse_transpose(trans)?;
         let ndim: usize = b.getattr("ndim")?.extract()?;
-        match (&mut self.inner, ctx.inner.as_ref(), ndim) {
-            #[cfg(feature = "cuda")]
-            (MgLuInner::CudaF32(s), MgCtxInner::Cuda(mg), 1) => {
+        let mg = &ctx.inner.ctx;
+        match (&mut self.inner, ndim) {
+            (MgLuInner::F32(s), 1) => {
                 let bv = extract_f32_vec(b)?;
                 let x = s.solve_op(mg, tr, &bv).map_err(map_err)?;
                 Ok(x.into_pyarray(py).into_any().unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgLuInner::CudaF64(s), MgCtxInner::Cuda(mg), 1) => {
+            (MgLuInner::F64(s), 1) => {
                 let bv = extract_f64_vec(b)?;
                 let x = s.solve_op(mg, tr, &bv).map_err(map_err)?;
                 Ok(x.into_pyarray(py).into_any().unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgLuInner::CudaF32(s), MgCtxInner::Cuda(mg), 2) => {
+            (MgLuInner::F32(s), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat_op(mg, tr, nrhs, &bcm).map_err(map_err)?;
                 Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
                     .into_any()
                     .unbind())
             }
-            #[cfg(feature = "cuda")]
-            (MgLuInner::CudaF64(s), MgCtxInner::Cuda(mg), 2) => {
-                let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
-                let xcm = s.solve_mat_op(mg, tr, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
-                    .into_any()
-                    .unbind())
-            }
-            #[cfg(feature = "wgpu")]
-            (MgLuInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
-                let bv = extract_f32_vec(b)?;
-                let x = s.solve_op(mg, tr, &bv).map_err(map_err)?;
-                Ok(x.into_pyarray(py).into_any().unbind())
-            }
-            #[cfg(feature = "wgpu")]
-            (MgLuInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
-                let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
-                let xcm = s.solve_mat_op(mg, tr, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
-                    .into_any()
-                    .unbind())
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgLuInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
-                let bv = extract_f64_vec(b)?;
-                let x = s.solve_op(mg, tr, &bv).map_err(map_err)?;
-                Ok(x.into_pyarray(py).into_any().unbind())
-            }
-            #[cfg(feature = "wgpu-spirv")]
-            (MgLuInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
+            (MgLuInner::F64(s), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat_op(mg, tr, nrhs, &bcm).map_err(map_err)?;
                 Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
@@ -1764,14 +1575,8 @@ impl PyMultiGpuSparseLu {
     #[getter]
     fn separator_size(&self) -> usize {
         match &self.inner {
-            #[cfg(feature = "cuda")]
-            MgLuInner::CudaF32(s) => s.separator_size(),
-            #[cfg(feature = "cuda")]
-            MgLuInner::CudaF64(s) => s.separator_size(),
-            #[cfg(feature = "wgpu")]
-            MgLuInner::WgpuF32(s) => s.separator_size(),
-            #[cfg(feature = "wgpu-spirv")]
-            MgLuInner::WgpuF64(s) => s.separator_size(),
+            MgLuInner::F32(s) => s.separator_size(),
+            MgLuInner::F64(s) => s.separator_size(),
         }
     }
 }
@@ -2005,17 +1810,14 @@ fn mg_csr_spmv<'py>(
     dtype: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     let csr = extract_scipy_csr(a, dtype, ctx.supports_f64())?;
-    match (ctx.inner.as_ref(), csr) {
-        #[cfg(feature = "cuda")]
-        (
-            MgCtxInner::Cuda(mg),
-            HostCsr::F32 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
+    let mg = &ctx.inner.ctx;
+    match csr {
+        HostCsr::F32 {
+            n,
+            row_ptr,
+            col_ind,
+            values,
+        } => {
             let xv = extract_f32_vec(x)?;
             let yv = match y {
                 Some(arr) => extract_f32_vec(arr)?,
@@ -2034,16 +1836,12 @@ fn mg_csr_spmv<'py>(
             )?;
             Ok(PyArray1::from_vec(py, out).into_any().unbind())
         }
-        #[cfg(feature = "cuda")]
-        (
-            MgCtxInner::Cuda(mg),
-            HostCsr::F64 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
+        HostCsr::F64 {
+            n,
+            row_ptr,
+            col_ind,
+            values,
+        } => {
             let xv = extract_f64_vec(x)?;
             let yv = match y {
                 Some(arr) => extract_f64_vec(arr)?,
@@ -2052,59 +1850,6 @@ fn mg_csr_spmv<'py>(
             let out = run_spmv_typed(mg, n, &row_ptr, &col_ind, &values, alpha, &xv, beta, &yv)?;
             Ok(PyArray1::from_vec(py, out).into_any().unbind())
         }
-        #[cfg(feature = "wgpu")]
-        (
-            MgCtxInner::Wgpu { ctx: mg, .. },
-            HostCsr::F32 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
-            let xv = extract_f32_vec(x)?;
-            let yv = match y {
-                Some(arr) => extract_f32_vec(arr)?,
-                None => vec![0.0f32; n],
-            };
-            let out = run_spmv_typed(
-                mg,
-                n,
-                &row_ptr,
-                &col_ind,
-                &values,
-                alpha as f32,
-                &xv,
-                beta as f32,
-                &yv,
-            )?;
-            Ok(PyArray1::from_vec(py, out).into_any().unbind())
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (
-            MgCtxInner::Wgpu {
-                ctx: mg,
-                spirv: true,
-            },
-            HostCsr::F64 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
-            let xv = extract_f64_vec(x)?;
-            let yv = match y {
-                Some(arr) => extract_f64_vec(arr)?,
-                None => vec![0.0f64; n],
-            };
-            let out = run_spmv_typed(mg, n, &row_ptr, &col_ind, &values, alpha, &xv, beta, &yv)?;
-            Ok(PyArray1::from_vec(py, out).into_any().unbind())
-        }
-        #[allow(unreachable_patterns)]
-        _ => Err(PyRuntimeError::new_err(
-            "backend/dtype combination not supported",
-        )),
     }
 }
 
@@ -2170,17 +1915,14 @@ fn mg_csr_spmm<'py>(
     dtype: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     let csr = extract_scipy_csr(a, dtype, ctx.supports_f64())?;
-    match (ctx.inner.as_ref(), csr) {
-        #[cfg(feature = "cuda")]
-        (
-            MgCtxInner::Cuda(mg),
-            HostCsr::F32 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
+    let mg = &ctx.inner.ctx;
+    match csr {
+        HostCsr::F32 {
+            n,
+            row_ptr,
+            col_ind,
+            values,
+        } => {
             let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
             let ccm = match c {
                 Some(arr) => extract_col_major_f32(arr)?.2,
@@ -2202,16 +1944,12 @@ fn mg_csr_spmm<'py>(
                 .into_any()
                 .unbind())
         }
-        #[cfg(feature = "cuda")]
-        (
-            MgCtxInner::Cuda(mg),
-            HostCsr::F64 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
+        HostCsr::F64 {
+            n,
+            row_ptr,
+            col_ind,
+            values,
+        } => {
             let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
             let ccm = match c {
                 Some(arr) => extract_col_major_f64(arr)?.2,
@@ -2224,66 +1962,6 @@ fn mg_csr_spmm<'py>(
                 .into_any()
                 .unbind())
         }
-        #[cfg(feature = "wgpu")]
-        (
-            MgCtxInner::Wgpu { ctx: mg, .. },
-            HostCsr::F32 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
-            let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
-            let ccm = match c {
-                Some(arr) => extract_col_major_f32(arr)?.2,
-                None => vec![0.0f32; nrows * nrhs],
-            };
-            let out = run_spmm_typed(
-                mg,
-                n,
-                nrhs,
-                &row_ptr,
-                &col_ind,
-                &values,
-                alpha as f32,
-                &bcm,
-                beta as f32,
-                &ccm,
-            )?;
-            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?
-                .into_any()
-                .unbind())
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (
-            MgCtxInner::Wgpu {
-                ctx: mg,
-                spirv: true,
-            },
-            HostCsr::F64 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
-            let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
-            let ccm = match c {
-                Some(arr) => extract_col_major_f64(arr)?.2,
-                None => vec![0.0f64; nrows * nrhs],
-            };
-            let out = run_spmm_typed(
-                mg, n, nrhs, &row_ptr, &col_ind, &values, alpha, &bcm, beta, &ccm,
-            )?;
-            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?
-                .into_any()
-                .unbind())
-        }
-        #[allow(unreachable_patterns)]
-        _ => Err(PyRuntimeError::new_err(
-            "backend/dtype combination not supported",
-        )),
     }
 }
 
@@ -2302,17 +1980,14 @@ fn dispatch_krylov<'py>(
 ) -> PyResult<(Py<PyAny>, PySolveReport)> {
     let pk = parse_dist_precond(precond)?;
     let csr = extract_scipy_csr(a, dtype, ctx.supports_f64())?;
-    match (ctx.inner.as_ref(), csr) {
-        #[cfg(feature = "cuda")]
-        (
-            MgCtxInner::Cuda(mg),
-            HostCsr::F32 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
+    let mg = &ctx.inner.ctx;
+    match csr {
+        HostCsr::F32 {
+            n,
+            row_ptr,
+            col_ind,
+            values,
+        } => {
             let bv = extract_f32_vec(b)?;
             let xv = match x0 {
                 Some(arr) => extract_f32_vec(arr)?,
@@ -2333,16 +2008,12 @@ fn dispatch_krylov<'py>(
             )?;
             Ok((PyArray1::from_vec(py, out).into_any().unbind(), rep))
         }
-        #[cfg(feature = "cuda")]
-        (
-            MgCtxInner::Cuda(mg),
-            HostCsr::F64 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
+        HostCsr::F64 {
+            n,
+            row_ptr,
+            col_ind,
+            values,
+        } => {
             let bv = extract_f64_vec(b)?;
             let xv = match x0 {
                 Some(arr) => extract_f64_vec(arr)?,
@@ -2363,73 +2034,6 @@ fn dispatch_krylov<'py>(
             )?;
             Ok((PyArray1::from_vec(py, out).into_any().unbind(), rep))
         }
-        #[cfg(feature = "wgpu")]
-        (
-            MgCtxInner::Wgpu { ctx: mg, .. },
-            HostCsr::F32 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
-            let bv = extract_f32_vec(b)?;
-            let xv = match x0 {
-                Some(arr) => extract_f32_vec(arr)?,
-                None => vec![0.0f32; n],
-            };
-            let (out, rep) = run_krylov_typed(
-                mg,
-                solver_kind,
-                pk,
-                n,
-                &row_ptr,
-                &col_ind,
-                &values,
-                &bv,
-                &xv,
-                icfg,
-                gcfg,
-            )?;
-            Ok((PyArray1::from_vec(py, out).into_any().unbind(), rep))
-        }
-        #[cfg(feature = "wgpu-spirv")]
-        (
-            MgCtxInner::Wgpu {
-                ctx: mg,
-                spirv: true,
-            },
-            HostCsr::F64 {
-                n,
-                row_ptr,
-                col_ind,
-                values,
-            },
-        ) => {
-            let bv = extract_f64_vec(b)?;
-            let xv = match x0 {
-                Some(arr) => extract_f64_vec(arr)?,
-                None => vec![0.0f64; n],
-            };
-            let (out, rep) = run_krylov_typed(
-                mg,
-                solver_kind,
-                pk,
-                n,
-                &row_ptr,
-                &col_ind,
-                &values,
-                &bv,
-                &xv,
-                icfg,
-                gcfg,
-            )?;
-            Ok((PyArray1::from_vec(py, out).into_any().unbind(), rep))
-        }
-        #[allow(unreachable_patterns)]
-        _ => Err(PyRuntimeError::new_err(
-            "backend/dtype combination not supported",
-        )),
     }
 }
 

@@ -5,10 +5,6 @@
 //! simulations, and language bindings (Python/Julia/C++).
 
 #![allow(clippy::missing_safety_doc)]
-#![cfg_attr(
-    not(any(feature = "cuda", feature = "wgpu")),
-    allow(dead_code, unused_imports, unreachable_code, unused_variables)
-)]
 
 use core::ffi::c_char;
 

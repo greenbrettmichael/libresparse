@@ -146,37 +146,34 @@ jobs:
           cargo test --release --features wgpu-spirv,all-interop
           cargo test --release --features wgpu
 
-      - name: Rust tests — ROCm / HIP (when hip feature is wired)
+      - name: Rust tests — ROCm / HIP (f32 + f64 + interop)
         run: |
-          if grep -qE '^hip\s*=' Cargo.toml; then
-            cargo test --release --features hip
-          else
-            echo "Skipping HIP suite: 'hip' feature is not yet wired in Cargo.toml."
-          fi
+          cargo test --release --features hip,all-interop
 
-      - name: C / C++ ABI tests (Mesa RADV wgpu-spirv)
+      - name: C / C++ ABI tests (ROCm HIP + Mesa RADV Vulkan SPIR-V)
         run: |
           cmake -S capi -B capi/build-amd \
-            -DLIBRESPARSE_FEATURES=wgpu-spirv \
+            -DLIBRESPARSE_FEATURES=hip,spirv \
             -DLIBRESPARSE_PROFILE=release
           cmake --build capi/build-amd
           ctest --test-dir capi/build-amd --output-on-failure
           ./capi/build-amd/ceres_style_lm
 
-      - name: Python + DLPack v1.0 tests (Mesa RADV wgpu-spirv)
+      - name: Python + DLPack v1.0 tests (ROCm HIP + Mesa RADV Vulkan SPIR-V)
         run: |
           PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
           "$PYTHON_BIN" -m venv .venv-hw-amd
           source .venv-hw-amd/bin/activate
           pip install --upgrade pip
           pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
-          (cd python && maturin develop --release --no-default-features --features wgpu-spirv)
+          (cd python && maturin develop --release --no-default-features --features hip,spirv)
           pytest -v -W error python/tests/test_libresparse.py
 
       - name: Capture AMD benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
         run: |
           mkdir -p artifacts/amd
+          cargo bench --bench scale --features hip 2>&1 | tee artifacts/amd/scale_hip.log
           cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/amd/scale_radv_spirv.log
           cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/amd/scale_radv_wgpu.log
           cp -r benches/data artifacts/amd/data || true
@@ -278,34 +275,38 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Rust tests — Apple Metal (wgpu f32 + interop)
+      - name: Rust tests — Apple Metal (wgpu-msl + metal-native + webgpu)
         run: |
-          cargo test --release --features wgpu,all-interop
+          cargo test --release --features metal,all-interop
+          cargo test --release --features metal-native
+          cargo test --release --features webgpu
 
-      - name: C / C++ ABI tests (Apple Metal wgpu f32)
+      - name: C / C++ ABI tests (Apple Metal wgpu-msl + metal-native)
         run: |
           cmake -S capi -B capi/build-apple \
-            -DLIBRESPARSE_FEATURES=wgpu \
+            -DLIBRESPARSE_FEATURES=metal,metal-native \
             -DLIBRESPARSE_PROFILE=release
           cmake --build capi/build-apple
           DYLD_LIBRARY_PATH="$(pwd)/target/release" ctest --test-dir capi/build-apple --output-on-failure
           DYLD_LIBRARY_PATH="$(pwd)/target/release" ./capi/build-apple/ceres_style_lm
 
-      - name: Python + DLPack v1.0 tests (Apple Metal wgpu f32)
+      - name: Python + DLPack v1.0 tests (Apple Metal wgpu-msl + metal-native)
         run: |
           PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
           "$PYTHON_BIN" -m venv .venv-hw-apple
           source .venv-hw-apple/bin/activate
           pip install --upgrade pip
           pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
-          (cd python && maturin develop --release --no-default-features --features wgpu)
+          (cd python && maturin develop --release --no-default-features --features metal,metal-native)
           pytest -v -W error python/tests/test_libresparse.py
 
       - name: Capture Apple Silicon benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
         run: |
           mkdir -p artifacts/apple
-          cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/apple/scale_metal_wgpu.log
+          cargo bench --bench scale --features metal 2>&1 | tee artifacts/apple/scale_metal_msl.log
+          cargo bench --bench scale --features metal-native 2>&1 | tee artifacts/apple/scale_metal_native.log
+          cargo bench --bench scale --features webgpu 2>&1 | tee artifacts/apple/scale_metal_webgpu.log
           cp -r benches/data artifacts/apple/data || true
 
       - name: Upload Apple Silicon benchmark artifacts

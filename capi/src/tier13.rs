@@ -5,12 +5,12 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    Backend, Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, CsrMatrix,
-    CsrMatrix64, CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, ExpmvConfig, GpuContext,
-    LdltConfig, Ordering, PolarConfig, SparseCholesky64, SparseLdlt64, SparseLu64, SparseLuConfig,
-    SparseQr64, SqrtmConfig, Transpose, Uplo, csr_geam_i64, csr_spgemm_i64, csr_spmm_i64,
-    csr_spmv_op_i64, csr_sptrsv_i64, csr_transpose_i64, expm, expmv, expmv_symmetric, polar, sqrtm,
-    zexpm, zexpmv, zsqrtm,
+    Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, CsrMatrix, CsrMatrix64,
+    CsrTriangularAnalysis64, DenseMatrix, DeviceVec, Diag, ExpmvConfig, GpuContext, LdltConfig,
+    Ordering, PolarConfig, SparseCholesky64, SparseLdlt64, SparseLu64, SparseLuConfig, SparseQr64,
+    SqrtmConfig, Transpose, Uplo, csr_geam_i64, csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64,
+    csr_sptrsv_i64, csr_transpose_i64, expm, expmv, expmv_symmetric, polar, sqrtm, zexpm, zexpmv,
+    zsqrtm,
 };
 
 #[cfg(feature = "cuda")]
@@ -30,63 +30,39 @@ use crate::error::{
     FfiError, FfiResult, LS_ERR_BACKEND_UNAVAILABLE, LsStatus, destroy_handle, ffi_exec,
     mut_or_err, ref_or_err, slice_or_err, write_out_handle,
 };
-use crate::types::{
-    BackendRef, ComplexDenseInner, ComplexVecInner, ContextInner, Csr64Inner, FfiScalar,
-    GpuBufViewInner, LS_DTYPE_F32, LS_DTYPE_F64, LsComplex64, LsComplexCsr, LsComplexDense,
-    LsComplexVec, LsContext, LsCsr, LsCsr64, LsDense, LsDiag, LsDtype, LsExpmvConfig,
-    LsExpmvReport, LsGpuBufView, LsGpuBufferDesc, LsInertia, LsLdltConfig, LsOrdering,
-    LsPolarConfig, LsSparseCholesky64, LsSparseLdlt64, LsSparseLu64, LsSparseLuConfig,
-    LsSparseQr64, LsSqrtmConfig, LsTranspose, LsTriAnalysis64, LsUplo, LsVec, TypedRef, parse_diag,
-    parse_ordering, parse_transpose, parse_uplo,
-};
-
 #[cfg(feature = "cuda")]
-use crate::types::CudaRuntime;
+use crate::types::LS_BACKEND_CUDA;
+#[cfg(any(feature = "cuda", feature = "wgpu"))]
+use crate::types::{AnyBackend, GpuBufViewInner};
+use crate::types::{
+    Backend, BackendRef, ComplexDenseInner, ComplexVecInner, Csr64Inner, FfiScalar, LS_DTYPE_F32,
+    LS_DTYPE_F64, LsComplex64, LsComplexCsr, LsComplexDense, LsComplexVec, LsContext, LsCsr,
+    LsCsr64, LsDense, LsDiag, LsDtype, LsExpmvConfig, LsExpmvReport, LsGpuBufView, LsGpuBufferDesc,
+    LsInertia, LsLdltConfig, LsOrdering, LsPolarConfig, LsSparseCholesky64, LsSparseLdlt64,
+    LsSparseLu64, LsSparseLuConfig, LsSparseQr64, LsSqrtmConfig, LsTranspose, LsTriAnalysis64,
+    LsUplo, LsVec, TypedRef, parse_diag, parse_ordering, parse_transpose, parse_uplo,
+};
 #[cfg(feature = "wgpu")]
-use crate::types::WgpuRuntime;
+use crate::types::{LS_BACKEND_METAL, LS_BACKEND_WGPU, LS_BACKEND_WGPU_SPIRV};
 
 fn complex_dense_dtype(m: &LsComplexDense) -> LsDtype {
     match &m.inner {
-        #[cfg(feature = "cuda")]
-        ComplexDenseInner::CudaF32(_) => LS_DTYPE_F32,
-        #[cfg(feature = "cuda")]
-        ComplexDenseInner::CudaF64(_) => LS_DTYPE_F64,
-        #[cfg(feature = "wgpu")]
-        ComplexDenseInner::WgpuF32(_) => LS_DTYPE_F32,
-        #[cfg(feature = "wgpu")]
-        ComplexDenseInner::WgpuF64(_) => LS_DTYPE_F64,
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        ComplexDenseInner::_None => LS_DTYPE_F32,
+        ComplexDenseInner::F32(_) => LS_DTYPE_F32,
+        ComplexDenseInner::F64(_) => LS_DTYPE_F64,
     }
 }
 
 fn complex_vec_dtype(v: &LsComplexVec) -> LsDtype {
     match &v.inner {
-        #[cfg(feature = "cuda")]
-        ComplexVecInner::CudaF32(_) => LS_DTYPE_F32,
-        #[cfg(feature = "cuda")]
-        ComplexVecInner::CudaF64(_) => LS_DTYPE_F64,
-        #[cfg(feature = "wgpu")]
-        ComplexVecInner::WgpuF32(_) => LS_DTYPE_F32,
-        #[cfg(feature = "wgpu")]
-        ComplexVecInner::WgpuF64(_) => LS_DTYPE_F64,
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        ComplexVecInner::_None => LS_DTYPE_F32,
+        ComplexVecInner::F32(_) => LS_DTYPE_F32,
+        ComplexVecInner::F64(_) => LS_DTYPE_F64,
     }
 }
 
 fn csr64_dtype(csr: &LsCsr64) -> LsDtype {
     match &csr.inner {
-        #[cfg(feature = "cuda")]
-        Csr64Inner::CudaF32(_) => LS_DTYPE_F32,
-        #[cfg(feature = "cuda")]
-        Csr64Inner::CudaF64(_) => LS_DTYPE_F64,
-        #[cfg(feature = "wgpu")]
-        Csr64Inner::WgpuF32(_) => LS_DTYPE_F32,
-        #[cfg(feature = "wgpu")]
-        Csr64Inner::WgpuF64(_) => LS_DTYPE_F64,
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        Csr64Inner::_None => LS_DTYPE_F32,
+        Csr64Inner::F32(_) => LS_DTYPE_F32,
+        Csr64Inner::F64(_) => LS_DTYPE_F64,
     }
 }
 
@@ -612,16 +588,8 @@ pub unsafe extern "C" fn ls_csr64_nrows(csr: *const LsCsr64) -> usize {
         return 0;
     }
     match &(unsafe { &*csr }).inner {
-        #[cfg(feature = "cuda")]
-        Csr64Inner::CudaF32(m) => m.nrows(),
-        #[cfg(feature = "cuda")]
-        Csr64Inner::CudaF64(m) => m.nrows(),
-        #[cfg(feature = "wgpu")]
-        Csr64Inner::WgpuF32(m) => m.nrows(),
-        #[cfg(feature = "wgpu")]
-        Csr64Inner::WgpuF64(m) => m.nrows(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        Csr64Inner::_None => 0,
+        Csr64Inner::F32(m) => m.nrows(),
+        Csr64Inner::F64(m) => m.nrows(),
     }
 }
 
@@ -631,16 +599,8 @@ pub unsafe extern "C" fn ls_csr64_ncols(csr: *const LsCsr64) -> usize {
         return 0;
     }
     match &(unsafe { &*csr }).inner {
-        #[cfg(feature = "cuda")]
-        Csr64Inner::CudaF32(m) => m.ncols(),
-        #[cfg(feature = "cuda")]
-        Csr64Inner::CudaF64(m) => m.ncols(),
-        #[cfg(feature = "wgpu")]
-        Csr64Inner::WgpuF32(m) => m.ncols(),
-        #[cfg(feature = "wgpu")]
-        Csr64Inner::WgpuF64(m) => m.ncols(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        Csr64Inner::_None => 0,
+        Csr64Inner::F32(m) => m.ncols(),
+        Csr64Inner::F64(m) => m.ncols(),
     }
 }
 
@@ -650,16 +610,8 @@ pub unsafe extern "C" fn ls_csr64_nnz(csr: *const LsCsr64) -> usize {
         return 0;
     }
     match &(unsafe { &*csr }).inner {
-        #[cfg(feature = "cuda")]
-        Csr64Inner::CudaF32(m) => m.nnz(),
-        #[cfg(feature = "cuda")]
-        Csr64Inner::CudaF64(m) => m.nnz(),
-        #[cfg(feature = "wgpu")]
-        Csr64Inner::WgpuF32(m) => m.nnz(),
-        #[cfg(feature = "wgpu")]
-        Csr64Inner::WgpuF64(m) => m.nnz(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        Csr64Inner::_None => 0,
+        Csr64Inner::F32(m) => m.nnz(),
+        Csr64Inner::F64(m) => m.nnz(),
     }
 }
 
@@ -1372,23 +1324,23 @@ pub unsafe extern "C" fn ls_vec_export_gpu_buf(
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let v = unsafe { ref_or_err(v, "v")? };
 
-        let view_obj = match &ctx.inner {
+        let view_obj: LsGpuBufView = match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => {
+            LS_BACKEND_CUDA => {
                 let view = match v.dtype() {
                     LS_DTYPE_F32 => {
-                        let dv = <LsVec as TypedRef<CudaRuntime, f32>>::borrow_typed(
+                        let dv = <LsVec as TypedRef<AnyBackend, f32>>::borrow_typed(
                             v,
                             "ls_vec_export_gpu_buf",
                         )?;
-                        vec_as_cuda_view(c.client(), dv)?
+                        vec_as_cuda_view(ctx.ctx.client(), dv)?
                     }
                     _ => {
-                        let dv = <LsVec as TypedRef<CudaRuntime, f64>>::borrow_typed(
+                        let dv = <LsVec as TypedRef<AnyBackend, f64>>::borrow_typed(
                             v,
                             "ls_vec_export_gpu_buf",
                         )?;
-                        vec_as_cuda_view(c.client(), dv)?
+                        vec_as_cuda_view(ctx.ctx.client(), dv)?
                     }
                 };
                 let desc = LsGpuBufferDesc::from(view.as_desc());
@@ -1398,21 +1350,21 @@ pub unsafe extern "C" fn ls_vec_export_gpu_buf(
                 }
             }
             #[cfg(feature = "wgpu")]
-            ContextInner::Wgpu(c) => {
+            LS_BACKEND_WGPU | LS_BACKEND_WGPU_SPIRV | LS_BACKEND_METAL => {
                 let view = match v.dtype() {
                     LS_DTYPE_F32 => {
-                        let dv = <LsVec as TypedRef<WgpuRuntime, f32>>::borrow_typed(
+                        let dv = <LsVec as TypedRef<AnyBackend, f32>>::borrow_typed(
                             v,
                             "ls_vec_export_gpu_buf",
                         )?;
-                        vec_as_wgpu_view(c.client(), dv)?
+                        vec_as_wgpu_view(ctx.ctx.client(), dv)?
                     }
                     _ => {
-                        let dv = <LsVec as TypedRef<WgpuRuntime, f64>>::borrow_typed(
+                        let dv = <LsVec as TypedRef<AnyBackend, f64>>::borrow_typed(
                             v,
                             "ls_vec_export_gpu_buf",
                         )?;
-                        vec_as_wgpu_view(c.client(), dv)?
+                        vec_as_wgpu_view(ctx.ctx.client(), dv)?
                     }
                 };
                 let desc = LsGpuBufferDesc::from(view.as_desc());
@@ -1421,23 +1373,26 @@ pub unsafe extern "C" fn ls_vec_export_gpu_buf(
                     desc,
                 }
             }
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            ContextInner::_None => {
+            _ => {
+                let _ = v;
                 return Err(FfiError::new(
                     LS_ERR_BACKEND_UNAVAILABLE,
-                    "no GPU backend enabled",
+                    "zero-copy GPU buffer export requires a CUDA or WGPU context",
                 ));
             }
         };
 
-        let desc = view_obj.desc;
-        unsafe {
-            write_out_handle(out_view, view_obj, "out_view")?;
-            if !out_desc.is_null() {
-                *out_desc = desc;
+        #[allow(unreachable_code)]
+        {
+            let desc = view_obj.desc;
+            unsafe {
+                write_out_handle(out_view, view_obj, "out_view")?;
+                if !out_desc.is_null() {
+                    *out_desc = desc;
+                }
             }
+            Ok(())
         }
-        Ok(())
     })
 }
 
@@ -1452,23 +1407,23 @@ pub unsafe extern "C" fn ls_dense_export_gpu_buf(
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let a = unsafe { ref_or_err(a, "a")? };
 
-        let view_obj = match &ctx.inner {
+        let view_obj: LsGpuBufView = match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => {
+            LS_BACKEND_CUDA => {
                 let view = match a.dtype() {
                     LS_DTYPE_F32 => {
-                        let dm = <LsDense as TypedRef<CudaRuntime, f32>>::borrow_typed(
+                        let dm = <LsDense as TypedRef<AnyBackend, f32>>::borrow_typed(
                             a,
                             "ls_dense_export_gpu_buf",
                         )?;
-                        dense_as_cuda_view(c.client(), dm)?
+                        dense_as_cuda_view(ctx.ctx.client(), dm)?
                     }
                     _ => {
-                        let dm = <LsDense as TypedRef<CudaRuntime, f64>>::borrow_typed(
+                        let dm = <LsDense as TypedRef<AnyBackend, f64>>::borrow_typed(
                             a,
                             "ls_dense_export_gpu_buf",
                         )?;
-                        dense_as_cuda_view(c.client(), dm)?
+                        dense_as_cuda_view(ctx.ctx.client(), dm)?
                     }
                 };
                 let desc = LsGpuBufferDesc::from(view.as_desc());
@@ -1478,21 +1433,21 @@ pub unsafe extern "C" fn ls_dense_export_gpu_buf(
                 }
             }
             #[cfg(feature = "wgpu")]
-            ContextInner::Wgpu(c) => {
+            LS_BACKEND_WGPU | LS_BACKEND_WGPU_SPIRV | LS_BACKEND_METAL => {
                 let view = match a.dtype() {
                     LS_DTYPE_F32 => {
-                        let dm = <LsDense as TypedRef<WgpuRuntime, f32>>::borrow_typed(
+                        let dm = <LsDense as TypedRef<AnyBackend, f32>>::borrow_typed(
                             a,
                             "ls_dense_export_gpu_buf",
                         )?;
-                        dense_as_wgpu_view(c.client(), dm)?
+                        dense_as_wgpu_view(ctx.ctx.client(), dm)?
                     }
                     _ => {
-                        let dm = <LsDense as TypedRef<WgpuRuntime, f64>>::borrow_typed(
+                        let dm = <LsDense as TypedRef<AnyBackend, f64>>::borrow_typed(
                             a,
                             "ls_dense_export_gpu_buf",
                         )?;
-                        dense_as_wgpu_view(c.client(), dm)?
+                        dense_as_wgpu_view(ctx.ctx.client(), dm)?
                     }
                 };
                 let desc = LsGpuBufferDesc::from(view.as_desc());
@@ -1501,23 +1456,26 @@ pub unsafe extern "C" fn ls_dense_export_gpu_buf(
                     desc,
                 }
             }
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            ContextInner::_None => {
+            _ => {
+                let _ = a;
                 return Err(FfiError::new(
                     LS_ERR_BACKEND_UNAVAILABLE,
-                    "no GPU backend enabled",
+                    "zero-copy GPU buffer export requires a CUDA or WGPU context",
                 ));
             }
         };
 
-        let desc = view_obj.desc;
-        unsafe {
-            write_out_handle(out_view, view_obj, "out_view")?;
-            if !out_desc.is_null() {
-                *out_desc = desc;
+        #[allow(unreachable_code)]
+        {
+            let desc = view_obj.desc;
+            unsafe {
+                write_out_handle(out_view, view_obj, "out_view")?;
+                if !out_desc.is_null() {
+                    *out_desc = desc;
+                }
             }
+            Ok(())
         }
-        Ok(())
     })
 }
 
@@ -1532,23 +1490,23 @@ pub unsafe extern "C" fn ls_csr_export_values_gpu_buf(
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let a = unsafe { ref_or_err(a, "a")? };
 
-        let view_obj = match &ctx.inner {
+        let view_obj: LsGpuBufView = match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => {
+            LS_BACKEND_CUDA => {
                 let view = match a.dtype() {
                     LS_DTYPE_F32 => {
-                        let m = <LsCsr as TypedRef<CudaRuntime, f32>>::borrow_typed(
+                        let m = <LsCsr as TypedRef<AnyBackend, f32>>::borrow_typed(
                             a,
                             "ls_csr_export_values_gpu_buf",
                         )?;
-                        csr_values_as_cuda_view(c.client(), m)?
+                        csr_values_as_cuda_view(ctx.ctx.client(), m)?
                     }
                     _ => {
-                        let m = <LsCsr as TypedRef<CudaRuntime, f64>>::borrow_typed(
+                        let m = <LsCsr as TypedRef<AnyBackend, f64>>::borrow_typed(
                             a,
                             "ls_csr_export_values_gpu_buf",
                         )?;
-                        csr_values_as_cuda_view(c.client(), m)?
+                        csr_values_as_cuda_view(ctx.ctx.client(), m)?
                     }
                 };
                 let desc = LsGpuBufferDesc::from(view.as_desc());
@@ -1558,21 +1516,21 @@ pub unsafe extern "C" fn ls_csr_export_values_gpu_buf(
                 }
             }
             #[cfg(feature = "wgpu")]
-            ContextInner::Wgpu(c) => {
+            LS_BACKEND_WGPU | LS_BACKEND_WGPU_SPIRV | LS_BACKEND_METAL => {
                 let view = match a.dtype() {
                     LS_DTYPE_F32 => {
-                        let m = <LsCsr as TypedRef<WgpuRuntime, f32>>::borrow_typed(
+                        let m = <LsCsr as TypedRef<AnyBackend, f32>>::borrow_typed(
                             a,
                             "ls_csr_export_values_gpu_buf",
                         )?;
-                        csr_values_as_wgpu_view(c.client(), m)?
+                        csr_values_as_wgpu_view(ctx.ctx.client(), m)?
                     }
                     _ => {
-                        let m = <LsCsr as TypedRef<WgpuRuntime, f64>>::borrow_typed(
+                        let m = <LsCsr as TypedRef<AnyBackend, f64>>::borrow_typed(
                             a,
                             "ls_csr_export_values_gpu_buf",
                         )?;
-                        csr_values_as_wgpu_view(c.client(), m)?
+                        csr_values_as_wgpu_view(ctx.ctx.client(), m)?
                     }
                 };
                 let desc = LsGpuBufferDesc::from(view.as_desc());
@@ -1581,23 +1539,26 @@ pub unsafe extern "C" fn ls_csr_export_values_gpu_buf(
                     desc,
                 }
             }
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            ContextInner::_None => {
+            _ => {
+                let _ = a;
                 return Err(FfiError::new(
                     LS_ERR_BACKEND_UNAVAILABLE,
-                    "no GPU backend enabled",
+                    "zero-copy GPU buffer export requires a CUDA or WGPU context",
                 ));
             }
         };
 
-        let desc = view_obj.desc;
-        unsafe {
-            write_out_handle(out_view, view_obj, "out_view")?;
-            if !out_desc.is_null() {
-                *out_desc = desc;
+        #[allow(unreachable_code)]
+        {
+            let desc = view_obj.desc;
+            unsafe {
+                write_out_handle(out_view, view_obj, "out_view")?;
+                if !out_desc.is_null() {
+                    *out_desc = desc;
+                }
             }
+            Ok(())
         }
-        Ok(())
     })
 }
 
@@ -1613,23 +1574,23 @@ pub unsafe extern "C" fn ls_csr64_export_values_gpu_buf(
         let a = unsafe { ref_or_err(a, "a")? };
         let dt = csr64_dtype(a);
 
-        let view_obj = match &ctx.inner {
+        let view_obj: LsGpuBufView = match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => {
+            LS_BACKEND_CUDA => {
                 let view = match dt {
                     LS_DTYPE_F32 => {
-                        let m = <LsCsr64 as TypedRef<CudaRuntime, f32>>::borrow_typed(
+                        let m = <LsCsr64 as TypedRef<AnyBackend, f32>>::borrow_typed(
                             a,
                             "ls_csr64_export_values_gpu_buf",
                         )?;
-                        csr64_values_as_cuda_view(c.client(), m)?
+                        csr64_values_as_cuda_view(ctx.ctx.client(), m)?
                     }
                     _ => {
-                        let m = <LsCsr64 as TypedRef<CudaRuntime, f64>>::borrow_typed(
+                        let m = <LsCsr64 as TypedRef<AnyBackend, f64>>::borrow_typed(
                             a,
                             "ls_csr64_export_values_gpu_buf",
                         )?;
-                        csr64_values_as_cuda_view(c.client(), m)?
+                        csr64_values_as_cuda_view(ctx.ctx.client(), m)?
                     }
                 };
                 let desc = LsGpuBufferDesc::from(view.as_desc());
@@ -1639,21 +1600,21 @@ pub unsafe extern "C" fn ls_csr64_export_values_gpu_buf(
                 }
             }
             #[cfg(feature = "wgpu")]
-            ContextInner::Wgpu(c) => {
+            LS_BACKEND_WGPU | LS_BACKEND_WGPU_SPIRV | LS_BACKEND_METAL => {
                 let view = match dt {
                     LS_DTYPE_F32 => {
-                        let m = <LsCsr64 as TypedRef<WgpuRuntime, f32>>::borrow_typed(
+                        let m = <LsCsr64 as TypedRef<AnyBackend, f32>>::borrow_typed(
                             a,
                             "ls_csr64_export_values_gpu_buf",
                         )?;
-                        csr64_values_as_wgpu_view(c.client(), m)?
+                        csr64_values_as_wgpu_view(ctx.ctx.client(), m)?
                     }
                     _ => {
-                        let m = <LsCsr64 as TypedRef<WgpuRuntime, f64>>::borrow_typed(
+                        let m = <LsCsr64 as TypedRef<AnyBackend, f64>>::borrow_typed(
                             a,
                             "ls_csr64_export_values_gpu_buf",
                         )?;
-                        csr64_values_as_wgpu_view(c.client(), m)?
+                        csr64_values_as_wgpu_view(ctx.ctx.client(), m)?
                     }
                 };
                 let desc = LsGpuBufferDesc::from(view.as_desc());
@@ -1662,23 +1623,26 @@ pub unsafe extern "C" fn ls_csr64_export_values_gpu_buf(
                     desc,
                 }
             }
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            ContextInner::_None => {
+            _ => {
+                let _ = (a, dt);
                 return Err(FfiError::new(
                     LS_ERR_BACKEND_UNAVAILABLE,
-                    "no GPU backend enabled",
+                    "zero-copy GPU buffer export requires a CUDA or WGPU context",
                 ));
             }
         };
 
-        let desc = view_obj.desc;
-        unsafe {
-            write_out_handle(out_view, view_obj, "out_view")?;
-            if !out_desc.is_null() {
-                *out_desc = desc;
+        #[allow(unreachable_code)]
+        {
+            let desc = view_obj.desc;
+            unsafe {
+                write_out_handle(out_view, view_obj, "out_view")?;
+                if !out_desc.is_null() {
+                    *out_desc = desc;
+                }
             }
+            Ok(())
         }
-        Ok(())
     })
 }
 
@@ -1713,25 +1677,26 @@ pub unsafe extern "C" fn ls_vec_from_cuda_ptr(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let dt = ctx.check_dtype(dtype)?;
-        match &ctx.inner {
+        match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => {
+            LS_BACKEND_CUDA => {
                 let v = match dt {
                     LS_DTYPE_F32 => {
-                        let dv =
-                            unsafe { vec_from_cuda_ptr::<f32>(c.client(), cu_device_ptr, len)? };
-                        <LsVec as TypedRef<CudaRuntime, f32>>::from_typed(dv)
+                        let dv = unsafe {
+                            vec_from_cuda_ptr::<f32>(ctx.ctx.client(), cu_device_ptr, len)?
+                        };
+                        <LsVec as TypedRef<AnyBackend, f32>>::from_typed(dv)
                     }
                     LS_DTYPE_F64 => {
-                        let dv =
-                            unsafe { vec_from_cuda_ptr::<f64>(c.client(), cu_device_ptr, len)? };
-                        <LsVec as TypedRef<CudaRuntime, f64>>::from_typed(dv)
+                        let dv = unsafe {
+                            vec_from_cuda_ptr::<f64>(ctx.ctx.client(), cu_device_ptr, len)?
+                        };
+                        <LsVec as TypedRef<AnyBackend, f64>>::from_typed(dv)
                     }
                     _ => return Err(FfiError::new(LS_ERR_INVALID_ARG, "invalid dtype")),
                 };
                 unsafe { write_out_handle(out_vec, v, "out_vec") }
             }
-            #[allow(unreachable_patterns)]
             _ => {
                 let _ = (dt, cu_device_ptr, len, out_vec);
                 Err(FfiError::new(
@@ -1752,27 +1717,26 @@ pub unsafe extern "C" fn ls_vec_copy_to_cuda_ptr(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let v = unsafe { ref_or_err(v, "v")? };
-        match &ctx.inner {
+        match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => match v.dtype() {
+            LS_BACKEND_CUDA => match v.dtype() {
                 LS_DTYPE_F32 => {
-                    let dv = <LsVec as TypedRef<CudaRuntime, f32>>::borrow_typed(
+                    let dv = <LsVec as TypedRef<AnyBackend, f32>>::borrow_typed(
                         v,
                         "ls_vec_copy_to_cuda_ptr",
                     )?;
-                    unsafe { vec_copy_to_cuda_ptr(c.client(), dv, dst_cu_device_ptr)? };
+                    unsafe { vec_copy_to_cuda_ptr(ctx.ctx.client(), dv, dst_cu_device_ptr)? };
                     Ok(())
                 }
                 _ => {
-                    let dv = <LsVec as TypedRef<CudaRuntime, f64>>::borrow_typed(
+                    let dv = <LsVec as TypedRef<AnyBackend, f64>>::borrow_typed(
                         v,
                         "ls_vec_copy_to_cuda_ptr",
                     )?;
-                    unsafe { vec_copy_to_cuda_ptr(c.client(), dv, dst_cu_device_ptr)? };
+                    unsafe { vec_copy_to_cuda_ptr(ctx.ctx.client(), dv, dst_cu_device_ptr)? };
                     Ok(())
                 }
             },
-            #[allow(unreachable_patterns)]
             _ => {
                 let _ = (v, dst_cu_device_ptr);
                 Err(FfiError::new(
@@ -1796,27 +1760,36 @@ pub unsafe extern "C" fn ls_dense_from_cuda_ptr(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let dt = ctx.check_dtype(dtype)?;
-        match &ctx.inner {
+        match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => {
+            LS_BACKEND_CUDA => {
                 let m = match dt {
                     LS_DTYPE_F32 => {
                         let dm = unsafe {
-                            dense_from_cuda_ptr::<f32>(c.client(), nrows, ncols, cu_device_ptr)?
+                            dense_from_cuda_ptr::<f32>(
+                                ctx.ctx.client(),
+                                nrows,
+                                ncols,
+                                cu_device_ptr,
+                            )?
                         };
-                        <LsDense as TypedRef<CudaRuntime, f32>>::from_typed(dm)
+                        <LsDense as TypedRef<AnyBackend, f32>>::from_typed(dm)
                     }
                     LS_DTYPE_F64 => {
                         let dm = unsafe {
-                            dense_from_cuda_ptr::<f64>(c.client(), nrows, ncols, cu_device_ptr)?
+                            dense_from_cuda_ptr::<f64>(
+                                ctx.ctx.client(),
+                                nrows,
+                                ncols,
+                                cu_device_ptr,
+                            )?
                         };
-                        <LsDense as TypedRef<CudaRuntime, f64>>::from_typed(dm)
+                        <LsDense as TypedRef<AnyBackend, f64>>::from_typed(dm)
                     }
                     _ => return Err(FfiError::new(LS_ERR_INVALID_ARG, "invalid dtype")),
                 };
                 unsafe { write_out_handle(out_mat, m, "out_mat") }
             }
-            #[allow(unreachable_patterns)]
             _ => {
                 let _ = (dt, cu_device_ptr, nrows, ncols, out_mat);
                 Err(FfiError::new(
@@ -1837,27 +1810,26 @@ pub unsafe extern "C" fn ls_dense_copy_to_cuda_ptr(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let a = unsafe { ref_or_err(a, "a")? };
-        match &ctx.inner {
+        match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => match a.dtype() {
+            LS_BACKEND_CUDA => match a.dtype() {
                 LS_DTYPE_F32 => {
-                    let dm = <LsDense as TypedRef<CudaRuntime, f32>>::borrow_typed(
+                    let dm = <LsDense as TypedRef<AnyBackend, f32>>::borrow_typed(
                         a,
                         "ls_dense_copy_to_cuda_ptr",
                     )?;
-                    unsafe { dense_copy_to_cuda_ptr(c.client(), dm, dst_cu_device_ptr)? };
+                    unsafe { dense_copy_to_cuda_ptr(ctx.ctx.client(), dm, dst_cu_device_ptr)? };
                     Ok(())
                 }
                 _ => {
-                    let dm = <LsDense as TypedRef<CudaRuntime, f64>>::borrow_typed(
+                    let dm = <LsDense as TypedRef<AnyBackend, f64>>::borrow_typed(
                         a,
                         "ls_dense_copy_to_cuda_ptr",
                     )?;
-                    unsafe { dense_copy_to_cuda_ptr(c.client(), dm, dst_cu_device_ptr)? };
+                    unsafe { dense_copy_to_cuda_ptr(ctx.ctx.client(), dm, dst_cu_device_ptr)? };
                     Ok(())
                 }
             },
-            #[allow(unreachable_patterns)]
             _ => {
                 let _ = (a, dst_cu_device_ptr);
                 Err(FfiError::new(
@@ -1878,27 +1850,30 @@ pub unsafe extern "C" fn ls_csr_update_values_from_cuda_ptr(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let a = unsafe { mut_or_err(a, "a")? };
-        match &ctx.inner {
+        match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => match a.dtype() {
+            LS_BACKEND_CUDA => match a.dtype() {
                 LS_DTYPE_F32 => {
-                    let m = <LsCsr as TypedRef<CudaRuntime, f32>>::borrow_typed_mut(
+                    let m = <LsCsr as TypedRef<AnyBackend, f32>>::borrow_typed_mut(
                         a,
                         "ls_csr_update_values_from_cuda_ptr",
                     )?;
-                    unsafe { csr_update_values_from_cuda_ptr(c.client(), m, src_cu_device_ptr)? };
+                    unsafe {
+                        csr_update_values_from_cuda_ptr(ctx.ctx.client(), m, src_cu_device_ptr)?
+                    };
                     Ok(())
                 }
                 _ => {
-                    let m = <LsCsr as TypedRef<CudaRuntime, f64>>::borrow_typed_mut(
+                    let m = <LsCsr as TypedRef<AnyBackend, f64>>::borrow_typed_mut(
                         a,
                         "ls_csr_update_values_from_cuda_ptr",
                     )?;
-                    unsafe { csr_update_values_from_cuda_ptr(c.client(), m, src_cu_device_ptr)? };
+                    unsafe {
+                        csr_update_values_from_cuda_ptr(ctx.ctx.client(), m, src_cu_device_ptr)?
+                    };
                     Ok(())
                 }
             },
-            #[allow(unreachable_patterns)]
             _ => {
                 let _ = (a, src_cu_device_ptr);
                 Err(FfiError::new(
@@ -1919,27 +1894,30 @@ pub unsafe extern "C" fn ls_csr64_update_values_from_cuda_ptr(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let a = unsafe { mut_or_err(a, "a")? };
-        match &ctx.inner {
+        match ctx.backend {
             #[cfg(feature = "cuda")]
-            ContextInner::Cuda(c) => match csr64_dtype(a) {
+            LS_BACKEND_CUDA => match csr64_dtype(a) {
                 LS_DTYPE_F32 => {
-                    let m = <LsCsr64 as TypedRef<CudaRuntime, f32>>::borrow_typed_mut(
+                    let m = <LsCsr64 as TypedRef<AnyBackend, f32>>::borrow_typed_mut(
                         a,
                         "ls_csr64_update_values_from_cuda_ptr",
                     )?;
-                    unsafe { csr64_update_values_from_cuda_ptr(c.client(), m, src_cu_device_ptr)? };
+                    unsafe {
+                        csr64_update_values_from_cuda_ptr(ctx.ctx.client(), m, src_cu_device_ptr)?
+                    };
                     Ok(())
                 }
                 _ => {
-                    let m = <LsCsr64 as TypedRef<CudaRuntime, f64>>::borrow_typed_mut(
+                    let m = <LsCsr64 as TypedRef<AnyBackend, f64>>::borrow_typed_mut(
                         a,
                         "ls_csr64_update_values_from_cuda_ptr",
                     )?;
-                    unsafe { csr64_update_values_from_cuda_ptr(c.client(), m, src_cu_device_ptr)? };
+                    unsafe {
+                        csr64_update_values_from_cuda_ptr(ctx.ctx.client(), m, src_cu_device_ptr)?
+                    };
                     Ok(())
                 }
             },
-            #[allow(unreachable_patterns)]
             _ => {
                 let _ = (a, src_cu_device_ptr);
                 Err(FfiError::new(

@@ -522,6 +522,25 @@ impl GpuContext {
         sync_device(&self.client)
     }
 
+    /// Reports whether the active GPU device and backend support native `f64` (FP64) compute.
+    ///
+    /// Returns `true` on NVIDIA CUDA, AMD HIP/ROCm, and Vulkan SPIR-V adapters that expose
+    /// `shaderFloat64`, and `false` on WebGPU/WGSL, Apple Metal, or Vulkan adapters without
+    /// hardware FP64 support.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this GPU context.
+    ///
+    /// # Returns
+    /// `true` if `f64` kernels can execute on this device; `false` otherwise.
+    #[inline]
+    pub fn supports_f64(&self) -> bool {
+        self.client
+            .properties()
+            .features
+            .supports_type(cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F64))
+    }
+
     /// Flushes all queued GPU commands to the underlying device stream without blocking the
     /// host thread for completion.
     ///
@@ -599,6 +618,56 @@ impl GpuContext {
     pub fn cuda(device_index: usize) -> Self {
         let device = cubecl::cuda::CudaDevice::new(device_index);
         Self::from_client(cubecl::cuda::CudaRuntime::client(&device))
+    }
+}
+
+#[cfg(feature = "hip")]
+impl GpuContext {
+    /// Initializes an AMD HIP / ROCm [`GpuContext`] on default device `0`.
+    ///
+    /// # Returns
+    /// A HIP [`GpuContext`] bound to AMD GPU ordinal `0`.
+    pub fn hip_default() -> Self {
+        Self::hip(0)
+    }
+
+    /// Initializes an AMD HIP / ROCm [`GpuContext`] on the specified GPU ordinal.
+    ///
+    /// # Parameters
+    /// - `device_index`: 0-based AMD HIP GPU device ordinal.
+    ///
+    /// # Returns
+    /// A HIP [`GpuContext`] bound to `device_index`.
+    pub fn hip(device_index: usize) -> Self {
+        let device = cubecl::hip::AmdDevice::new(device_index);
+        Self::from_client(cubecl::hip::HipRuntime::client(&device))
+    }
+}
+
+#[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+impl GpuContext {
+    /// Initializes a native Apple Metal (`objc2-metal`) [`GpuContext`] on the default Metal GPU.
+    ///
+    /// Available on Apple platforms (`macOS`, `iOS`) when the `metal-native` feature is enabled.
+    /// For cross-platform Metal MSL via `wgpu`, enable the `metal` (`wgpu-msl`) feature and use
+    /// [`Self::wgpu`].
+    ///
+    /// # Returns
+    /// A native Metal [`GpuContext`] bound to `MetalDevice::DefaultDevice`.
+    pub fn metal_native_default() -> Self {
+        Self::metal_native(cubecl::metal::MetalDevice::DefaultDevice)
+    }
+
+    /// Initializes a native Apple Metal (`objc2-metal`) [`GpuContext`] on an explicit
+    /// [`cubecl::metal::MetalDevice`].
+    ///
+    /// # Parameters
+    /// - `device`: Target [`cubecl::metal::MetalDevice`] selector.
+    ///
+    /// # Returns
+    /// A native Metal [`GpuContext`] bound to `device`.
+    pub fn metal_native(device: cubecl::metal::MetalDevice) -> Self {
+        Self::from_client(cubecl::metal::MetalRuntime::client(&device))
     }
 }
 

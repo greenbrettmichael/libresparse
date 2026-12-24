@@ -3,19 +3,19 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    Backend, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, LowPrecision,
-    LowPrecisionRefinementConfig, SparseCholesky, SparseLu, Transpose, csr_sddmm_mixed,
-    csr_spmm_mixed, gemm_mixed, mixed_precision_dense_cholesky_lowp_solve,
-    mixed_precision_dense_lu_lowp_solve, mixed_precision_sparse_cholesky_lowp_solve,
-    mixed_precision_sparse_lu_lowp_solve, supports_tensor_core, tensor_core_capabilities,
+    CsrMatrix, DenseMatrix, DeviceVec, GpuContext, LowPrecision, LowPrecisionRefinementConfig,
+    SparseCholesky, SparseLu, Transpose, csr_sddmm_mixed, csr_spmm_mixed, gemm_mixed,
+    mixed_precision_dense_cholesky_lowp_solve, mixed_precision_dense_lu_lowp_solve,
+    mixed_precision_sparse_cholesky_lowp_solve, mixed_precision_sparse_lu_lowp_solve,
+    supports_tensor_core, tensor_core_capabilities,
 };
 
 use crate::error::{FfiResult, LsStatus, ffi_exec, mut_or_err, ref_or_err};
 use crate::types::{
-    FfiScalar, LS_DTYPE_F32, LsContext, LsCsr, LsDense, LsLowPrecision, LsLowpRefinementConfig,
-    LsRefinementReport, LsSparseCholesky, LsSparseLu, LsTensorCoreCapabilities, LsTranspose, LsVec,
-    SparseCholeskyInner, SparseLuInner, TypedRef, parse_low_precision,
-    parse_optional_low_precision, parse_transpose,
+    Backend, FfiScalar, LS_DTYPE_F32, LsContext, LsCsr, LsDense, LsLowPrecision,
+    LsLowpRefinementConfig, LsRefinementReport, LsSparseCholesky, LsSparseLu,
+    LsTensorCoreCapabilities, LsTranspose, LsVec, SparseCholeskyInner, SparseLuInner, TypedRef,
+    parse_low_precision, parse_optional_low_precision, parse_transpose,
 };
 
 // ============================================================================
@@ -228,18 +228,8 @@ pub unsafe extern "C" fn ls_sparse_cholesky_set_low_precision(
         let solver = unsafe { mut_or_err(solver, "solver") }?;
         let opt = parse_optional_low_precision(precision)?;
         match &mut solver.inner {
-            #[cfg(feature = "cuda")]
-            SparseCholeskyInner::CudaF32(s) => s.set_low_precision(opt),
-            #[cfg(feature = "cuda")]
-            SparseCholeskyInner::CudaF64(s) => s.set_low_precision(opt),
-            #[cfg(feature = "wgpu")]
-            SparseCholeskyInner::WgpuF32(s) => s.set_low_precision(opt),
-            #[cfg(feature = "wgpu")]
-            SparseCholeskyInner::WgpuF64(s) => s.set_low_precision(opt),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            SparseCholeskyInner::_None => {
-                return Err(crate::error::FfiError::invalid("no GPU backend available"));
-            }
+            SparseCholeskyInner::F32(s) => s.set_low_precision(opt),
+            SparseCholeskyInner::F64(s) => s.set_low_precision(opt),
         }
         Ok(())
     })
@@ -256,18 +246,8 @@ pub unsafe extern "C" fn ls_sparse_lu_set_low_precision(
         let solver = unsafe { mut_or_err(solver, "solver") }?;
         let opt = parse_optional_low_precision(precision)?;
         match &mut solver.inner {
-            #[cfg(feature = "cuda")]
-            SparseLuInner::CudaF32(s) => s.set_low_precision(opt),
-            #[cfg(feature = "cuda")]
-            SparseLuInner::CudaF64(s) => s.set_low_precision(opt),
-            #[cfg(feature = "wgpu")]
-            SparseLuInner::WgpuF32(s) => s.set_low_precision(opt),
-            #[cfg(feature = "wgpu")]
-            SparseLuInner::WgpuF64(s) => s.set_low_precision(opt),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            SparseLuInner::_None => {
-                return Err(crate::error::FfiError::invalid("no GPU backend available"));
-            }
+            SparseLuInner::F32(s) => s.set_low_precision(opt),
+            SparseLuInner::F64(s) => s.set_low_precision(opt),
         }
         Ok(())
     })

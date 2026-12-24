@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: libresparse
+Description: Portable GPU sparse and dense linear solver library (C99/C++ ABI)
+URL: https://github.com/greenbrettmichael/libresparse
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -llibresparse
+Libs.private: @LIBRESPARSE_PC_LIBS_PRIVATE@
+Cflags: -I${includedir} @LIBRESPARSE_PC_CFLAGS@

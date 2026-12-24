@@ -5,7 +5,7 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    Backend, CpConfig, CpDecomposition, DenseMatrix, DenseTensor, DeviceVec, GpuContext, Transpose,
+    CpConfig, CpDecomposition, DenseMatrix, DenseTensor, DeviceVec, GpuContext, Transpose,
     TtConfig, TtTensor, TuckerConfig, TuckerDecomposition, cp_als, hosvd_with_config, mttkrp,
     tt_round, tt_svd, tucker_hooi,
 };
@@ -15,9 +15,9 @@ use crate::error::{
     write_out_handle,
 };
 use crate::types::{
-    CpInner, FfiScalar, LS_DTYPE_F32, LS_DTYPE_F64, LsContext, LsCp, LsCpConfig, LsDense, LsDtype,
-    LsTensor, LsTranspose, LsTt, LsTtConfig, LsTucker, LsTuckerConfig, LsVec, TensorInner, TtInner,
-    TuckerInner, TypedRef, parse_dtype, parse_transpose,
+    Backend, CpInner, FfiScalar, LS_DTYPE_F32, LS_DTYPE_F64, LsContext, LsCp, LsCpConfig, LsDense,
+    LsDtype, LsTensor, LsTranspose, LsTt, LsTtConfig, LsTucker, LsTuckerConfig, LsVec, TensorInner,
+    TtInner, TuckerInner, TypedRef, parse_dtype, parse_transpose,
 };
 
 // ============================================================================
@@ -367,16 +367,8 @@ pub unsafe extern "C" fn ls_tensor_to_row_major_f32(
 
 fn tensor_shape_ref(tensor: &LsTensor) -> &[usize] {
     match &tensor.inner {
-        #[cfg(feature = "cuda")]
-        TensorInner::CudaF32(t) => t.shape(),
-        #[cfg(feature = "cuda")]
-        TensorInner::CudaF64(t) => t.shape(),
-        #[cfg(feature = "wgpu")]
-        TensorInner::WgpuF32(t) => t.shape(),
-        #[cfg(feature = "wgpu")]
-        TensorInner::WgpuF64(t) => t.shape(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        TensorInner::_None => &[],
+        TensorInner::F32(t) => t.shape(),
+        TensorInner::F64(t) => t.shape(),
     }
 }
 
@@ -717,16 +709,8 @@ pub unsafe extern "C" fn ls_tucker_ranks(
     ffi_exec(|| {
         let tucker = unsafe { ref_or_err(tucker, "tucker")? };
         let ranks: &[usize] = match &tucker.inner {
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF32(t) => t.ranks(),
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF64(t) => t.ranks(),
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF32(t) => t.ranks(),
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF64(t) => t.ranks(),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            TuckerInner::_None => &[],
+            TuckerInner::F32(t) => t.ranks(),
+            TuckerInner::F64(t) => t.ranks(),
         };
         if ndim != ranks.len() {
             return Err(FfiError::invalid(format!(
@@ -750,16 +734,8 @@ pub unsafe extern "C" fn ls_tucker_info(
     ffi_exec(|| {
         let tucker = unsafe { ref_or_err(tucker, "tucker")? };
         let (iters, conv, ratio) = match &tucker.inner {
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF32(t) => (t.iterations, t.converged, t.compression_ratio()),
-            #[cfg(feature = "cuda")]
-            TuckerInner::CudaF64(t) => (t.iterations, t.converged, t.compression_ratio()),
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF32(t) => (t.iterations, t.converged, t.compression_ratio()),
-            #[cfg(feature = "wgpu")]
-            TuckerInner::WgpuF64(t) => (t.iterations, t.converged, t.compression_ratio()),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            TuckerInner::_None => (0, false, 1.0),
+            TuckerInner::F32(t) => (t.iterations, t.converged, t.compression_ratio()),
+            TuckerInner::F64(t) => (t.iterations, t.converged, t.compression_ratio()),
         };
         unsafe {
             if !out_iterations.is_null() {
@@ -948,16 +924,8 @@ pub unsafe extern "C" fn ls_cp_info(
     ffi_exec(|| {
         let cp = unsafe { ref_or_err(cp, "cp")? };
         let (rank, iters, conv, fit) = match &cp.inner {
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF32(c) => (c.rank(), c.iterations, c.converged, c.fit),
-            #[cfg(feature = "cuda")]
-            CpInner::CudaF64(c) => (c.rank(), c.iterations, c.converged, c.fit),
-            #[cfg(feature = "wgpu")]
-            CpInner::WgpuF32(c) => (c.rank(), c.iterations, c.converged, c.fit),
-            #[cfg(feature = "wgpu")]
-            CpInner::WgpuF64(c) => (c.rank(), c.iterations, c.converged, c.fit),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            CpInner::_None => (0, 0, false, 0.0),
+            CpInner::F32(c) => (c.rank(), c.iterations, c.converged, c.fit),
+            CpInner::F64(c) => (c.rank(), c.iterations, c.converged, c.fit),
         };
         unsafe {
             if !out_rank.is_null() {
@@ -1174,16 +1142,8 @@ pub unsafe extern "C" fn ls_tt_ranks(
     ffi_exec(|| {
         let tt = unsafe { ref_or_err(tt, "tt")? };
         let ranks: &[usize] = match &tt.inner {
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF32(t) => t.ranks(),
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF64(t) => t.ranks(),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF32(t) => t.ranks(),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF64(t) => t.ranks(),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            TtInner::_None => &[],
+            TtInner::F32(t) => t.ranks(),
+            TtInner::F64(t) => t.ranks(),
         };
         if len != ranks.len() {
             return Err(FfiError::invalid(format!(
@@ -1207,16 +1167,8 @@ pub unsafe extern "C" fn ls_tt_info(
     ffi_exec(|| {
         let tt = unsafe { ref_or_err(tt, "tt")? };
         let (ndim, max_r, ratio) = match &tt.inner {
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF32(t) => (t.ndim(), t.max_rank(), t.compression_ratio()),
-            #[cfg(feature = "cuda")]
-            TtInner::CudaF64(t) => (t.ndim(), t.max_rank(), t.compression_ratio()),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF32(t) => (t.ndim(), t.max_rank(), t.compression_ratio()),
-            #[cfg(feature = "wgpu")]
-            TtInner::WgpuF64(t) => (t.ndim(), t.max_rank(), t.compression_ratio()),
-            #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-            TtInner::_None => (0, 0, 1.0),
+            TtInner::F32(t) => (t.ndim(), t.max_rank(), t.compression_ratio()),
+            TtInner::F64(t) => (t.ndim(), t.max_rank(), t.compression_ratio()),
         };
         unsafe {
             if !out_ndim.is_null() {

@@ -59,6 +59,11 @@ impl FfiError {
     }
 
     #[inline]
+    pub fn backend_unavailable(msg: impl Into<String>) -> Self {
+        Self::new(LS_ERR_BACKEND_UNAVAILABLE, msg)
+    }
+
+    #[inline]
     pub fn backend_mismatch(context: &str) -> Self {
         Self::new(
             LS_ERR_BACKEND_MISMATCH,

@@ -4,18 +4,18 @@
 use core::ffi::c_void;
 
 use libresparse_core::{
-    Backend, Client, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, IterativeConfig,
-    LibreSparseError, LinearOperator, NystromConfig, NystromPreconditioner, Result as CoreResult,
-    nystrom_approx, nystrom_approx_csr, nystrom_approx_dense, nystrom_pcg_solve,
+    Client, CsrMatrix, DenseMatrix, DeviceVec, GpuContext, IterativeConfig, LibreSparseError,
+    LinearOperator, NystromConfig, NystromPreconditioner, Result as CoreResult, nystrom_approx,
+    nystrom_approx_csr, nystrom_approx_dense, nystrom_pcg_solve,
 };
 
 use crate::error::{
     FfiError, FfiResult, LS_OK, LsStatus, ffi_exec, mut_or_err, ref_or_err, write_out_handle,
 };
 use crate::types::{
-    ContextBuild, FfiScalar, LsApplyFn, LsContext, LsCsr, LsDense, LsDtype, LsIterativeConfig,
-    LsNystromConfig, LsPrecond, LsSolveReport, LsVec, PrecondInner, TypedRef, VecBorrowWrap,
-    parse_dtype,
+    Backend, ContextBuild, FfiScalar, LsApplyFn, LsContext, LsCsr, LsDense, LsDtype,
+    LsIterativeConfig, LsNystromConfig, LsPrecond, LsSolveReport, LsVec, PrecondInner, TypedRef,
+    VecBorrowWrap, parse_dtype,
 };
 
 // ============================================================================

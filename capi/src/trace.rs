@@ -4,7 +4,7 @@
 use core::ffi::{c_int, c_void};
 
 use libresparse_core::{
-    Backend, Client, CsrMatrix, CsrTransposePair, DenseMatrix, DeviceVec, ExpmvConfig, GpuContext,
+    Client, CsrMatrix, CsrTransposePair, DenseMatrix, DeviceVec, ExpmvConfig, GpuContext,
     HutchppConfig, LibreSparseError, LinearOperator, MatrixFunTraceConfig, MatrixFunction,
     Result as CoreResult, XTraceConfig, hutchpp_trace, hutchpp_trace_expmv, hutchpp_trace_fun,
     xtrace, xtrace_diag, xtrace_diag_nonsym,
@@ -14,7 +14,7 @@ use crate::error::{
     FfiError, FfiResult, LS_OK, LsStatus, ffi_exec, mut_or_err, ref_or_err, write_out_handle,
 };
 use crate::types::{
-    ContextBuild, FfiScalar, LsApplyFn, LsContext, LsCsr, LsDense, LsDtype, LsExpmvConfig,
+    Backend, ContextBuild, FfiScalar, LsApplyFn, LsContext, LsCsr, LsDense, LsDtype, LsExpmvConfig,
     LsHutchppConfig, LsMatfunKind, LsMatfunTraceConfig, LsTraceResult, LsVec, LsXTraceConfig,
     TypedRef, VecBorrowWrap, parse_dtype, parse_matfun_kind,
 };

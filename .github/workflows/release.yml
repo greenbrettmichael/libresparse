@@ -1,0 +1,386 @@
+name: Release (crates.io · PyPI · Conan · C/C++ SDK)
+
+# Triggered on semantic version tags (`v*`) or manually via `workflow_dispatch`.
+# Manual runs default to `dry_run: true` (build & verify artifacts without publishing).
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and validate all packages without publishing"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  verify-versions:
+    name: Verify Package Versions
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Validate version alignment across Cargo, PyPI, and Conan
+        id: check
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib, sys
+
+          def read_regex(path, pattern):
+              m = re.search(pattern, pathlib.Path(path).read_text(encoding="utf-8"), re.MULTILINE)
+              if not m:
+                  raise RuntimeError(f"Version pattern not found in {path}")
+              return m.group(1)
+
+          versions = {
+              "Cargo.toml": read_regex("Cargo.toml", r'^version\s*=\s*"([^"]+)"'),
+              "capi/Cargo.toml": read_regex("capi/Cargo.toml", r'^version\s*=\s*"([^"]+)"'),
+              "python/Cargo.toml": read_regex("python/Cargo.toml", r'^version\s*=\s*"([^"]+)"'),
+              "python/pyproject.toml": read_regex("python/pyproject.toml", r'^version\s*=\s*"([^"]+)"'),
+              "packaging/pypi/libresparse/pyproject.toml": read_regex("packaging/pypi/libresparse/pyproject.toml", r'^version\s*=\s*"([^"]+)"'),
+              "python/python/libresparse/__init__.py": read_regex("python/python/libresparse/__init__.py", r'^__version__\s*=\s*"([^"]+)"'),
+              "conan/conanfile.py": read_regex("conan/conanfile.py", r'version\s*=\s*"([^"]+)"'),
+          }
+          for k, v in versions.items():
+              print(f"  {k}: {v}")
+          unique = set(versions.values())
+          if len(unique) != 1:
+              sys.exit(f"Version mismatch across manifests: {versions}")
+
+          ver = unique.pop()
+          ref = os.environ.get("GITHUB_REF", "")
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          dry_run = os.environ.get("INPUT_DRY_RUN", "false").lower() == "true"
+
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref.removeprefix("refs/tags/v")
+              if tag_ver != ver:
+                  sys.exit(f"Tag version v{tag_ver} does not match manifest version {ver}")
+
+          publish = (event == "push" and ref.startswith("refs/tags/v")) and not dry_run
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={ver}\n")
+              fh.write(f"publish={'true' if publish else 'false'}\n")
+          print(f"Verified version={ver}, publish={publish}")
+          PY
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+
+  crate-package:
+    name: Rust Crate (crates.io)
+    needs: verify-versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-crate-v1
+
+      - name: Build & verify crate archive
+        run: |
+          cargo package --no-verify
+          cargo publish --dry-run --no-verify
+
+      - name: Upload crate archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-crate
+          path: target/package/*.crate
+          retention-days: 14
+
+      - name: Publish to crates.io
+        if: needs.verify-versions.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --no-verify
+
+  pypi-meta:
+    name: PyPI Meta-Package (libresparse)
+    needs: verify-versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build pure-Python meta-package wheel & sdist
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python scripts/build_pypi_packages.py --flavors meta --sdist --out-dir dist-meta
+
+      - name: Upload meta-package artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: pypi-dist-meta
+          path: dist-meta/*
+          retention-days: 14
+
+  pypi-wheels:
+    name: PyPI Wheel (${{ matrix.flavor }} · ${{ matrix.os }} · py${{ matrix.python }})
+    needs: verify-versions
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64: CUDA, HIP/ROCm, Vulkan SPIR-V, WebGPU
+          - os: ubuntu-22.04
+            flavor: cuda
+            python: "3.12"
+            manylinux: "off"
+          - os: ubuntu-22.04
+            flavor: hip
+            python: "3.12"
+            manylinux: "off"
+          - os: ubuntu-22.04
+            flavor: spirv
+            python: "3.10"
+            manylinux: "2_28"
+          - os: ubuntu-22.04
+            flavor: spirv
+            python: "3.11"
+            manylinux: "2_28"
+          - os: ubuntu-22.04
+            flavor: spirv
+            python: "3.12"
+            manylinux: "2_28"
+          - os: ubuntu-22.04
+            flavor: spirv
+            python: "3.13"
+            manylinux: "2_28"
+          - os: ubuntu-22.04
+            flavor: webgpu
+            python: "3.12"
+            manylinux: "2_28"
+          # macOS Apple Silicon: Metal (wgpu-msl + metal-native), WebGPU
+          - os: macos-14
+            flavor: metal
+            python: "3.10"
+            manylinux: ""
+          - os: macos-14
+            flavor: metal
+            python: "3.11"
+            manylinux: ""
+          - os: macos-14
+            flavor: metal
+            python: "3.12"
+            manylinux: ""
+          - os: macos-14
+            flavor: metal
+            python: "3.13"
+            manylinux: ""
+          - os: macos-14
+            flavor: webgpu
+            python: "3.12"
+            manylinux: ""
+          # Windows x86_64: CUDA, Vulkan SPIR-V, WebGPU
+          - os: windows-latest
+            flavor: cuda
+            python: "3.12"
+            manylinux: ""
+          - os: windows-latest
+            flavor: spirv
+            python: "3.12"
+            manylinux: ""
+          - os: windows-latest
+            flavor: webgpu
+            python: "3.12"
+            manylinux: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-py-${{ matrix.os }}-${{ matrix.flavor }}-v1
+          workspaces: |
+            . -> target
+            python -> python/target
+
+      - name: Install maturin
+        run: python -m pip install --upgrade pip "maturin>=1.7,<2.0"
+
+      - name: Build libresparse-${{ matrix.flavor }} wheel
+        shell: bash
+        run: |
+          ARGS=(--flavors "${{ matrix.flavor }}" --out-dir dist-wheel --interpreter "$(which python)")
+          if [ -n "${{ matrix.manylinux }}" ]; then
+            ARGS+=(--manylinux "${{ matrix.manylinux }}")
+          fi
+          python scripts/build_pypi_packages.py "${ARGS[@]}"
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pypi-dist-${{ matrix.flavor }}-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist-wheel/*.whl
+          retention-days: 14
+
+  pypi-publish:
+    name: Publish to PyPI
+    needs: [verify-versions, pypi-meta, pypi-wheels]
+    if: needs.verify-versions.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - name: Download all PyPI artifacts
+        uses: actions/download-artifact@v5
+        with:
+          pattern: pypi-dist-*
+          merge-multiple: true
+          path: dist-all
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-all/
+
+  capi-and-conan:
+    name: C/C++ SDK & Conan (${{ matrix.flavor }} · ${{ matrix.os }})
+    needs: verify-versions
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            flavor: cuda
+            features: cuda
+            archive_ext: tar.gz
+          - os: ubuntu-22.04
+            flavor: hip
+            features: hip
+            archive_ext: tar.gz
+          - os: ubuntu-22.04
+            flavor: spirv
+            features: spirv
+            archive_ext: tar.gz
+          - os: ubuntu-22.04
+            flavor: webgpu
+            features: webgpu
+            archive_ext: tar.gz
+          - os: macos-14
+            flavor: metal
+            features: metal,metal-native
+            archive_ext: tar.gz
+          - os: macos-14
+            flavor: webgpu
+            features: webgpu
+            archive_ext: tar.gz
+          - os: windows-latest
+            flavor: cuda
+            features: cuda
+            archive_ext: zip
+          - os: windows-latest
+            flavor: spirv
+            features: spirv
+            archive_ext: zip
+          - os: windows-latest
+            flavor: webgpu
+            features: webgpu
+            archive_ext: zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-capi-${{ matrix.os }}-${{ matrix.flavor }}-v1
+
+      - name: Build & install C/C++ SDK (${{ matrix.features }})
+        shell: bash
+        run: |
+          VER="${{ needs.verify-versions.outputs.version }}"
+          PKG_NAME="libresparse-capi-${VER}-${{ matrix.os }}-${{ matrix.flavor }}"
+          cmake -S capi -B build-capi \
+            -DLIBRESPARSE_FEATURES="${{ matrix.features }}" \
+            -DLIBRESPARSE_PROFILE=release \
+            -DLIBRESPARSE_BUILD_TESTS=OFF \
+            -DLIBRESPARSE_BUILD_EXAMPLES=OFF
+          cmake --build build-capi --config Release
+          cmake --install build-capi --prefix "stage/${PKG_NAME}" --config Release
+          mkdir -p release-assets
+          if [ "${{ matrix.archive_ext }}" = "tar.gz" ]; then
+            tar -czf "release-assets/${PKG_NAME}.tar.gz" -C stage "${PKG_NAME}"
+          else
+            python3 -c "import shutil; shutil.make_archive('release-assets/${PKG_NAME}', 'zip', 'stage', '${PKG_NAME}')"
+          fi
+
+      - name: Validate Conan 2 recipe (portable flavor)
+        if: (matrix.os == 'ubuntu-22.04' && matrix.flavor == 'spirv') || (matrix.os == 'macos-14' && matrix.flavor == 'metal')
+        shell: bash
+        run: |
+          python3 -m pip install --upgrade pip "conan>=2.0"
+          conan profile detect --force
+          conan export conan/ --version "${{ needs.verify-versions.outputs.version }}"
+
+      - name: Upload C/C++ SDK archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: capi-sdk-${{ matrix.os }}-${{ matrix.flavor }}
+          path: release-assets/*
+          retention-days: 14
+
+  github-release:
+    name: Create GitHub Release
+    needs: [verify-versions, crate-package, pypi-meta, pypi-wheels, capi-and-conan]
+    if: needs.verify-versions.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download C/C++ SDK archives
+        uses: actions/download-artifact@v5
+        with:
+          pattern: capi-sdk-*
+          merge-multiple: true
+          path: release-files
+
+      - name: Generate SHA256SUMS
+        run: |
+          (cd release-files && sha256sum * > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true

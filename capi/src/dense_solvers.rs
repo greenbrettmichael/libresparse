@@ -4,13 +4,13 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    Backend, BatchedDenseMatrix, BatchedLuPivots, DenseLu, DenseMatrix, DeviceVec, Diag, EigJob,
-    GenEigType, GpuContext, Side, SvdJob, Transpose, Uplo, gemm_strided_batched, geqrf,
-    geqrf_strided_batched, gesvd, getrf_strided_batched, getrs_strided_batched,
-    getrs_vec_strided_batched, lu_solve, lu_solve_mat, ormqr, ormqr_strided_batched, ormqr_vec,
-    potrf_strided_batched, potrf_uplo, potrs_strided_batched, potrs_uplo,
-    potrs_vec_strided_batched, potrs_vec_uplo, qr_solve, qr_solve_mat, qr_solve_strided_batched,
-    syevd, sygvd, syrk_strided_batched, trsm_strided_batched,
+    BatchedDenseMatrix, BatchedLuPivots, DenseLu, DenseMatrix, DeviceVec, Diag, EigJob, GenEigType,
+    GpuContext, Side, SvdJob, Transpose, Uplo, gemm_strided_batched, geqrf, geqrf_strided_batched,
+    gesvd, getrf_strided_batched, getrs_strided_batched, getrs_vec_strided_batched, lu_solve,
+    lu_solve_mat, ormqr, ormqr_strided_batched, ormqr_vec, potrf_strided_batched, potrf_uplo,
+    potrs_strided_batched, potrs_uplo, potrs_vec_strided_batched, potrs_vec_uplo, qr_solve,
+    qr_solve_mat, qr_solve_strided_batched, syevd, sygvd, syrk_strided_batched,
+    trsm_strided_batched,
 };
 
 use crate::error::{
@@ -18,7 +18,7 @@ use crate::error::{
     write_out_handle,
 };
 use crate::types::{
-    BackendRef, DenseLuInner, FfiScalar, LsBatched, LsBatchedLuPivots, LsContext, LsDense,
+    Backend, BackendRef, DenseLuInner, FfiScalar, LsBatched, LsBatchedLuPivots, LsContext, LsDense,
     LsDenseLu, LsDiag, LsDtype, LsEigJob, LsGenEigType, LsSide, LsSvdJob, LsTranspose, LsUplo,
     LsVec, TypedRef, parse_diag, parse_eig_job, parse_gen_eig_type, parse_side, parse_svd_job,
     parse_transpose, parse_uplo,
@@ -464,16 +464,8 @@ pub unsafe extern "C" fn ls_dense_lu_dim(lu: *const LsDenseLu) -> usize {
         return 0;
     }
     match unsafe { &(*lu).inner } {
-        #[cfg(feature = "cuda")]
-        DenseLuInner::CudaF32(s) => s.dim(),
-        #[cfg(feature = "cuda")]
-        DenseLuInner::CudaF64(s) => s.dim(),
-        #[cfg(feature = "wgpu")]
-        DenseLuInner::WgpuF32(s) => s.dim(),
-        #[cfg(feature = "wgpu")]
-        DenseLuInner::WgpuF64(s) => s.dim(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        DenseLuInner::_None => 0,
+        DenseLuInner::F32(s) => s.dim(),
+        DenseLuInner::F64(s) => s.dim(),
     }
 }
 
@@ -483,16 +475,8 @@ pub unsafe extern "C" fn ls_dense_lu_is_factorized(lu: *const LsDenseLu) -> c_in
         return 0;
     }
     let f = match unsafe { &(*lu).inner } {
-        #[cfg(feature = "cuda")]
-        DenseLuInner::CudaF32(s) => s.is_factorized(),
-        #[cfg(feature = "cuda")]
-        DenseLuInner::CudaF64(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        DenseLuInner::WgpuF32(s) => s.is_factorized(),
-        #[cfg(feature = "wgpu")]
-        DenseLuInner::WgpuF64(s) => s.is_factorized(),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
-        DenseLuInner::_None => false,
+        DenseLuInner::F32(s) => s.is_factorized(),
+        DenseLuInner::F64(s) => s.is_factorized(),
     };
     i32::from(f)
 }

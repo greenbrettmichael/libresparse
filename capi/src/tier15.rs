@@ -18,7 +18,7 @@
 use core::ffi::c_int;
 
 use libresparse_core::{
-    Backend, BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu, Complex, ComplexBsrMatrix,
+    BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu, Complex, ComplexBsrMatrix,
     ComplexCscMatrix, ComplexCsrMatrix, ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec,
     ComplexOp, CooMatrix, CscMatrix, CsrMatrix, CsrTriangularAnalysis, DenseMatrix, DeviceVec,
     Diag, GpuContext, HybridSparseCholesky, IrConfig, LdltConfig, Ordering, SchurFactorKind,
@@ -37,7 +37,7 @@ use crate::error::{
     slice_or_err, write_out_handle,
 };
 use crate::types::{
-    FfiScalar, LS_DTYPE_F32, LS_DTYPE_F64, LsBatchedSparseCholesky, LsBatchedSparseLdlt,
+    Backend, FfiScalar, LS_DTYPE_F32, LS_DTYPE_F64, LsBatchedSparseCholesky, LsBatchedSparseLdlt,
     LsBatchedSparseLu, LsComplex64, LsComplexBsr, LsComplexCsc, LsComplexCsr, LsComplexCsr64,
     LsComplexDense, LsComplexOp, LsComplexVec, LsContext, LsCoo, LsCsc, LsCsr, LsDense, LsDiag,
     LsHybridMemoryConfig, LsHybridSparseCholesky, LsHybridStats, LsInertia, LsIrConfig, LsIrReport,

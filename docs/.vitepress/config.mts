@@ -3,7 +3,7 @@ import path from 'node:path'
 
 export default defineConfig({
   title: 'libresparse',
-  description: 'Portable GPU dense, sparse, spectral, optimization & distributed linear algebra in Rust (CUDA · Vulkan SPIR-V · WebGPU)',
+  description: 'Portable GPU dense, sparse, spectral, optimization & distributed linear algebra in Rust (CUDA · HIP/ROCm · Metal · Vulkan SPIR-V · WebGPU)',
   base: '/libresparse/',
   cleanUrls: true,
   lastUpdated: true,
@@ -87,6 +87,7 @@ export default defineConfig({
           text: 'Getting Started',
           items: [
             { text: 'Quickstart & Backends', link: '/guide/getting-started' },
+            { text: 'Packaging & Distribution', link: '/guide/packaging' },
             { text: 'Architecture & Precision', link: '/guide/architecture' },
             { text: 'CI/CD & Self-Hosted Runners', link: '/guide/ci-and-runners' },
           ],

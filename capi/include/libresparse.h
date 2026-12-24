@@ -4,7 +4,9 @@
  *
  * Supported GPU backends (selected at runtime via ::ls_backend_t):
  *   - CUDA (`LS_BACKEND_CUDA`, f32 + f64)
- *   - Vulkan / WGPU-SPIRV (`LS_BACKEND_WGPU_SPIRV`, f32 + f64)
+ *   - AMD HIP / ROCm (`LS_BACKEND_HIP`, f32 + f64)
+ *   - Apple Metal (`LS_BACKEND_METAL` via wgpu-msl, `LS_BACKEND_METAL_NATIVE` via objc2-metal, f32)
+ *   - Vulkan / WGPU-SPIRV (`LS_BACKEND_WGPU_SPIRV`, f32 + f64 where supported)
  *   - WebGPU / WGSL (`LS_BACKEND_WGPU`, f32)
  *
  * Conventions:
@@ -156,14 +158,20 @@ LS_API const char* ls_status_name(ls_status_t status);
  * GPU execution backend selector passed to ::ls_context_create().
  */
 typedef int32_t ls_backend_t;
-/** Automatically pick the best available compiled GPU backend (prefers CUDA, then WGPU-SPIRV, then WGPU). */
-#define LS_BACKEND_AUTO        ((ls_backend_t)0)
+/** Automatically pick the best available compiled GPU backend (CUDA -> HIP -> Metal -> WGPU-SPIRV -> WGPU). */
+#define LS_BACKEND_AUTO          ((ls_backend_t)0)
 /** NVIDIA CUDA backend (supports both `f32` and `f64`). */
-#define LS_BACKEND_CUDA        ((ls_backend_t)1)
+#define LS_BACKEND_CUDA          ((ls_backend_t)1)
 /** Portable WebGPU / WGSL backend (supports `f32`). */
-#define LS_BACKEND_WGPU        ((ls_backend_t)2)
+#define LS_BACKEND_WGPU          ((ls_backend_t)2)
 /** Vulkan / WGPU SPIR-V backend (supports `f32` and native `f64` where hardware provides `shaderFloat64`). */
-#define LS_BACKEND_WGPU_SPIRV  ((ls_backend_t)3)
+#define LS_BACKEND_WGPU_SPIRV    ((ls_backend_t)3)
+/** AMD HIP / ROCm backend (supports both `f32` and `f64`). */
+#define LS_BACKEND_HIP           ((ls_backend_t)4)
+/** Apple Metal MSL backend via wgpu (supports `f32` and Apple Silicon simdgroup_matrix). */
+#define LS_BACKEND_METAL         ((ls_backend_t)5)
+/** Native Apple Metal backend via objc2-metal (macOS/iOS only; supports `f32`). */
+#define LS_BACKEND_METAL_NATIVE  ((ls_backend_t)6)
 
 /**
  * Floating-point element precision selector for vectors, matrices, tensors, and solvers.
@@ -10101,6 +10109,22 @@ LS_API ls_status_t ls_mg_context_create_cuda(
  * @return `LS_OK` on success, `LS_ERR_UNSUPPORTED`, or `LS_ERR_DEVICE_ERROR`.
  */
 LS_API ls_status_t ls_mg_context_create_all_cuda(ls_mg_context_t** out_ctx);
+
+/**
+ * Create a multi-GPU AMD HIP / ROCm context spanning the specified HIP device ordinals.
+ *
+ * @param ordinals    Array of `num_devices` 0-based AMD HIP device ordinals.
+ * @param num_devices Number of GPUs (`>= 1`).
+ * @param out_ctx     Receives newly allocated multi-GPU context handle (caller frees via
+ *                    ::ls_mg_context_destroy()).
+ * @return `LS_OK` on success, `LS_ERR_INVALID_ARG`, `LS_ERR_BACKEND_UNAVAILABLE`, or
+ *         `LS_ERR_DEVICE_ERROR`.
+ */
+LS_API ls_status_t ls_mg_context_create_hip(
+    const size_t*     ordinals,
+    size_t            num_devices,
+    ls_mg_context_t** out_ctx
+);
 
 /**
  * Create a multi-GPU / multi-partition context backed by `num_devices` WebGPU device

@@ -56,24 +56,57 @@ jobs:
           cargo fmt --all --check
           cargo fmt --manifest-path python/Cargo.toml --check
 
-      - name: Clippy — default / CUDA / WGPU / SPIR-V / interop (all targets)
+      - name: Clippy — default / CUDA / HIP / Metal / SPIR-V / WebGPU / interop (all targets)
         run: |
           cargo clippy --all-targets --no-default-features -- -D warnings
           cargo clippy --all-targets --features cuda -- -D warnings
-          cargo clippy --all-targets --features wgpu -- -D warnings
-          cargo clippy --all-targets --features wgpu-spirv,all-interop -- -D warnings
-          cargo clippy --all-targets --features cuda,wgpu-spirv,all-interop -- -D warnings
+          cargo clippy --all-targets --features hip -- -D warnings
+          cargo clippy --all-targets --features metal -- -D warnings
+          cargo clippy --all-targets --features metal-native -- -D warnings
+          cargo clippy --all-targets --features spirv,all-interop -- -D warnings
+          cargo clippy --all-targets --features webgpu -- -D warnings
+          cargo clippy --all-targets --features cuda,hip,metal,metal-native,spirv,webgpu,all-interop -- -D warnings
 
-      - name: Clippy — C API & Python bindings (all targets)
+      - name: Clippy — C API & Python bindings (all flavors)
         run: |
-          cargo clippy -p libresparse-capi --all-targets --features wgpu -- -D warnings
-          cargo clippy -p libresparse-capi --all-targets --features cuda,wgpu-spirv -- -D warnings
-          cargo clippy --manifest-path python/Cargo.toml --all-targets --no-default-features --features wgpu-spirv -- -D warnings
-          cargo clippy --manifest-path python/Cargo.toml --all-targets -- -D warnings
+          cargo clippy -p libresparse-capi --all-targets --no-default-features -- -D warnings
+          cargo clippy -p libresparse-capi --all-targets --features webgpu -- -D warnings
+          cargo clippy -p libresparse-capi --all-targets --features cuda,hip,metal,metal-native,spirv,webgpu -- -D warnings
+          cargo clippy --manifest-path python/Cargo.toml --all-targets --no-default-features -- -D warnings
+          cargo clippy --manifest-path python/Cargo.toml --all-targets --no-default-features --features spirv -- -D warnings
+          cargo clippy --manifest-path python/Cargo.toml --all-targets --no-default-features --features cuda,hip,metal,metal-native,spirv,webgpu -- -D warnings
 
       - name: Rustdoc (-D warnings)
         run: |
-          cargo doc --no-deps --features cuda,wgpu-spirv,all-interop
+          cargo doc --no-deps --features cuda,hip,metal,metal-native,spirv,webgpu,all-interop
+
+  packaging-check:
+    name: Packaging Validation (Cargo · PyPI · Conan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Verify crates.io package archive (cargo package --no-verify)
+        run: |
+          cargo package --no-verify --list
+          cargo package --no-verify
+
+      - name: Verify PyPI meta-package build & Conan recipe syntax
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python scripts/build_pypi_packages.py --flavors meta --sdist --out-dir dist-ci
+          ls -lh dist-ci
+          python -m py_compile conan/conanfile.py conan/test_package/conanfile.py scripts/build_pypi_packages.py
 
   c-header-check:
     name: C99 / C++11 Header Check
@@ -247,7 +280,7 @@ jobs:
         with:
           key: capi-lavapipe-v1
 
-      - name: Build & test C99 ABI + C++17 Ceres-style example
+      - name: Build, test & install C99 ABI + C++17 Ceres-style example
         run: |
           cmake -S capi -B capi/build-lvp \
             -DLIBRESPARSE_FEATURES=wgpu-spirv \
@@ -255,6 +288,10 @@ jobs:
           cmake --build capi/build-lvp
           ctest --test-dir capi/build-lvp --output-on-failure
           ./capi/build-lvp/ceres_style_lm
+          cmake --install capi/build-lvp --prefix capi/install-lvp
+          test -f capi/install-lvp/include/libresparse.h
+          test -f capi/install-lvp/lib/cmake/libresparse/libresparseConfig.cmake
+          test -f capi/install-lvp/lib/pkgconfig/libresparse.pc
 
   python-lavapipe:
     name: Python + DLPack on Lavapipe
