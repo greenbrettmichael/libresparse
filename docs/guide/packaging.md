@@ -104,16 +104,18 @@ LIBRESPARSE_BACKEND=spirv python3 -c "import libresparse as ls; print(ls.active_
 
 ### Building Wheels Locally
 
+All native wheels are built against the **CPython 3.10 Limited API (`cp310-abi3`)**, so a single binary wheel per `(OS, arch, flavor)` works across Python 3.10, 3.11, 3.12, 3.13, and future 3.x releases.
+
 Use [`scripts/build_pypi_packages.py`](https://github.com/greenbrettmichael/libresparse/blob/main/scripts/build_pypi_packages.py) to build any subset of wheels into `dist/`:
 
 ```bash
-# Build pure-Python meta-package + Vulkan SPIR-V wheel
-python3 scripts/build_pypi_packages.py --flavors meta,spirv --sdist
+# Build pure-Python meta-package + Vulkan SPIR-V abi3 wheel
+python3 scripts/build_pypi_packages.py --flavors meta,spirv --sdist --compatibility pypi
 
 # Build CUDA and HIP wheels on Linux
-python3 scripts/build_pypi_packages.py --flavors cuda,hip --manylinux off
+python3 scripts/build_pypi_packages.py --flavors cuda,hip --compatibility pypi
 
-# Build Apple Metal wheel on macOS
+# Build Apple Metal wheel on macOS (Apple Silicon)
 python3 scripts/build_pypi_packages.py --flavors metal
 ```
 
@@ -183,9 +185,19 @@ This installs:
 
 ---
 
-## Automated Release Pipeline
+## Prebuilt Platform Matrix & Release Pipeline
 
-The [`.github/workflows/release.yml`](https://github.com/greenbrettmichael/libresparse/blob/main/.github/workflows/release.yml) workflow supports both:
+The [`.github/workflows/release.yml`](https://github.com/greenbrettmichael/libresparse/blob/main/.github/workflows/release.yml) workflow builds prebuilt `cp310-abi3` PyPI wheels and C/C++ SDK archives across both **x86_64** and **ARM64** platforms (while Rust `crates.io` and Conan 2 compile natively from source on any supported OS/architecture):
+
+| Platform | Architecture | GitHub Runner | Prebuilt Flavors (PyPI & C/C++ SDK) |
+|---|---|---|---|
+| **Linux** | `x86_64` | `ubuntu-22.04` | `cuda`, `hip`, `spirv`, `webgpu` |
+| **Linux** | `aarch64` (Grace Hopper, Jetson, DGX Spark, Graviton) | `ubuntu-24.04-arm` | `cuda`, `spirv`, `webgpu` |
+| **macOS** | `arm64` (Apple Silicon) | `macos-14` | `metal` (`metal` + `metal-native`), `webgpu` |
+| **Windows** | `x86_64` | `windows-latest` | `cuda`, `spirv`, `webgpu` |
+| **Windows** | `arm64` (Snapdragon X / Adreno) | `windows-11-arm` | `spirv`, `webgpu` |
+
+Two execution modes are supported:
 
 1. **Dry-run verification** (`workflow_dispatch` with `dry_run: true`, the default): verifies version alignment across all Cargo/PyPI/Conan manifests, runs `cargo package` + `cargo publish --dry-run`, builds all PyPI flavor wheels + meta-package, builds C/C++ SDK archives, validates the Conan 2 recipe, and uploads artifacts **without publishing**.
 2. **Tagged releases** (`git tag vX.Y.Z && git push origin vX.Y.Z`): performs all verification and builds, then publishes to crates.io, PyPI (all 5 flavors + meta-package), and GitHub Releases (C/C++ SDK archives + `SHA256SUMS.txt`).

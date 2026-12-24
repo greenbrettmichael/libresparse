@@ -142,7 +142,7 @@ jobs:
           retention-days: 14
 
   pypi-wheels:
-    name: PyPI Wheel (${{ matrix.flavor }} · ${{ matrix.os }} · py${{ matrix.python }})
+    name: PyPI Wheel (${{ matrix.flavor }} · ${{ matrix.target_label }} · abi3)
     needs: verify-versions
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -150,77 +150,75 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64: CUDA, HIP/ROCm, Vulkan SPIR-V, WebGPU
+          # Linux x86_64 (cp310-abi3 covers Python 3.10+)
           - os: ubuntu-22.04
+            target_label: linux-x86_64
             flavor: cuda
-            python: "3.12"
-            manylinux: "off"
+            compatibility: pypi
           - os: ubuntu-22.04
+            target_label: linux-x86_64
             flavor: hip
-            python: "3.12"
-            manylinux: "off"
+            compatibility: pypi
           - os: ubuntu-22.04
+            target_label: linux-x86_64
             flavor: spirv
-            python: "3.10"
-            manylinux: "2_28"
+            compatibility: pypi
           - os: ubuntu-22.04
-            flavor: spirv
-            python: "3.11"
-            manylinux: "2_28"
-          - os: ubuntu-22.04
-            flavor: spirv
-            python: "3.12"
-            manylinux: "2_28"
-          - os: ubuntu-22.04
-            flavor: spirv
-            python: "3.13"
-            manylinux: "2_28"
-          - os: ubuntu-22.04
+            target_label: linux-x86_64
             flavor: webgpu
-            python: "3.12"
-            manylinux: "2_28"
-          # macOS Apple Silicon: Metal (wgpu-msl + metal-native), WebGPU
-          - os: macos-14
-            flavor: metal
-            python: "3.10"
-            manylinux: ""
-          - os: macos-14
-            flavor: metal
-            python: "3.11"
-            manylinux: ""
-          - os: macos-14
-            flavor: metal
-            python: "3.12"
-            manylinux: ""
-          - os: macos-14
-            flavor: metal
-            python: "3.13"
-            manylinux: ""
-          - os: macos-14
-            flavor: webgpu
-            python: "3.12"
-            manylinux: ""
-          # Windows x86_64: CUDA, Vulkan SPIR-V, WebGPU
-          - os: windows-latest
+            compatibility: pypi
+          # Linux ARM64 (Grace Hopper, Jetson, DGX Spark, Graviton)
+          - os: ubuntu-24.04-arm
+            target_label: linux-aarch64
             flavor: cuda
-            python: "3.12"
-            manylinux: ""
-          - os: windows-latest
+            compatibility: pypi
+          - os: ubuntu-24.04-arm
+            target_label: linux-aarch64
             flavor: spirv
-            python: "3.12"
-            manylinux: ""
-          - os: windows-latest
+            compatibility: pypi
+          - os: ubuntu-24.04-arm
+            target_label: linux-aarch64
             flavor: webgpu
-            python: "3.12"
-            manylinux: ""
+            compatibility: pypi
+          # macOS Apple Silicon (ARM64: wgpu-msl + metal-native, WebGPU)
+          - os: macos-14
+            target_label: macos-arm64
+            flavor: metal
+            compatibility: pypi
+          - os: macos-14
+            target_label: macos-arm64
+            flavor: webgpu
+            compatibility: pypi
+          # Windows x86_64 (CUDA, Vulkan SPIR-V, WebGPU)
+          - os: windows-latest
+            target_label: windows-x86_64
+            flavor: cuda
+            compatibility: pypi
+          - os: windows-latest
+            target_label: windows-x86_64
+            flavor: spirv
+            compatibility: pypi
+          - os: windows-latest
+            target_label: windows-x86_64
+            flavor: webgpu
+            compatibility: pypi
+          # Windows ARM64 (Snapdragon X / Adreno: Vulkan SPIR-V, WebGPU)
+          - os: windows-11-arm
+            target_label: windows-arm64
+            flavor: spirv
+            compatibility: pypi
+          - os: windows-11-arm
+            target_label: windows-arm64
+            flavor: webgpu
+            compatibility: pypi
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Python ${{ matrix.python }}
+      - name: Setup Python 3.12 (builds cp310-abi3 wheel for Python 3.10+)
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.12"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -228,27 +226,28 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-py-${{ matrix.os }}-${{ matrix.flavor }}-v1
+          key: release-py-${{ matrix.target_label }}-${{ matrix.flavor }}-v2
           workspaces: |
             . -> target
             python -> python/target
 
       - name: Install maturin
-        run: python -m pip install --upgrade pip "maturin>=1.7,<2.0"
+        run: python -m pip install --upgrade pip "maturin[patchelf]>=1.7,<2.0"
 
       - name: Build libresparse-${{ matrix.flavor }} wheel
         shell: bash
         run: |
-          ARGS=(--flavors "${{ matrix.flavor }}" --out-dir dist-wheel --interpreter "$(which python)")
-          if [ -n "${{ matrix.manylinux }}" ]; then
-            ARGS+=(--manylinux "${{ matrix.manylinux }}")
-          fi
-          python scripts/build_pypi_packages.py "${ARGS[@]}"
+          PYTHON_BIN="$(python -c 'import sys; print(sys.executable)')"
+          python scripts/build_pypi_packages.py \
+            --flavors "${{ matrix.flavor }}" \
+            --out-dir dist-wheel \
+            --interpreter "${PYTHON_BIN}" \
+            --compatibility "${{ matrix.compatibility }}"
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v7
         with:
-          name: pypi-dist-${{ matrix.flavor }}-${{ matrix.os }}-py${{ matrix.python }}
+          name: pypi-dist-${{ matrix.flavor }}-${{ matrix.target_label }}
           path: dist-wheel/*.whl
           retention-days: 14
 
@@ -272,7 +271,7 @@ jobs:
           packages-dir: dist-all/
 
   capi-and-conan:
-    name: C/C++ SDK & Conan (${{ matrix.flavor }} · ${{ matrix.os }})
+    name: C/C++ SDK & Conan (${{ matrix.flavor }} · ${{ matrix.target_label }})
     needs: verify-versions
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -280,39 +279,78 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux x86_64
           - os: ubuntu-22.04
+            target_label: linux-x86_64
             flavor: cuda
             features: cuda
             archive_ext: tar.gz
           - os: ubuntu-22.04
+            target_label: linux-x86_64
             flavor: hip
             features: hip
             archive_ext: tar.gz
           - os: ubuntu-22.04
+            target_label: linux-x86_64
             flavor: spirv
             features: spirv
             archive_ext: tar.gz
           - os: ubuntu-22.04
+            target_label: linux-x86_64
             flavor: webgpu
             features: webgpu
             archive_ext: tar.gz
+          # Linux ARM64
+          - os: ubuntu-24.04-arm
+            target_label: linux-aarch64
+            flavor: cuda
+            features: cuda
+            archive_ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target_label: linux-aarch64
+            flavor: spirv
+            features: spirv
+            archive_ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target_label: linux-aarch64
+            flavor: webgpu
+            features: webgpu
+            archive_ext: tar.gz
+          # macOS Apple Silicon (ARM64)
           - os: macos-14
+            target_label: macos-arm64
             flavor: metal
             features: metal,metal-native
             archive_ext: tar.gz
           - os: macos-14
+            target_label: macos-arm64
             flavor: webgpu
             features: webgpu
             archive_ext: tar.gz
+          # Windows x86_64
           - os: windows-latest
+            target_label: windows-x86_64
             flavor: cuda
             features: cuda
             archive_ext: zip
           - os: windows-latest
+            target_label: windows-x86_64
             flavor: spirv
             features: spirv
             archive_ext: zip
           - os: windows-latest
+            target_label: windows-x86_64
+            flavor: webgpu
+            features: webgpu
+            archive_ext: zip
+          # Windows ARM64
+          - os: windows-11-arm
+            target_label: windows-arm64
+            flavor: spirv
+            features: spirv
+            archive_ext: zip
+          - os: windows-11-arm
+            target_label: windows-arm64
             flavor: webgpu
             features: webgpu
             archive_ext: zip
@@ -326,13 +364,13 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-capi-${{ matrix.os }}-${{ matrix.flavor }}-v1
+          key: release-capi-${{ matrix.target_label }}-${{ matrix.flavor }}-v2
 
       - name: Build & install C/C++ SDK (${{ matrix.features }})
         shell: bash
         run: |
           VER="${{ needs.verify-versions.outputs.version }}"
-          PKG_NAME="libresparse-capi-${VER}-${{ matrix.os }}-${{ matrix.flavor }}"
+          PKG_NAME="libresparse-capi-${VER}-${{ matrix.target_label }}-${{ matrix.flavor }}"
           cmake -S capi -B build-capi \
             -DLIBRESPARSE_FEATURES="${{ matrix.features }}" \
             -DLIBRESPARSE_PROFILE=release \
@@ -344,11 +382,11 @@ jobs:
           if [ "${{ matrix.archive_ext }}" = "tar.gz" ]; then
             tar -czf "release-assets/${PKG_NAME}.tar.gz" -C stage "${PKG_NAME}"
           else
-            python3 -c "import shutil; shutil.make_archive('release-assets/${PKG_NAME}', 'zip', 'stage', '${PKG_NAME}')"
+            (cd stage && cmake -E tar cf "../release-assets/${PKG_NAME}.zip" --format=zip "${PKG_NAME}")
           fi
 
-      - name: Validate Conan 2 recipe (portable flavor)
-        if: (matrix.os == 'ubuntu-22.04' && matrix.flavor == 'spirv') || (matrix.os == 'macos-14' && matrix.flavor == 'metal')
+      - name: Validate Conan 2 recipe (portable flavors)
+        if: (matrix.target_label == 'linux-x86_64' && matrix.flavor == 'spirv') || (matrix.target_label == 'linux-aarch64' && matrix.flavor == 'spirv') || (matrix.target_label == 'macos-arm64' && matrix.flavor == 'metal')
         shell: bash
         run: |
           python3 -m pip install --upgrade pip "conan>=2.0"
@@ -358,7 +396,7 @@ jobs:
       - name: Upload C/C++ SDK archive
         uses: actions/upload-artifact@v7
         with:
-          name: capi-sdk-${{ matrix.os }}-${{ matrix.flavor }}
+          name: capi-sdk-${{ matrix.target_label }}-${{ matrix.flavor }}
           path: release-assets/*
           retention-days: 14
 

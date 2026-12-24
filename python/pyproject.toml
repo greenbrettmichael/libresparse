@@ -42,4 +42,4 @@ dev = ["pytest>=7.4"]
 [tool.maturin]
 python-source = "python"
 module-name = "libresparse._libresparse"
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]

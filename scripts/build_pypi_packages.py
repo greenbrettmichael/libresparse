@@ -177,7 +177,8 @@ def build_flavor_wheel(
         )
 
         cargo_manifest = (PYTHON_DIR / "Cargo.toml").resolve().as_posix()
-        feat_toml = ", ".join(f'"{f}"' for f in ["pyo3/extension-module", *features])
+        maturin_features = ["pyo3/extension-module", "pyo3/abi3-py310", *features]
+        feat_toml = ", ".join(f'"{f}"' for f in maturin_features)
         pyproject_text = f"""[build-system]
 requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
@@ -227,7 +228,7 @@ features = [{feat_toml}]
             "build",
             "--no-default-features",
             "--features",
-            ",".join(["pyo3/extension-module", *features]),
+            ",".join(maturin_features),
             "--out",
             str(out_dir.resolve()),
         ]
@@ -236,7 +237,7 @@ features = [{feat_toml}]
         if interpreter:
             cmd.extend(["--interpreter", interpreter])
         if manylinux:
-            cmd.extend(["--manylinux", manylinux])
+            cmd.extend(["--compatibility", manylinux])
 
         env = os.environ.copy()
         print(f"Building {spec.dist_name} (features={','.join(features)}) ...")
@@ -277,9 +278,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Also build source distribution (.tar.gz) for the meta-package.",
     )
     parser.add_argument(
+        "--compatibility",
         "--manylinux",
+        dest="manylinux",
         default=None,
-        help="Optional maturin --manylinux policy (e.g. 'off', '2_28').",
+        help="Optional maturin --compatibility policy (e.g. 'pypi', 'manylinux_2_28', 'linux').",
     )
     return parser.parse_args(argv)
 
